@@ -5,6 +5,7 @@
 //! because a picking host only needs "which sprite did I click". Real scene queries
 //! (spatial hash, z-order, hitboxes) come later.
 
+use bevy_ecs::entity::EntityIndex;
 use bevy_ecs::prelude::*;
 
 use crate::components::*;
@@ -84,4 +85,17 @@ pub fn snapshot(world: &World, entity: Entity) -> Option<EntitySnapshot> {
         hp_max,
         children,
     })
+}
+
+/// The live entity carrying a snapshot `index`, for a host restoring a saved
+/// selection without a hit test. `None` when the index was never allocated or
+/// its entity is gone. An index is recycled by later entities, so this resolves
+/// the entity that holds it now.
+pub fn by_index(world: &World, index: u32) -> Option<Entity> {
+    let index = EntityIndex::from_raw_u32(index)?;
+    let entities = world.entities();
+    if !entities.is_index_spawned(index) {
+        return None;
+    }
+    Some(entities.resolve_from_index(index))
 }

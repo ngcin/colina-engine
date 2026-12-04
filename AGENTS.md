@@ -34,12 +34,13 @@ bash tools/l0.sh colina-engine colina-binding     # L0: fmt + check + clippy + t
 cargo test --workspace                             # L2: full unit tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --target wasm32-unknown-unknown -p colina-engine-wasm   # wasm compile check (same as CI)
+cargo clippy --target wasm32-unknown-unknown -p colina-engine-wasm -- -D warnings   # wasm32 lint gate (the host and renderer modules only exist on that target)
 for s in tools/redline_*.sh; do bash "$s" || break; done             # all redlines
 ```
 
 **Three compile loops** (do not wait on compiles):
 
-1. **Logic loop** (engine / binding edits, most common): `bash tools/l0.sh <crate>…`, or keep `bacon check` running. Engine logic does not touch wasm.
+1. **Logic loop** (engine / binding edits, most common): `bash tools/l0.sh <crate>…`, or keep `bacon check` running. Engine logic does not touch wasm. A subset that names `colina-engine-wasm` also lints it on wasm32 (its host and renderer modules compile only there).
 2. **wasm loop**: terminal A runs `bash tools/dev-wasm.sh` (watches `crates` and `assets`, rebuilds the wasm package incrementally, seconds per crate change); terminal B runs the consumer's own dev loop.
 3. **Gate / shipping loop** (occasional, slow by design): `cargo test --workspace`, CI, release builds.
 

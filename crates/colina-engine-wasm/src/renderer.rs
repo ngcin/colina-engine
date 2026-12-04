@@ -20,6 +20,20 @@ pub fn team_color(team: u8) -> (f32, f32, f32) {
     }
 }
 
+/// The world rectangle a frame shows and the surface-pixel rectangle it is
+/// drawn into (the letterbox). The caller keeps both aspect ratios equal.
+#[derive(Clone, Copy)]
+struct ViewSpec {
+    world_left: f32,
+    world_top: f32,
+    world_w: f32,
+    world_h: f32,
+    surface_x: f32,
+    surface_y: f32,
+    surface_w: f32,
+    surface_h: f32,
+}
+
 pub struct CanvasRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -32,6 +46,7 @@ pub struct CanvasRenderer {
     capacity: u64,
     /// Column-store -> GPU interleaved packing buffer (persistent reuse: no per-frame alloc).
     pack: Vec<f32>,
+    view: Option<ViewSpec>,
 }
 
 impl CanvasRenderer {
@@ -165,6 +180,7 @@ impl CanvasRenderer {
             instance_buffer,
             capacity: MAX_INSTANCES,
             pack: Vec::new(),
+            view: None,
         };
         renderer
             .surface
@@ -176,6 +192,44 @@ impl CanvasRenderer {
         self.config.width = width.max(1);
         self.config.height = height.max(1);
         self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Set the world rectangle the viewport shows and the surface-pixel rectangle
+    /// it draws into (letterbox). Non-finite or non-positive rectangles are
+    /// ignored: the last valid view stays (a bad host value must not blank or
+    /// kill the viewport). The rectangle is clipped to the surface at draw time.
+    // Mirrors the host-facing signature: one world rectangle and one letterbox
+    // rectangle as eight flat numbers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_view(
+        &mut self,
+        world_left: f32,
+        world_top: f32,
+        world_w: f32,
+        world_h: f32,
+        surface_x: f32,
+        surface_y: f32,
+        surface_w: f32,
+        surface_h: f32,
+    ) {
+        let finite = [
+            world_left, world_top, world_w, world_h, surface_x, surface_y, surface_w, surface_h,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite || world_w <= 0.0 || world_h <= 0.0 || surface_w <= 0.0 || surface_h <= 0.0 {
+            return;
+        }
+        self.view = Some(ViewSpec {
+            world_left,
+            world_top,
+            world_w,
+            world_h,
+            surface_x,
+            surface_y,
+            surface_w,
+            surface_h,
+        });
     }
 
     /// Column-store rendering: pack `SpriteCols` in one pass into persistent scratch
@@ -243,11 +297,25 @@ impl CanvasRenderer {
             }
         }
 
-        // top-left origin, y down, 1280x720 world units
-        let proj = glam::camera::rh::proj::opengl::orthographic(0.0, 1280.0, 720.0, 0.0, -1.0, 1.0);
+        // top-left origin, y down; no view set keeps the fixed whole-arena ortho
+        let (left, right, bottom, top) = match self.view {
+            Some(v) => (
+                v.world_left,
+                v.world_left + v.world_w,
+                v.world_top + v.world_h,
+                v.world_top,
+            ),
+            None => (0.0, 1280.0, 720.0, 0.0),
+        };
+        let proj =
+            glam::camera::rh::proj::opengl::orthographic(left, right, bottom, top, -1.0, 1.0);
         let cols = proj.to_cols_array();
         self.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(&cols[..]));
+
+        let letterbox = self
+            .view
+            .and_then(|v| clamp_letterbox(v, self.config.width, self.config.height));
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -285,7 +353,11 @@ impl CanvasRenderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            if count > 0 {
+            if let Some((x, y, w, h)) = letterbox {
+                pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(x, y, w, h);
+            }
+            if count > 0 && (self.view.is_none() || letterbox.is_some()) {
                 pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
                 pass.draw(0..6, 0..count as u32);
             }
@@ -295,4 +367,18 @@ impl CanvasRenderer {
         self.queue.present(frame);
         Ok(())
     }
+}
+
+/// Clamp the letterbox to the surface in integer pixels; empty => None.
+fn clamp_letterbox(view: ViewSpec, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let max_w = width as f32;
+    let max_h = height as f32;
+    let x0 = view.surface_x.clamp(0.0, max_w).floor();
+    let y0 = view.surface_y.clamp(0.0, max_h).floor();
+    let x1 = (view.surface_x + view.surface_w).clamp(0.0, max_w).ceil();
+    let y1 = (view.surface_y + view.surface_h).clamp(0.0, max_h).ceil();
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
 }

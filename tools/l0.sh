@@ -4,6 +4,8 @@
 # Usage: bash tools/l0.sh colina-engine colina-binding
 # Runs: repo-wide fmt --check + check + clippy(-D warnings) + test for the
 # affected crate subset.
+# A subset that names colina-engine-wasm also gets the wasm32 clippy: its host
+# and renderer modules only exist on that target.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,4 +23,8 @@ cargo fmt --all --check
 cargo check -q "${pkgs[@]}"
 cargo clippy "${pkgs[@]}" --all-targets -- -D warnings
 cargo test -q "${pkgs[@]}"
+# host.rs / renderer.rs exist only on wasm32: a native L0 never sees them.
+case " $* " in
+  *" colina-engine-wasm "*) cargo clippy -p colina-engine-wasm --target wasm32-unknown-unknown -- -D warnings ;;
+esac
 echo "L0 OK: $* ($(( $(date +%s) - t0 ))s)"

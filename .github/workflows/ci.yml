@@ -50,7 +50,9 @@ jobs:
   # wasm32 compile check of the wasm engine host. It grows per batch to the
   # full web surface plus a headless smoke per milestone. Ubuntu's LLVM clang
   # compiles wasm32 directly; wasm measurement channels (Node or headless
-  # Chrome smoke) stay local.
+  # Chrome smoke) stay local. The wasm32 clippy runs here because the host and
+  # renderer modules only exist on that target, so the workspace-wide clippy
+  # never sees them.
   wasm-check:
     runs-on: ubuntu-latest
     steps:
@@ -58,8 +60,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --target wasm32-unknown-unknown -p colina-engine-wasm
+      - name: clippy (wasm32)
+        run: cargo clippy --target wasm32-unknown-unknown -p colina-engine-wasm -- -D warnings
 
   redlines:
     runs-on: ubuntu-latest

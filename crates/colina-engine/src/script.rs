@@ -4,8 +4,68 @@
 //! the QuickJS runtime VM (all platforms; tooling runs on the host (wasm) side,
 //! and game scripts stay on this single VM for fidelity).
 
+use std::collections::VecDeque;
+
+use bevy_ecs::prelude::Resource;
+
 use crate::rng::RngDomain;
 use crate::world::EngineWorld;
+
+/// Bounded sink for `engine.log(msg)`. Hosts without a stdout (the wasm build) <!-- libm-exempt: script API doc line, not a math call -->
+/// read the script's lines from here instead; a line is kept as written.
+#[derive(Resource, Default)]
+pub struct ScriptLog {
+    lines: VecDeque<String>,
+    /// Lines dropped because `lines` was full; reported once on the next drain.
+    dropped: u64,
+}
+
+impl ScriptLog {
+    /// Lines kept at most; an older one is dropped for every line past this.
+    pub const CAPACITY: usize = 256;
+    /// Longest line kept, in bytes; the rest of a longer one is cut.
+    pub const MAX_LINE_BYTES: usize = 4096;
+
+    fn push(&mut self, line: &str) {
+        let (kept, cut) = if line.len() > Self::MAX_LINE_BYTES {
+            // never cuts inside a UTF-8 sequence: the boundary only moves back
+            let mut end = Self::MAX_LINE_BYTES;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            (&line[..end], true)
+        } else {
+            (line, false)
+        };
+        if self.lines.len() == Self::CAPACITY {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(if cut {
+            format!("{kept}…")
+        } else {
+            kept.to_owned()
+        });
+    }
+
+    /// Take every buffered line, oldest first; a batch that lost lines starts
+    /// with one line saying how many.
+    pub(crate) fn drain(&mut self) -> Vec<String> {
+        let mut lines: Vec<String> = self.lines.drain(..).collect();
+        if self.dropped > 0 {
+            lines.insert(
+                0,
+                format!(
+                    "[colina] {} engine.log line(s) dropped (the log keeps {})",
+                    self.dropped,
+                    Self::CAPACITY
+                ),
+            );
+            self.dropped = 0;
+        }
+        lines
+    }
+}
 
 pub trait ScriptApi {
     /// `engine.spawn(kind, x, y) -> id`
@@ -52,6 +112,10 @@ impl ScriptApi for EngineWorld {
 
     fn api_log(&mut self, msg: &str) {
         println!("[js] {msg}");
+        // a host without a stdout drains the same line from the world
+        if let Some(mut log) = self.world_mut().get_resource_mut::<ScriptLog>() {
+            log.push(msg);
+        }
     }
 
     fn api_rand(&self, domain: &str, key: i64) -> f64 {

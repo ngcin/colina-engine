@@ -188,15 +188,7 @@ impl AppSim {
         let outcome = self.engine.borrow_mut().tick(dt);
         if self.engine.borrow().sprites().lent() {
             match outcome {
-                Refresh::Structural(new_gen) => {
-                    let Self { vm, engine, .. } = self;
-                    if let Some(vm) = vm.as_ref() {
-                        if let Err(msg) = vm.with_ctx(|js| crate::soa::detach_lent(js, new_gen)) {
-                            log::error!("[colina] SoA detach failed: {msg}");
-                        }
-                    }
-                    let _ = engine.borrow_mut().sprites_rebuild();
-                }
+                Refresh::Structural(new_gen) => self.reconcile_structural(new_gen),
                 Refresh::Steady(_) => {
                     let Self { vm, engine, .. } = self;
                     if let Some(vm) = vm.as_ref() {
@@ -210,6 +202,36 @@ impl AppSim {
         self.call_callback("update", dt);
         self.accumulator = (self.accumulator - dt).max(0.0);
         self.frames += 1;
+    }
+
+    /// Bring the column store up to date after the ECS changed outside
+    /// [`tick`](Self::tick) — a host spawning or clearing while its simulation
+    /// stands still. Does nothing when the columns are current; a lent store
+    /// goes through the same detach-and-rebuild as a structural tick. Rendering
+    /// and the bulk snapshot read the columns, so without this the edit shows
+    /// up only on the next tick.
+    pub fn refresh_columns(&mut self) {
+        if !self.engine.borrow().columns_stale() {
+            return;
+        }
+        let outcome = self.engine.borrow_mut().refresh_sprites();
+        if self.engine.borrow().sprites().lent() {
+            if let Refresh::Structural(new_gen) = outcome {
+                self.reconcile_structural(new_gen);
+            }
+        }
+    }
+
+    /// Lending follow-up of a structural refresh: the borrower detaches the old
+    /// x/y buffers (tombstoning the script's views) and rebuilds the rows.
+    fn reconcile_structural(&mut self, new_gen: u64) {
+        let Self { vm, engine, .. } = self;
+        if let Some(vm) = vm.as_ref() {
+            if let Err(msg) = vm.with_ctx(|js| crate::soa::detach_lent(js, new_gen)) {
+                log::error!("[colina] SoA detach failed: {msg}");
+            }
+        }
+        let _ = engine.borrow_mut().sprites_rebuild();
     }
 
     pub fn script_error_count(&self) -> u32 {
@@ -238,6 +260,23 @@ impl AppSim {
 
     pub fn elapsed(&self) -> f32 {
         self.engine.borrow().elapsed()
+    }
+
+    /// The QuickJS runtime exists: script callbacks and the REPL can run (a
+    /// missing runtime is the pure-engine degraded mode).
+    pub fn script_available(&self) -> bool {
+        self.vm.is_some()
+    }
+
+    /// Sprites in the column store — what the renderer draws and the bulk
+    /// snapshot copies (the entity count also sees non-sprite entities).
+    pub fn sprite_count(&self) -> usize {
+        self.engine.borrow().sprites().len()
+    }
+
+    /// `engine.log` lines since the last call, oldest first.
+    pub fn drain_script_log(&mut self) -> Vec<String> {
+        self.engine.borrow_mut().drain_script_log()
     }
 
     /// The only channel for rendering and host UI to consume the column store (column-store dual-channel

@@ -91,6 +91,11 @@ impl EngineHost {
             self.frames += 1;
         }
 
+        // The world can change with no tick to publish it (a scene switch or a
+        // script callback that spawns after its tick's refresh); bring the
+        // columns up to date so this frame draws the world as it is now.
+        self.sim.refresh_columns();
+
         let sel = self.selected;
         let (overlay, selection_gone) = {
             let engine = self.sim.engine.borrow();
@@ -165,8 +170,59 @@ impl EngineHost {
             .unwrap_or(JsValue::NULL)
     }
 
+    /// Make the entity carrying a snapshot `index` the current selection,
+    /// without a hit test (a host restoring a saved selection). Returns the
+    /// selection snapshot, or `null` when no live entity has that index — the
+    /// selection is then cleared.
+    pub fn select_entity(&mut self, index: u32) -> JsValue {
+        let found = {
+            let engine = self.sim.engine.borrow();
+            engine
+                .entity_at_index(index)
+                .and_then(|entity| engine.snapshot(entity).map(|snap| (entity, snap)))
+        };
+        match found {
+            Some((entity, snap)) => {
+                self.selected = Some(entity);
+                snapshot_to_js(&snap)
+            }
+            None => {
+                self.selected = None;
+                JsValue::NULL
+            }
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.view.resize(width, height);
+    }
+
+    /// Set the world rectangle the viewport shows and the surface-pixel rectangle
+    /// it is drawn into (letterbox), in the same pixel space as `resize`.
+    // Eight flat numbers on purpose: this is the wasm-bindgen surface the host
+    // application calls (one world rectangle, one letterbox rectangle).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_view(
+        &mut self,
+        world_left: f32,
+        world_top: f32,
+        world_width: f32,
+        world_height: f32,
+        surface_x: f32,
+        surface_y: f32,
+        surface_width: f32,
+        surface_height: f32,
+    ) {
+        self.view.set_view(
+            world_left,
+            world_top,
+            world_width,
+            world_height,
+            surface_x,
+            surface_y,
+            surface_width,
+            surface_height,
+        );
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -179,16 +235,21 @@ impl EngineHost {
 
     /// Spawn `n` monsters on a deterministic lattice (host stress test).
     pub fn spawn_burst(&mut self, n: u32) {
-        let mut engine = self.sim.engine.borrow_mut();
-        for i in 0..n {
-            let x = ((i.wrapping_mul(71)) % 1280) as f32;
-            let y = ((i.wrapping_mul(113)) % 720) as f32;
-            engine.spawn_monster(x, y);
+        {
+            let mut engine = self.sim.engine.borrow_mut();
+            for i in 0..n {
+                let x = ((i.wrapping_mul(71)) % 1280) as f32;
+                let y = ((i.wrapping_mul(113)) % 720) as f32;
+                engine.spawn_monster(x, y);
+            }
         }
+        // the columns follow now, not only on the next tick
+        self.sim.refresh_columns();
     }
 
     pub fn clear_monsters(&mut self) {
         self.sim.engine.borrow_mut().clear_monsters();
+        self.sim.refresh_columns();
     }
 
     /// Deterministic stepping for tests / step-debugging.
@@ -204,7 +265,10 @@ impl EngineHost {
     /// `scenario` 0 = `engine_10k`, 1 = `script_boot` (a single checkpoint at `ticks`).
     /// Bad arguments are rejected with a descriptive error, never saturate.
     pub fn det_probe(&self, scenario: u32, seed: f64, ticks: f64) -> Result<JsValue, JsValue> {
-        if !(seed.is_finite() && seed >= 0.0 && seed.fract() == 0.0 && seed <= 9_007_199_254_0992.0)
+        if !(seed.is_finite()
+            && seed >= 0.0
+            && seed.fract() == 0.0
+            && seed <= 9_007_199_254_740_992.0)
         {
             return Err(JsValue::from_str(&format!(
                 "det_probe: seed must be a non-negative integer <= 2^53, got {seed}"
@@ -313,6 +377,12 @@ impl EngineHost {
         obj.into()
     }
 
+    /// Take the `engine.log` lines the script wrote since the last call,
+    /// oldest first. Hosts without a stdout show them from here.
+    pub fn drain_logs(&mut self) -> Vec<String> {
+        self.sim.drain_script_log()
+    }
+
     /// Snapshot for host statistics displays.
     pub fn stats(&self) -> JsValue {
         let obj = js_sys::Object::new();
@@ -322,6 +392,11 @@ impl EngineHost {
         set("entities", JsValue::from_f64(self.sim.entities() as f64));
         set("monsters", JsValue::from_f64(self.sim.monsters() as f64));
         set("players", JsValue::from_f64(self.sim.players() as f64));
+        set("sprites", JsValue::from_f64(self.sim.sprite_count() as f64));
+        set(
+            "script_available",
+            JsValue::from_bool(self.sim.script_available()),
+        );
         set("elapsed", JsValue::from_f64(self.sim.elapsed() as f64));
         set("frames", JsValue::from_f64(self.frames as f64));
         set("paused", JsValue::from_bool(self.paused));

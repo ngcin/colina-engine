@@ -16,6 +16,7 @@ use crate::ordering::RenderOrder;
 use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
 use crate::scene::ResolvedScene;
+use crate::script::ScriptLog;
 use crate::sim::*;
 use crate::sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
@@ -128,6 +129,7 @@ impl EngineWorld {
         app.insert_resource(SimTime::default());
         app.init_resource::<SpawnCounter>();
         app.init_resource::<StructureRev>();
+        app.init_resource::<ScriptLog>();
         app.init_resource::<OrderSerialAllocator>();
         app.insert_resource(SimRng { seed });
         app.init_resource::<SimTick>();
@@ -249,6 +251,12 @@ impl EngineWorld {
         self.sprites.refresh(world, rev)
     }
 
+    /// Whether the sprite columns are behind the ECS: the sprite set changed
+    /// since the last refresh and no tick has caught up yet.
+    pub fn columns_stale(&self) -> bool {
+        self.sprites.is_behind(self.structure_rev())
+    }
+
     /// Lent-state write window (the binding's no-JS window path): ECS -> caller slices.
     pub fn sprites_write_xy(&mut self, x: &mut [f64], y: &mut [f64]) -> Result<usize, usize> {
         let world = self.app.world_mut();
@@ -330,6 +338,20 @@ impl EngineWorld {
     /// Details payload for one entity (`None` once it is despawned).
     pub fn snapshot(&self, entity: Entity) -> Option<crate::pick::EntitySnapshot> {
         crate::pick::snapshot(self.world(), entity)
+    }
+
+    /// The live entity carrying a snapshot `index` (host re-selection); `None`
+    /// leaves nothing to select.
+    pub fn entity_at_index(&self, index: u32) -> Option<Entity> {
+        crate::pick::by_index(self.world(), index)
+    }
+
+    /// Take the `engine.log` lines buffered since the last call, oldest first.
+    pub fn drain_script_log(&mut self) -> Vec<String> {
+        self.world_mut()
+            .get_resource_mut::<ScriptLog>()
+            .map(|mut log| log.drain())
+            .unwrap_or_default()
     }
 
     pub fn kill(&mut self, id: i64) {

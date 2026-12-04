@@ -122,6 +122,12 @@ impl SpriteSoa {
         self.lent
     }
 
+    /// Whether the rows are behind the ECS structure revision `rev`: the
+    /// comparison `refresh` makes to tell a structural frame from a steady one.
+    pub fn is_behind(&self, rev: u64) -> bool {
+        self.last_rev != rev
+    }
+
     /// Full column view. While lent x/y are empty (they live in the JS buffer);
     /// render consumers must go through the binding's `with_sprite_columns`.
     pub fn cols(&self) -> SpriteCols<'_> {

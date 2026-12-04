@@ -130,3 +130,28 @@ fn soa_refresh_budget_10k() {
     );
     println!("10k budget: refresh={refresh_med:.3}ms tick={tick_med:.3}ms (median)");
 }
+
+#[test]
+fn columns_stale_reports_an_edit_no_tick_has_published() {
+    let mut w = EngineWorld::new();
+    spawn_lattice(&mut w, 10);
+    assert!(w.columns_stale(), "never refreshed");
+    assert!(matches!(w.refresh_sprites(), Refresh::Structural(_)));
+    assert!(!w.columns_stale());
+    w.tick(1.0 / 60.0);
+    assert!(!w.columns_stale());
+
+    w.spawn_monster(5.0, 5.0); // an edit outside tick
+    assert!(w.columns_stale());
+    assert_eq!(
+        w.sprites().len(),
+        10,
+        "the columns did not follow by themselves"
+    );
+    w.tick(1.0 / 60.0);
+    assert!(!w.columns_stale());
+    assert_eq!(w.sprites().len(), 11);
+
+    w.clear_monsters();
+    assert!(w.columns_stale());
+}
