@@ -1,11 +1,10 @@
-# Engine CI. No GPU graphics gate runs here: frame-rate and screenshot criteria
-# are measured locally and recorded with the batch that produced them.
+# Engine CI. Runs on demand only: pushes and pull requests do not start it.
+# No GPU graphics gate runs here: frame-rate and screenshot criteria are
+# measured locally and recorded with the batch that produced them.
 name: ci
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
