@@ -1,13 +1,13 @@
 //! JS-facing engine host.
 //!
-//! The host web application owns every pixel of chrome; this type owns the
-//! simulation and the viewport. One instance per editor window:
+//! A host application owns every pixel of chrome; this type owns the
+//! simulation and the viewport. One instance per host session:
 //!
 //! ```js
-//! import init, { create_editor } from './wasm/colina_engine_wasm.js';
+//! import init, { create_host } from './wasm/colina_engine_wasm.js';
 //! await init();
-//! const editor = await create_editor(canvas, canvas.width, canvas.height);
-//! const loop = (t) => { editor.frame(dt); requestAnimationFrame(loop); };
+//! const host = await create_host(canvas, canvas.width, canvas.height);
+//! const loop = (t) => { host.frame(dt); requestAnimationFrame(loop); };
 //! ```
 
 use bevy_ecs::entity::Entity;
@@ -32,28 +32,28 @@ pub fn start() {
 }
 
 #[wasm_bindgen]
-pub struct Editor {
+pub struct EngineHost {
     sim: AppSim,
     view: CanvasRenderer,
     paused: bool,
     frames: u64,
     last_error: Option<String>,
     selected: Option<Entity>,
-    /// Last frame's sim+render time (ms, Date clock — for editor panels and smoke assertions).
+    /// Last frame's sim+render time (ms, Date clock — for host UI and smoke assertions).
     last_frame_ms: f64,
 }
 
 /// Build the host + viewport. Async because wgpu's adapter/device request is.
 #[wasm_bindgen]
-pub async fn create_editor(
+pub async fn create_host(
     canvas: web_sys::HtmlCanvasElement,
     width: u32,
     height: u32,
-) -> Result<Editor, JsValue> {
+) -> Result<EngineHost, JsValue> {
     let view = CanvasRenderer::new(canvas, width, height)
         .await
         .map_err(|e| JsValue::from_str(&e))?;
-    Ok(Editor {
+    Ok(EngineHost {
         sim: AppSim::new(),
         view,
         paused: false,
@@ -82,7 +82,7 @@ fn snapshot_to_js(snap: &EntitySnapshot) -> JsValue {
 }
 
 #[wasm_bindgen]
-impl Editor {
+impl EngineHost {
     /// Advance the sim (unless paused) and draw one frame.
     pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
         let t0 = js_sys::Date::now();
@@ -137,7 +137,7 @@ impl Editor {
     }
 
     /// Hit-test a world-space point and make the result the current selection.
-    /// Returns the inspector snapshot, or `null` when nothing is under the cursor.
+    /// Returns the selection snapshot, or `null` when nothing is under the cursor.
     pub fn pick_at(&mut self, x: f32, y: f32) -> JsValue {
         let (hit, snap) = {
             let mut engine = self.sim.engine.borrow_mut();
@@ -177,7 +177,7 @@ impl Editor {
         self.paused
     }
 
-    /// Spawn `n` monsters on a deterministic lattice (editor stress test).
+    /// Spawn `n` monsters on a deterministic lattice (host stress test).
     pub fn spawn_burst(&mut self, n: u32) {
         let mut engine = self.sim.engine.borrow_mut();
         for i in 0..n {
@@ -236,7 +236,7 @@ impl Editor {
         } else {
             // Scenario 1 boots a second private AppSim — another QuickJS runtime —
             // inside this wasm instance. That is deliberate: the probe must not
-            // disturb the editor session that is already running.
+            // disturb the host session that is already running.
             let digest = script_boot(seed, ticks)
                 .map_err(|e| JsValue::from_str(&format!("det_probe: state hash failed: {e}")))?;
             vec![(ticks, digest.to_hex())]
@@ -279,8 +279,8 @@ impl Editor {
     }
 
     /// Bulk column-store snapshot (dual-channel data path): copy whole columns out in one
-    /// call — `{gen, count, x: Float64Array, y: Float64Array, team: Uint8Array}` — for the editor
-    /// scene tree/charts; on demand, not per frame (in-frame render uses the wasm-internal path).
+    /// call — `{gen, count, x: Float64Array, y: Float64Array, team: Uint8Array}` — for the
+    /// host scene views/charts; on demand, not per frame (in-frame render uses the wasm-internal path).
     pub fn soa_snapshot(&mut self) -> JsValue {
         let obj = js_sys::Object::new();
         let set = |k: &str, v: JsValue| {
@@ -313,7 +313,7 @@ impl Editor {
         obj.into()
     }
 
-    /// Snapshot for the stats panel.
+    /// Snapshot for host statistics displays.
     pub fn stats(&self) -> JsValue {
         let obj = js_sys::Object::new();
         let set = |k: &str, v: JsValue| {
@@ -327,7 +327,7 @@ impl Editor {
         set("paused", JsValue::from_bool(self.paused));
         set("arena_w", JsValue::from_f64(ARENA_W as f64));
         set("arena_h", JsValue::from_f64(ARENA_H as f64));
-        // fail-soft panel: the editor console shows red text and fuse state from this.
+        // fail-soft state: the host UI shows red text and fuse state from this.
         set("frame_ms", JsValue::from_f64(self.last_frame_ms));
         set(
             "script_errors",

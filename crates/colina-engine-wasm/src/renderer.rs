@@ -2,7 +2,7 @@
 //!
 //! Same pipeline as `crates/runtime/src/renderer.rs` (one instanced quad, one
 //! camera uniform), but the surface comes from a canvas instead of a winit
-//! window, so the editor's viewport is the *same* renderer the game ships with.
+//! window, so a host viewport is the *same* renderer the game ships with.
 
 use colina_engine::{OverlayQuad, SpriteCols};
 use web_sys::HtmlCanvasElement;
@@ -11,7 +11,7 @@ const CAMERA_BINDING: u32 = 0;
 const MAX_INSTANCES: u64 = 1 << 16;
 const STRIDE: u64 = 7 * 4; // vec2 pos, f32 scale, vec4 color
 
-/// team -> rgb (team 2 is reserved for the editor selection outline ring).
+/// team -> rgb (team 2 is reserved for the selection outline ring).
 pub fn team_color(team: u8) -> (f32, f32, f32) {
     match team {
         0 => (0.212, 0.541, 0.867),

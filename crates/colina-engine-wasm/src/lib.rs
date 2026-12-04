@@ -1,8 +1,7 @@
-//! colina-engine-wasm — the **engine host** the editor UI talks to.
+//! colina-engine-wasm — the **engine host** a UI application talks to.
 //!
-//! This crate deliberately contains **no UI**. Panels, inspector, asset browser
-//! and console live in the host web application (running inside Electron). Here
-//! we only expose:
+//! This crate deliberately contains **no UI**: every widget and panel lives in
+//! the host application. Here we only expose:
 //!
 //! * the headless simulation (`colina_binding::AppSim`: bevy ECS + QuickJS),
 //! * a wgpu sprite viewport bound to a `<canvas>`,
@@ -17,4 +16,4 @@ mod host;
 mod renderer;
 
 #[cfg(target_arch = "wasm32")]
-pub use host::{create_editor, Editor};
+pub use host::{create_host, EngineHost};
