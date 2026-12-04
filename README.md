@@ -4,9 +4,9 @@
 
 ## English
 
-A pure 2D, high-performance game engine: Rust core · wgpu rendering · QuickJS/TypeScript scripting · **web first-class**.
+A pure 2D, high-performance game engine: Rust core · wgpu rendering · QuickJS/TypeScript scripting.
 
-Target genres: incremental (first validation) · survivors · tower defense · RPG. No 3D, no heavy physics, no networking.
+Target genres: incremental · survivors · tower defense · RPG. No 3D, no heavy physics, no networking.
 
 | crate | contents |
 |---|---|
@@ -52,7 +52,7 @@ MIT. See [LICENSE-MIT](./LICENSE-MIT).
 
 ## 中文
 
-纯 2D 高性能游戏引擎：Rust 内核 · wgpu 渲染 · QuickJS/TypeScript 脚本 · **Web 一等公民**。
+纯 2D 高性能游戏引擎：Rust 内核 · wgpu 渲染 · QuickJS/TypeScript 脚本。
 
 目标品类：增量 · 幸存者 · 塔防 · RPG。不做 3D / 重物理 / 联机。
 
