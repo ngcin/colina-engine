@@ -1,0 +1,14 @@
+{
+  "format": "colina",
+  "version": 1,
+  "kind": "scene",
+  "next_local_id": 9,
+  "nodes": [
+    { "id": 7, "parent": null, "order": 16, "name": "Backdrop", "components": { "Transform": { "translation": [0, 0] } } },
+    { "id": 2, "parent": null, "order": 0, "name": "Arena", "components": { "Transform": { "translation": [640, 360], "scale": [2, 1] }, "SpriteSize": 200, "RenderOrder": { "layer": -1, "z": -5, "y_sort": true }, "Team": 0, "Health": { "current": 50, "max": 80 } } },
+    { "id": 5, "parent": 2, "order": 1, "name": "Turret B", "components": { "Transform": { "translation": [100, 0], "rotation": 0.5 }, "SpriteSize": 16, "Velocity": [3, -4] } },
+    { "id": 3, "parent": 2, "order": 0, "name": "炮塔 A", "components": { "Transform": { "translation": [-100, 0] }, "SpriteSize": { "size": 16 }, "Future": { "speed": 9 } } },
+    { "id": 8, "parent": 2, "order": 0, "name": "Turret C", "components": { "Transform": { "translation": [0, 100] }, "Monster": null, "Hitbox": null } },
+    { "id": 6, "parent": null, "order": 0, "name": "Ghost", "components": {}, "prefab": { "guid": "018f0000-0000-7000-8000-0000000000ff", "overrides": [] } }
+  ]
+}

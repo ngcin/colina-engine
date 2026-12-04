@@ -5,6 +5,9 @@
 //! Every failure degrades to a warning plus a default value and the spawn keeps
 //! going: unknown components are skipped, malformed ones keep their
 //! default, and a missing parent only drops the parent link.
+//!
+//! Every spawned node entity carries its authoring identity in
+//! [`SceneNodeMeta`], the projection source for node tables and local handles.
 
 use std::collections::BTreeMap;
 
@@ -13,10 +16,24 @@ use glam::Vec2;
 use serde_json::Value;
 
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
-use crate::identity::OrderSerialAllocator;
+use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::ordering::RenderOrder;
 use crate::scene::{ResolvedScene, SceneWarning};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
+
+/// Authoring identity of a scene-file node, carried by its live entity — the
+/// projection source for node tables and local handles.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct SceneNodeMeta {
+    /// Node id in the declaring file (a `local:` handle).
+    pub source_id: u32,
+    /// Asset that declares the node (scene or prefab file).
+    pub source_asset: AssetGuid,
+    /// Scene-local id after prefab expansion (`ResolvedNode::local_id`).
+    pub local_id: u32,
+    pub name: String,
+    pub order: u32,
+}
 
 /// Result of spawning one resolved scene.
 #[derive(Clone, Debug)]
@@ -27,6 +44,15 @@ pub struct SpawnedScene {
     pub by_local_id: BTreeMap<u32, Entity>,
     /// Resolve warnings first, then spawn-time warnings in node order.
     pub warnings: Vec<SceneWarning>,
+}
+
+/// Outcome of loading one scene file into a world.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneLoadReport {
+    /// Number of nodes spawned by the file.
+    pub nodes: usize,
+    /// Resolve warnings first, then spawn-time warnings, as display text.
+    pub warnings: Vec<String>,
 }
 
 /// Spawn every resolved node (DFS order, parents before children) into `world`,
@@ -75,7 +101,7 @@ pub fn spawn_resolved_scene(
                 }
                 _ => {
                     report.warnings.push(SceneWarning::UnknownComponent {
-                        node: node.local_id,
+                        node: node.source_id,
                         component: component.clone(),
                     });
                     continue;
@@ -85,7 +111,7 @@ pub fn spawn_resolved_scene(
             // skipped) and is reported; the node still spawns.
             if let Err(message) = outcome {
                 report.warnings.push(SceneWarning::MalformedComponent {
-                    node: node.local_id,
+                    node: node.source_id,
                     component: component.clone(),
                     message,
                 });
@@ -99,6 +125,13 @@ pub fn spawn_resolved_scene(
         entity.insert(GlobalTransform::from_local(bundle.local));
         entity.insert(serials.alloc());
         entity.insert(bundle.render_order);
+        entity.insert(SceneNodeMeta {
+            source_id: node.source_id,
+            source_asset: node.source_asset,
+            local_id: node.local_id,
+            name: node.name.clone(),
+            order: node.order,
+        });
         if let Some(size) = bundle.sprite_size {
             entity.insert(size);
             // The sprite SoA query requires Team; defaulting keeps a sprite
@@ -129,7 +162,7 @@ pub fn spawn_resolved_scene(
                 entity.insert(ChildOf(parent));
             } else {
                 report.warnings.push(SceneWarning::MalformedComponent {
-                    node: node.local_id,
+                    node: node.source_id,
                     component: "ChildOf".to_owned(),
                     message: format!("parent local id {parent_local} is not present in the scene"),
                 });

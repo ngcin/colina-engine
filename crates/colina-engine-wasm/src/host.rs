@@ -11,7 +11,11 @@
 //! ```
 
 use bevy_ecs::entity::Entity;
-use colina_engine::{engine_10k, EntitySnapshot, OverlayQuad};
+use colina_engine::component::ComponentRegistry;
+use colina_engine::identity::{EntityHandle, EntityId};
+use colina_engine::inspect;
+use colina_engine::scene::PrefabLibrary;
+use colina_engine::{engine_10k, AssetGuid, EntitySnapshot, OverlayQuad, DEFAULT_SEED};
 use wasm_bindgen::prelude::*;
 
 use colina_binding::{script_boot, AppSim};
@@ -34,6 +38,8 @@ pub fn start() {
 #[wasm_bindgen]
 pub struct EngineHost {
     sim: AppSim,
+    /// Component registry shared by the component-info export and per-entity reads.
+    registry: ComponentRegistry,
     view: CanvasRenderer,
     paused: bool,
     frames: u64,
@@ -55,6 +61,7 @@ pub async fn create_host(
         .map_err(|e| JsValue::from_str(&e))?;
     Ok(EngineHost {
         sim: AppSim::new(),
+        registry: ComponentRegistry::with_builtins(),
         view,
         paused: false,
         frames: 0,
@@ -69,7 +76,18 @@ fn snapshot_to_js(snap: &EntitySnapshot) -> JsValue {
     let set = |k: &str, v: JsValue| {
         let _ = js_sys::Reflect::set(&obj, &JsValue::from_str(k), &v);
     };
-    set("index", JsValue::from_f64(snap.index as f64));
+    let (handle_kind, local_id, entity_id) = match snap.handle {
+        EntityHandle::Local(id) => ("local", JsValue::from_f64(f64::from(id)), JsValue::NULL),
+        // A u64 id does not survive an f64 hop; the BigInt keeps every bit.
+        EntityHandle::Runtime(id) => (
+            "entity",
+            JsValue::NULL,
+            js_sys::BigInt::from(id.bits()).into(),
+        ),
+    };
+    set("handle_kind", JsValue::from_str(handle_kind));
+    set("local_id", local_id);
+    set("entity_id", entity_id);
     set("kind", JsValue::from_str(snap.kind));
     set("x", JsValue::from_f64(snap.x as f64));
     set("y", JsValue::from_f64(snap.y as f64));
@@ -78,7 +96,24 @@ fn snapshot_to_js(snap: &EntitySnapshot) -> JsValue {
     set("hp", JsValue::from_f64(snap.hp as f64));
     set("hp_max", JsValue::from_f64(snap.hp_max as f64));
     set("children", JsValue::from_f64(snap.children as f64));
+    set(
+        "name",
+        match &snap.name {
+            Some(name) => JsValue::from_str(name),
+            None => JsValue::NULL,
+        },
+    );
     obj.into()
+}
+
+/// The handle named by a host call: exactly one of the two slots, and a
+/// runtime id whose bit pattern is a legal entity id. Anything else is `None`.
+fn handle_from_args(local_id: Option<u32>, entity_id: Option<u64>) -> Option<EntityHandle> {
+    match (local_id, entity_id) {
+        (Some(id), None) => Some(EntityHandle::Local(id)),
+        (None, Some(bits)) => EntityId::from_bits(bits).map(EntityHandle::Runtime),
+        _ => None,
+    }
 }
 
 #[wasm_bindgen]
@@ -101,7 +136,8 @@ impl EngineHost {
             let engine = self.sim.engine.borrow();
             match sel.and_then(|entity| engine.snapshot(entity)) {
                 // Drawn below every sprite: the bigger quad gets covered, leaving a ring.
-                Some(snap) => (
+                // A node without a sprite has no ring to draw but stays selected.
+                Some(snap) if snap.size > 0.0 => (
                     Some(OverlayQuad {
                         x: snap.x,
                         y: snap.y,
@@ -110,6 +146,7 @@ impl EngineHost {
                     }),
                     false,
                 ),
+                Some(_) => (None, false),
                 None => (None, sel.is_some()),
             }
         };
@@ -170,15 +207,32 @@ impl EngineHost {
             .unwrap_or(JsValue::NULL)
     }
 
-    /// Make the entity carrying a snapshot `index` the current selection,
-    /// without a hit test (a host restoring a saved selection). Returns the
-    /// selection snapshot, or `null` when no live entity has that index — the
-    /// selection is then cleared.
-    pub fn select_entity(&mut self, index: u32) -> JsValue {
+    /// Component values of one live entity in registry display order, as JSON
+    /// text (`[{"id":"Transform","fields":{"translation.x":100.0,…}},…]`).
+    /// `None` when the arguments name no handle or no live entity.
+    pub fn entity_components(
+        &self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+    ) -> Option<String> {
+        let handle = handle_from_args(local_id, entity_id)?;
+        let engine = self.sim.engine.borrow();
+        inspect::entity_components_json(engine.world(), &self.registry, handle)
+    }
+
+    /// Make the entity behind a handle the current selection, without a hit
+    /// test (a hierarchy row click, or a host restoring a saved selection).
+    /// Exactly one of the two slots names the handle; returns the selection
+    /// snapshot, or `null` when the arguments name no handle or no live
+    /// entity — the selection is then cleared.
+    pub fn select_entity(&mut self, local_id: Option<u32>, entity_id: Option<u64>) -> JsValue {
+        let Some(handle) = handle_from_args(local_id, entity_id) else {
+            self.selected = None;
+            return JsValue::NULL;
+        };
         let found = {
             let engine = self.sim.engine.borrow();
-            engine
-                .entity_at_index(index)
+            colina_engine::pick::resolve_handle(engine.world(), handle)
                 .and_then(|entity| engine.snapshot(entity).map(|snap| (entity, snap)))
         };
         match found {
@@ -191,6 +245,49 @@ impl EngineHost {
                 JsValue::NULL
             }
         }
+    }
+
+    /// Component registry export for host property panels: every component
+    /// with its category, version and display field table, as JSON text.
+    pub fn component_info(&self) -> String {
+        inspect::component_info_json(&self.registry)
+    }
+
+    /// The flat node table with the structure revision it was read at, as
+    /// JSON text (`{"revision":<n>,"nodes":[…]}`).
+    pub fn scene_nodes(&self) -> String {
+        let engine = self.sim.engine.borrow();
+        inspect::node_table_json(engine.world())
+    }
+
+    /// Replace the running world with the nodes of one scene file (prefabs
+    /// resolve against an empty library, so a prefab node loads as an empty
+    /// node with a warning). The new world is built first and swapped in only
+    /// when the file loads; on failure the current world is untouched.
+    /// Returns `{"ok":true,"nodes":<n>,"warnings":[…]}` or
+    /// `{"ok":false,"error":"…"}` — never throws.
+    pub fn load_scene(&mut self, json: &str) -> String {
+        let sim = AppSim::boot_with_seed("", DEFAULT_SEED);
+        let loaded =
+            sim.engine
+                .borrow_mut()
+                .spawn_scene_file(json, AssetGuid::nil(), &PrefabLibrary::new());
+        match loaded {
+            Ok(report) => {
+                self.sim = sim;
+                self.selected = None;
+                self.sim.refresh_columns();
+                inspect::load_report_json(&report)
+            }
+            Err(err) => inspect::load_error_json(&err),
+        }
+    }
+
+    /// Replace the running world with the built-in boot world.
+    pub fn reset_scene(&mut self) {
+        self.sim = AppSim::new();
+        self.selected = None;
+        self.sim.refresh_columns();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -393,6 +490,10 @@ impl EngineHost {
         set("monsters", JsValue::from_f64(self.sim.monsters() as f64));
         set("players", JsValue::from_f64(self.sim.players() as f64));
         set("sprites", JsValue::from_f64(self.sim.sprite_count() as f64));
+        set(
+            "structure",
+            JsValue::from_f64(self.sim.engine.borrow().structure_rev() as f64),
+        );
         set(
             "script_available",
             JsValue::from_bool(self.sim.script_available()),

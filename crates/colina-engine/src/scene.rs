@@ -504,6 +504,38 @@ pub enum SceneWarning {
     },
 }
 
+impl fmt::Display for SceneWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SceneWarning::MissingPrefab { guid, node } => {
+                write!(f, "node {node}: prefab {guid} is missing")
+            }
+            SceneWarning::PrefabCycle { guid, node } => {
+                write!(f, "node {node}: prefab cycle involving {guid}")
+            }
+            SceneWarning::OrphanOverride {
+                node,
+                component,
+                field,
+            } => write!(
+                f,
+                "override on node {node} has no target ({component}.{field})"
+            ),
+            SceneWarning::UnknownComponent { node, component } => {
+                write!(f, "node {node}: unknown component \"{component}\"")
+            }
+            SceneWarning::MalformedComponent {
+                node,
+                component,
+                message,
+            } => write!(
+                f,
+                "node {node}: component \"{component}\" is malformed: {message}"
+            ),
+        }
+    }
+}
+
 /// File-level corruption: returned as red text, never panics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SceneError {

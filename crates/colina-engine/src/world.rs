@@ -11,11 +11,12 @@ use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_scene::{prelude::*, ScenePlugin};
 
 use crate::components::*;
-use crate::identity::{OrderSerial, OrderSerialAllocator};
+use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::ordering::RenderOrder;
 use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
-use crate::scene::ResolvedScene;
+use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile};
+use crate::scene_runtime::SceneLoadReport;
 use crate::script::ScriptLog;
 use crate::sim::*;
 use crate::sim_order::{
@@ -203,6 +204,33 @@ impl EngineWorld {
         report
     }
 
+    /// Parse, expand and spawn one scene file; authoring metadata stays on the
+    /// spawned entities.
+    ///
+    /// Parse or expansion failure returns the first error before anything is
+    /// spawned, so the world is left untouched.
+    pub fn spawn_scene_file(
+        &mut self,
+        json: &str,
+        scene_guid: AssetGuid,
+        prefabs: &PrefabLibrary,
+    ) -> Result<SceneLoadReport, SceneError> {
+        let file = SceneFile::from_json_str(json)?;
+        let resolved = match file.resolve(scene_guid, prefabs) {
+            Ok(resolved) => resolved,
+            Err(errors) => {
+                return Err(errors.into_iter().next().unwrap_or_else(|| {
+                    SceneError::Json("scene expansion failed without a reported error".to_owned())
+                }))
+            }
+        };
+        let spawned = self.spawn_resolved_scene(&resolved);
+        Ok(SceneLoadReport {
+            nodes: spawned.by_local_id.len(),
+            warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
+        })
+    }
+
     pub fn clear_monsters(&mut self) {
         crate::sim::despawn_all_with::<Monster>(self.world_mut());
     }
@@ -338,12 +366,6 @@ impl EngineWorld {
     /// Details payload for one entity (`None` once it is despawned).
     pub fn snapshot(&self, entity: Entity) -> Option<crate::pick::EntitySnapshot> {
         crate::pick::snapshot(self.world(), entity)
-    }
-
-    /// The live entity carrying a snapshot `index` (host re-selection); `None`
-    /// leaves nothing to select.
-    pub fn entity_at_index(&self, index: u32) -> Option<Entity> {
-        crate::pick::by_index(self.world(), index)
     }
 
     /// Take the `engine.log` lines buffered since the last call, oldest first.

@@ -1,0 +1,326 @@
+//! Bulk world reads for hosts: the flat node table, one entity's component
+//! values and the component-registry export.
+//!
+//! Everything is read in one pass and handed over as plain data (node rows,
+//! component values, JSON text), so a host never walks the ECS entity by
+//! entity. Reads borrow `&World` and never write; a broken parent link or a
+//! stale child link degrades instead of panicking.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bevy_ecs::prelude::*;
+use serde::Serialize;
+
+use crate::component::{ComponentRegistry, FieldSchema, FieldValue};
+use crate::identity::{EntityHandle, EntityId, OrderSerial};
+use crate::pick;
+use crate::scene::SceneError;
+use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
+use crate::soa::StructureRev;
+
+/// One row of the flat node table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NodeRow {
+    /// Canonical handle text (`local:<id>` / `entity:<bits>`).
+    pub handle: String,
+    /// Parent handle text; a root (or a node whose parent is not a node) is
+    /// `None`.
+    pub parent: Option<String>,
+    /// Scene-file node name; a generated entity reports `None`.
+    pub name: Option<String>,
+    pub kind: &'static str,
+    /// Authoring order; a generated node reports `u32::MAX` and sorts last.
+    pub order: u32,
+    /// Direct child nodes of this row.
+    pub children: u32,
+}
+
+/// One component's field values as read from a live entity.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ComponentValues {
+    /// Registered component id (e.g. `"Transform"`).
+    pub id: String,
+    /// Leaf path (`"translation.x"`) -> value; the outer `None` is the host's
+    /// absent-value slot (a non-finite float serializes as `null`).
+    pub fields: BTreeMap<String, Option<FieldValue>>,
+}
+
+/// Serialization-failure fallback: an empty node table.
+const EMPTY_NODE_TABLE: &str = r#"{"revision":0,"nodes":[]}"#;
+
+/// Serialization-failure fallback: a successful load of no nodes.
+const EMPTY_LOAD_REPORT: &str = r#"{"ok":true,"nodes":0,"warnings":[]}"#;
+
+/// Serialization-failure fallback: a failed load with no detail.
+const FAILED_LOAD: &str = r#"{"ok":false,"error":"scene load failed"}"#;
+
+/// Flat node table in display order: DFS preorder, parents before children.
+///
+/// A node is every entity carrying an [`OrderSerial`] plus all of their
+/// descendants along `Children` (a hitbox child has no serial). Siblings ascend
+/// by authoring order, then creation serial, then entity bits, so the table
+/// never depends on archetype iteration order.
+pub fn node_rows(world: &World) -> Vec<NodeRow> {
+    let mut nodes = collect_nodes(world);
+    nodes.sort_by_key(|entity| node_key(world, *entity));
+    let node_set: BTreeSet<Entity> = nodes.iter().copied().collect();
+
+    let mut parent_of: BTreeMap<Entity, Entity> = BTreeMap::new();
+    let mut children_of: BTreeMap<Entity, Vec<Entity>> = BTreeMap::new();
+    for &entity in &nodes {
+        let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent) else {
+            continue;
+        };
+        // A parent outside the node set (or a self-link) behaves as a root.
+        if parent == entity || !node_set.contains(&parent) {
+            continue;
+        }
+        parent_of.insert(entity, parent);
+        children_of.entry(parent).or_default().push(entity);
+    }
+    for children in children_of.values_mut() {
+        children.sort_by_key(|entity| node_key(world, *entity));
+    }
+
+    let mut rows = Vec::with_capacity(nodes.len());
+    let mut visited: BTreeSet<Entity> = BTreeSet::new();
+    let roots = nodes
+        .iter()
+        .copied()
+        .filter(|entity| !parent_of.contains_key(entity));
+    // Roots first, then anything unreachable (corrupt parent links, e.g. a
+    // cycle) in key order: every node appears exactly once, and the visited
+    // set keeps a cycle from looping forever.
+    for seed in roots.chain(nodes.iter().copied()) {
+        if visited.contains(&seed) {
+            continue;
+        }
+        let mut stack = vec![seed];
+        while let Some(entity) = stack.pop() {
+            if !visited.insert(entity) {
+                continue;
+            }
+            if let Some(children) = children_of.get(&entity) {
+                stack.extend(children.iter().rev().copied());
+            }
+            rows.push(node_row(world, entity, &parent_of, &children_of));
+        }
+    }
+    rows
+}
+
+/// Component values of one live entity, in registry display order.
+///
+/// `None` when the handle resolves to no live entity. Only components present
+/// on the entity become entries; a label component reads an empty field map.
+pub fn entity_components(
+    world: &World,
+    registry: &ComponentRegistry,
+    handle: EntityHandle,
+) -> Option<Vec<ComponentValues>> {
+    let entity = pick::resolve_handle(world, handle)?;
+    let entity_ref = world.get_entity(entity).ok()?;
+    let values = registry
+        .ordered()
+        .into_iter()
+        .filter_map(|descriptor| {
+            let leaves = (descriptor.read)(&entity_ref)?;
+            Some(ComponentValues {
+                id: descriptor.id.to_owned(),
+                fields: leaves
+                    .into_iter()
+                    .map(|(path, value)| (path.to_owned(), Some(value)))
+                    .collect(),
+            })
+        })
+        .collect();
+    Some(values)
+}
+
+/// Component registry export for the host: every descriptor with its category,
+/// version and display field table, in registry display order.
+pub fn component_info_json(registry: &ComponentRegistry) -> String {
+    let fields_of = |schema: &'static [FieldSchema]| -> Vec<FieldInfo> {
+        schema.iter().map(field_info).collect()
+    };
+    let info: Vec<ComponentInfo> = registry
+        .ordered()
+        .into_iter()
+        .map(|descriptor| ComponentInfo {
+            id: descriptor.id,
+            version: descriptor.version,
+            category: descriptor.category.as_str(),
+            fields: fields_of((descriptor.schema)()),
+        })
+        .collect();
+    serde_json::to_string(&info).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// Node table plus the structure version it was read at.
+pub fn node_table_json(world: &World) -> String {
+    let rows = node_rows(world);
+    let table = NodeTable {
+        revision: world
+            .get_resource::<StructureRev>()
+            .map(|revision| revision.0)
+            .unwrap_or(0),
+        nodes: &rows,
+    };
+    serde_json::to_string(&table).unwrap_or_else(|_| EMPTY_NODE_TABLE.to_owned())
+}
+
+/// JSON form of [`entity_components`]; `None` when the handle is not live.
+pub fn entity_components_json(
+    world: &World,
+    registry: &ComponentRegistry,
+    handle: EntityHandle,
+) -> Option<String> {
+    let components = entity_components(world, registry, handle)?;
+    Some(serde_json::to_string(&components).unwrap_or_else(|_| "[]".to_owned()))
+}
+
+/// JSON form of a scene load that succeeded: `{"ok":true,"nodes":<n>,"warnings":[…]}`.
+pub fn load_report_json(report: &SceneLoadReport) -> String {
+    let payload = LoadReport {
+        ok: true,
+        nodes: report.nodes,
+        warnings: &report.warnings,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| EMPTY_LOAD_REPORT.to_owned())
+}
+
+/// JSON form of a scene load that failed: `{"ok":false,"error":"<Display text of the error>"}`.
+pub fn load_error_json(error: &SceneError) -> String {
+    let text = error.to_string();
+    let payload = LoadError {
+        ok: false,
+        error: &text,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| FAILED_LOAD.to_owned())
+}
+
+/// Every node entity: order-serial holders plus all of their descendants.
+fn collect_nodes(world: &World) -> Vec<Entity> {
+    let mut seen: BTreeSet<Entity> = BTreeSet::new();
+    let mut pending: Vec<Entity> = match QueryState::<(Entity, &OrderSerial)>::try_new(world) {
+        Some(query) => query.iter_manual(world).map(|(entity, _)| entity).collect(),
+        None => Vec::new(),
+    };
+    let mut nodes = Vec::new();
+    while let Some(entity) = pending.pop() {
+        if !seen.insert(entity) {
+            continue;
+        }
+        // A stale child link (an entity that no longer exists) is skipped.
+        if world.get_entity(entity).is_err() {
+            continue;
+        }
+        nodes.push(entity);
+        if let Some(children) = world.get::<Children>(entity) {
+            pending.extend(children.iter());
+        }
+    }
+    nodes
+}
+
+/// Handle of one live entity: an authoring node answers with its file id, a
+/// generated entity with its generational id.
+fn handle_of(world: &World, entity: Entity) -> EntityHandle {
+    match world.get::<SceneNodeMeta>(entity) {
+        Some(meta) => EntityHandle::Local(meta.source_id),
+        None => EntityHandle::Runtime(EntityId::from_entity(entity)),
+    }
+}
+
+/// Sibling sort key: authoring order, then creation serial, then entity bits.
+fn node_key(world: &World, entity: Entity) -> (u32, u64, u64) {
+    let order = world
+        .get::<SceneNodeMeta>(entity)
+        .map(|meta| meta.order)
+        .unwrap_or(u32::MAX);
+    let serial = world
+        .get::<OrderSerial>(entity)
+        .map(|serial| serial.0)
+        .unwrap_or(u64::MAX);
+    (order, serial, entity.to_bits())
+}
+
+fn node_row(
+    world: &World,
+    entity: Entity,
+    parent_of: &BTreeMap<Entity, Entity>,
+    children_of: &BTreeMap<Entity, Vec<Entity>>,
+) -> NodeRow {
+    let meta = world.get::<SceneNodeMeta>(entity);
+    NodeRow {
+        handle: handle_of(world, entity).to_text(),
+        parent: parent_of
+            .get(&entity)
+            .map(|parent| handle_of(world, *parent).to_text()),
+        name: meta.map(|meta| meta.name.clone()),
+        kind: pick::entity_kind(world, entity),
+        order: meta.map(|meta| meta.order).unwrap_or(u32::MAX),
+        children: children_of
+            .get(&entity)
+            .map(|children| u32::try_from(children.len()).unwrap_or(u32::MAX))
+            .unwrap_or(0),
+    }
+}
+
+/// One registry entry in the host payload.
+#[derive(Serialize)]
+struct ComponentInfo {
+    id: &'static str,
+    version: u32,
+    category: &'static str,
+    fields: Vec<FieldInfo>,
+}
+
+/// One field of a registry entry; `min` / `max` are the inclusive display
+/// range for the integer kinds and `null` elsewhere.
+#[derive(Serialize)]
+struct FieldInfo {
+    name: &'static str,
+    kind: &'static str,
+    required: bool,
+    read_only: bool,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+fn field_info(field: &FieldSchema) -> FieldInfo {
+    let (min, max) = match field.kind.range() {
+        Some((min, max)) => (Some(min), Some(max)),
+        None => (None, None),
+    };
+    FieldInfo {
+        name: field.name,
+        kind: field.kind.as_str(),
+        required: field.required,
+        read_only: field.read_only,
+        min,
+        max,
+    }
+}
+
+/// The node table payload; field order matches the fallback text above.
+#[derive(Serialize)]
+struct NodeTable<'a> {
+    revision: u64,
+    nodes: &'a [NodeRow],
+}
+
+/// The scene load report payload; field order matches the fallback text above.
+#[derive(Serialize)]
+struct LoadReport<'a> {
+    ok: bool,
+    nodes: usize,
+    warnings: &'a [String],
+}
+
+/// The scene load failure payload; field order matches the fallback text above.
+#[derive(Serialize)]
+struct LoadError<'a> {
+    ok: bool,
+    error: &'a str,
+}

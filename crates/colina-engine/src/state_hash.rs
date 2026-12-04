@@ -31,6 +31,7 @@ use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Veloc
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::ordering::RenderOrder;
 use crate::rng::{SimRng, SimTick};
+use crate::scene_runtime::SceneNodeMeta;
 use crate::sim::SimTime;
 use crate::transform::{GlobalTransform, LocalTransform};
 use crate::world::SpawnCounter;
@@ -215,8 +216,12 @@ fn hash_field<T: Component>(
 
 /// Present on hashed entities but deliberately not hashed: `Children` mirrors
 /// `ChildOf` (whose sink writes the parent serial) and its element order
-/// already decides the order of the serial-less children below.
-const EXEMPT: [(&str, TypeId); 1] = [("Children", TypeId::of::<Children>())];
+/// already decides the order of the serial-less children below; `SceneNodeMeta`
+/// is authoring identity for the host, not simulation state.
+const EXEMPT: [(&str, TypeId); 2] = [
+    ("Children", TypeId::of::<Children>()),
+    ("SceneNodeMeta", TypeId::of::<SceneNodeMeta>()),
+];
 
 /// Register a new simulation component here or it fails the coverage audit.
 const COMPONENT_TABLE: [ComponentEntry; 12] = [

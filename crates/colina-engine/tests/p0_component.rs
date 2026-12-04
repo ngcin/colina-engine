@@ -1,13 +1,21 @@
 //! Component registry tests: builtin defaults, version migration with
-//! unknown-field preservation, plus `PrefabLibrary::insert` structural guards.
+//! unknown-field preservation, field metadata, live reads, plus
+//! `PrefabLibrary::insert` structural guards.
 
+use std::collections::BTreeSet;
+
+use bevy_ecs::world::EntityRef;
+use glam::Vec2;
 use serde_json::{json, Value};
 
 use colina_engine::component::{
-    ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind, FieldSchema,
+    ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
+    FieldSchema, FieldValue,
 };
+use colina_engine::components::Hitbox;
 use colina_engine::scene::{PrefabLibrary, SceneError, SceneFile, SceneKind};
-use colina_engine::AssetGuid;
+use colina_engine::transform::LocalTransform;
+use colina_engine::{AssetGuid, EngineWorld, SceneNodeMeta};
 
 const PREFAB_GUID: &str = "018f0000-0000-7000-8000-0000000000aa";
 
@@ -26,8 +34,13 @@ fn renamed_descriptor() -> ComponentDescriptor {
             name: "new",
             kind: FieldKind::I32,
             required: true,
+            read_only: false,
         }];
         FIELDS
+    }
+
+    fn read(_entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+        None
     }
 
     fn migrate(from: u32, value: &mut Value) -> Result<(), String> {
@@ -49,6 +62,8 @@ fn renamed_descriptor() -> ComponentDescriptor {
         version: 2,
         default: default_value,
         schema,
+        category: ComponentCategory::ScriptData,
+        read,
         migrate: Some(migrate),
     }
 }
@@ -86,10 +101,331 @@ fn builtin_defaults_are_stable() {
         registry.default_value("RenderOrder"),
         Some(json!({ "layer": 0, "z": 0, "y_sort": false }))
     );
+    assert_eq!(registry.default_value("Team"), Some(json!(1)));
+    assert_eq!(registry.default_value("Health"), Some(json!([10.0, 10.0])));
+    assert_eq!(registry.default_value("Velocity"), Some(json!([0.0, 0.0])));
+    assert_eq!(registry.default_value("SceneNode"), Some(json!({})));
+    for id in ["Player", "Monster", "Hitbox"] {
+        assert_eq!(
+            registry.default_value(id),
+            Some(Value::Null),
+            "{id} has no authoring payload"
+        );
+    }
 
-    for id in ["Transform", "SpriteSize", "RenderOrder"] {
+    for id in [
+        "Transform",
+        "SpriteSize",
+        "RenderOrder",
+        "Team",
+        "Health",
+        "Velocity",
+        "Player",
+        "Monster",
+        "Hitbox",
+        "SceneNode",
+    ] {
         let descriptor = registry.get(id).expect("builtin descriptor is registered");
         assert_eq!(descriptor.version, 1, "{id} starts at version 1");
+    }
+}
+
+#[test]
+fn field_kinds_have_stable_names_and_ranges() {
+    for (kind, name) in [
+        (FieldKind::F32, "f32"),
+        (FieldKind::Vec2, "vec2"),
+        (FieldKind::Bool, "bool"),
+        (FieldKind::I32, "i32"),
+        (FieldKind::I16, "i16"),
+        (FieldKind::U8, "u8"),
+        (FieldKind::String, "string"),
+    ] {
+        assert_eq!(kind.as_str(), name);
+    }
+
+    assert_eq!(FieldKind::U8.range(), Some((0.0, 255.0)));
+    assert_eq!(FieldKind::I16.range(), Some((-32768.0, 32767.0)));
+    assert_eq!(FieldKind::I32.range(), Some((-2147483648.0, 2147483647.0)));
+    for kind in [
+        FieldKind::F32,
+        FieldKind::Vec2,
+        FieldKind::Bool,
+        FieldKind::String,
+    ] {
+        assert_eq!(kind.range(), None, "{} has no integer range", kind.as_str());
+    }
+}
+
+#[test]
+fn builtin_field_tables_cover_the_registry_kinds() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut kinds = BTreeSet::new();
+    for id in registry.ids() {
+        let descriptor = registry.get(id).expect("builtin descriptor is registered");
+        for field in (descriptor.schema)() {
+            kinds.insert(field.kind.as_str());
+        }
+    }
+    // The builtins exercise every field kind; `string` appears only on scene
+    // node metadata.
+    assert_eq!(
+        kinds,
+        BTreeSet::from(["bool", "f32", "i16", "i32", "string", "u8", "vec2"])
+    );
+}
+
+#[test]
+fn transform_world_fields_are_derived_not_authored() {
+    let registry = ComponentRegistry::with_builtins();
+    let transform = registry.get("Transform").expect("Transform is registered");
+    let world_fields: Vec<&FieldSchema> = (transform.schema)()
+        .iter()
+        .filter(|field| field.name.starts_with("world_"))
+        .collect();
+    assert_eq!(world_fields.len(), 3, "every world value has a row");
+    for field in world_fields {
+        assert!(field.read_only, "{} is derived", field.name);
+        assert!(!field.required, "{} never appears in a file", field.name);
+    }
+}
+
+#[test]
+fn component_categories_have_stable_names_and_order() {
+    for (order, (category, name)) in [
+        (ComponentCategory::Transform, "transform"),
+        (ComponentCategory::Render, "render"),
+        (ComponentCategory::Physics, "physics"),
+        (ComponentCategory::Gameplay, "gameplay"),
+        (ComponentCategory::ScriptData, "script_data"),
+        (ComponentCategory::EditorMeta, "editor_meta"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(category.as_str(), name);
+        assert_eq!(
+            category.order() as usize,
+            order,
+            "{name} keeps its declaration order"
+        );
+    }
+}
+
+#[test]
+fn ordered_puts_categories_first_then_ids() {
+    let registry = ComponentRegistry::with_builtins();
+    let seen: Vec<(&str, &str)> = registry
+        .ordered()
+        .iter()
+        .map(|descriptor| (descriptor.category.as_str(), descriptor.id))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("transform", "Transform"),
+            ("render", "RenderOrder"),
+            ("render", "SpriteSize"),
+            ("gameplay", "Health"),
+            ("gameplay", "Hitbox"),
+            ("gameplay", "Monster"),
+            ("gameplay", "Player"),
+            ("gameplay", "Team"),
+            ("gameplay", "Velocity"),
+            ("editor_meta", "SceneNode"),
+        ]
+    );
+}
+
+fn value_kind(value: &FieldValue) -> FieldKind {
+    match value {
+        FieldValue::F32(_) => FieldKind::F32,
+        FieldValue::Bool(_) => FieldKind::Bool,
+        FieldValue::I32(_) => FieldKind::I32,
+        FieldValue::I16(_) => FieldKind::I16,
+        FieldValue::U8(_) => FieldKind::U8,
+        FieldValue::String(_) => FieldKind::String,
+    }
+}
+
+/// Leaves one field contributes: a Vec2 splits into `<name>.x` / `<name>.y`,
+/// every other kind keeps its name.
+fn expected_leaves(schema: &[FieldSchema]) -> Vec<(String, FieldKind)> {
+    let mut leaves = Vec::new();
+    for field in schema {
+        match field.kind {
+            FieldKind::Vec2 => {
+                leaves.push((format!("{}.x", field.name), FieldKind::F32));
+                leaves.push((format!("{}.y", field.name), FieldKind::F32));
+            }
+            kind => leaves.push((field.name.to_owned(), kind)),
+        }
+    }
+    leaves
+}
+
+#[test]
+fn builtin_reads_match_their_field_tables() {
+    let mut world = EngineWorld::new();
+    let player = world.spawn_player(10.0, 20.0);
+    let monster = world.spawn_monster(100.0, 100.0);
+    // Hitbox children carry no transform: they cover the label components and
+    // the "component absent" answer.
+    let hitbox = world
+        .world()
+        .iter_entities()
+        .find(|entity| entity.contains::<Hitbox>())
+        .map(|entity| entity.id())
+        .expect("the player prefab spawns a hitbox child");
+    // Scene node metadata also carries no transform; it covers the
+    // editor-facing row.
+    let scene_node = world
+        .world_mut()
+        .spawn(SceneNodeMeta {
+            source_id: 5,
+            source_asset: prefab_guid(),
+            local_id: 3,
+            name: "Turret B".to_owned(),
+            order: 1,
+        })
+        .id();
+
+    let registry = ComponentRegistry::with_builtins();
+    let descriptors = registry.ordered();
+    assert_eq!(descriptors.len(), 10, "all builtins take part");
+
+    for descriptor in descriptors {
+        let (_, leaves) = [player, monster, hitbox, scene_node]
+            .into_iter()
+            .find_map(|entity| {
+                let entity_ref = world.world().get_entity(entity).ok()?;
+                let leaves = (descriptor.read)(&entity_ref)?;
+                Some((entity, leaves))
+            })
+            .unwrap_or_else(|| panic!("no probe entity carries {}", descriptor.id));
+
+        let actual: Vec<(String, FieldKind)> = leaves
+            .iter()
+            .map(|(path, value)| ((*path).to_owned(), value_kind(value)))
+            .collect();
+        assert_eq!(
+            actual,
+            expected_leaves((descriptor.schema)()),
+            "{} reads exactly its field table",
+            descriptor.id
+        );
+    }
+
+    // Values come from the live components, not from defaults.
+    let player_ref = world.world().get_entity(player).expect("player is alive");
+    let transform = registry.get("Transform").expect("Transform is registered");
+    let leaves = (transform.read)(&player_ref).expect("player has a transform");
+    assert!(leaves.contains(&("translation.x", FieldValue::F32(10.0))));
+    assert!(leaves.contains(&("translation.y", FieldValue::F32(20.0))));
+    assert!(leaves.contains(&("world_translation.x", FieldValue::F32(10.0))));
+    assert!(leaves.contains(&("world_translation.y", FieldValue::F32(20.0))));
+    let sprite = registry
+        .get("SpriteSize")
+        .expect("SpriteSize is registered");
+    assert_eq!(
+        (sprite.read)(&player_ref),
+        Some(vec![("size", FieldValue::F32(24.0))])
+    );
+    let team = registry.get("Team").expect("Team is registered");
+    assert_eq!(
+        (team.read)(&player_ref),
+        Some(vec![("value", FieldValue::U8(0))])
+    );
+
+    // A label reads an empty list when present and `None` when absent.
+    let player_tag = registry.get("Player").expect("Player is registered");
+    assert_eq!((player_tag.read)(&player_ref), Some(Vec::new()));
+    let hitbox_ref = world.world().get_entity(hitbox).expect("hitbox is alive");
+    assert_eq!((player_tag.read)(&hitbox_ref), None);
+    let hitbox_tag = registry.get("Hitbox").expect("Hitbox is registered");
+    assert_eq!((hitbox_tag.read)(&hitbox_ref), Some(Vec::new()));
+    let transform_read = (transform.read)(&hitbox_ref);
+    assert_eq!(transform_read, None, "no transform, no Transform section");
+
+    // Scene node metadata reads its display name.
+    let scene_row = registry.get("SceneNode").expect("SceneNode is registered");
+    let node_ref = world
+        .world()
+        .get_entity(scene_node)
+        .expect("scene node entity is alive");
+    assert_eq!(
+        (scene_row.read)(&node_ref),
+        Some(vec![("name", FieldValue::String("Turret B".to_owned()))])
+    );
+}
+
+#[test]
+fn transform_read_falls_back_to_the_local_transform() {
+    let mut world = EngineWorld::new();
+    let entity = world
+        .world_mut()
+        .spawn(LocalTransform {
+            translation: Vec2::new(5.0, -3.0),
+            rotation: 0.5,
+            scale: Vec2::new(2.0, 2.0),
+        })
+        .id();
+    let registry = ComponentRegistry::with_builtins();
+    let entity_ref = world.world().get_entity(entity).expect("entity is alive");
+    let transform = registry.get("Transform").expect("Transform is registered");
+    let leaves = (transform.read)(&entity_ref).expect("the entity has a local transform");
+    let leaf = |name: &str| {
+        leaves
+            .iter()
+            .find(|(path, _)| *path == name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| panic!("missing leaf {name}"))
+    };
+    assert_eq!(leaf("translation.x"), FieldValue::F32(5.0));
+    assert_eq!(leaf("translation.y"), FieldValue::F32(-3.0));
+    assert_eq!(leaf("rotation"), FieldValue::F32(0.5));
+    assert_eq!(leaf("world_translation.x"), FieldValue::F32(5.0));
+    assert_eq!(leaf("world_translation.y"), FieldValue::F32(-3.0));
+    assert_eq!(leaf("world_scale.x"), FieldValue::F32(2.0));
+    assert_eq!(leaf("world_scale.y"), FieldValue::F32(2.0));
+    match leaf("world_rotation") {
+        FieldValue::F32(rotation) => assert!((rotation - 0.5).abs() < 1e-6),
+        other => panic!("world_rotation is a float, got {other:?}"),
+    }
+}
+
+#[test]
+fn field_values_serialize_to_json_scalars() {
+    assert_eq!(
+        serde_json::to_value(FieldValue::F32(1.5)).expect("finite float serializes"),
+        json!(1.5)
+    );
+    assert_eq!(
+        serde_json::to_value(FieldValue::Bool(false)).expect("bool serializes"),
+        json!(false)
+    );
+    assert_eq!(
+        serde_json::to_value(FieldValue::I32(-7)).expect("i32 serializes"),
+        json!(-7)
+    );
+    assert_eq!(
+        serde_json::to_value(FieldValue::I16(-300)).expect("i16 serializes"),
+        json!(-300)
+    );
+    assert_eq!(
+        serde_json::to_value(FieldValue::U8(255)).expect("u8 serializes"),
+        json!(255)
+    );
+    assert_eq!(
+        serde_json::to_value(FieldValue::String("Turret B".to_owned())).expect("string serializes"),
+        json!("Turret B")
+    );
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            serde_json::to_value(FieldValue::F32(value)).expect("non-finite float serializes"),
+            Value::Null,
+            "{value} has no JSON number"
+        );
     }
 }
 

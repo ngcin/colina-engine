@@ -9,6 +9,7 @@ pub mod component;
 pub mod components;
 pub mod det;
 pub mod identity;
+pub mod inspect;
 pub mod ordering;
 pub mod pick;
 pub mod prefabs;
@@ -24,14 +25,18 @@ pub mod transform;
 pub mod world;
 
 pub use component::{
-    ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind, FieldSchema,
+    ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
+    FieldSchema, FieldValue, ReadFn,
 };
 pub use components::{EntityKind, OverlayQuad};
 pub use det::{
     engine_10k, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED, ENGINE_10K_CHECKPOINTS,
     ENGINE_10K_MONSTERS,
 };
-pub use identity::{AssetGuid, AuthoringId, EntityId, OrderSerial, OrderSerialAllocator};
+pub use identity::{
+    AssetGuid, AuthoringId, EntityHandle, EntityId, OrderSerial, OrderSerialAllocator,
+};
+pub use inspect::{ComponentValues, NodeRow};
 pub use ordering::{build_render_index, RenderKey, RenderOrder};
 pub use pick::EntitySnapshot;
 pub use rng::{
@@ -42,7 +47,7 @@ pub use scene::{
     PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,
     SceneKind, SceneNode, SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
 };
-pub use scene_runtime::SpawnedScene;
+pub use scene_runtime::{SceneLoadReport, SceneNodeMeta, SpawnedScene};
 pub use script::ScriptApi;
 pub use sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
