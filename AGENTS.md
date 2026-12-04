@@ -1,6 +1,6 @@
 # colina engine — workspace guide
 
-**colina** is a pure 2D, high-performance game engine (Rust core + wgpu rendering + QuickJS/TypeScript scripting, **web first-class**). Target genres: incremental, survivors, tower defense, RPG. No 3D, no heavy physics, no networking.
+**colina** is a pure 2D, high-performance game engine (Rust core + wgpu rendering + QuickJS/TypeScript scripting). Target genres: incremental, survivors, tower defense, RPG. No 3D, no heavy physics, no networking.
 
 This repository holds the engine only: `colina-engine` (core: bevy ECS, BSN prefabs, script API surface) → `colina-binding` (QuickJS facade) → `colina-runtime` (native shipping shell) / `colina-engine-wasm` (web engine host: draws a canvas, no UI). Applications that consume the engine and internal documentation live in other repositories; files here never name their paths or numbers.
 
@@ -11,13 +11,13 @@ This repository holds the engine only: `colina-engine` (core: bevy ECS, BSN pref
 - **Criteria first**: no work without machine-verifiable exit criteria. One batch ≤2k lines / ≤3 days; one task card ≤500 lines / half a day (a circuit-breaker line, not a forbidden zone); slice work vertically, not horizontally.
 - **Tiered green**: L0 before save/commit (check + fmt + clippy on the affected crate subset, <30s, cold start excepted) → L1 commit (selected tests <2min) → L2 push/batch close (full unit tests + golden family <10min, run in the background, one-line summary) → L3 milestone (bench / stress / soak, hours).
 - **Architecture redlines** (all machine-checked by scripts in `tools/`; a redline without a check is downgraded to advice in writing):
-  1. Dependency closure (`redline_deps.sh`): `colina-game`'s closure must not pull editor / egui; `colina-engine` must not pull the VM, rendering, UI or the wasm boundary; `colina-binding` must not pull rendering, UI or the wasm boundary; `colina-engine-wasm` must not pull UI; `colina-engine` must not depend directly on random or entropy crates.
+  1. Dependency closure (`redline_deps.sh`): `colina-game`'s closure must not pull editor frameworks or egui; `colina-engine` must not pull the VM, rendering, UI or the wasm boundary; `colina-binding` must not pull rendering, UI or the wasm boundary; `colina-engine-wasm` must not pull UI; `colina-engine` must not depend directly on random or entropy crates. Path dependencies must resolve inside this repository: the public build never points at a private sibling checkout.
   2. QuickJS stays on the main thread: handles are `!Send` / `!Sync` newtypes, crossing a thread is a compile error.
   3. The wasm target is part of CI: compile checks per batch, headless smoke per milestone.
   4. Simulation paths must not use platform libm directly (`redline_libm.sh`); use the pure-Rust `libm` crate or LUTs.
   5. `unsafe` is centrally registered: every use site carries `// unsafe-reason: <reason>` within the three lines above it (`redline_unsafe.sh`).
   6. Simulation systems only hang off the audited `Sim` schedule (`redline_sim_order.sh`); render keys carry no runtime entity IDs (`redline_sort_key.sh`); the legacy `Scale` render-size component must not return (`redline_sprite_size.sh`).
-  7. Public surface: tracked files must not carry internal identifiers, internal document paths, machine paths, the paths of consuming applications, or the project's previous name (`redline_public_surface.sh`).
+  7. Public surface: tracked files must not carry internal identifiers, internal document paths, machine paths, the paths or names of a private consumer (its runtime or its host API), or the project's previous name (`redline_public_surface.sh`).
 - **fail-soft**: any parse or serialize failure degrades with an error message and is skipped, never panics or aborts. Data must not kill the engine.
 - **Determinism four pillars**: fixed timestep + counter-based RNG (u32 counter, no persistent state in the simulation domain) + pure-Rust libm + chunk determinism (chunks derive from entity IDs, never from the worker count; simulation systems write only their own entities). The two goldens (`crates/colina-engine/tests/fixtures/det_golden.txt`, `crates/colina-binding/tests/fixtures/det_script_golden.txt`) must match bit for bit on native and wasm; `bash tools/det-check.sh` runs them.
 - **Single dependency source**: crates.io + `Cargo.lock` pinning; new third-party crates go into `THIRD_PARTY.md` and stay in sync with the `deny.toml` license allowlist. Offline builds: `cargo vendor vendor/`, then pass `cargo --config tools/vendor-config.toml build`; do not overwrite `.cargo/config.toml`.

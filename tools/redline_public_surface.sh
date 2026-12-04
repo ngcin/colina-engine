@@ -35,4 +35,17 @@ else
   echo "PASS public-surface: no path escapes the repository root"
 fi
 
+# The engine is standalone: it must not be written around one private consumer.
+# No consumer runtime names and no host API names that only make sense for that
+# consumer. A host is any UI application; the engine stays neutral.
+echo "== private consumer coupling"
+COUPLING='(Electron|create_editor|(^|[^A-Za-z0-9_])Editor([^A-Za-z0-9_]|$))'
+if HITS=$(git grep -nE "$COUPLING" -- . ":!$SELF"); then
+  echo "$HITS" >&2
+  echo "FAIL public-surface: private consumer coupling in tracked files (lines above)" >&2
+  STATUS=1
+else
+  echo "PASS public-surface: no private consumer coupling"
+fi
+
 exit "$STATUS"

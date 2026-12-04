@@ -4,7 +4,7 @@
 #   (a) colina-game dependency closure bans editor/egui (N/A until the crate lands);
 #   (b) colina-engine closure bans VM/render/UI/wasm boundaries (engine core knows nothing above it);
 #   (c) colina-binding closure bans render/UI/wasm boundaries (the VM facade sees only engine);
-#   (d) colina-engine-wasm closure bans UI (wasm host has no UI; editor chrome lives on the TS side).
+#   (d) colina-engine-wasm closure bans UI (the wasm host has no UI; chrome lives in the host application).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -93,6 +93,37 @@ else
   else
     echo "PASS redline (e): colina-engine has no direct RNG/entropy dependency"
   fi
+fi
+
+# (f) every path dependency resolves inside this repository. A path pointing
+#     outside would tie the public build to a library that is not published
+#     here (a private sibling checkout), and the repository would stop being
+#     self-contained.
+ROOT="$(pwd)"
+if ! OUTSIDE=$(cargo metadata --format-version 1 2>/dev/null | python3 -I -c '
+import json, os, sys
+root = os.path.realpath(sys.argv[1])
+bad = []
+for pkg in json.load(sys.stdin)["packages"]:
+    base = os.path.dirname(pkg["manifest_path"])
+    for dep in pkg["dependencies"]:
+        path = dep.get("path")
+        if not path:
+            continue
+        resolved = os.path.realpath(path if os.path.isabs(path) else os.path.join(base, path))
+        if resolved != root and not resolved.startswith(root + os.sep):
+            bad.append("%s: %s -> %s" % (pkg["name"], dep["name"], resolved))
+print("\n".join(bad))
+' "$ROOT"); then
+  echo "FAIL redline (f): cargo metadata failed (fail closed)" >&2
+  CARGO_FAILED=1
+  STATUS=1
+elif [ -n "$OUTSIDE" ]; then
+  echo "FAIL redline (f): a path dependency is not inside this repository:" >&2
+  echo "$OUTSIDE" >&2
+  STATUS=1
+else
+  echo "PASS redline (f): all path dependencies resolve inside this repository"
 fi
 
 # Fail closed: a broken or missing cargo means nothing was actually checked.
