@@ -57,7 +57,7 @@ case "$OUT" in
   *) OUT="$CALLER_PWD/$OUT" ;;
 esac
 # Override to isolate the wasm artifacts from the native build:
-#   COLINA_WASM_TARGET_DIR=target/editor-wasm bash tools/build-wasm.sh
+#   COLINA_WASM_TARGET_DIR=target/wasm-local bash tools/build-wasm.sh
 TARGET_DIR="${COLINA_WASM_TARGET_DIR:-$ROOT/target}"
 
 command -v wasm-bindgen >/dev/null 2>&1 \

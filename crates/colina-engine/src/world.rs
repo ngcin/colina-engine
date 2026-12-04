@@ -2,7 +2,7 @@
 //!
 //! Built on `bevy_app::App` + `bevy_asset` + `bevy_scene` so that BSN scene
 //! spawning (`world.spawn_scene`) has the asset stack it expects. No renderer,
-//! no windower: this crate compiles for wasm / CI / the editor alike.
+//! no windower: this crate compiles for wasm / CI / host builds alike.
 
 use bevy_app::prelude::*;
 use bevy_asset::AssetPlugin;
@@ -322,12 +322,12 @@ impl EngineWorld {
         self.sprites.render_index()
     }
 
-    /// Editor picking: topmost sprite under a world-space point.
+    /// Host picking: topmost sprite under a world-space point.
     pub fn pick(&mut self, x: f32, y: f32) -> Option<Entity> {
         crate::pick::pick(self.world_mut(), x, y)
     }
 
-    /// Inspector payload for one entity (`None` once it is despawned).
+    /// Details payload for one entity (`None` once it is despawned).
     pub fn snapshot(&self, entity: Entity) -> Option<crate::pick::EntitySnapshot> {
         crate::pick::snapshot(self.world(), entity)
     }

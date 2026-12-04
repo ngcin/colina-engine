@@ -4,7 +4,7 @@
 //! 1. Provide the `engine.*` script table on every supported VM
 //!    (QuickJS by default).
 //! 2. Host [`AppSim`], the shared engine + script + fixed-step loop used by
-//!    both the runtime and the editor.
+//!    both the runtime and downstream hosts.
 
 pub mod app;
 pub mod quickjs;

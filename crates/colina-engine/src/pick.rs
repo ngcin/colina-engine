@@ -1,8 +1,8 @@
-//! Editor picking: hit-test sprites in world space and snapshot one entity for
-//! the inspector panel.
+//! Host picking: hit-test sprites in world space and snapshot one entity for a
+//! host details panel.
 //!
 //! Picking is intentionally dumb (AABB on the sprite quad, nearest center wins)
-//! because the editor only needs "which sprite did I click". Real scene queries
+//! because a picking host only needs "which sprite did I click". Real scene queries
 //! (spatial hash, z-order, hitboxes) come later.
 
 use bevy_ecs::prelude::*;
@@ -10,7 +10,7 @@ use bevy_ecs::prelude::*;
 use crate::components::*;
 use crate::transform::{GlobalTransform, LocalTransform};
 
-/// Everything the inspector shows for one entity.
+/// Everything a host details panel shows for one entity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntitySnapshot {
     pub index: u32,

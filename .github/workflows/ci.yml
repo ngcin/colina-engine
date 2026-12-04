@@ -47,7 +47,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
 
-  # wasm32 compile check of the editor engine host. It grows per batch to the
+  # wasm32 compile check of the wasm engine host. It grows per batch to the
   # full web surface plus a headless smoke per milestone. Ubuntu's LLVM clang
   # compiles wasm32 directly; wasm measurement channels (Node or headless
   # Chrome smoke) stay local.

@@ -1,8 +1,8 @@
 //! The native API surface that scripting VMs bind against.
 //!
 //! The rule: **one API definition.** Scripts see the same `engine.*` table on
-//! the QuickJS runtime VM (all platforms; editor tooling runs on the host (wasm)
-//! side, and game scripts stay on this single VM for fidelity).
+//! the QuickJS runtime VM (all platforms; tooling runs on the host (wasm) side,
+//! and game scripts stay on this single VM for fidelity).
 
 use crate::rng::RngDomain;
 use crate::world::EngineWorld;

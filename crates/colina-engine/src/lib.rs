@@ -3,7 +3,7 @@
 //! Layering rules (enforced by crate boundaries):
 //! - `engine` depends on nothing above it (pure ECS + scenes + script API trait).
 //! - `binding` depends on `engine` only.
-//! - `runtime` / `editor` depend on `engine` + `binding`.
+//! - downstream hosts (runtime, tooling) depend on `engine` + `binding`.
 
 pub mod component;
 pub mod components;

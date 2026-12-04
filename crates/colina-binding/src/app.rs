@@ -1,5 +1,5 @@
 //! Shared simulation wiring: engine world + script VM + fixed-step loop.
-//! Used by both the runtime binary and the editor.
+//! Used by the runtime binary and by downstream hosts.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -130,7 +130,7 @@ impl AppSim {
         }
     }
 
-    /// REPL / editor evaluation (tooling): errors return verbatim for display, **not** counted toward
+    /// REPL / tooling evaluation: errors return verbatim for display, **not** counted toward
     /// the game fuse (16 typos must not kill the script); success resets the fuse (hot swap).
     pub fn eval_script(&mut self, src: &str) -> Result<(), String> {
         let Some(vm) = &self.vm else {
@@ -240,7 +240,7 @@ impl AppSim {
         self.engine.borrow().elapsed()
     }
 
-    /// The only channel for render/panels to consume the column store (column-store dual-channel
+    /// The only channel for rendering and host UI to consume the column store (column-store dual-channel
     /// rule: one bulk call, no per-entity traffic).
     ///
     /// Lent state: x/y ownership is in the JS GC — the no-JS window recovers the same memory

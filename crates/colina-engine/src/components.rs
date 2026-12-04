@@ -64,7 +64,7 @@ pub struct Monster;
 #[derive(Component, Default, Clone, Copy, Debug, PartialEq)]
 pub struct Hitbox;
 
-/// Editor overlay draw (selection outline ring etc.): draws one extra quad **under** the sprites.
+/// Host overlay draw (selection outline ring etc.): draws one extra quad **under** the sprites.
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayQuad {
     pub x: f32,

@@ -1,4 +1,4 @@
-//! Editor picking: hit-testing and inspector snapshots.
+//! Host picking: hit-testing and selection snapshots.
 
 use colina_engine::EngineWorld;
 

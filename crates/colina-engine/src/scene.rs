@@ -2,7 +2,7 @@
 //!
 //! Flat node table + `parent` / `order` + a `next_local_id` high-water mark.
 //! Unknown top-level fields, unknown components and unknown component fields are
-//! kept verbatim in `extra` maps so old editors never destroy new data.
+//! kept verbatim in `extra` maps so older authoring tools never destroy new data.
 //!
 //! File-level corruption (bad JSON, duplicate node ids, parent cycles, wrong
 //! version) is reported as `Err(SceneError)`, never a panic. Missing

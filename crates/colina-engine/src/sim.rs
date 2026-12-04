@@ -52,7 +52,7 @@ pub fn despawn_dead(mut commands: Commands, query: Query<(Entity, &Health)>) {
     }
 }
 
-/// Kill every entity with a given marker (used by editor "clear" button).
+/// Kill every entity with a given marker (used by host "clear" actions).
 pub fn despawn_all_with<C: Component>(world: &mut World) {
     let mut to_despawn = Vec::new();
     let mut query = world.query_filtered::<Entity, With<C>>();
