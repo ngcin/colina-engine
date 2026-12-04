@@ -1,0 +1,18 @@
+# colina determinism golden vectors. State-hash format 1.
+# Regenerate (native only) after an intentional change to the RNG, the schedule,
+# the state hash or the scenarios, and record the reason in the commit message:
+#   cargo test -p colina-engine --test det_golden -- --ignored regenerate_golden
+# Then confirm the wasm side: bash tools/det-check.sh
+format 1
+rng 0x70a58ed0b0102493
+rng 0x42939d82790a587c
+rng 0x6aa50b018cb44ae8
+rng 0x179570791c65c2ff
+rng 0xdd9440c0c8fdfdb7
+rng 0x848306a6af7fd3f9
+rng 0x46ae881cf2077c8f
+rng 0x2162d296b57947e3
+engine_10k seed=0x5eedcafe tick=1 5f2521b4433695afcbb8cb7c0e003c66
+engine_10k seed=0x5eedcafe tick=60 6e9a265151e2849411a8d0ff7b26f756
+engine_10k seed=0x5eedcafe tick=300 288da0404248f8b05e792778a0c88fee
+engine_10k seed=0x5eedcafe tick=600 0d6efc30ff99276a81424cb0df1522d5

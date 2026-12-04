@@ -1,0 +1,56 @@
+//! colina engine core.
+//!
+//! Layering rules (enforced by crate boundaries):
+//! - `engine` depends on nothing above it (pure ECS + scenes + script API trait).
+//! - `binding` depends on `engine` only.
+//! - `runtime` / `editor` depend on `engine` + `binding`.
+
+pub mod component;
+pub mod components;
+pub mod det;
+pub mod identity;
+pub mod ordering;
+pub mod pick;
+pub mod prefabs;
+pub mod rng;
+pub mod scene;
+pub mod scene_runtime;
+pub mod script;
+pub mod sim;
+pub mod sim_order;
+pub mod soa;
+pub mod state_hash;
+pub mod transform;
+pub mod world;
+
+pub use component::{
+    ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind, FieldSchema,
+};
+pub use components::{EntityKind, OverlayQuad};
+pub use det::{
+    engine_10k, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED, ENGINE_10K_CHECKPOINTS,
+    ENGINE_10K_MONSTERS,
+};
+pub use identity::{AssetGuid, AuthoringId, EntityId, OrderSerial, OrderSerialAllocator};
+pub use ordering::{build_render_index, RenderKey, RenderOrder};
+pub use pick::EntitySnapshot;
+pub use rng::{
+    mix, splitmix64_out, to_u32, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick,
+    DEFAULT_SEED, GAMMA,
+};
+pub use scene::{
+    PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,
+    SceneKind, SceneNode, SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
+};
+pub use scene_runtime::SpawnedScene;
+pub use script::ScriptApi;
+pub use sim_order::{
+    audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
+};
+pub use soa::{Refresh, SpriteCols, SpriteSoa, StructureRev};
+pub use state_hash::{state_hash, StateDigest, StateHashError, StateHasher, STATE_HASH_FORMAT};
+pub use transform::{
+    global_of, propagate_transforms, reparent_preserving_world, set_world_position,
+    GlobalTransform, LocalTransform, TransformError,
+};
+pub use world::{EngineWorld, SpawnCounter};

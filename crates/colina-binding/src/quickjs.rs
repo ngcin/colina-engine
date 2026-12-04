@@ -1,0 +1,220 @@
+//! QuickJS VM wrapper (default scripting backend).
+//!
+//! Rationale for QuickJS as the runtime VM: tiny wasm footprint, fast cold
+//! start, full-enough ES2020 for game logic. Thick native callbacks are the
+//! only bridge point; everything above it looks like plain JS.
+//!
+//! Fail-soft: every eval/call error is turned into a descriptive string (throw ->
+//! `Error: <message>`, ported from the fail-soft prototype's `describe_exception`) — the Debug form
+//! of rquickjs's native `Error::Exception` is just a bare "Exception", unreadable as red text.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use colina_engine::{EngineWorld, ScriptApi};
+use rquickjs::{
+    Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, Object, Runtime, Type,
+    Value,
+};
+
+use crate::soa::positions_impl;
+
+/// JS `Number.MAX_SAFE_INTEGER` (2^53 - 1): every integer of this magnitude
+/// or less is represented exactly by f64.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Script-surface keys must be safe integers. Truncation, saturation and
+/// modulo conversion would each alias distinct keys onto the same stream, so
+/// the binding rejects everything else instead of silently picking one.
+fn safe_integer_key(ctx: &Ctx<'_>, key: Value<'_>) -> Result<i64, JsError> {
+    if let Some(number) = key.as_number() {
+        if number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER {
+            return Ok(number as i64);
+        }
+    }
+    // JS `String(value)` form; a value whose conversion throws (symbols, …)
+    // falls back to a placeholder instead of failing the guard itself. The
+    // value's own context is the one it can be coerced in.
+    let shown = Coerced::<std::string::String>::from_js(key.ctx(), key.clone())
+        .map(|shown| shown.to_string())
+        .unwrap_or_else(|_| "<unprintable>".to_string());
+    let kind = key.type_of();
+    let suffix = match kind {
+        Type::Int | Type::Float => String::new(),
+        // The script-facing name follows JS `typeof` ("boolean", "bigint"),
+        // not the internal tag name.
+        Type::Bool => " (boolean)".to_string(),
+        Type::BigInt => " (bigint)".to_string(),
+        other => format!(" ({other})"),
+    };
+    Err(Exception::throw_message(
+        ctx,
+        &format!(
+            "engine.rand: key must be a safe integer (|key| <= 2^53 - 1), got {shown}{suffix}"
+        ),
+    ))
+}
+
+/// Installed before any user script. `Math.random` is the runtime entry point
+/// for persistent RNG state and a time-based seed; the grep gate can only see
+/// scripts checked into the repository, never scripts a game loads at runtime.
+/// Banning (not silently substituting) is deliberate: a silent value would
+/// need a per-tick draw ordinal, which is persistent simulation state again.
+const DISABLE_MATH_RANDOM: &str = r#"Object.defineProperty(Math, "random", {
+    value: function random() {
+        throw new Error("Math.random() is disabled in the deterministic simulation VM; use engine.rand(domain, key)");
+    },
+    writable: false, enumerable: false, configurable: false
+});
+"#;
+
+pub struct QuickJsVm {
+    _rt: Runtime,
+    ctx: Context,
+}
+
+impl QuickJsVm {
+    pub fn new() -> Result<Self, JsError> {
+        let rt = Runtime::new()?;
+        // Mandatory on wasm32-unknown-unknown: quickjs's default 1MB shadow
+        // stack wraps against the wasm 1MB stack and silently loses overflow
+        // detection (deep recursion becomes a hard trap instead of RangeError).
+        rt.set_max_stack_size(256 * 1024);
+        let ctx = Context::full(&rt)?;
+        // Fail-soft: a failed guard eval only disables this VM (the caller
+        // reports it as red text); it never panics.
+        ctx.with(|ctx| ctx.eval::<(), _>(DISABLE_MATH_RANDOM))?;
+        Ok(Self { _rt: rt, ctx })
+    }
+
+    /// Install the global `engine` table bound to a shared native API.
+    pub fn bind_api<A: ScriptApi + 'static>(&self, api: Rc<RefCell<A>>) -> Result<(), JsError> {
+        self.ctx.with(|ctx| {
+            let table = Object::new(ctx.clone())?;
+
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move |kind: String, x: f64, y: f64| -> i64 {
+                    api.borrow_mut().api_spawn(&kind, x as f32, y as f32)
+                })?;
+                table.set("spawn", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move |id: i64| api.borrow_mut().api_kill(id))?;
+                table.set("kill", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move |kind: String| -> u64 {
+                    api.borrow_mut().api_count(&kind)
+                })?;
+                table.set("count", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move |msg: String| {
+                    api.borrow_mut().api_log(&msg)
+                })?;
+                table.set("log", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, domain: String, key: Value<'_>| -> Result<f64, JsError> {
+                        let key = safe_integer_key(&ctx, key)?;
+                        Ok(api.borrow().api_rand(&domain, key))
+                    },
+                )?;
+                table.set("rand", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move || -> u32 { api.borrow().api_tick() })?;
+                table.set("tick", f)?;
+            }
+
+            ctx.globals().set("engine", table)?;
+            crate::soa::install_shim(&ctx)?;
+            Ok(())
+        })
+    }
+
+    /// Bind the native half of `engine.positions()` (column-store lending channel); the JS wrapper
+    /// lives in the shim (installed by bind_api). Returns () — view assembly stays in JS.
+    pub fn bind_positions(&self, engine: &Rc<RefCell<EngineWorld>>) -> Result<(), JsError> {
+        self.ctx.with(|ctx| {
+            let engine = Rc::clone(engine);
+            let f = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+                positions_impl(ctx, &engine)
+            })?;
+            ctx.globals().set("__colina_positions_impl", f)?;
+            Ok(())
+        })
+    }
+
+    /// ctx window (host facilities: shim/lending follow-up; no user code — used by the lending protocol).
+    pub fn with_ctx<R>(&self, f: impl FnOnce(&Ctx<'_>) -> R) -> R {
+        self.ctx.with(|c| f(&c))
+    }
+
+    /// Evaluate an expression to an f64 result (test/diagnostic; errors use the same describe chain).
+    pub fn eval_f64(&self, code: &str) -> Result<f64, String> {
+        self.ctx.with(|ctx| match ctx.eval::<f64, _>(code) {
+            Ok(v) => Ok(v),
+            Err(err) => Err(describe_err(&ctx, err)),
+        })
+    }
+
+    /// Evaluate a script (defines globals; does not call anything).
+    pub fn eval(&self, code: &str) -> Result<(), String> {
+        self.ctx.with(|ctx| match ctx.eval::<(), _>(code) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(describe_err(&ctx, err)),
+        })
+    }
+
+    /// Call a global JS function `name(dt)` if it exists.
+    pub fn call(&self, name: &str, dt: f32) -> Result<(), String> {
+        self.ctx.with(|ctx| {
+            let globals = ctx.globals();
+            let func: Option<Function> = globals.get(name).ok();
+            if let Some(func) = func {
+                if let Err(err) = func.call::<_, ()>((dt as f64,)) {
+                    return Err(describe_err(&ctx, err));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Error -> description string: throws via `describe_exception`; others (memory/stack) keep Debug.
+fn describe_err(js: &Ctx<'_>, err: JsError) -> String {
+    match err {
+        JsError::Exception => describe_exception(js),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Take and describe the pending exception (fail-soft prototype port). Any failing step yields a
+/// placeholder note; no panic, no lost count. JS-side try/catch self-defends: a message/toString that
+/// throws again is swallowed in JS, the outer eval does not fail, no pending exception dangles.
+fn describe_exception(js: &Ctx<'_>) -> String {
+    let v = js.catch();
+    if js.globals().set("__colina_exc", v).is_err() {
+        return "<exception stash failed, unreadable>".into();
+    }
+    js.eval::<String, _>(
+        r#"(() => { const e = globalThis.__colina_exc;
+            try {
+                return (e && e.message !== undefined)
+                    ? `${e.name ?? "Error"}: ${e.message}`
+                    : String(e);
+            } catch {
+                try { return String(e); } catch { return "<exception not printable>"; }
+            } })()"#,
+    )
+    .unwrap_or_else(|_| "<exception not printable>".into())
+}

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Determinism cross-host check: the two checked-in goldens must match
+# on every host profile below, bit for bit.
+#
+#   1. native (dev)      det_golden  — colina-engine/tests/det_golden.rs
+#   2. native (dev)      det_script  — colina-binding/tests/det_script.rs
+#   3. native (release)  det_golden
+#   4. wasm   (release)  det_golden  — wasm-bindgen-test under Node
+#
+# Dependencies: the wasm32-unknown-unknown target and `wasm-bindgen-test-runner`
+# on PATH. The runner wiring itself lives in the local, untracked
+# `.cargo/config.toml`; CI does not run this script yet.
+#
+# Regenerate the goldens (native only, never from wasm):
+#   cargo test -p colina-engine --test det_golden -- --ignored regenerate_golden
+#   cargo test -p colina-binding --test det_script -- --ignored regenerate_golden
+# Then record the reason in the DevLog and rerun this script.
+#
+# Fail-closed: any missing dependency or red test exits non-zero.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+ENGINE_GOLDEN="crates/colina-engine/tests/fixtures/det_golden.txt"
+SCRIPT_GOLDEN="crates/colina-binding/tests/fixtures/det_script_golden.txt"
+LOG="$(mktemp -t colina-det-check.XXXXXX.log)"
+trap 'rm -f "$LOG"' EXIT
+
+fail() {
+  echo "FAIL det-check: $1" >&2
+  exit 1
+}
+
+# preflight ------------------------------------------------------------------
+[ -f "$ENGINE_GOLDEN" ] || fail "missing golden file $ENGINE_GOLDEN"
+[ -f "$SCRIPT_GOLDEN" ] || fail "missing golden file $SCRIPT_GOLDEN"
+if ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
+  fail "the wasm32-unknown-unknown target is not installed (rustup target add wasm32-unknown-unknown)"
+fi
+if ! command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+  fail "wasm-bindgen-test-runner not found on PATH"
+fi
+
+# steps ----------------------------------------------------------------------
+step() {
+  local name="$1"
+  shift
+  local t0
+  t0=$(date +%s)
+  if ! "$@" >"$LOG" 2>&1; then
+    echo "FAIL det-check: $name" >&2
+    tail -15 "$LOG" >&2
+    exit 1
+  fi
+  echo "ok $name ($(( $(date +%s) - t0 ))s)"
+}
+
+step "native-dev det_golden" \
+  cargo test -p colina-engine --test det_golden
+step "native-dev det_script" \
+  cargo test -p colina-binding --test det_script
+step "native-release det_golden" \
+  cargo test --release -p colina-engine --test det_golden
+step "wasm-node-release det_golden" \
+  cargo test --release --target wasm32-unknown-unknown -p colina-engine --test det_golden
+
+echo "DET CHECK OK: native(dev) det_golden + det_script, native(release) det_golden, wasm(Node) det_golden == golden"

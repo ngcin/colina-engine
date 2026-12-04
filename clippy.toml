@@ -1,0 +1,1 @@
+# Zero config = clippy default thresholds; workspace-level lint policy lives in root Cargo.toml [workspace.lints].

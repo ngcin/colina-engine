@@ -1,0 +1,16 @@
+[package]
+name = "colina-binding"
+version = "0.1.0"
+edition = "2021"
+description = "script VM facade (QuickJS) and the engine<->script sim wiring"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_binding"
+path = "src/lib.rs"
+
+[dependencies]
+colina-engine = { path = "../colina-engine" }
+rquickjs = { workspace = true }
+log = { workspace = true }

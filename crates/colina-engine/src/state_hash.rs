@@ -1,0 +1,647 @@
+//! Simulation state digest.
+//!
+//! [`state_hash`] folds the simulation state of a [`World`] into a 128-bit
+//! [`StateDigest`], the artifact later tasks compare across native, wasm and
+//! the checked-in golden vectors.
+//!
+//! - Simulation state only: tick, RNG seed, serial allocator, spawn counters,
+//!   clock and the components in [`COMPONENT_TABLE`]. SoA columns and render
+//!   indices are presentation state derived from the ECS and stay out.
+//! - Entities are ordered by [`OrderSerial`], never by raw `Entity` bits: in
+//!   bevy 0.20 resources and observers are entities, so raw indices shift as a
+//!   whole whenever a platform or profile registers a different number of
+//!   resources. Serial-less children (`Hitbox`, …) are hashed under their
+//!   serial-bearing parent in `Children` order, and `ChildOf` records the
+//!   parent *serial*, never the parent entity.
+//! - The coverage audit rejects components that are neither hashed nor exempt,
+//!   so a forgotten registration turns the next golden run red instead of
+//!   silently dropping state (red text, never a panic).
+//! - Not cryptographic: the compression is invertible, so the digest detects
+//!   divergence; it does not authenticate state.
+
+use std::any::TypeId;
+use std::collections::BTreeSet;
+
+use bevy_ecs::component::ComponentId;
+use bevy_ecs::observer::Observer;
+use bevy_ecs::prelude::*;
+use bevy_ecs::resource::IsResource;
+
+use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::identity::{OrderSerial, OrderSerialAllocator};
+use crate::ordering::RenderOrder;
+use crate::rng::{SimRng, SimTick};
+use crate::sim::SimTime;
+use crate::transform::{GlobalTransform, LocalTransform};
+use crate::world::SpawnCounter;
+
+/// Bump when the digest definition changes; golden vectors must be re-pinned with it.
+pub const STATE_HASH_FORMAT: u64 = 1;
+
+/// 128-bit simulation state digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StateDigest(pub u128);
+
+impl StateDigest {
+    /// 32 lowercase hex digits, lane 0 first.
+    pub fn to_hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+}
+
+impl std::fmt::Display for StateDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// Why no digest could be produced. Reported as red text, never a panic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateHashError {
+    /// Components present on hashed entities that are neither hashed nor ignored.
+    UncoveredComponent {
+        ids: Vec<ComponentId>,
+        names: Vec<String>,
+    },
+    /// Entities that are neither resources nor observers but carry no `OrderSerial`
+    /// and are not serial-less children of a serial-bearing parent.
+    UnkeyedEntities { count: usize },
+    /// Two entities share an `OrderSerial`; the order of equal keys is undefined across platforms.
+    DuplicateOrderSerial(OrderSerial),
+}
+
+impl std::fmt::Display for StateHashError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UncoveredComponent { ids, names } => write!(
+                f,
+                "Uncovered components [{}] (ids: {ids:?}); hashed: {}",
+                names.join(", "),
+                registered_names()
+            ),
+            Self::UnkeyedEntities { count } => {
+                write!(f, "{count} entities are unkeyed (no OrderSerial)")
+            }
+            Self::DuplicateOrderSerial(serial) => {
+                write!(
+                    f,
+                    "OrderSerial {} is shared by more than one entity",
+                    serial.0
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for StateHashError {}
+
+/// Two-lane sponge. Independent of the RNG's SplitMix64 on purpose: the digest
+/// must not change with the RNG design.
+#[derive(Clone, Copy, Debug)]
+pub struct StateHasher {
+    lane0: u64,
+    lane1: u64,
+}
+
+impl StateHasher {
+    pub const fn new() -> Self {
+        Self {
+            lane0: 0x243F_6A88_85A3_08D3,
+            lane1: 0x1319_8A2E_0370_7344,
+        }
+    }
+
+    pub fn write_u8(&mut self, byte: u8) {
+        self.write_u64(u64::from(byte));
+    }
+
+    pub fn write_u32(&mut self, word: u32) {
+        self.write_u64(u64::from(word));
+    }
+
+    pub fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    pub fn write_bool(&mut self, flag: bool) {
+        self.write_u8(u8::from(flag));
+    }
+
+    /// NaN payloads differ across platforms and invalid operations; only the
+    /// NaN pattern is canonicalized, `+0.0` / `-0.0` stay distinct.
+    pub fn write_f32(&mut self, value: f32) {
+        let bits = if value.is_nan() {
+            0x7FC0_0000
+        } else {
+            value.to_bits()
+        };
+        self.write_u32(bits);
+    }
+
+    pub fn write_f64(&mut self, value: f64) {
+        let bits = if value.is_nan() {
+            0x7FF8_0000_0000_0000
+        } else {
+            value.to_bits()
+        };
+        self.write_u64(bits);
+    }
+
+    pub fn write_u64(&mut self, word: u64) {
+        self.lane0 = avalanche(self.lane0 ^ word);
+        self.lane1 = avalanche((self.lane1.rotate_left(29) ^ word).wrapping_add(self.lane0));
+    }
+
+    pub fn finish(&self) -> StateDigest {
+        StateDigest((u128::from(self.lane0) << 64) | u128::from(self.lane1))
+    }
+}
+
+impl Default for StateHasher {
+    /// Hand-written: a derived default would start both lanes at zero.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// xxh64 final avalanche.
+const fn avalanche(mut z: u64) -> u64 {
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    z ^= z >> 33;
+    z
+}
+
+type ComponentSink = fn(&World, &EntityRef, &mut StateHasher) -> Result<(), StateHashError>;
+
+struct ComponentEntry {
+    type_id: TypeId,
+    name: &'static str,
+    sink: ComponentSink,
+}
+
+const fn entry<T: 'static>(name: &'static str, sink: ComponentSink) -> ComponentEntry {
+    ComponentEntry {
+        type_id: TypeId::of::<T>(),
+        name,
+        sink,
+    }
+}
+
+/// Presence-only component: the marker carries no simulation state.
+const fn marker<T: Component>(name: &'static str) -> ComponentEntry {
+    entry::<T>(name, |_, entity, hasher| {
+        hasher.write_u8(u8::from(entity.contains::<T>()));
+        Ok(())
+    })
+}
+
+/// Existence flag (1/0) followed by the component fields when present.
+fn hash_field<T: Component>(
+    entity: &EntityRef,
+    hasher: &mut StateHasher,
+    write: impl FnOnce(&T, &mut StateHasher),
+) {
+    match entity.get::<T>() {
+        Some(value) => {
+            hasher.write_u8(1);
+            write(value, hasher);
+        }
+        None => hasher.write_u8(0),
+    }
+}
+
+/// Present on hashed entities but deliberately not hashed: `Children` mirrors
+/// `ChildOf` (whose sink writes the parent serial) and its element order
+/// already decides the order of the serial-less children below.
+const EXEMPT: [(&str, TypeId); 1] = [("Children", TypeId::of::<Children>())];
+
+/// Register a new simulation component here or it fails the coverage audit.
+const COMPONENT_TABLE: [ComponentEntry; 12] = [
+    entry::<LocalTransform>("LocalTransform", |_, e, h| {
+        hash_field::<LocalTransform>(e, h, |t, h| {
+            h.write_f32(t.translation.x);
+            h.write_f32(t.translation.y);
+            h.write_f32(t.rotation);
+            h.write_f32(t.scale.x);
+            h.write_f32(t.scale.y);
+        });
+        Ok(())
+    }),
+    entry::<GlobalTransform>("GlobalTransform", |_, e, h| {
+        hash_field::<GlobalTransform>(e, h, |g, h| {
+            for value in g.affine().to_cols_array() {
+                h.write_f32(value);
+            }
+        });
+        Ok(())
+    }),
+    entry::<SpriteSize>("SpriteSize", |_, e, h| {
+        hash_field::<SpriteSize>(e, h, |v, h| h.write_f32(v.0));
+        Ok(())
+    }),
+    entry::<Team>("Team", |_, e, h| {
+        hash_field::<Team>(e, h, |v, h| h.write_u8(v.0));
+        Ok(())
+    }),
+    entry::<Health>("Health", |_, e, h| {
+        hash_field::<Health>(e, h, |v, h| {
+            h.write_f32(v.0);
+            h.write_f32(v.1);
+        });
+        Ok(())
+    }),
+    entry::<Velocity>("Velocity", |_, e, h| {
+        hash_field::<Velocity>(e, h, |v, h| {
+            h.write_f32(v.0.x);
+            h.write_f32(v.0.y);
+        });
+        Ok(())
+    }),
+    entry::<RenderOrder>("RenderOrder", |_, e, h| {
+        hash_field::<RenderOrder>(e, h, |v, h| {
+            // `i16 -> u16` keeps the two's complement bits.
+            h.write_u32(u32::from(v.layer as u16));
+            h.write_u32(v.z as u32);
+            h.write_bool(v.y_sort);
+        });
+        Ok(())
+    }),
+    entry::<OrderSerial>("OrderSerial", |_, e, h| {
+        hash_field::<OrderSerial>(e, h, |v, h| h.write_u64(v.0));
+        Ok(())
+    }),
+    marker::<Player>("Player"),
+    marker::<Monster>("Monster"),
+    marker::<Hitbox>("Hitbox"),
+    entry::<ChildOf>("ChildOf", |world, entity, hasher| {
+        let Some(child_of) = entity.get::<ChildOf>() else {
+            hasher.write_u8(0);
+            return Ok(());
+        };
+        hasher.write_u8(1);
+        let Some(serial) = world.get::<OrderSerial>(child_of.parent()) else {
+            return Err(StateHashError::UnkeyedEntities { count: 1 });
+        };
+        hasher.write_u64(serial.0);
+        Ok(())
+    }),
+];
+
+fn registered_names() -> String {
+    let table = COMPONENT_TABLE.iter().map(|entry| entry.name);
+    let exempt = EXEMPT.iter().map(|(name, _)| *name);
+    table.chain(exempt).collect::<Vec<_>>().join(", ")
+}
+
+/// Digest of the whole simulation state of an `EngineWorld` world.
+pub fn state_hash(world: &World) -> Result<StateDigest, StateHashError> {
+    let mut hasher = StateHasher::new();
+    hasher.write_u64(STATE_HASH_FORMAT);
+
+    let tick = world.get_resource::<SimTick>().copied().unwrap_or_default();
+    hasher.write_u32(tick.tick);
+    hasher.write_u32(tick.epoch);
+    hasher.write_u64(world.get_resource::<SimRng>().map_or(0, |rng| rng.seed));
+    let next_serial = world
+        .get_resource::<OrderSerialAllocator>()
+        .map_or(0, OrderSerialAllocator::next_value);
+    hasher.write_u64(next_serial);
+    let counter = world
+        .get_resource::<SpawnCounter>()
+        .copied()
+        .unwrap_or_default();
+    hasher.write_u64(counter.monsters);
+    hasher.write_u64(counter.players);
+    let clock = world.get_resource::<SimTime>();
+    hasher.write_f32(clock.map_or(0.0, |time| time.dt));
+    hasher.write_f32(clock.map_or(0.0, |time| time.elapsed));
+
+    let keyed = keyed_entities(world)?;
+    let children = serial_less_children(world, &keyed);
+    let child_count: usize = children.iter().map(Vec::len).sum();
+    let audited = audited_entity_count(world);
+    let expected = keyed.len() + child_count;
+    if audited != expected {
+        return Err(StateHashError::UnkeyedEntities {
+            count: audited.abs_diff(expected),
+        });
+    }
+    hasher.write_usize(keyed.len());
+    hasher.write_usize(child_count);
+    let mut seen = BTreeSet::new();
+    for ((_, entity), slot_children) in keyed.iter().zip(&children) {
+        hash_entity(world, *entity, &mut hasher, &mut seen)?;
+        for &child in slot_children {
+            hash_entity(world, child, &mut hasher, &mut seen)?;
+        }
+    }
+    audit_coverage(world, &seen)?;
+    Ok(hasher.finish())
+}
+
+/// Entities carrying an `OrderSerial`, ascending by serial. Equal serials are
+/// an error: the relative order of equal keys is undefined across platforms.
+fn keyed_entities(world: &World) -> Result<Vec<(OrderSerial, Entity)>, StateHashError> {
+    // `World::query` needs `&mut World`; the read-only constructor keeps the
+    // public signature immutable.
+    let mut keyed: Vec<(OrderSerial, Entity)> =
+        match QueryState::<(Entity, &OrderSerial)>::try_new(world) {
+            Some(query) => query
+                .iter_manual(world)
+                .map(|(entity, serial)| (*serial, entity))
+                .collect(),
+            None => Vec::new(),
+        };
+    keyed.sort_unstable_by_key(|(serial, _)| serial.0);
+    if let Some(pair) = keyed.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(StateHashError::DuplicateOrderSerial(pair[0].0));
+    }
+    Ok(keyed)
+}
+
+/// Serial-less children of each keyed entity, in `Children` order.
+fn serial_less_children(world: &World, keyed: &[(OrderSerial, Entity)]) -> Vec<Vec<Entity>> {
+    let mut children: Vec<Vec<Entity>> = vec![Vec::new(); keyed.len()];
+    for (slot, (_, parent)) in keyed.iter().enumerate() {
+        let Some(links) = world.get::<Children>(*parent) else {
+            continue;
+        };
+        for child in links.iter() {
+            if world.get::<OrderSerial>(child).is_none() {
+                children[slot].push(child);
+            }
+        }
+    }
+    children
+}
+
+/// Entities that must be hashed: everything except resource and observer
+/// entities (engine internals outside the simulation contract).
+fn audited_entity_count(world: &World) -> usize {
+    match QueryState::<Entity, (Without<IsResource>, Without<Observer>)>::try_new(world) {
+        Some(query) => query.iter_manual(world).count(),
+        None => world
+            .iter_entities()
+            .filter(|entity| !entity.contains::<IsResource>() && !entity.contains::<Observer>())
+            .count(),
+    }
+}
+
+fn hash_entity(
+    world: &World,
+    entity: Entity,
+    hasher: &mut StateHasher,
+    seen: &mut BTreeSet<ComponentId>,
+) -> Result<(), StateHashError> {
+    let entity_ref = world
+        .get_entity(entity)
+        .map_err(|_| StateHashError::UnkeyedEntities { count: 1 })?;
+    seen.extend(entity_ref.archetype().components().iter().copied());
+    for entry in &COMPONENT_TABLE {
+        (entry.sink)(world, &entity_ref, hasher)?;
+    }
+    Ok(())
+}
+
+/// Reject components that are neither hashed nor exempt (red text instead
+/// of a digest that silently misses state).
+fn audit_coverage(world: &World, seen: &BTreeSet<ComponentId>) -> Result<(), StateHashError> {
+    let covered: BTreeSet<ComponentId> = COMPONENT_TABLE
+        .iter()
+        .map(|entry| entry.type_id)
+        .chain(EXEMPT.iter().map(|(_, type_id)| *type_id))
+        .filter_map(|type_id| world.components().get_id(type_id))
+        .collect();
+    let ids: Vec<ComponentId> = seen.difference(&covered).copied().collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let names = ids
+        .iter()
+        .map(|&id| {
+            world
+                .components()
+                .get_name(id)
+                .map_or_else(|| "<unknown>".to_string(), |name| name.to_string())
+        })
+        .collect();
+    Err(StateHashError::UncoveredComponent { ids, names })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::EngineWorld;
+    use bevy_ecs::component::Mutable;
+    use glam::Vec2;
+
+    #[derive(Component)]
+    struct Unhashed(u8);
+
+    type Mutation = fn(&mut EngineWorld, Entity);
+
+    fn three_players(seed: u64) -> (EngineWorld, [Entity; 3]) {
+        let mut world = EngineWorld::with_seed(seed);
+        let players = [0.0, 10.0, 20.0].map(|x| world.spawn_player(x, 0.0));
+        for _ in 0..3 {
+            world.tick(1.0 / 60.0);
+        }
+        (world, players)
+    }
+
+    fn digest(world: &EngineWorld) -> StateDigest {
+        state_hash(world.world()).expect("the fixture must hash cleanly")
+    }
+
+    fn edit<T: Component<Mutability = Mutable>>(
+        world: &mut EngineWorld,
+        player: Entity,
+        apply: impl FnOnce(&mut T),
+    ) {
+        let mut value = world.world_mut().get_mut::<T>(player).unwrap();
+        apply(&mut value);
+    }
+
+    fn digest_after(apply: Mutation) -> StateDigest {
+        let (mut world, players) = three_players(11);
+        apply(&mut world, players[0]);
+        digest(&world)
+    }
+
+    #[test]
+    fn digest_is_stable_for_identical_worlds() {
+        let (first, _) = three_players(11);
+        let (second, _) = three_players(11);
+        assert_eq!(digest(&first), digest(&second));
+        let (other_seed, _) = three_players(12);
+        assert_ne!(
+            digest(&first),
+            digest(&other_seed),
+            "the seed is in the head"
+        );
+    }
+
+    #[test]
+    fn digest_changes_with_any_component() {
+        let (baseline_world, _) = three_players(11);
+        let baseline = digest(&baseline_world);
+        let mutations: [(&str, Mutation); 8] = [
+            ("translation", |w, p| {
+                edit::<LocalTransform>(w, p, |t| t.translation.x += 1.0)
+            }),
+            ("rotation", |w, p| {
+                edit::<LocalTransform>(w, p, |t| t.rotation = 0.5)
+            }),
+            ("team", |w, p| edit::<Team>(w, p, |t| t.0 = 1)),
+            ("health", |w, p| edit::<Health>(w, p, |t| t.0 -= 1.0)),
+            ("velocity", |w, p| {
+                edit::<Velocity>(w, p, |t| t.0 = Vec2::new(3.0, 4.0))
+            }),
+            ("render layer", |w, p| {
+                edit::<RenderOrder>(w, p, |t| t.layer = 3)
+            }),
+            ("sprite size", |w, p| {
+                edit::<SpriteSize>(w, p, |t| t.0 += 4.0)
+            }),
+            ("despawn", |w, p| {
+                w.world_mut().get_entity_mut(p).unwrap().despawn()
+            }),
+        ];
+        for (label, apply) in mutations {
+            assert_ne!(
+                digest_after(apply),
+                baseline,
+                "{label} must change the digest"
+            );
+        }
+    }
+
+    #[test]
+    fn entity_indices_do_not_affect_the_digest() {
+        let (baseline_world, baseline_players) = three_players(11);
+        let expected = digest(&baseline_world);
+        // The extra observer occupies one entity index, shifting every later
+        // raw entity number by one; the digest must not notice.
+        let mut variant = EngineWorld::with_seed(11);
+        variant.world_mut().add_observer(|_: On<Add<Player>>| {});
+        let players = [0.0, 10.0, 20.0].map(|x| variant.spawn_player(x, 0.0));
+        for _ in 0..3 {
+            variant.tick(1.0 / 60.0);
+        }
+        assert_ne!(
+            players[0].to_bits(),
+            baseline_players[0].to_bits(),
+            "must shift"
+        );
+        assert_eq!(
+            digest(&variant),
+            expected,
+            "raw entity indices must not be hashed"
+        );
+    }
+
+    #[test]
+    fn uncovered_component_is_reported() {
+        let (mut world, players) = three_players(11);
+        world.world_mut().entity_mut(players[0]).insert(Unhashed(7));
+        assert_eq!(
+            world.world().get::<Unhashed>(players[0]).map(|v| v.0),
+            Some(7)
+        );
+        let err = state_hash(world.world()).expect_err("unregistered component must be reported");
+        let expected = world
+            .world()
+            .component_id::<Unhashed>()
+            .expect("registered");
+        match &err {
+            StateHashError::UncoveredComponent { ids, .. } => assert_eq!(ids, &[expected]),
+            other => panic!("expected UncoveredComponent, got {other:?}"),
+        }
+        assert!(format!("{err}").contains("Uncovered"), "red text: {err}");
+    }
+
+    #[test]
+    fn unkeyed_entity_is_reported() {
+        let (mut world, _) = three_players(11);
+        world.world_mut().spawn_empty();
+        let err = state_hash(world.world());
+        assert_eq!(err, Err(StateHashError::UnkeyedEntities { count: 1 }));
+    }
+
+    #[test]
+    fn duplicate_order_serial_is_reported() {
+        let (mut world, players) = three_players(11);
+        let serial = *world.world().get::<OrderSerial>(players[0]).unwrap();
+        world
+            .world_mut()
+            .get_mut::<OrderSerial>(players[1])
+            .unwrap()
+            .0 = serial.0;
+        let err = state_hash(world.world());
+        assert_eq!(err, Err(StateHashError::DuplicateOrderSerial(serial)));
+    }
+
+    #[test]
+    fn nan_payloads_are_canonicalized_and_signed_zero_is_kept() {
+        fn hash_of(write: fn(&mut StateHasher)) -> StateDigest {
+            let mut hasher = StateHasher::new();
+            write(&mut hasher);
+            hasher.finish()
+        }
+        let nan32 = hash_of(|h| h.write_f32(f32::NAN));
+        assert_eq!(nan32, hash_of(|h| h.write_f32(f32::from_bits(0x7FC0_0001))));
+        assert_eq!(nan32, hash_of(|h| h.write_f32(f32::from_bits(0xFFC0_0000))));
+        assert_eq!(
+            hash_of(|h| h.write_f64(f64::NAN)),
+            hash_of(|h| h.write_f64(f64::from_bits(0xFFF8_0000_0000_0001)))
+        );
+        assert_ne!(
+            hash_of(|h| h.write_f32(0.0)),
+            hash_of(|h| h.write_f32(-0.0))
+        );
+    }
+
+    #[test]
+    fn hasher_anchor() {
+        // Definition anchor: changing the compression or the initial lanes
+        // must re-pin these and the golden vectors. The values are what this
+        // implementation produced on its first run, not an independent
+        // derivation, so they only pin the definition against accidental edits.
+        assert_eq!(
+            StateHasher::new().finish().to_hex(),
+            "243f6a8885a308d313198a2e03707344"
+        );
+        let mut hasher = StateHasher::new();
+        for word in [1, 2, 3] {
+            hasher.write_u64(word);
+        }
+        hasher.write_u8(b'x');
+        hasher.write_f32(1.5);
+        hasher.write_bool(true);
+        assert_eq!(hasher.finish().to_hex(), "bed0e8937229bd97a52908a323dbaa15");
+    }
+
+    #[test]
+    fn serial_less_children_follow_parent_children_order() {
+        fn world_with(children: [(f32, u8); 2]) -> EngineWorld {
+            let mut world = EngineWorld::with_seed(5);
+            let parent = world.spawn_player(10.0, 10.0);
+            for (size, team) in children {
+                world
+                    .world_mut()
+                    .spawn((ChildOf(parent), SpriteSize(size), Team(team)));
+            }
+            world
+        }
+        let first = digest(&world_with([(8.0, 0), (9.0, 1)]));
+        assert_eq!(first, digest(&world_with([(8.0, 0), (9.0, 1)])));
+        assert_ne!(
+            first,
+            digest(&world_with([(9.0, 1), (8.0, 0)])),
+            "Children order decides"
+        );
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "colina-engine"
+version = "0.1.0"
+edition = "2021"
+description = "colina headless engine core: bevy_ecs world, systems, BSN prefab scenes, script API surface"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_engine"
+path = "src/lib.rs"
+
+[dependencies]
+bevy_ecs = { workspace = true }
+bevy_app = { workspace = true }
+bevy_asset = { workspace = true }
+bevy_scene = { workspace = true }
+glam = { workspace = true }
+libm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+bevy_ecs = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

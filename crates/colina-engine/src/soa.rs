@@ -1,0 +1,423 @@
+//! Columnar sprite storage + structure generation (column-store lending channel, stable rows).
+//!
+//! Contract: bevy ECS is the single source of truth; this column store is a
+//! render/lending cache. Every tick it refreshes from the ECS in one pass.
+//! Rows are **stable sprite slots**: steady ticks rewrite values in place, and
+//! only a `StructureRev` change (observer-counted `Add/Remove<LocalTransform>`)
+//! rebuilds the rows and bumps `generation`.
+//!
+//! Render order is separate from rows: `render_index` is a permutation of row
+//! numbers, so sorting sprites never renumbers the simulation columns.
+//!
+//! Lending protocol (ownership transfer, lending-channel prototype):
+//! - `take_xy` moves the x/y `Vec`s out (→ `ArrayBuffer::from_source`, zero-copy
+//!   into the QuickJS GC); while lent, the engine writes x/y through the
+//!   caller's slice window (`write_xy`).
+//! - A structural change while lent sets `rebuild_pending`; the borrower
+//!   detaches the old buffers and calls `rebuild` (generation already bumped).
+//! - `prev_x`/`prev_y` keep the previous tick for render interpolation. While
+//!   lent they stay at the last owned values (contract: lent steady frames only
+//!   refresh size/team/order/serial/global_y).
+//!
+//! x/y are f64 (the Float64Array lending shape); the renderer shrinks to f32.
+
+use bevy_ecs::entity::{Entity, EntityHashMap};
+use bevy_ecs::prelude::*;
+
+use crate::components::{SpriteSize, Team};
+use crate::identity::OrderSerial;
+use crate::ordering::{RenderKey, RenderOrder};
+use crate::transform::{GlobalTransform, LocalTransform};
+
+/// Structure version (observer counter): any add/remove of a sprite transform.
+#[derive(Resource, Default, Clone, Copy)]
+pub struct StructureRev(pub u64);
+
+pub fn bump_structure_on_add(_t: On<Add<LocalTransform>>, mut rev: ResMut<StructureRev>) {
+    rev.0 += 1;
+}
+
+pub fn bump_structure_on_remove(_t: On<Remove<LocalTransform>>, mut rev: ResMut<StructureRev>) {
+    rev.0 += 1;
+}
+
+/// Read-only view of every column (the lent path supplies x/y from the JS
+/// buffer and borrows the rest from here).
+#[derive(Clone, Copy)]
+pub struct SpriteCols<'a> {
+    pub x: &'a [f64],
+    pub y: &'a [f64],
+    pub prev_x: &'a [f64],
+    pub prev_y: &'a [f64],
+    pub size: &'a [f32],
+    pub team: &'a [u8],
+    pub render_index: &'a [u32],
+    pub generation: u64,
+}
+
+/// Refresh result: steady (generation unchanged) / structural (generation was
+/// bumped; a borrower must drop its old views).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    Steady(u64),
+    Structural(u64),
+}
+
+impl Refresh {
+    pub fn generation(&self) -> u64 {
+        match self {
+            Refresh::Steady(g) | Refresh::Structural(g) => *g,
+        }
+    }
+}
+
+/// One row's values gathered from the ECS before a structural rebuild.
+#[derive(Clone, Copy)]
+struct RowEntry {
+    entity: Entity,
+    x: f64,
+    y: f64,
+    size: f32,
+    team: u8,
+    order: RenderOrder,
+    serial: OrderSerial,
+    global_y: f32,
+}
+
+#[derive(Default)]
+pub struct SpriteSoa {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    prev_x: Vec<f64>,
+    prev_y: Vec<f64>,
+    size: Vec<f32>,
+    team: Vec<u8>,
+    render_index: Vec<u32>,
+    order: Vec<RenderOrder>,
+    serial: Vec<OrderSerial>,
+    global_y: Vec<f32>,
+    entity_of: Vec<Entity>,
+    row_of: EntityHashMap<u32>,
+    generation: u64,
+    last_rev: u64,
+    lent: bool,
+    /// Structural change not yet applied (waiting for the borrower's `rebuild`).
+    rebuild_pending: bool,
+}
+
+impl SpriteSoa {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn len(&self) -> usize {
+        self.size.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.size.is_empty()
+    }
+
+    pub fn lent(&self) -> bool {
+        self.lent
+    }
+
+    /// Full column view. While lent x/y are empty (they live in the JS buffer);
+    /// render consumers must go through the binding's `with_sprite_columns`.
+    pub fn cols(&self) -> SpriteCols<'_> {
+        SpriteCols {
+            x: &self.x,
+            y: &self.y,
+            prev_x: &self.prev_x,
+            prev_y: &self.prev_y,
+            size: &self.size,
+            team: &self.team,
+            render_index: &self.render_index,
+            generation: self.generation,
+        }
+    }
+
+    /// Refresh once per tick. Steady frames rewrite values in place (no row
+    /// renumbering); structural frames rebuild rows and bump the generation.
+    pub fn refresh(&mut self, world: &mut World, rev: u64) -> Refresh {
+        let structural = rev != self.last_rev;
+        if structural {
+            self.last_rev = rev;
+            self.generation += 1;
+            self.rebuild_pending = self.lent;
+        }
+        if self.lent {
+            if !self.rebuild_pending {
+                self.refresh_columns_only(world);
+            }
+        } else if structural {
+            let entries = Self::collect(world);
+            self.rebuild_rows(&entries);
+        } else {
+            self.refresh_steady(world);
+        }
+        if structural {
+            Refresh::Structural(self.generation)
+        } else {
+            Refresh::Steady(self.generation)
+        }
+    }
+
+    fn collect(world: &mut World) -> Vec<RowEntry> {
+        let mut query = world.query::<(
+            Entity,
+            &GlobalTransform,
+            &SpriteSize,
+            &Team,
+            &RenderOrder,
+            &OrderSerial,
+        )>();
+        query
+            .iter(world)
+            .map(|(entity, global, size, team, order, serial)| {
+                let translation = global.translation();
+                RowEntry {
+                    entity,
+                    x: translation.x as f64,
+                    y: translation.y as f64,
+                    size: size.0,
+                    team: team.0,
+                    order: *order,
+                    serial: *serial,
+                    global_y: translation.y,
+                }
+            })
+            .collect()
+    }
+
+    /// Rebuild rows: surviving entities keep their old row order, new entities
+    /// are appended in `(OrderSerial, entity bits)` order. Structural frames
+    /// start with `prev = current` (no interpolation across a rebuild).
+    fn rebuild_rows(&mut self, entries: &[RowEntry]) {
+        let mut index_of: EntityHashMap<u32> = EntityHashMap::default();
+        for (index, entry) in entries.iter().enumerate() {
+            index_of.insert(entry.entity, index as u32);
+        }
+        let mut kept = vec![false; entries.len()];
+        let mut order: Vec<u32> = Vec::with_capacity(entries.len());
+        for entity in &self.entity_of {
+            if let Some(&index) = index_of.get(entity) {
+                let index = index as usize;
+                if !kept[index] {
+                    kept[index] = true;
+                    order.push(index as u32);
+                }
+            }
+        }
+        let mut fresh: Vec<u32> = (0..entries.len() as u32)
+            .filter(|index| !kept[*index as usize])
+            .collect();
+        fresh.sort_by_key(|index| {
+            let entry = &entries[*index as usize];
+            (entry.serial, entry.entity.to_bits())
+        });
+        order.extend_from_slice(&fresh);
+        self.apply_rows(entries, &order);
+    }
+
+    fn apply_rows(&mut self, entries: &[RowEntry], order: &[u32]) {
+        self.x.clear();
+        self.y.clear();
+        self.size.clear();
+        self.team.clear();
+        self.order.clear();
+        self.serial.clear();
+        self.global_y.clear();
+        self.entity_of.clear();
+        self.row_of.clear();
+        for (row, &index) in order.iter().enumerate() {
+            let entry = &entries[index as usize];
+            self.x.push(entry.x);
+            self.y.push(entry.y);
+            self.size.push(entry.size);
+            self.team.push(entry.team);
+            self.order.push(entry.order);
+            self.serial.push(entry.serial);
+            self.global_y.push(entry.global_y);
+            self.entity_of.push(entry.entity);
+            self.row_of.insert(entry.entity, row as u32);
+        }
+        self.prev_x.clear();
+        self.prev_x.extend_from_slice(&self.x);
+        self.prev_y.clear();
+        self.prev_y.extend_from_slice(&self.y);
+        self.sort_render_index();
+    }
+
+    /// Steady frame: prev = old current (`mem::swap`, O(1)), then current is
+    /// rewritten by stable row.
+    fn refresh_steady(&mut self, world: &mut World) {
+        let len = self.len();
+        std::mem::swap(&mut self.x, &mut self.prev_x);
+        std::mem::swap(&mut self.y, &mut self.prev_y);
+        if self.x.len() != len {
+            self.x.resize(len, 0.0);
+        }
+        if self.y.len() != len {
+            self.y.resize(len, 0.0);
+        }
+        let mut query = world.query::<(
+            Entity,
+            &GlobalTransform,
+            &SpriteSize,
+            &Team,
+            &RenderOrder,
+            &OrderSerial,
+        )>();
+        for (entity, global, size, team, order, serial) in query.iter(world) {
+            let Some(row) = self.row_of.get(&entity).copied() else {
+                continue;
+            };
+            let row = row as usize;
+            let translation = global.translation();
+            self.x[row] = translation.x as f64;
+            self.y[row] = translation.y as f64;
+            self.size[row] = size.0;
+            self.team[row] = team.0;
+            self.order[row] = *order;
+            self.serial[row] = *serial;
+            self.global_y[row] = translation.y;
+        }
+        // Missing history (first frame after a lend/restore) means no
+        // interpolation: prev := current instead of exposing zeros.
+        if self.prev_x.len() != len {
+            self.prev_x.clone_from(&self.x);
+        }
+        if self.prev_y.len() != len {
+            self.prev_y.clone_from(&self.y);
+        }
+        self.sort_render_index();
+    }
+
+    /// Lent steady frame: x/y own memory is out; refresh the owning columns and
+    /// the sort index only.
+    fn refresh_columns_only(&mut self, world: &mut World) {
+        let mut query = world.query::<(
+            Entity,
+            &GlobalTransform,
+            &SpriteSize,
+            &Team,
+            &RenderOrder,
+            &OrderSerial,
+        )>();
+        for (entity, global, size, team, order, serial) in query.iter(world) {
+            let Some(row) = self.row_of.get(&entity).copied() else {
+                continue;
+            };
+            let row = row as usize;
+            self.size[row] = size.0;
+            self.team[row] = team.0;
+            self.order[row] = *order;
+            self.serial[row] = *serial;
+            self.global_y[row] = global.translation().y;
+        }
+        self.sort_render_index();
+    }
+
+    /// Recompute the render permutation from row columns (rows never move).
+    fn sort_render_index(&mut self) {
+        let len = self.len();
+        let mut keys: Vec<RenderKey> = Vec::with_capacity(len);
+        for row in 0..len {
+            keys.push(RenderKey::for_row(
+                self.order[row],
+                self.global_y[row],
+                self.serial[row],
+            ));
+        }
+        self.render_index.clear();
+        self.render_index.extend(0..len as u32);
+        let index = &mut self.render_index;
+        index.sort_by(|a, b| keys[*a as usize].cmp_total(&keys[*b as usize]));
+    }
+
+    /// Lent-state x/y write: ECS values go into the borrower-provided slices by
+    /// stable row (`row_of`), never by query order. Too-small slices or a row
+    /// desync return `Err(needed)` (red text, no panic, no silent truncation).
+    pub fn write_xy(
+        &self,
+        world: &mut World,
+        x: &mut [f64],
+        y: &mut [f64],
+    ) -> Result<usize, usize> {
+        let len = self.len();
+        if x.len() < len || y.len() < len {
+            return Err(len);
+        }
+        let mut query = world.query::<(
+            Entity,
+            &GlobalTransform,
+            &SpriteSize,
+            &Team,
+            &RenderOrder,
+            &OrderSerial,
+        )>();
+        for (entity, global, _, _, _, _) in query.iter(world) {
+            let Some(row) = self.row_of.get(&entity).copied() else {
+                return Err(len);
+            };
+            let row = row as usize;
+            if row >= len {
+                return Err(len);
+            }
+            let translation = global.translation();
+            x[row] = translation.x as f64;
+            y[row] = translation.y as f64;
+        }
+        Ok(len)
+    }
+
+    /// Structural rebuild requested by the borrower after detaching old
+    /// buffers. Uses the same survivor-row logic as `refresh`; the generation
+    /// was already bumped by the structural refresh (not repeated here).
+    pub fn rebuild(&mut self, world: &mut World) -> u64 {
+        let entries = Self::collect(world);
+        self.rebuild_rows(&entries);
+        self.lent = false;
+        self.rebuild_pending = false;
+        self.generation
+    }
+
+    /// Lend: x/y column ownership moves out (zero-copy JS ArrayBuffer source).
+    /// size/team/prev/order stay here (render upload needs them, and they have
+    /// no JS shape constraint).
+    pub fn take_xy(&mut self) -> (Vec<f64>, Vec<f64>) {
+        self.lent = true;
+        (std::mem::take(&mut self.x), std::mem::take(&mut self.y))
+    }
+
+    /// Return lent x/y (tests / rollback path); lengths align to `size`.
+    pub fn restore_xy(&mut self, mut x: Vec<f64>, mut y: Vec<f64>) {
+        x.truncate(self.len());
+        y.truncate(self.len());
+        self.x = x;
+        self.y = y;
+        self.lent = false;
+        self.rebuild_pending = false;
+    }
+
+    /// Render permutation over rows (`Vec<u32>` of SoA row numbers).
+    pub fn render_index(&self) -> &[u32] {
+        &self.render_index
+    }
+
+    /// Previous-tick x column for render interpolation.
+    pub fn prev_x(&self) -> &[f64] {
+        &self.prev_x
+    }
+
+    /// Previous-tick y column for render interpolation.
+    pub fn prev_y(&self) -> &[f64] {
+        &self.prev_y
+    }
+
+    /// Stable SoA row of an entity; `None` once it left the sprite set.
+    pub fn row_of(&self, entity: Entity) -> Option<u32> {
+        self.row_of.get(&entity).copied()
+    }
+}

@@ -1,0 +1,12 @@
+# Rust
+/target
+**/*.rs.bk
+/vendor
+# Local build config (wasm toolchain wiring): copy tools/cargo-config.toml here
+/.cargo
+
+# wasm package written by tools/build-wasm.sh when COLINA_WASM_OUT is unset
+/dist
+
+# OS
+.DS_Store

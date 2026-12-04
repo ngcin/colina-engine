@@ -1,0 +1,20 @@
+[package]
+name = "colina-runtime"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "colina"
+path = "src/main.rs"
+
+[dependencies]
+colina-engine = { path = "../colina-engine" }
+colina-binding = { path = "../colina-binding" }
+bytemuck = { workspace = true }
+env_logger = { workspace = true }
+glam = { workspace = true }
+pollster = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }

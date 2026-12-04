@@ -1,0 +1,932 @@
+//! `.scene` / `.prefab` authoring data model.
+//!
+//! Flat node table + `parent` / `order` + a `next_local_id` high-water mark.
+//! Unknown top-level fields, unknown components and unknown component fields are
+//! kept verbatim in `extra` maps so old editors never destroy new data.
+//!
+//! File-level corruption (bad JSON, duplicate node ids, parent cycles, wrong
+//! version) is reported as `Err(SceneError)`, never a panic. Missing
+//! prefab references and orphan overrides degrade to warnings.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::identity::AssetGuid;
+
+pub const SCENE_FORMAT: &str = "colina";
+pub const SCENE_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneKind {
+    #[default]
+    Scene,
+    Prefab,
+}
+
+/// Prefab instance reference hung off a scene node.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrefabRef {
+    pub guid: AssetGuid,
+    #[serde(default)]
+    pub overrides: Vec<PropertyOverride>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Property-level override into a prefab-local node.
+///
+/// `field` uses `component field paths` such as `"translation.x"`; the `node`
+/// is a prefab-local node id, so sibling reordering never shifts the target.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PropertyOverride {
+    pub node: u32,
+    pub component: String,
+    pub field: String,
+    pub value: Value,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One node of the flat authoring table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneNode {
+    pub id: u32,
+    #[serde(default)]
+    pub parent: Option<u32>,
+    pub order: u32,
+    pub name: String,
+    #[serde(default)]
+    pub components: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab: Option<PrefabRef>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Root of a `.scene` or `.prefab` file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneFile {
+    pub format: String,
+    pub version: u32,
+    pub kind: SceneKind,
+    pub next_local_id: u32,
+    #[serde(default)]
+    pub nodes: Vec<SceneNode>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl SceneFile {
+    pub fn new(kind: SceneKind) -> Self {
+        Self {
+            format: SCENE_FORMAT.to_owned(),
+            version: SCENE_VERSION,
+            kind,
+            next_local_id: 1,
+            nodes: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    /// Allocate a fresh file-local node id (monotonic, never reused).
+    pub fn alloc_local_id(&mut self) -> u32 {
+        let id = self.next_local_id;
+        self.next_local_id = self.next_local_id.saturating_add(1);
+        id
+    }
+
+    /// Append a root node; root order is the current root count (append at end).
+    pub fn add_root(&mut self, name: impl Into<String>) -> u32 {
+        let id = self.alloc_local_id();
+        let order = self.nodes.iter().filter(|n| n.parent.is_none()).count() as u32;
+        self.nodes.push(SceneNode {
+            id,
+            parent: None,
+            order,
+            name: name.into(),
+            components: Map::new(),
+            prefab: None,
+            extra: Map::new(),
+        });
+        id
+    }
+
+    /// Append a child node; the parent is validated later by [`SceneFile::validate`].
+    pub fn add_child(&mut self, parent: u32, name: impl Into<String>) -> u32 {
+        let id = self.alloc_local_id();
+        let order = self
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(parent))
+            .count() as u32;
+        self.nodes.push(SceneNode {
+            id,
+            parent: Some(parent),
+            order,
+            name: name.into(),
+            components: Map::new(),
+            prefab: None,
+            extra: Map::new(),
+        });
+        id
+    }
+
+    pub fn node(&self, id: u32) -> Option<&SceneNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: u32) -> Option<&mut SceneNode> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Insert / replace one component value on a node.
+    pub fn set_component(
+        &mut self,
+        id: u32,
+        component: &str,
+        value: Value,
+    ) -> Result<(), SceneError> {
+        let node = self
+            .node_mut(id)
+            .ok_or_else(|| SceneError::Json(format!("node {id} not found")))?;
+        node.components.insert(component.to_owned(), value);
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), Vec<SceneError>> {
+        let mut errors = Vec::new();
+
+        // Duplicate ids first, in file order.
+        let mut seen = BTreeSet::new();
+        for node in &self.nodes {
+            if !seen.insert(node.id) {
+                errors.push(SceneError::DuplicateNodeId(node.id));
+            }
+        }
+
+        // Parents must exist in this file.
+        for node in &self.nodes {
+            if let Some(parent) = node.parent {
+                if !seen.contains(&parent) {
+                    errors.push(SceneError::MissingParent {
+                        node: node.id,
+                        parent,
+                    });
+                }
+            }
+        }
+
+        // A parent walk that revisits any node is a cycle. Report per starting
+        // node so the first error stays deterministic.
+        let parents: BTreeMap<u32, u32> = self
+            .nodes
+            .iter()
+            .filter_map(|node| node.parent.map(|parent| (node.id, parent)))
+            .collect();
+        for node in &self.nodes {
+            let mut visited = BTreeSet::new();
+            let mut current = Some(node.id);
+            while let Some(id) = current {
+                if !visited.insert(id) {
+                    errors.push(SceneError::ParentCycle { node: node.id });
+                    break;
+                }
+                current = parents.get(&id).copied();
+            }
+        }
+
+        // The high-water mark must stay above every allocated id.
+        if let Some(max_id) = self.nodes.iter().map(|node| node.id).max() {
+            if self.next_local_id <= max_id {
+                errors.push(SceneError::NextLocalIdTooSmall {
+                    next_local_id: self.next_local_id,
+                    max_id,
+                });
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Rebuild the nested tree, ordering siblings by `(order, id)`.
+    pub fn tree(&self) -> Result<SceneTree, Vec<SceneError>> {
+        self.validate()?;
+        let index = NodeIndex::build(self);
+        let roots = index
+            .roots()
+            .iter()
+            .map(|&root_id| index.build_tree(root_id))
+            .collect();
+        Ok(SceneTree { roots })
+    }
+
+    pub fn to_json_string(&self) -> Result<String, SceneError> {
+        serde_json::to_string(self).map_err(|error| SceneError::Json(error.to_string()))
+    }
+
+    pub fn to_json_string_pretty(&self) -> Result<String, SceneError> {
+        serde_json::to_string_pretty(self).map_err(|error| SceneError::Json(error.to_string()))
+    }
+
+    pub fn from_json_str(json: &str) -> Result<Self, SceneError> {
+        let scene: SceneFile =
+            serde_json::from_str(json).map_err(|error| SceneError::Json(error.to_string()))?;
+
+        if scene.format != SCENE_FORMAT {
+            return Err(SceneError::InvalidFormat {
+                expected: SCENE_FORMAT,
+                actual: scene.format,
+            });
+        }
+        if scene.version != SCENE_VERSION {
+            return Err(SceneError::UnsupportedVersion(scene.version));
+        }
+        // Structural errors are reported one at a time; the rest of the list
+        // stays available through `validate` for callers that want detail.
+        if let Err(errors) = scene.validate() {
+            if let Some(first) = errors.into_iter().next() {
+                return Err(first);
+            }
+        }
+        Ok(scene)
+    }
+
+    /// Expand prefab references (nested, DFS) into a flat resolved node list.
+    pub fn resolve(
+        &self,
+        scene_guid: AssetGuid,
+        prefabs: &PrefabLibrary,
+    ) -> Result<ResolvedScene, Vec<SceneError>> {
+        self.validate()?;
+
+        let index = NodeIndex::build(self);
+        let mut resolver = Resolver {
+            prefabs,
+            nodes: Vec::new(),
+            warnings: Vec::new(),
+            next_local_id: 1,
+        };
+
+        let mut roots = Vec::new();
+        for &root_id in index.roots() {
+            if let Some(root) = index.node(root_id) {
+                roots.push(resolver.expand_declared(scene_guid, &index, root, None, &[]));
+            }
+        }
+
+        Ok(ResolvedScene {
+            nodes: resolver.nodes,
+            roots,
+            warnings: resolver.warnings,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneTree {
+    pub roots: Vec<TreeNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeNode {
+    pub id: u32,
+    pub name: String,
+    pub order: u32,
+    pub children: Vec<TreeNode>,
+}
+
+/// Prefab asset store keyed by GUID (loaded files, resolved on demand).
+#[derive(Default)]
+pub struct PrefabLibrary {
+    prefabs: BTreeMap<AssetGuid, SceneFile>,
+}
+
+impl PrefabLibrary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register one prefab file. The file must have `kind == "prefab"` and
+    /// exactly one root node (Unity-style single-root prefab).
+    pub fn insert(&mut self, guid: AssetGuid, prefab: SceneFile) -> Result<(), SceneError> {
+        if prefab.kind != SceneKind::Prefab {
+            return Err(SceneError::NotAPrefab);
+        }
+        let roots = prefab.nodes.iter().filter(|n| n.parent.is_none()).count();
+        if roots != 1 {
+            return Err(SceneError::PrefabMultipleRoots { guid, roots });
+        }
+        // A structurally broken prefab must never enter the library; report its
+        // first error and leave the previous entry untouched.
+        if let Err(errors) = prefab.validate() {
+            if let Some(first) = errors.into_iter().next() {
+                return Err(first);
+            }
+        }
+        self.prefabs.insert(guid, prefab);
+        Ok(())
+    }
+
+    pub fn get(&self, guid: AssetGuid) -> Option<&SceneFile> {
+        self.prefabs.get(&guid)
+    }
+
+    pub fn len(&self) -> usize {
+        self.prefabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prefabs.is_empty()
+    }
+}
+
+/// One fully expanded node after prefab resolution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedNode {
+    /// Scene-local id after expansion (unique within the resolved scene).
+    pub local_id: u32,
+    /// Node id in the file that declares this node.
+    pub source_id: u32,
+    /// Asset that declares this node (scene or prefab file).
+    pub source_asset: AssetGuid,
+    pub parent: Option<u32>,
+    pub order: u32,
+    pub name: String,
+    pub components: Map<String, Value>,
+    /// Prefab instance chain from the scene down to this node (empty = scene-owned).
+    pub prefab_path: Vec<AssetGuid>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedScene {
+    pub nodes: Vec<ResolvedNode>,
+    pub roots: Vec<u32>,
+    pub warnings: Vec<SceneWarning>,
+}
+
+impl ResolvedScene {
+    /// Rebuild the expanded scene tree; siblings order by `(order, local_id)`.
+    ///
+    /// `TreeNode::id` is the resolved `local_id` (not the declaring file's
+    /// `source_id`). Unknown parents degrade to roots and a node is projected at
+    /// most once, so a corrupt but resolvable list can never hang or overflow
+    /// the stack.
+    pub fn tree(&self) -> SceneTree {
+        let index = ResolvedIndex::build(self);
+        let mut visited = BTreeSet::new();
+        let mut roots = Vec::new();
+        for &root_id in &self.roots {
+            if index.nodes.contains_key(&root_id) && visited.insert(root_id) {
+                roots.push(index.build_tree(root_id, &mut visited));
+            }
+        }
+        SceneTree { roots }
+    }
+}
+
+/// Read-only lookup over one resolved node list: children sorted by
+/// `(order, local_id)`.
+struct ResolvedIndex<'a> {
+    nodes: BTreeMap<u32, &'a ResolvedNode>,
+    children: BTreeMap<Option<u32>, Vec<u32>>,
+}
+
+impl<'a> ResolvedIndex<'a> {
+    fn build(scene: &'a ResolvedScene) -> Self {
+        let mut nodes = BTreeMap::new();
+        for node in &scene.nodes {
+            nodes.insert(node.local_id, node);
+        }
+        let mut children: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
+        for node in &scene.nodes {
+            let parent = node.parent.filter(|parent| nodes.contains_key(parent));
+            children.entry(parent).or_default().push(node.local_id);
+        }
+        for ids in children.values_mut() {
+            // Ids came from the node list, so the lookup is total; defaulting
+            // keeps the sort panic-free anyway.
+            ids.sort_by_key(|id| {
+                nodes
+                    .get(id)
+                    .map(|node| (node.order, node.local_id))
+                    .unwrap_or((0, *id))
+            });
+        }
+        Self { nodes, children }
+    }
+
+    /// Iterative so corrupt-but-valid deep chains cannot overflow the call
+    /// stack; `visited` cuts any cycle in the parent graph.
+    fn build_tree(&self, root_id: u32, visited: &mut BTreeSet<u32>) -> TreeNode {
+        struct Frame {
+            node: TreeNode,
+            children: Vec<u32>,
+            next_child: usize,
+        }
+
+        fn frame(index: &ResolvedIndex<'_>, id: u32) -> Frame {
+            let source = index.nodes.get(&id).copied();
+            Frame {
+                node: TreeNode {
+                    id,
+                    name: source.map(|node| node.name.clone()).unwrap_or_default(),
+                    order: source.map(|node| node.order).unwrap_or(0),
+                    children: Vec::new(),
+                },
+                children: index.children.get(&Some(id)).cloned().unwrap_or_default(),
+                next_child: 0,
+            }
+        }
+
+        let mut stack = vec![frame(self, root_id)];
+        loop {
+            let Some(top) = stack.last() else {
+                // Unreachable: the loop only empties after returning a tree.
+                return frame(self, root_id).node;
+            };
+            match top.children.get(top.next_child).copied() {
+                Some(child_id) => {
+                    if let Some(top) = stack.last_mut() {
+                        top.next_child += 1;
+                    }
+                    if visited.insert(child_id) {
+                        stack.push(frame(self, child_id));
+                    }
+                }
+                None => {
+                    let Some(finished) = stack.pop().map(|frame| frame.node) else {
+                        return frame(self, root_id).node;
+                    };
+                    match stack.last_mut() {
+                        Some(parent) => parent.node.children.push(finished),
+                        None => return finished,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Degradations that do not abort scene loading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneWarning {
+    MissingPrefab {
+        guid: AssetGuid,
+        node: u32,
+    },
+    PrefabCycle {
+        guid: AssetGuid,
+        node: u32,
+    },
+    OrphanOverride {
+        node: u32,
+        component: String,
+        field: String,
+    },
+    UnknownComponent {
+        node: u32,
+        component: String,
+    },
+    /// A recognized component whose JSON shape or value is invalid; the node
+    /// still spawns with that component degraded to its default.
+    MalformedComponent {
+        node: u32,
+        component: String,
+        message: String,
+    },
+}
+
+/// File-level corruption: returned as red text, never panics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneError {
+    InvalidFormat {
+        expected: &'static str,
+        actual: String,
+    },
+    UnsupportedVersion(u32),
+    Json(String),
+    DuplicateNodeId(u32),
+    MissingParent {
+        node: u32,
+        parent: u32,
+    },
+    ParentCycle {
+        node: u32,
+    },
+    NextLocalIdTooSmall {
+        next_local_id: u32,
+        max_id: u32,
+    },
+    NotAPrefab,
+    PrefabMultipleRoots {
+        guid: AssetGuid,
+        roots: usize,
+    },
+    PrefabCycle {
+        guid: AssetGuid,
+    },
+    Io(String),
+}
+
+impl fmt::Display for SceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SceneError::InvalidFormat { expected, actual } => {
+                write!(
+                    f,
+                    "invalid scene format: expected \"{expected}\", got \"{actual}\""
+                )
+            }
+            SceneError::UnsupportedVersion(version) => {
+                write!(f, "unsupported scene version {version}")
+            }
+            SceneError::Json(message) => write!(f, "scene JSON error: {message}"),
+            SceneError::DuplicateNodeId(id) => write!(f, "duplicate node id {id}"),
+            SceneError::MissingParent { node, parent } => {
+                write!(f, "node {node} references missing parent {parent}")
+            }
+            SceneError::ParentCycle { node } => {
+                write!(f, "parent cycle involving node {node}")
+            }
+            SceneError::NextLocalIdTooSmall {
+                next_local_id,
+                max_id,
+            } => write!(
+                f,
+                "next_local_id {next_local_id} is not above max node id {max_id}"
+            ),
+            SceneError::NotAPrefab => write!(f, "scene file is not a prefab"),
+            SceneError::PrefabMultipleRoots { guid, roots } => {
+                write!(f, "prefab {guid} has {roots} roots (expected exactly 1)")
+            }
+            SceneError::PrefabCycle { guid } => write!(f, "prefab cycle involving {guid}"),
+            SceneError::Io(message) => write!(f, "scene I/O error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for SceneError {}
+
+/// Read-only lookup over one flat node table: children sorted by `(order, id)`.
+struct NodeIndex<'a> {
+    nodes: BTreeMap<u32, &'a SceneNode>,
+    children: BTreeMap<Option<u32>, Vec<u32>>,
+}
+
+impl<'a> NodeIndex<'a> {
+    fn build(file: &'a SceneFile) -> Self {
+        let mut nodes = BTreeMap::new();
+        let mut children: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
+        for node in &file.nodes {
+            nodes.insert(node.id, node);
+            children.entry(node.parent).or_default().push(node.id);
+        }
+        for ids in children.values_mut() {
+            // Every id came from the same node list, so the lookup is total;
+            // defaulting keeps the sort panic-free anyway.
+            ids.sort_by_key(|id| (nodes.get(id).map(|node| node.order).unwrap_or(0), *id));
+        }
+        Self { nodes, children }
+    }
+
+    fn node(&self, id: u32) -> Option<&'a SceneNode> {
+        self.nodes.get(&id).copied()
+    }
+
+    fn roots(&self) -> &[u32] {
+        self.children.get(&None).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn children_of(&self, parent: u32) -> &[u32] {
+        self.children
+            .get(&Some(parent))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Project one validated subtree. Iterative so corrupt-but-valid deep
+    /// chains cannot overflow the call stack.
+    fn build_tree(&self, root_id: u32) -> TreeNode {
+        struct Frame {
+            node: TreeNode,
+            children: Vec<u32>,
+            next_child: usize,
+        }
+
+        fn frame(index: &NodeIndex<'_>, id: u32) -> Frame {
+            let source = index.node(id);
+            Frame {
+                node: TreeNode {
+                    id,
+                    name: source.map(|n| n.name.clone()).unwrap_or_default(),
+                    order: source.map(|n| n.order).unwrap_or(0),
+                    children: Vec::new(),
+                },
+                children: index.children_of(id).to_vec(),
+                next_child: 0,
+            }
+        }
+
+        let mut stack = vec![frame(self, root_id)];
+        loop {
+            let Some(top) = stack.last() else {
+                // Unreachable: the loop only empties after returning a tree.
+                return frame(self, root_id).node;
+            };
+            let next_child = top.children.get(top.next_child).copied();
+            match next_child {
+                Some(child_id) => {
+                    if let Some(top) = stack.last_mut() {
+                        top.next_child += 1;
+                    }
+                    stack.push(frame(self, child_id));
+                }
+                None => {
+                    let Some(finished) = stack.pop().map(|frame| frame.node) else {
+                        return frame(self, root_id).node;
+                    };
+                    match stack.last_mut() {
+                        Some(parent) => parent.node.children.push(finished),
+                        None => return finished,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Expansion state for [`SceneFile::resolve`].
+struct Resolver<'a> {
+    prefabs: &'a PrefabLibrary,
+    nodes: Vec<ResolvedNode>,
+    warnings: Vec<SceneWarning>,
+    next_local_id: u32,
+}
+
+impl Resolver<'_> {
+    fn alloc_local_id(&mut self) -> u32 {
+        let local_id = self.next_local_id;
+        self.next_local_id = self.next_local_id.saturating_add(1);
+        local_id
+    }
+
+    fn node_mut(&mut self, local_id: u32) -> Option<&mut ResolvedNode> {
+        let index = usize::try_from(local_id.checked_sub(1)?).ok()?;
+        self.nodes
+            .get_mut(index)
+            .filter(|node| node.local_id == local_id)
+    }
+
+    /// Append one declared node of `file` and its declared children; returns
+    /// the resolved local id standing in for it.
+    fn expand_declared(
+        &mut self,
+        file_guid: AssetGuid,
+        index: &NodeIndex<'_>,
+        node: &SceneNode,
+        parent: Option<u32>,
+        chain: &[AssetGuid],
+    ) -> u32 {
+        if node.prefab.is_some() {
+            return self.expand_instance(file_guid, index, node, parent, chain);
+        }
+
+        let local_id = self.alloc_local_id();
+        self.nodes.push(ResolvedNode {
+            local_id,
+            source_id: node.id,
+            source_asset: file_guid,
+            parent,
+            order: node.order,
+            name: node.name.clone(),
+            components: node.components.clone(),
+            prefab_path: chain.to_vec(),
+        });
+        self.expand_declared_children(file_guid, index, node, local_id, chain);
+        local_id
+    }
+
+    fn expand_declared_children(
+        &mut self,
+        file_guid: AssetGuid,
+        index: &NodeIndex<'_>,
+        node: &SceneNode,
+        parent_local: u32,
+        chain: &[AssetGuid],
+    ) {
+        for &child_id in index.children_of(node.id) {
+            if let Some(child) = index.node(child_id) {
+                self.expand_declared(file_guid, index, child, Some(parent_local), chain);
+            }
+        }
+    }
+
+    /// A node whose prefab cannot be expanded stays as one placeholder node;
+    /// its explicit children are expanded afterwards by the caller.
+    fn push_placeholder(
+        &mut self,
+        file_guid: AssetGuid,
+        node: &SceneNode,
+        parent: Option<u32>,
+        chain: &[AssetGuid],
+    ) -> u32 {
+        let local_id = self.alloc_local_id();
+        self.nodes.push(ResolvedNode {
+            local_id,
+            source_id: node.id,
+            source_asset: file_guid,
+            parent,
+            order: node.order,
+            name: node.name.clone(),
+            components: node.components.clone(),
+            prefab_path: chain.to_vec(),
+        });
+        local_id
+    }
+
+    fn expand_instance(
+        &mut self,
+        file_guid: AssetGuid,
+        index: &NodeIndex<'_>,
+        node: &SceneNode,
+        parent: Option<u32>,
+        chain: &[AssetGuid],
+    ) -> u32 {
+        let Some(prefab_ref) = node.prefab.as_ref() else {
+            return self.expand_declared(file_guid, index, node, parent, chain);
+        };
+        let target = prefab_ref.guid;
+
+        // A guid already on the chain would recurse forever: stop at one
+        // placeholder and keep the explicit children of the instance.
+        if chain.contains(&target) {
+            let local_id = self.push_placeholder(file_guid, node, parent, chain);
+            self.warnings.push(SceneWarning::PrefabCycle {
+                guid: target,
+                node: node.id,
+            });
+            self.expand_declared_children(file_guid, index, node, local_id, chain);
+            return local_id;
+        }
+
+        // Copy the shared library reference so the target file borrow does not
+        // conflict with `&mut self` during expansion.
+        let prefabs: &PrefabLibrary = self.prefabs;
+        let Some(prefab_file) = prefabs.get(target) else {
+            let local_id = self.push_placeholder(file_guid, node, parent, chain);
+            self.warnings.push(SceneWarning::MissingPrefab {
+                guid: target,
+                node: node.id,
+            });
+            self.expand_declared_children(file_guid, index, node, local_id, chain);
+            return local_id;
+        };
+
+        let prefab_index = NodeIndex::build(prefab_file);
+        let Some(prefab_root) = prefab_index
+            .roots()
+            .first()
+            .and_then(|root_id| prefab_index.node(*root_id))
+        else {
+            // `PrefabLibrary::insert` rejects root-less files; degrade the same
+            // way as a missing prefab instead of panicking.
+            let local_id = self.push_placeholder(file_guid, node, parent, chain);
+            self.warnings.push(SceneWarning::MissingPrefab {
+                guid: target,
+                node: node.id,
+            });
+            self.expand_declared_children(file_guid, index, node, local_id, chain);
+            return local_id;
+        };
+
+        let mut nested_chain = chain.to_vec();
+        nested_chain.push(target);
+
+        // The prefab root does not add a node of its own: its expanded node is
+        // the instance node itself.
+        let start = self.nodes.len();
+        let root_local =
+            self.expand_declared(target, &prefab_index, prefab_root, parent, &nested_chain);
+
+        // Prefab-local id -> resolved id, built before the root provenance is
+        // rewritten. Only nodes declared by the target file qualify.
+        let mut source_map: BTreeMap<u32, u32> = BTreeMap::new();
+        for resolved in &self.nodes[start..] {
+            if resolved.source_asset == target {
+                source_map.insert(resolved.source_id, resolved.local_id);
+            }
+        }
+
+        for property in &prefab_ref.overrides {
+            let mut applied = None;
+            if let Some(&local_id) = source_map.get(&property.node) {
+                if let Some(resolved) = self.node_mut(local_id) {
+                    if let Some(component) = resolved.components.get_mut(&property.component) {
+                        applied = Some(set_field_path(component, &property.field, &property.value));
+                    }
+                }
+            }
+            match applied {
+                Some(Ok(())) => {}
+                // Unknown target node/component or a bad path: warn and skip
+                // this override, never abort the scene.
+                Some(Err(_)) | None => self.warnings.push(SceneWarning::OrphanOverride {
+                    node: property.node,
+                    component: property.component.clone(),
+                    field: property.field.clone(),
+                }),
+            }
+        }
+
+        if let Some(root) = self.node_mut(root_local) {
+            // Instance components sit on top of the prefab defaults.
+            merge_objects(&mut root.components, &node.components);
+            root.source_asset = file_guid;
+            root.source_id = node.id;
+            root.name = node.name.clone();
+            root.parent = parent;
+            root.order = node.order;
+            root.prefab_path = nested_chain;
+        }
+
+        // Children declared on the instance node live in the current file, so
+        // they keep the current chain (without the target guid).
+        self.expand_declared_children(file_guid, index, node, root_local, chain);
+        root_local
+    }
+}
+
+/// Recursively merge `source` into `target`: objects merge by key, arrays and
+/// scalars replace wholesale.
+fn merge_objects(target: &mut Map<String, Value>, source: &Map<String, Value>) {
+    for (key, source_value) in source {
+        match (target.get_mut(key), source_value) {
+            (Some(Value::Object(target_object)), Value::Object(source_object)) => {
+                merge_objects(target_object, source_object);
+            }
+            _ => {
+                target.insert(key.clone(), source_value.clone());
+            }
+        }
+    }
+}
+
+/// Write `value` at a dotted field path. Object segments are keys; array
+/// segments are `x`/`y`/`z` sugar (indices 0/1/2). Missing array slots are
+/// padded with `null`; anything else that cannot be descended reports an error
+/// instead of panicking.
+fn set_field_path(target: &mut Value, path: &str, value: &Value) -> Result<(), String> {
+    let segments: Vec<&str> = path.split('.').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return Err(format!("field path \"{path}\" has an empty segment"));
+    }
+
+    let mut current = target;
+    for (position, segment) in segments.iter().enumerate() {
+        let last = position + 1 == segments.len();
+        match current {
+            Value::Object(map) => {
+                if last {
+                    map.insert((*segment).to_owned(), value.clone());
+                    return Ok(());
+                }
+                current = map.entry((*segment).to_owned()).or_insert(Value::Null);
+            }
+            Value::Array(items) => {
+                let index = match *segment {
+                    "x" => 0,
+                    "y" => 1,
+                    "z" => 2,
+                    _ => {
+                        return Err(format!(
+                            "field path \"{path}\": array segment \"{segment}\" is not x/y/z"
+                        ))
+                    }
+                };
+                if items.len() <= index {
+                    items.resize(index + 1, Value::Null);
+                }
+                if last {
+                    items[index] = value.clone();
+                    return Ok(());
+                }
+                current = &mut items[index];
+            }
+            _ => {
+                return Err(format!(
+                    "field path \"{path}\": cannot descend into a scalar at \"{segment}\""
+                ))
+            }
+        }
+    }
+
+    Err(format!("field path \"{path}\" is empty"))
+}

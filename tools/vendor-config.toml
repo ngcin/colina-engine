@@ -1,0 +1,10 @@
+# Offline source-replacement template (for network outages): cp this file -> .cargo/config.toml
+# Warning: leaving it in place breaks the dev incremental build fingerprints
+# (observed 2026-10-15); delete .cargo/config.toml once the network is back.
+# Prerequisite: cargo vendor vendor/ (vendor/ is gitignored; CI must never enable
+# this config since it lacks that directory)
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor/"

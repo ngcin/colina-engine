@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/colina-engine",
+    "crates/colina-binding",
+    "crates/colina-runtime",
+    "crates/colina-engine-wasm",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.clippy]
+all = "deny"
+
+[profile.dev]
+opt-level = 1
+# Own crates keep line tables (backtraces carry line numbers); dependencies carry
+# no debuginfo — the full bevy/wgpu debuginfo dominates disk and link time.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Drop the wasm `name` section (26k function symbols, ~4.3 MB) and native symbol
+# tables. Size-only change: does not affect runtime performance.
+[profile.release]
+strip = "symbols"
+
+# Incremental-loop-only profile for the wasm host (tools/build-wasm.sh dev and
+# tools/dev-wasm.sh): fast codegen (opt 1), no debug info, no name section,
+# incremental on; one crate change recompiles in seconds. Output goes to
+# target/wasm32-unknown-unknown/wasm-dev/; shipping and size gates still use the
+# release profile.
+[profile.wasm-dev]
+inherits = "dev"
+debug = false
+strip = "symbols"
+incremental = true
+
+# Single-source dependency table for the engine crates.
+[workspace.dependencies]
+bevy_app = "0.20"
+bevy_asset = "0.20"
+bevy_ecs = "0.20"
+bevy_scene = "0.20"
+bytemuck = "1.25"
+console_error_panic_hook = "0.1"
+env_logger = "0.11"
+glam = "0.34"
+js-sys = "0.3"
+libm = "0.2.16"
+log = "0.4"
+pollster = "1.0"
+rquickjs = "0.14"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+uuid = { version = "1.28.0", features = ["serde"] } # serde only; UUID v7 generation belongs to the asset pipeline
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+wgpu = "30.0"
+winit = "0.30"

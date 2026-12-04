@@ -1,0 +1,13 @@
+//! colina binding layer.
+//!
+//! Responsibilities:
+//! 1. Provide the `engine.*` script table on every supported VM
+//!    (QuickJS by default).
+//! 2. Host [`AppSim`], the shared engine + script + fixed-step loop used by
+//!    both the runtime and the editor.
+
+pub mod app;
+pub mod quickjs;
+pub mod soa;
+
+pub use app::{script_boot, AppSim, ScriptFuse, BOOT_JS, SCRIPT_FUSE_THRESHOLD, STEP};

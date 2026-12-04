@@ -1,0 +1,342 @@
+//! Shared simulation wiring: engine world + script VM + fixed-step loop.
+//! Used by both the runtime binary and the editor.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use colina_engine::{
+    state_hash, EngineWorld, Refresh, SpriteCols, StateDigest, StateHashError, DEFAULT_SEED,
+};
+
+use crate::quickjs::QuickJsVm;
+
+pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
+pub const STEP: f32 = 1.0 / 60.0;
+
+/// Script fuse threshold: user callbacks throwing this many times stop script callbacks while the
+/// engine keeps running (one update error per frame ≈ 0.27s). Pinned by the fail-soft shell port.
+pub const SCRIPT_FUSE_THRESHOLD: u32 = 16;
+
+/// Script fuse (fail-soft shell): a user-script throw must never kill the engine — errors count,
+/// at the threshold only script callbacks stop (sim/render continue); success resets (hot swap).
+#[derive(Default)]
+pub struct ScriptFuse {
+    errors: u32,
+    last_error: Option<String>,
+}
+
+impl ScriptFuse {
+    fn record(&mut self, err: String) {
+        self.errors += 1;
+        self.last_error = Some(err);
+    }
+
+    fn reset(&mut self) {
+        self.errors = 0;
+        self.last_error = None;
+    }
+
+    pub fn error_count(&self) -> u32 {
+        self.errors
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn tripped(&self) -> bool {
+        self.errors >= SCRIPT_FUSE_THRESHOLD
+    }
+}
+
+pub struct AppSim {
+    pub engine: Rc<RefCell<EngineWorld>>,
+    /// `None` = the QuickJS runtime failed to be created (pure-engine degraded mode); a boot
+    /// failure keeps `Some` (recoverable by fixing the script through the REPL and hot-swapping).
+    vm: Option<QuickJsVm>,
+    fuse: ScriptFuse,
+    accumulator: f32,
+    pub frames: u64,
+}
+
+impl Default for AppSim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppSim {
+    /// Default construction (boot.js). Fail-soft: every failure degrades, never aborts.
+    pub fn new() -> Self {
+        Self::boot(BOOT_JS)
+    }
+
+    /// Construct with the given boot source; every failure is red-text logged and degraded, never panics.
+    pub fn boot(src: &str) -> Self {
+        Self::boot_with_seed(src, DEFAULT_SEED)
+    }
+
+    /// Like [`AppSim::boot`], with an explicit simulation seed.
+    pub fn boot_with_seed(src: &str, seed: u64) -> Self {
+        let engine = Rc::new(RefCell::new(EngineWorld::with_seed(seed)));
+        let mut sim = Self {
+            engine,
+            vm: None,
+            fuse: ScriptFuse::default(),
+            accumulator: 0.0,
+            frames: 0,
+        };
+        if let Some(violation) = sim.engine.borrow().sim_order_violation() {
+            let line =
+                format!("[colina] sim schedule audit failed, simulation disabled: {violation}");
+            sim.fuse.record(line);
+        }
+        let vm = match QuickJsVm::new() {
+            Ok(vm) => vm,
+            Err(err) => {
+                sim.fuse
+                    .record(format!("[colina] QuickJS runtime creation failed: {err:?}"));
+                return sim;
+            }
+        };
+        if let Err(err) = vm.bind_api(Rc::clone(&sim.engine)) {
+            // Bind failure keeps the VM (REPL still works); callbacks then trip the fuse for lack of the engine table.
+            sim.fuse
+                .record(format!("[colina] engine.* bind failed: {err:?}"));
+        }
+        if let Err(err) = vm.bind_positions(&sim.engine) {
+            sim.fuse
+                .record(format!("[colina] engine.positions bind failed: {err:?}"));
+        }
+        sim.vm = Some(vm);
+        if let Err(err) = sim.eval_boot(src) {
+            log::error!("[colina] boot evaluation failed: {err}");
+        }
+        sim.call_callback("init", 0.0);
+        sim
+    }
+
+    /// Boot evaluation (game side): failures count toward the fuse.
+    fn eval_boot(&mut self, src: &str) -> Result<(), String> {
+        let Some(vm) = &self.vm else {
+            return Err("[colina] script engine unavailable (degraded mode)".into());
+        };
+        match vm.eval(src) {
+            Ok(()) => Ok(()),
+            Err(msg) => {
+                self.fuse.record(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// REPL / editor evaluation (tooling): errors return verbatim for display, **not** counted toward
+    /// the game fuse (16 typos must not kill the script); success resets the fuse (hot swap).
+    pub fn eval_script(&mut self, src: &str) -> Result<(), String> {
+        let Some(vm) = &self.vm else {
+            return Err("[colina] script engine unavailable (degraded mode)".into());
+        };
+        match vm.eval(src) {
+            Ok(()) => {
+                self.fuse.reset();
+                Ok(())
+            }
+            Err(msg) => Err(msg),
+        }
+    }
+
+    /// Evaluate an expression to f64 (test/diagnostic use; does not count toward the fuse).
+    pub fn eval_script_f64(&mut self, src: &str) -> Result<f64, String> {
+        let Some(vm) = &self.vm else {
+            return Err("[colina] script engine unavailable (degraded mode)".into());
+        };
+        vm.eval_f64(src)
+    }
+
+    /// Call a user callback (init/update/exports): throw -> red text + count; no calls once fused.
+    fn call_callback(&mut self, name: &str, dt: f32) {
+        if self.fuse.tripped() {
+            return;
+        }
+        let Some(vm) = &self.vm else {
+            return;
+        };
+        if let Err(msg) = vm.call(name, dt) {
+            let line = format!("[colina] script '{name}' throw: {msg}");
+            log::error!("{line}");
+            self.fuse.record(line);
+        }
+    }
+
+    /// Call a script function by name (e.g. "report"). The fuse counter applies.
+    pub fn call_script(&mut self, name: &str) {
+        self.call_callback(name, 0.0);
+    }
+
+    /// Advance wall-clock `dt`, stepping the engine at a fixed 60 Hz.
+    pub fn advance(&mut self, dt: f32) {
+        self.accumulator += dt;
+        while self.accumulator >= STEP {
+            self.tick(STEP);
+        }
+    }
+
+    /// One deterministic engine tick + one script `update(dt)` callback.
+    /// Lent-state follow-up (column-store lending channel): structural change -> detach + tombstone
+    /// + engine rebuild; steady state -> the no-JS window writes ECS values into the same JS memory.
+    pub fn tick(&mut self, dt: f32) {
+        let outcome = self.engine.borrow_mut().tick(dt);
+        if self.engine.borrow().sprites().lent() {
+            match outcome {
+                Refresh::Structural(new_gen) => {
+                    let Self { vm, engine, .. } = self;
+                    if let Some(vm) = vm.as_ref() {
+                        if let Err(msg) = vm.with_ctx(|js| crate::soa::detach_lent(js, new_gen)) {
+                            log::error!("[colina] SoA detach failed: {msg}");
+                        }
+                    }
+                    let _ = engine.borrow_mut().sprites_rebuild();
+                }
+                Refresh::Steady(_) => {
+                    let Self { vm, engine, .. } = self;
+                    if let Some(vm) = vm.as_ref() {
+                        if let Err(msg) = vm.with_ctx(|js| crate::soa::write_lent_xy(js, engine)) {
+                            log::error!("[colina] SoA write window failed: {msg}");
+                        }
+                    }
+                }
+            }
+        }
+        self.call_callback("update", dt);
+        self.accumulator = (self.accumulator - dt).max(0.0);
+        self.frames += 1;
+    }
+
+    pub fn script_error_count(&self) -> u32 {
+        self.fuse.error_count()
+    }
+
+    pub fn last_script_error(&self) -> Option<&str> {
+        self.fuse.last_error()
+    }
+
+    pub fn fuse_tripped(&self) -> bool {
+        self.fuse.tripped()
+    }
+
+    pub fn entities(&self) -> usize {
+        self.engine.borrow().entity_count()
+    }
+
+    pub fn monsters(&self) -> u64 {
+        self.engine.borrow().count_monsters()
+    }
+
+    pub fn players(&self) -> u64 {
+        self.engine.borrow().count_players()
+    }
+
+    pub fn elapsed(&self) -> f32 {
+        self.engine.borrow().elapsed()
+    }
+
+    /// The only channel for render/panels to consume the column store (column-store dual-channel
+    /// rule: one bulk call, no per-entity traffic).
+    ///
+    /// Lent state: x/y ownership is in the JS GC — the no-JS window recovers the same memory
+    /// and assembles all four columns (zero JS inside; length mismatch = empty columns +
+    /// red text, never a panic — the old code returned `cols()` directly, empty lent x/y
+    /// panicked render out of bounds and wedged the wasm-bindgen object; found in review).
+    pub fn with_sprite_columns<R>(&mut self, f: impl FnOnce(SpriteCols<'_>) -> R) -> R {
+        let Some(vm) = &self.vm else {
+            let mut engine = self.engine.borrow_mut();
+            let soa = engine.sprites_mut();
+            let cols = soa.cols();
+            return f(SpriteCols {
+                x: &[],
+                y: &[],
+                prev_x: &[],
+                prev_y: &[],
+                size: cols.size,
+                team: cols.team,
+                render_index: cols.render_index,
+                generation: cols.generation,
+            });
+        };
+        let mut engine = self.engine.borrow_mut();
+        let soa = engine.sprites_mut();
+        if !soa.lent() {
+            return f(soa.cols());
+        }
+        let generation = soa.generation();
+        let (size, team, prev_x, prev_y, render_index) = {
+            let cols = soa.cols();
+            (
+                cols.size,
+                cols.team,
+                cols.prev_x,
+                cols.prev_y,
+                cols.render_index,
+            )
+        };
+        let result = vm.with_ctx(|js| -> R {
+            let mut ab_x = match crate::soa::lent_ab(js, "x") {
+                Ok(ab) => ab,
+                Err(msg) => return degrade_frame(f, msg, generation),
+            };
+            let mut ab_y = match crate::soa::lent_ab(js, "y") {
+                Ok(ab) => ab,
+                Err(msg) => return degrade_frame(f, msg, generation),
+            };
+            // unsafe-reason: no-JS window protocol — no JS runs inside, the buffers are held by the
+            // registry, same basis as soa::write_lent_xy (the length reconcile below guards desync)
+            let x = unsafe { crate::soa::f64_mut(&mut ab_x) };
+            let y = unsafe { crate::soa::f64_mut(&mut ab_y) };
+            match (x, y) {
+                (Ok(x), Ok(y)) if x.len() == size.len() && y.len() == size.len() => f(SpriteCols {
+                    x: &*x,
+                    y: &*y,
+                    prev_x,
+                    prev_y,
+                    size,
+                    team,
+                    render_index,
+                    generation,
+                }),
+                _ => degrade_frame(
+                    f,
+                    "lent column length/shape does not match the engine columns (structural desync?)".into(),
+                    generation,
+                ),
+            }
+        });
+        result
+    }
+}
+
+/// Deterministic probe of the script path: a real QuickJS binding running the
+/// shipped `boot.js`. Steps `ticks` fixed frames and returns the simulation
+/// state digest (the native golden anchor for the script channel).
+pub fn script_boot(seed: u64, ticks: u32) -> Result<StateDigest, StateHashError> {
+    let mut sim = AppSim::boot_with_seed(BOOT_JS, seed);
+    for _ in 0..ticks {
+        sim.tick(STEP);
+    }
+    let world = sim.engine.borrow();
+    state_hash(world.world())
+}
+
+/// Degraded frame when the lent-column window fails (red text + empty columns, never a panic).
+fn degrade_frame<R>(f: impl FnOnce(SpriteCols<'_>) -> R, msg: String, generation: u64) -> R {
+    log::error!("[colina] lent-column render window failed (degraded to an empty frame): {msg}");
+    f(SpriteCols {
+        x: &[],
+        y: &[],
+        prev_x: &[],
+        prev_y: &[],
+        size: &[],
+        team: &[],
+        render_index: &[],
+        generation,
+    })
+}

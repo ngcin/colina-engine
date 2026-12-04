@@ -1,0 +1,1 @@
+# Zero config = rustfmt defaults are the style rule; any change needs a one-shot workspace-wide format in its own commit.

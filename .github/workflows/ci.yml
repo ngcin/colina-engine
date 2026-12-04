@@ -1,0 +1,78 @@
+# Engine CI. No GPU graphics gate runs here: frame-rate and screenshot criteria
+# are measured locally and recorded with the batch that produced them.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  lints:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo-deny
+        run: |
+          # Official releases ship per-platform tarballs only, no installer.sh.
+          # Pinned to 0.22.2; bump both version numbers together when upgrading.
+          curl -LsSf -o /tmp/cargo-deny.tar.gz \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+          sudo tar -xzf /tmp/cargo-deny.tar.gz -C /usr/local/bin --strip-components=1
+          cargo deny --version
+          cargo deny check
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  # wasm32 compile check of the editor engine host. It grows per batch to the
+  # full web surface plus a headless smoke per milestone. Ubuntu's LLVM clang
+  # compiles wasm32 directly; wasm measurement channels (Node or headless
+  # Chrome smoke) stay local.
+  wasm-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --target wasm32-unknown-unknown -p colina-engine-wasm
+
+  redlines:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          bash tools/redline_deps.sh
+          bash tools/redline_libm.sh
+          bash tools/redline_unsafe.sh
+          bash tools/redline_sprite_size.sh
+          bash tools/redline_sort_key.sh
+          bash tools/redline_sim_order.sh
+          bash tools/redline_public_surface.sh

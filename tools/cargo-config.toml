@@ -1,0 +1,21 @@
+# Local wasm toolchain wiring for Apple hosts, where clang has no wasm32
+# backend. Copy, never track:
+#
+#   mkdir -p .cargo && cp tools/cargo-config.toml .cargo/config.toml
+#
+# CI uses the upstream clang and does not need this file. zig must be on PATH,
+# or set ZIG below to its absolute path (the wrapper reads it):
+#
+#   [env]
+#   ZIG = "/path/to/zig"
+
+[env]
+# One wrapper serves as both the C compiler and the archiver of the wasm
+# target. The paths are relative to this directory's parent (the repository
+# root), so the copy carries no machine-specific path.
+CC_wasm32-unknown-unknown = { value = "tools/zig-wasm-cc.sh", relative = true }
+AR_wasm32-unknown-unknown = { value = "tools/zig-wasm-cc.sh", relative = true }
+
+[target.wasm32-unknown-unknown]
+# wasm-bindgen tests execute under Node; install wasm-bindgen-cli for the runner.
+runner = "wasm-bindgen-test-runner"
