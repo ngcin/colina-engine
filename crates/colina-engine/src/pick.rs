@@ -1,16 +1,21 @@
 //! Host picking: hit-test sprites in world space and snapshot one entity for a
 //! host details panel.
 //!
-//! Picking is intentionally dumb (AABB on the sprite quad, nearest center wins)
-//! because a picking host only needs "which sprite did I click". Real scene queries
-//! (spatial hash, z-order, hitboxes) come later.
+//! A click selects the sprite that is drawn on top at that point. The winner
+//! is decided by the same key the renderer sorts with, so picking and drawing
+//! never disagree about what "on top" means. Real scene queries (spatial hash,
+//! hitboxes, GPU picking) come later.
+
+use std::cmp::Ordering;
 
 use bevy_ecs::prelude::*;
+use glam::Vec2;
 
 use crate::components::*;
-use crate::identity::{EntityHandle, EntityId};
+use crate::identity::{EntityHandle, EntityId, OrderSerial};
+use crate::ordering::{RenderKey, RenderOrder};
 use crate::scene_runtime::SceneNodeMeta;
-use crate::transform::{GlobalTransform, LocalTransform};
+use crate::transform::{self, GlobalTransform, LocalTransform};
 
 /// Everything a host details panel shows for one entity.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,25 +33,61 @@ pub struct EntitySnapshot {
     pub children: usize,
 }
 
-/// Topmost sprite under the point (smallest distance to center wins).
+/// The sprite drawn on top at a world-space point.
+///
+/// A sprite is pickable when it has a shape, a global transform and a place in
+/// the draw order (`RenderOrder` + `OrderSerial`): anything else is not drawn
+/// and cannot be clicked. A sprite contains the point when the point, taken
+/// into its local space through the inverse global transform, lies in its
+/// `size` x `size` quad centered on the node origin, so rotation, scale (own
+/// and inherited, mirrors included) and shear all shape the hit area. Among
+/// the sprites under the point the largest render key wins, so the answer
+/// never depends on query order. Identical keys (a duplicated serial) fall
+/// back to the order the sprite columns lay out fresh rows: the larger entity
+/// bits are drawn later.
 pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
-    let mut query = world.query::<(Entity, &GlobalTransform, &SpriteSize)>();
-    let mut best: Option<(f32, Entity)> = None;
+    let point = Vec2::new(x, y);
+    let mut query = world.query::<(
+        Entity,
+        &GlobalTransform,
+        &SpriteSize,
+        &RenderOrder,
+        &OrderSerial,
+    )>();
+    let mut best: Option<(RenderKey, Entity)> = None;
 
-    for (entity, transform, size) in query.iter(world) {
-        let center = transform.translation();
-        let half = size.0 * 0.5;
-        let dx = x - center.x;
-        let dy = y - center.y;
-        if dx.abs() <= half && dy.abs() <= half {
-            let dist = dx * dx + dy * dy;
-            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
-                best = Some((dist, entity));
-            }
+    for (entity, global, size, order, serial) in query.iter(world) {
+        if !contains(global, size.0, point) {
+            continue;
+        }
+        let key = RenderKey::for_row(*order, global.translation().y, *serial);
+        if best.is_none_or(|(best_key, best_entity)| {
+            key.cmp_total(&best_key)
+                .then_with(|| entity.to_bits().cmp(&best_entity.to_bits()))
+                == Ordering::Greater
+        }) {
+            best = Some((key, entity));
         }
     }
 
     best.map(|(_, entity)| entity)
+}
+
+/// Local-space hit test: the sprite quad is `size` wide and centered on the
+/// node origin, placed by the global affine, so the point is inside when its
+/// inverse-transformed local coordinates lie in that closed square.
+///
+/// Written as the closed-interval comparison it is, never as a `>` early-out:
+/// a non-finite point fails every comparison and misses instead of sneaking
+/// through. A transform without an inverse (zero scale, non-finite entries)
+/// has no hit area and misses too.
+fn contains(global: &GlobalTransform, size: f32, point: Vec2) -> bool {
+    let Some(inverse) = transform::try_invert(global.affine()) else {
+        return false;
+    };
+    let local = inverse.transform_point2(point);
+    let half = size * 0.5;
+    local.x.abs() <= half && local.y.abs() <= half
 }
 
 /// Pickable kind of one entity, shared by snapshots and node tables.

@@ -141,7 +141,9 @@ impl std::fmt::Display for TransformError {
 
 impl std::error::Error for TransformError {}
 
-fn try_invert(affine: Affine2) -> Option<Affine2> {
+/// The inverse affine, or `None` when the linear part has no finite inverse
+/// (zero scale, non-finite entries).
+pub(crate) fn try_invert(affine: Affine2) -> Option<Affine2> {
     let matrix2 = affine.matrix2.try_inverse()?;
     Some(Affine2::from_mat2_translation(
         matrix2,
