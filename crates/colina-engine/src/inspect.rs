@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::component::{ComponentRegistry, FieldSchema, FieldValue};
 use crate::identity::{EntityHandle, EntityId, OrderSerial};
+use crate::layers::LAYERS;
 use crate::pick;
 use crate::scene::SceneError;
 use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
@@ -47,6 +48,9 @@ pub struct ComponentValues {
 
 /// Serialization-failure fallback: an empty node table.
 const EMPTY_NODE_TABLE: &str = r#"{"revision":0,"nodes":[]}"#;
+
+/// Serialization-failure fallback: no layers.
+const EMPTY_LAYERS: &str = "[]";
 
 /// Serialization-failure fallback: a successful load of no nodes.
 const EMPTY_LOAD_REPORT: &str = r#"{"ok":true,"nodes":0,"warnings":[]}"#;
@@ -135,6 +139,12 @@ pub fn entity_components(
         })
         .collect();
     Some(values)
+}
+
+/// Visibility-layer slot table for host panels: the named slots in ascending
+/// slot order (a slot's mask bit is its own number), as JSON text.
+pub fn layer_info_json() -> String {
+    serde_json::to_string(&LAYERS).unwrap_or_else(|_| EMPTY_LAYERS.to_owned())
 }
 
 /// Component registry export for the host: every descriptor with its category,

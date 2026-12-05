@@ -29,6 +29,7 @@ use bevy_ecs::resource::IsResource;
 
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{OrderSerial, OrderSerialAllocator};
+use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
 use crate::rng::{SimRng, SimTick};
 use crate::scene_runtime::SceneNodeMeta;
@@ -37,7 +38,7 @@ use crate::transform::{GlobalTransform, LocalTransform};
 use crate::world::SpawnCounter;
 
 /// Bump when the digest definition changes; golden vectors must be re-pinned with it.
-pub const STATE_HASH_FORMAT: u64 = 1;
+pub const STATE_HASH_FORMAT: u64 = 2;
 
 /// 128-bit simulation state digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -224,7 +225,7 @@ const EXEMPT: [(&str, TypeId); 2] = [
 ];
 
 /// Register a new simulation component here or it fails the coverage audit.
-const COMPONENT_TABLE: [ComponentEntry; 12] = [
+const COMPONENT_TABLE: [ComponentEntry; 13] = [
     entry::<LocalTransform>("LocalTransform", |_, e, h| {
         hash_field::<LocalTransform>(e, h, |t, h| {
             h.write_f32(t.translation.x);
@@ -272,6 +273,10 @@ const COMPONENT_TABLE: [ComponentEntry; 12] = [
             h.write_u32(v.z as u32);
             h.write_bool(v.y_sort);
         });
+        Ok(())
+    }),
+    entry::<VisibilityLayer>("VisibilityLayer", |_, e, h| {
+        hash_field::<VisibilityLayer>(e, h, |v, h| h.write_u8(v.0));
         Ok(())
     }),
     entry::<OrderSerial>("OrderSerial", |_, e, h| {
@@ -493,7 +498,7 @@ mod tests {
     fn digest_changes_with_any_component() {
         let (baseline_world, _) = three_players(11);
         let baseline = digest(&baseline_world);
-        let mutations: [(&str, Mutation); 8] = [
+        let mutations: [(&str, Mutation); 9] = [
             ("translation", |w, p| {
                 edit::<LocalTransform>(w, p, |t| t.translation.x += 1.0)
             }),
@@ -507,6 +512,9 @@ mod tests {
             }),
             ("render layer", |w, p| {
                 edit::<RenderOrder>(w, p, |t| t.layer = 3)
+            }),
+            ("visibility layer", |w, p| {
+                edit::<VisibilityLayer>(w, p, |t| t.0 = 1)
             }),
             ("sprite size", |w, p| {
                 edit::<SpriteSize>(w, p, |t| t.0 += 4.0)

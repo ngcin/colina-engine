@@ -220,7 +220,9 @@ fn hierarchy_probe_applies_parent_transform() {
 #[ignore = "regenerates tests/fixtures/det_golden.txt (native only)"]
 fn regenerate_golden() {
     let mut text = String::new();
-    text.push_str("# colina determinism golden vectors. State-hash format 1.\n");
+    text.push_str(&format!(
+        "# colina determinism golden vectors. State-hash format {STATE_HASH_FORMAT}.\n"
+    ));
     text.push_str(
         "# Regenerate (native only) after an intentional change to the RNG, the schedule,\n",
     );

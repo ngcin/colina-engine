@@ -101,6 +101,7 @@ fn builtin_defaults_are_stable() {
         registry.default_value("RenderOrder"),
         Some(json!({ "layer": 0, "z": 0, "y_sort": false }))
     );
+    assert_eq!(registry.default_value("VisibilityLayer"), Some(json!(0)));
     assert_eq!(registry.default_value("Team"), Some(json!(1)));
     assert_eq!(registry.default_value("Health"), Some(json!([10.0, 10.0])));
     assert_eq!(registry.default_value("Velocity"), Some(json!([0.0, 0.0])));
@@ -117,6 +118,7 @@ fn builtin_defaults_are_stable() {
         "Transform",
         "SpriteSize",
         "RenderOrder",
+        "VisibilityLayer",
         "Team",
         "Health",
         "Velocity",
@@ -226,6 +228,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("transform", "Transform"),
             ("render", "RenderOrder"),
             ("render", "SpriteSize"),
+            ("render", "VisibilityLayer"),
             ("gameplay", "Health"),
             ("gameplay", "Hitbox"),
             ("gameplay", "Monster"),
@@ -292,7 +295,7 @@ fn builtin_reads_match_their_field_tables() {
 
     let registry = ComponentRegistry::with_builtins();
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 10, "all builtins take part");
+    assert_eq!(descriptors.len(), 11, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]

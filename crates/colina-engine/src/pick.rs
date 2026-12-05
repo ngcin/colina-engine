@@ -13,6 +13,7 @@ use glam::Vec2;
 
 use crate::components::*;
 use crate::identity::{EntityHandle, EntityId, OrderSerial};
+use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
 use crate::scene_runtime::SceneNodeMeta;
 use crate::transform::{self, GlobalTransform, LocalTransform};
@@ -35,28 +36,36 @@ pub struct EntitySnapshot {
 
 /// The sprite drawn on top at a world-space point.
 ///
-/// A sprite is pickable when it has a shape, a global transform and a place in
-/// the draw order (`RenderOrder` + `OrderSerial`): anything else is not drawn
-/// and cannot be clicked. A sprite contains the point when the point, taken
-/// into its local space through the inverse global transform, lies in its
-/// `size` x `size` quad centered on the node origin, so rotation, scale (own
-/// and inherited, mirrors included) and shear all shape the hit area. Among
-/// the sprites under the point the largest render key wins, so the answer
-/// never depends on query order. Identical keys (a duplicated serial) fall
-/// back to the order the sprite columns lay out fresh rows: the larger entity
-/// bits are drawn later.
+/// A sprite is pickable when it has a shape, a global transform, a place in
+/// the draw order (`RenderOrder` + `OrderSerial`) and a visibility-layer slot
+/// the mask keeps visible: the same mask that filters `render_index` applies
+/// here, so a click on a hidden slot passes through to whatever is visible
+/// below it. An entity without `VisibilityLayer` belongs to the default slot.
+/// Anything else is not drawn and cannot be clicked. A sprite contains the
+/// point when the point, taken into its local space through the inverse global
+/// transform, lies in its `size` x `size` quad centered on the node origin, so
+/// rotation, scale (own and inherited, mirrors included) and shear all shape
+/// the hit area. Among the sprites under the point the largest render key
+/// wins, so the answer never depends on query order. Identical keys (a
+/// duplicated serial) fall back to the order the sprite columns lay out fresh
+/// rows: the larger entity bits are drawn later.
 pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
     let point = Vec2::new(x, y);
+    let mask = layer_mask_of(world);
     let mut query = world.query::<(
         Entity,
         &GlobalTransform,
         &SpriteSize,
         &RenderOrder,
         &OrderSerial,
+        Option<&VisibilityLayer>,
     )>();
     let mut best: Option<(RenderKey, Entity)> = None;
 
-    for (entity, global, size, order, serial) in query.iter(world) {
+    for (entity, global, size, order, serial, visibility) in query.iter(world) {
+        if !layer_visible(visibility.copied().unwrap_or_default().0, mask) {
+            continue;
+        }
         if !contains(global, size.0, point) {
             continue;
         }

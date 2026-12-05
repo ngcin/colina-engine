@@ -308,10 +308,27 @@ fn a_sprite_without_a_place_in_the_draw_order_is_not_pickable() {
 }
 
 /// Parked on one sprite of the equal-key pair to move it into its own
-/// archetype, so that the sprite query meets the other sprite first (the test
-/// asserts this arrangement instead of relying on it).
+/// archetype; the test picks the occupant so that the sprite query meets the
+/// other sprite first (the test asserts this arrangement instead of relying on
+/// it).
 #[derive(Component)]
 struct SeparateTable;
+
+/// The first sprite the pick-shaped query visits.
+fn first_sprite_met(world: &mut EngineWorld) -> Entity {
+    let mut query = world.world_mut().query::<(
+        Entity,
+        &GlobalTransform,
+        &SpriteSize,
+        &RenderOrder,
+        &OrderSerial,
+    )>();
+    query
+        .iter(world.world())
+        .map(|(entity, ..)| entity)
+        .next()
+        .expect("the two sprites are in the query")
+}
 
 #[test]
 fn equal_keys_take_the_sprite_the_columns_draw_later() {
@@ -326,25 +343,22 @@ fn equal_keys_take_the_sprite_the_columns_draw_later() {
         .into_iter()
         .max_by_key(|entity| entity.to_bits())
         .unwrap();
+    let other = if expected == a { b } else { a };
     // Entity bits are opaque, so the expectation comes from the bits and never
-    // from the spawn order. Park the expected winner in its own archetype so
-    // that the query meets the other sprite first: a first-hit rule would then
-    // answer the other sprite.
+    // from the spawn order. Park one sprite in its own archetype; if the query
+    // meets that isolated archetype first, park the other sprite there so the
+    // expected winner is met last either way and a first-hit rule would answer
+    // the other sprite.
     world.world_mut().entity_mut(expected).insert(SeparateTable);
-    let first_met = {
-        let mut query = world.world_mut().query::<(
-            Entity,
-            &GlobalTransform,
-            &SpriteSize,
-            &RenderOrder,
-            &OrderSerial,
-        )>();
-        query
-            .iter(world.world())
-            .map(|(entity, ..)| entity)
-            .next()
-            .expect("the two sprites are in the query")
-    };
+    let mut first_met = first_sprite_met(&mut world);
+    if first_met == expected {
+        world
+            .world_mut()
+            .entity_mut(expected)
+            .remove::<SeparateTable>();
+        world.world_mut().entity_mut(other).insert(SeparateTable);
+        first_met = first_sprite_met(&mut world);
+    }
     assert_ne!(
         first_met, expected,
         "arrangement: the query must meet the other sprite first, or this test cannot tell the tie-break from a first-hit rule"

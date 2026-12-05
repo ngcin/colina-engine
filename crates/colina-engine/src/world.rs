@@ -12,6 +12,7 @@ use bevy_scene::{prelude::*, ScenePlugin};
 
 use crate::components::*;
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
+use crate::layers::{layer_mask_of, layer_visible, LayerMask, VisibilityLayer};
 use crate::ordering::RenderOrder;
 use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
@@ -50,14 +51,20 @@ pub fn count_player_removals(_trigger: On<Remove<Player>>, mut counter: ResMut<S
 }
 
 /// Give freshly spawned scene nodes the simulation metadata every renderer /
-/// SoA consumer expects: a global cache, a unique order serial and a default
-/// render order for nodes that have a local transform. Walked recursively along
-/// `Children` so nested prefabs are covered.
+/// SoA consumer expects: a global cache, a unique order serial, a default
+/// render order for nodes that have a local transform and the default
+/// visibility-layer slot. Walked recursively along `Children` so nested
+/// prefabs are covered.
 fn ensure_spawn_metadata(world: &mut World, entity: Entity) {
     let children: Vec<Entity> = world
         .get::<Children>(entity)
         .map(|children| children.to_vec())
         .unwrap_or_default();
+    // Visibility is not inherited from a parent: every entity starts on the
+    // default slot and an authored value is set explicitly.
+    if world.get::<VisibilityLayer>(entity).is_none() {
+        world.entity_mut(entity).insert(VisibilityLayer::default());
+    }
     if let Some(local) = world.get::<LocalTransform>(entity).copied() {
         if world.get::<GlobalTransform>(entity).is_none() {
             world
@@ -131,6 +138,7 @@ impl EngineWorld {
         app.init_resource::<SpawnCounter>();
         app.init_resource::<StructureRev>();
         app.init_resource::<ScriptLog>();
+        app.init_resource::<LayerMask>();
         app.init_resource::<OrderSerialAllocator>();
         app.insert_resource(SimRng { seed });
         app.init_resource::<SimTick>();
@@ -279,6 +287,33 @@ impl EngineWorld {
         self.sprites.refresh(world, rev)
     }
 
+    /// Set the visibility-layer mask and refresh the sprite columns right
+    /// away, so a paused world repaints the new slot set without waiting for
+    /// a tick (the host's per-frame refresh is a no-op once columns are
+    /// current).
+    pub fn set_layer_mask(&mut self, mask: u32) {
+        self.world_mut().insert_resource(LayerMask(mask));
+        self.refresh_sprites();
+    }
+
+    /// Current visibility-layer mask (bit `i` = slot `i` visible, LSB first).
+    pub fn layer_mask(&self) -> u32 {
+        layer_mask_of(self.world())
+    }
+
+    /// Whether the entity's visibility-layer slot is visible under the current
+    /// mask. An entity without `VisibilityLayer` belongs to the default slot;
+    /// a slot number outside the fixed slot range is always visible.
+    pub fn entity_layer_visible(&self, entity: Entity) -> bool {
+        let mask = self.layer_mask();
+        let layer = self
+            .world()
+            .get::<VisibilityLayer>(entity)
+            .copied()
+            .unwrap_or_default();
+        layer_visible(layer.0, mask)
+    }
+
     /// Whether the sprite columns are behind the ECS: the sprite set changed
     /// since the last refresh and no tick has caught up yet.
     pub fn columns_stale(&self) -> bool {
@@ -353,7 +388,8 @@ impl EngineWorld {
         self.world().resource::<StructureRev>().0
     }
 
-    /// Current render permutation (SoA row numbers after sorting; only indices move, never rows).
+    /// Current render permutation: the visible rows in draw order (rows whose
+    /// visibility-layer slot is hidden are absent; rows themselves never move).
     pub fn render_index(&self) -> &[u32] {
         self.sprites.render_index()
     }

@@ -12,6 +12,7 @@ use bevy_ecs::world::EntityRef;
 use serde_json::Value;
 
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::SceneNodeMeta;
 use crate::transform::{GlobalTransform, LocalTransform};
@@ -168,6 +169,7 @@ impl ComponentRegistry {
             transform_descriptor(),
             sprite_size_descriptor(),
             render_order_descriptor(),
+            visibility_layer_descriptor(),
             team_descriptor(),
             health_descriptor(),
             velocity_descriptor(),
@@ -394,6 +396,28 @@ fn render_order_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// Visibility-layer slot as a plain integer; draw order stays on
+/// `RenderOrder`.
+fn visibility_layer_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "VisibilityLayer",
+        version: 1,
+        default: || serde_json::json!(0),
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[FieldSchema {
+                name: "value",
+                kind: FieldKind::U8,
+                required: true,
+                read_only: false,
+            }];
+            FIELDS
+        },
+        category: ComponentCategory::Render,
+        read: read_visibility_layer,
+        migrate: None,
+    }
+}
+
 fn team_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         id: "Team",
@@ -536,6 +560,12 @@ fn read_render_order(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue
             ("y_sort", FieldValue::Bool(order.y_sort)),
         ]
     })
+}
+
+fn read_visibility_layer(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity
+        .get::<VisibilityLayer>()
+        .map(|layer| vec![("value", FieldValue::U8(layer.0))])
 }
 
 fn read_team(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {

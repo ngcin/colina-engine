@@ -10,6 +10,7 @@ pub mod components;
 pub mod det;
 pub mod identity;
 pub mod inspect;
+pub mod layers;
 pub mod ordering;
 pub mod pick;
 pub mod prefabs;

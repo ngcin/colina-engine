@@ -198,6 +198,7 @@ fn entity_components_follow_the_registry_and_report_world_transforms() {
             "Transform",
             "RenderOrder",
             "SpriteSize",
+            "VisibilityLayer",
             "Team",
             "Velocity",
             "SceneNode"
@@ -331,6 +332,7 @@ fn component_info_json_exports_every_kind() {
             "Transform",
             "RenderOrder",
             "SpriteSize",
+            "VisibilityLayer",
             "Health",
             "Hitbox",
             "Monster",

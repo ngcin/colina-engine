@@ -6,8 +6,9 @@
 //! only a `StructureRev` change (observer-counted `Add/Remove<LocalTransform>`)
 //! rebuilds the rows and bumps `generation`.
 //!
-//! Render order is separate from rows: `render_index` is a permutation of row
-//! numbers, so sorting sprites never renumbers the simulation columns.
+//! Render order is separate from rows: `render_index` is the visible rows in
+//! draw order (rows whose visibility-layer slot the mask hides are absent), so
+//! sorting and hiding never renumber the simulation columns.
 //!
 //! Lending protocol (ownership transfer, lending-channel prototype):
 //! - `take_xy` moves the x/y `Vec`s out (→ `ArrayBuffer::from_source`, zero-copy
@@ -26,6 +27,7 @@ use bevy_ecs::prelude::*;
 
 use crate::components::{SpriteSize, Team};
 use crate::identity::OrderSerial;
+use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -79,6 +81,7 @@ struct RowEntry {
     y: f64,
     size: f32,
     team: u8,
+    visibility: VisibilityLayer,
     order: RenderOrder,
     serial: OrderSerial,
     global_y: f32,
@@ -92,6 +95,7 @@ pub struct SpriteSoa {
     prev_y: Vec<f64>,
     size: Vec<f32>,
     team: Vec<u8>,
+    visibility: Vec<VisibilityLayer>,
     render_index: Vec<u32>,
     order: Vec<RenderOrder>,
     serial: Vec<OrderSerial>,
@@ -145,8 +149,12 @@ impl SpriteSoa {
 
     /// Refresh once per tick. Steady frames rewrite values in place (no row
     /// renumbering); structural frames rebuild rows and bump the generation.
+    /// Rows are filtered out of `render_index` by the world's visibility mask
+    /// (a missing component belongs to the default slot; a missing mask hides
+    /// nothing).
     pub fn refresh(&mut self, world: &mut World, rev: u64) -> Refresh {
         let structural = rev != self.last_rev;
+        let mask = layer_mask_of(world);
         if structural {
             self.last_rev = rev;
             self.generation += 1;
@@ -154,13 +162,13 @@ impl SpriteSoa {
         }
         if self.lent {
             if !self.rebuild_pending {
-                self.refresh_columns_only(world);
+                self.refresh_columns_only(world, mask);
             }
         } else if structural {
             let entries = Self::collect(world);
-            self.rebuild_rows(&entries);
+            self.rebuild_rows(&entries, mask);
         } else {
-            self.refresh_steady(world);
+            self.refresh_steady(world, mask);
         }
         if structural {
             Refresh::Structural(self.generation)
@@ -177,10 +185,11 @@ impl SpriteSoa {
             &Team,
             &RenderOrder,
             &OrderSerial,
+            Option<&VisibilityLayer>,
         )>();
         query
             .iter(world)
-            .map(|(entity, global, size, team, order, serial)| {
+            .map(|(entity, global, size, team, order, serial, visibility)| {
                 let translation = global.translation();
                 RowEntry {
                     entity,
@@ -188,6 +197,7 @@ impl SpriteSoa {
                     y: translation.y as f64,
                     size: size.0,
                     team: team.0,
+                    visibility: visibility.copied().unwrap_or_default(),
                     order: *order,
                     serial: *serial,
                     global_y: translation.y,
@@ -199,7 +209,7 @@ impl SpriteSoa {
     /// Rebuild rows: surviving entities keep their old row order, new entities
     /// are appended in `(OrderSerial, entity bits)` order. Structural frames
     /// start with `prev = current` (no interpolation across a rebuild).
-    fn rebuild_rows(&mut self, entries: &[RowEntry]) {
+    fn rebuild_rows(&mut self, entries: &[RowEntry], mask: u32) {
         let mut index_of: EntityHashMap<u32> = EntityHashMap::default();
         for (index, entry) in entries.iter().enumerate() {
             index_of.insert(entry.entity, index as u32);
@@ -223,14 +233,15 @@ impl SpriteSoa {
             (entry.serial, entry.entity.to_bits())
         });
         order.extend_from_slice(&fresh);
-        self.apply_rows(entries, &order);
+        self.apply_rows(entries, &order, mask);
     }
 
-    fn apply_rows(&mut self, entries: &[RowEntry], order: &[u32]) {
+    fn apply_rows(&mut self, entries: &[RowEntry], order: &[u32], mask: u32) {
         self.x.clear();
         self.y.clear();
         self.size.clear();
         self.team.clear();
+        self.visibility.clear();
         self.order.clear();
         self.serial.clear();
         self.global_y.clear();
@@ -242,6 +253,7 @@ impl SpriteSoa {
             self.y.push(entry.y);
             self.size.push(entry.size);
             self.team.push(entry.team);
+            self.visibility.push(entry.visibility);
             self.order.push(entry.order);
             self.serial.push(entry.serial);
             self.global_y.push(entry.global_y);
@@ -252,12 +264,12 @@ impl SpriteSoa {
         self.prev_x.extend_from_slice(&self.x);
         self.prev_y.clear();
         self.prev_y.extend_from_slice(&self.y);
-        self.sort_render_index();
+        self.sort_render_index(mask);
     }
 
     /// Steady frame: prev = old current (`mem::swap`, O(1)), then current is
     /// rewritten by stable row.
-    fn refresh_steady(&mut self, world: &mut World) {
+    fn refresh_steady(&mut self, world: &mut World, mask: u32) {
         let len = self.len();
         std::mem::swap(&mut self.x, &mut self.prev_x);
         std::mem::swap(&mut self.y, &mut self.prev_y);
@@ -274,8 +286,9 @@ impl SpriteSoa {
             &Team,
             &RenderOrder,
             &OrderSerial,
+            Option<&VisibilityLayer>,
         )>();
-        for (entity, global, size, team, order, serial) in query.iter(world) {
+        for (entity, global, size, team, order, serial, visibility) in query.iter(world) {
             let Some(row) = self.row_of.get(&entity).copied() else {
                 continue;
             };
@@ -285,6 +298,7 @@ impl SpriteSoa {
             self.y[row] = translation.y as f64;
             self.size[row] = size.0;
             self.team[row] = team.0;
+            self.visibility[row] = visibility.copied().unwrap_or_default();
             self.order[row] = *order;
             self.serial[row] = *serial;
             self.global_y[row] = translation.y;
@@ -297,12 +311,12 @@ impl SpriteSoa {
         if self.prev_y.len() != len {
             self.prev_y.clone_from(&self.y);
         }
-        self.sort_render_index();
+        self.sort_render_index(mask);
     }
 
     /// Lent steady frame: x/y own memory is out; refresh the owning columns and
     /// the sort index only.
-    fn refresh_columns_only(&mut self, world: &mut World) {
+    fn refresh_columns_only(&mut self, world: &mut World, mask: u32) {
         let mut query = world.query::<(
             Entity,
             &GlobalTransform,
@@ -310,36 +324,43 @@ impl SpriteSoa {
             &Team,
             &RenderOrder,
             &OrderSerial,
+            Option<&VisibilityLayer>,
         )>();
-        for (entity, global, size, team, order, serial) in query.iter(world) {
+        for (entity, global, size, team, order, serial, visibility) in query.iter(world) {
             let Some(row) = self.row_of.get(&entity).copied() else {
                 continue;
             };
             let row = row as usize;
             self.size[row] = size.0;
             self.team[row] = team.0;
+            self.visibility[row] = visibility.copied().unwrap_or_default();
             self.order[row] = *order;
             self.serial[row] = *serial;
             self.global_y[row] = global.translation().y;
         }
-        self.sort_render_index();
+        self.sort_render_index(mask);
     }
 
-    /// Recompute the render permutation from row columns (rows never move).
-    fn sort_render_index(&mut self) {
+    /// Recompute the render permutation from row columns (rows never move):
+    /// only rows whose visibility-layer slot the mask keeps visible enter
+    /// `render_index`, in draw order. Keys come from `RenderKey::for_row`; the
+    /// stable sort keeps rows with equal keys in row order.
+    fn sort_render_index(&mut self, mask: u32) {
         let len = self.len();
-        let mut keys: Vec<RenderKey> = Vec::with_capacity(len);
+        let mut visible: Vec<(u32, RenderKey)> = Vec::with_capacity(len);
         for row in 0..len {
-            keys.push(RenderKey::for_row(
-                self.order[row],
-                self.global_y[row],
-                self.serial[row],
+            if !layer_visible(self.visibility[row].0, mask) {
+                continue;
+            }
+            visible.push((
+                row as u32,
+                RenderKey::for_row(self.order[row], self.global_y[row], self.serial[row]),
             ));
         }
+        visible.sort_by(|a, b| a.1.cmp_total(&b.1));
         self.render_index.clear();
-        self.render_index.extend(0..len as u32);
-        let index = &mut self.render_index;
-        index.sort_by(|a, b| keys[*a as usize].cmp_total(&keys[*b as usize]));
+        self.render_index
+            .extend(visible.into_iter().map(|(row, _)| row));
     }
 
     /// Lent-state x/y write: ECS values go into the borrower-provided slices by
@@ -382,8 +403,9 @@ impl SpriteSoa {
     /// buffers. Uses the same survivor-row logic as `refresh`; the generation
     /// was already bumped by the structural refresh (not repeated here).
     pub fn rebuild(&mut self, world: &mut World) -> u64 {
+        let mask = layer_mask_of(world);
         let entries = Self::collect(world);
-        self.rebuild_rows(&entries);
+        self.rebuild_rows(&entries, mask);
         self.lent = false;
         self.rebuild_pending = false;
         self.generation
@@ -407,7 +429,8 @@ impl SpriteSoa {
         self.rebuild_pending = false;
     }
 
-    /// Render permutation over rows (`Vec<u32>` of SoA row numbers).
+    /// Visible rows in draw order (`Vec<u32>` of SoA row numbers); an empty
+    /// slice means no sprite is drawn.
     pub fn render_index(&self) -> &[u32] {
         &self.render_index
     }

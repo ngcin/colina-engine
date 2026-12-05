@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{AssetGuid, OrderSerialAllocator};
+use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene::{ResolvedScene, SceneWarning};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
@@ -84,6 +85,9 @@ pub fn spawn_resolved_scene(
                 "RenderOrder" => {
                     parse_render_order(value).map(|parsed| bundle.render_order = parsed)
                 }
+                "VisibilityLayer" => {
+                    parse_visibility_layer(value).map(|parsed| bundle.visibility_layer = parsed)
+                }
                 "Team" => parse_team(value).map(|parsed| bundle.team = Some(parsed)),
                 "Health" => parse_health(value).map(|parsed| bundle.health = Some(parsed)),
                 "Velocity" => parse_velocity(value).map(|parsed| bundle.velocity = Some(parsed)),
@@ -125,6 +129,7 @@ pub fn spawn_resolved_scene(
         entity.insert(GlobalTransform::from_local(bundle.local));
         entity.insert(serials.alloc());
         entity.insert(bundle.render_order);
+        entity.insert(bundle.visibility_layer);
         entity.insert(SceneNodeMeta {
             source_id: node.source_id,
             source_asset: node.source_asset,
@@ -185,6 +190,7 @@ pub fn spawn_resolved_scene(
 struct NodeBundle {
     local: LocalTransform,
     render_order: RenderOrder,
+    visibility_layer: VisibilityLayer,
     sprite_size: Option<SpriteSize>,
     team: Option<Team>,
     health: Option<Health>,
@@ -282,6 +288,24 @@ fn parse_render_order(value: &Value) -> Result<RenderOrder, String> {
             .ok_or_else(|| format!("y_sort expects a bool, got {y_sort}"))?;
     }
     Ok(order)
+}
+
+/// A visibility-layer slot is a bare integer in `0..LAYER_COUNT`; anything
+/// else is malformed and keeps the default slot.
+fn parse_visibility_layer(value: &Value) -> Result<VisibilityLayer, String> {
+    let raw = value
+        .as_i64()
+        .ok_or_else(|| format!("visibility layer expects an integer, got {value}"))?;
+    let layer = u8::try_from(raw)
+        .ok()
+        .filter(|layer| *layer < LAYER_COUNT)
+        .ok_or_else(|| {
+            format!(
+                "visibility layer {raw} is outside the 0..{} slot range",
+                LAYER_COUNT
+            )
+        })?;
+    Ok(VisibilityLayer(layer))
 }
 
 fn parse_team(value: &Value) -> Result<Team, String> {

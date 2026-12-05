@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use colina_binding::{script_boot, AppSim, BOOT_JS, SCRIPT_FUSE_THRESHOLD, STEP};
-use colina_engine::{mix, state_hash, to_unit_f64, RngDomain, DET_SEED};
+use colina_engine::{mix, state_hash, to_unit_f64, RngDomain, DET_SEED, STATE_HASH_FORMAT};
 
 /// Compile-time copy: the tests do no file IO, only regeneration writes.
 const GOLDEN: &str = include_str!("fixtures/det_script_golden.txt");
@@ -316,9 +316,9 @@ fn math_random_is_disabled_and_fuses_without_killing_engine() {
 fn regenerate_golden() {
     let digest = script_boot(DET_SEED, GOLDEN_TICKS).expect("script_boot must hash cleanly");
     let mut text = String::new();
-    text.push_str(
-        "# colina determinism golden, script path (boot.js over the QuickJS binding). State-hash format 1.\n",
-    );
+    text.push_str(&format!(
+        "# colina determinism golden, script path (boot.js over the QuickJS binding). State-hash format {STATE_HASH_FORMAT}.\n",
+    ));
     text.push_str(
         "# Regenerate (native only) after an intentional change to boot.js, the RNG, the state hash or the script API:\n",
     );

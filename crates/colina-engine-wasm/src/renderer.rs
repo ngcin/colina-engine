@@ -234,7 +234,8 @@ impl CanvasRenderer {
 
     /// Column-store rendering: pack `SpriteCols` in one pass into persistent scratch
     /// (f64 -> f32); overlay at the bottom (selection ring: larger quad covered, leaving the outline).
-    /// Rows follow `render_index` (row order if missing); out-of-range rows are skipped.
+    /// Rows come only from `render_index` (visible rows in draw order): an empty index draws
+    /// no sprites while the overlay still draws, and out-of-range rows are skipped.
     pub fn render(
         &mut self,
         cols: SpriteCols<'_>,
@@ -268,14 +269,9 @@ impl CanvasRenderer {
                 self.pack
                     .extend_from_slice(&[o.x, o.y, o.size, r, g, b, 1.0]);
             }
-            let indexed = cols.render_index.len() == n;
-            for position in 0..n {
+            for &packed in cols.render_index {
                 // Sort permutation maps pack position → SoA row; a bad index is skipped.
-                let row = if indexed {
-                    cols.render_index[position] as usize
-                } else {
-                    position
-                };
+                let row = packed as usize;
                 if row >= n {
                     continue;
                 }

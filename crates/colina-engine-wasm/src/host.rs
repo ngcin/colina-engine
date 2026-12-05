@@ -132,22 +132,26 @@ impl EngineHost {
         self.sim.refresh_columns();
 
         let sel = self.selected;
-        let (overlay, selection_gone) = {
-            let engine = self.sim.engine.borrow();
-            match sel.and_then(|entity| engine.snapshot(entity)) {
-                // Drawn below every sprite: the bigger quad gets covered, leaving a ring.
-                // A node without a sprite has no ring to draw but stays selected.
-                Some(snap) if snap.size > 0.0 => (
-                    Some(OverlayQuad {
-                        x: snap.x,
-                        y: snap.y,
-                        size: snap.size * 1.9,
-                        team: SELECTION_TEAM,
-                    }),
-                    false,
-                ),
-                Some(_) => (None, false),
-                None => (None, sel.is_some()),
+        let (overlay, selection_gone) = match sel {
+            None => (None, false),
+            Some(entity) => {
+                let engine = self.sim.engine.borrow();
+                match engine.snapshot(entity) {
+                    // Drawn below every sprite: the bigger quad gets covered, leaving a ring.
+                    // A hidden visibility-layer slot hides the ring too; the selection itself stays.
+                    Some(snap) if snap.size > 0.0 && engine.entity_layer_visible(entity) => (
+                        Some(OverlayQuad {
+                            x: snap.x,
+                            y: snap.y,
+                            size: snap.size * 1.9,
+                            team: SELECTION_TEAM,
+                        }),
+                        false,
+                    ),
+                    // A node without a sprite has no ring to draw but stays selected.
+                    Some(_) => (None, false),
+                    None => (None, true),
+                }
             }
         };
         if selection_gone {
@@ -260,13 +264,30 @@ impl EngineHost {
         inspect::node_table_json(engine.world())
     }
 
+    /// Named visibility-layer slots in ascending slot order as JSON text
+    /// (`[{"slot":0,"name":"default"}]`): bit `i` of the mask covers slot `i`,
+    /// LSB first. Serialization failures degrade to `[]`, never throw.
+    pub fn layer_info(&self) -> String {
+        inspect::layer_info_json()
+    }
+
+    /// Set the visibility-layer mask. Slots whose bit is clear are neither
+    /// drawn nor pickable, and their selection ring is not drawn; the viewport
+    /// repaints at once, even while the simulation is paused. A slot number
+    /// outside the fixed slot range is always visible.
+    pub fn set_layer_mask(&mut self, mask: u32) {
+        self.sim.engine.borrow_mut().set_layer_mask(mask);
+    }
+
     /// Replace the running world with the nodes of one scene file (prefabs
     /// resolve against an empty library, so a prefab node loads as an empty
     /// node with a warning). The new world is built first and swapped in only
-    /// when the file loads; on failure the current world is untouched.
+    /// when the file loads; on failure the current world is untouched. The
+    /// visibility mask carries over to the new world.
     /// Returns `{"ok":true,"nodes":<n>,"warnings":[…]}` or
     /// `{"ok":false,"error":"…"}` — never throws.
     pub fn load_scene(&mut self, json: &str) -> String {
+        let mask = self.sim.engine.borrow().layer_mask();
         let sim = AppSim::boot_with_seed("", DEFAULT_SEED);
         let loaded =
             sim.engine
@@ -274,6 +295,7 @@ impl EngineHost {
                 .spawn_scene_file(json, AssetGuid::nil(), &PrefabLibrary::new());
         match loaded {
             Ok(report) => {
+                sim.engine.borrow_mut().set_layer_mask(mask);
                 self.sim = sim;
                 self.selected = None;
                 self.sim.refresh_columns();
@@ -283,9 +305,12 @@ impl EngineHost {
         }
     }
 
-    /// Replace the running world with the built-in boot world.
+    /// Replace the running world with the built-in boot world; the visibility
+    /// mask carries over.
     pub fn reset_scene(&mut self) {
+        let mask = self.sim.engine.borrow().layer_mask();
         self.sim = AppSim::new();
+        self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
         self.sim.refresh_columns();
     }
