@@ -5,10 +5,16 @@
 //!
 //! * the headless simulation (`colina_binding::AppSim`: bevy ECS + QuickJS),
 //! * a wgpu sprite viewport bound to a `<canvas>`,
-//! * a small JS-facing command surface (spawn / clear / tick / eval / stats).
+//! * a small JS-facing command surface (spawn / clear / tick / eval / stats /
+//!   authoring edits).
 //!
-//! Everything is `#[cfg(target_arch = "wasm32")]`: the desktop runtime binary
-//! (`crates/runtime`) stays the native, shipping path.
+//! The wasm-facing modules are `#[cfg(target_arch = "wasm32")]`: the desktop
+//! runtime binary (`crates/runtime`) stays the native, shipping path.
+
+/// The leaf value table has no target dependency, so native tests can pin it.
+/// Only the wasm host calls it, hence crate-private.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod field_value;
 
 #[cfg(target_arch = "wasm32")]
 mod host;

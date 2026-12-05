@@ -15,11 +15,14 @@ use colina_engine::component::ComponentRegistry;
 use colina_engine::identity::{EntityHandle, EntityId};
 use colina_engine::inspect;
 use colina_engine::scene::PrefabLibrary;
-use colina_engine::{engine_10k, AssetGuid, EntitySnapshot, OverlayQuad, DEFAULT_SEED};
+use colina_engine::{
+    engine_10k, AssetGuid, EditError, EntitySnapshot, NewNode, OverlayQuad, DEFAULT_SEED,
+};
 use wasm_bindgen::prelude::*;
 
 use colina_binding::{script_boot, AppSim};
 
+use crate::field_value::{to_field_value, LeafInput};
 use crate::renderer::CanvasRenderer;
 
 const ARENA_W: f32 = 1280.0;
@@ -114,6 +117,40 @@ fn handle_from_args(local_id: Option<u32>, entity_id: Option<u64>) -> Option<Ent
         (None, Some(bits)) => EntityId::from_bits(bits).map(EntityHandle::Runtime),
         _ => None,
     }
+}
+
+/// Handle argument of an authoring call: the same two-slot rule as the read
+/// surface, with an English red-text error instead of an absent answer.
+fn required_handle(local_id: Option<u32>, entity_id: Option<u64>) -> Result<EntityHandle, JsValue> {
+    handle_from_args(local_id, entity_id).ok_or_else(|| {
+        JsValue::from_str("name the entity with exactly one of local_id and entity_id")
+    })
+}
+
+/// Reduce a JS value to the shapes a field write can carry; every other JS
+/// value keeps a short label so the rejection text names what arrived.
+fn leaf_input(value: &JsValue) -> LeafInput {
+    if let Some(number) = value.as_f64() {
+        return LeafInput::Number(number);
+    }
+    if let Some(boolean) = value.as_bool() {
+        return LeafInput::Bool(boolean);
+    }
+    if let Some(text) = value.as_string() {
+        return LeafInput::String(text);
+    }
+    if value.is_null() {
+        return LeafInput::Other("null");
+    }
+    let label = match value.js_typeof().as_string().as_deref() {
+        Some("undefined") => "undefined",
+        Some("object") => "an object",
+        Some("function") => "a function",
+        Some("symbol") => "a symbol",
+        Some("bigint") => "a bigint",
+        _ => "an unsupported value",
+    };
+    LeafInput::Other(label)
 }
 
 #[wasm_bindgen]
@@ -248,6 +285,111 @@ impl EngineHost {
                 self.selected = None;
                 JsValue::NULL
             }
+        }
+    }
+
+    /// Write one writable leaf of a component on the entity behind a handle.
+    /// The JS value must match the registry's leaf kind; every other shape is
+    /// rejected with English text. A rejected call leaves the world and the
+    /// display columns untouched.
+    pub fn set_component_field(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        component: &str,
+        field: &str,
+        value: &JsValue,
+    ) -> Result<(), JsValue> {
+        let handle = required_handle(local_id, entity_id)?;
+        let kind = self
+            .registry
+            .leaf_kind(component, field)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let value = to_field_value(kind, leaf_input(value))
+            .map_err(|message| JsValue::from_str(&message))?;
+        let outcome =
+            self.sim
+                .engine
+                .borrow_mut()
+                .set_field(&self.registry, handle, component, field, value);
+        self.after_edit(outcome)
+    }
+
+    /// Add one attachable component, built from its registry default.
+    pub fn add_component(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        component: &str,
+    ) -> Result<(), JsValue> {
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = self
+            .sim
+            .engine
+            .borrow_mut()
+            .add_component(&self.registry, handle, component);
+        self.after_edit(outcome)
+    }
+
+    /// Remove one attachable component the entity carries.
+    pub fn remove_component(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        component: &str,
+    ) -> Result<(), JsValue> {
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome =
+            self.sim
+                .engine
+                .borrow_mut()
+                .remove_component(&self.registry, handle, component);
+        self.after_edit(outcome)
+    }
+
+    /// Spawn one generated root node; the handle is its `local:<id>` id and a
+    /// prefab expands against an empty library, same as a scene load.
+    pub fn spawn_node(&mut self, id: u32, name: &str) -> Result<(), JsValue> {
+        let node = NewNode {
+            id,
+            name: name.to_owned(),
+            prefab: None,
+        };
+        let outcome = self
+            .sim
+            .engine
+            .borrow_mut()
+            .spawn_node(node, &PrefabLibrary::new())
+            .map(|_| ());
+        self.after_edit(outcome)
+    }
+
+    /// Despawn one live node; its descendants go with it. A selected entity
+    /// that disappears is cleared by the next frame's selection-gone check.
+    pub fn despawn_node(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+    ) -> Result<(), JsValue> {
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = self.sim.engine.borrow_mut().despawn_node(handle);
+        self.after_edit(outcome)
+    }
+
+    /// Next generated node id; a spawn's `local:` handle comes from here.
+    pub fn next_node_id(&self) -> u32 {
+        self.sim.engine.borrow().next_node_id()
+    }
+
+    /// Finish one authoring call: a success resyncs the display columns; a
+    /// failure returns the edit's English text and leaves everything as it was.
+    fn after_edit(&mut self, outcome: Result<(), EditError>) -> Result<(), JsValue> {
+        match outcome {
+            Ok(()) => {
+                self.sim.sync_after_edit();
+                Ok(())
+            }
+            Err(error) => Err(JsValue::from_str(&error.to_string())),
         }
     }
 

@@ -10,8 +10,10 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_scene::{prelude::*, ScenePlugin};
 
+use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::*;
-use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
+use crate::edit::{EditError, NewNode};
+use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::layers::{layer_mask_of, layer_visible, LayerMask, VisibilityLayer};
 use crate::ordering::RenderOrder;
 use crate::prefabs;
@@ -30,6 +32,19 @@ use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
 pub struct SpawnCounter {
     pub monsters: u64,
     pub players: u64,
+}
+
+/// High-water mark for generated node ids (`local:` handles). Only ever grows:
+/// an id handed out once is never reused.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalIdAllocator {
+    pub next: u32,
+}
+
+impl Default for LocalIdAllocator {
+    fn default() -> Self {
+        Self { next: 1 }
+    }
 }
 
 /// Observer on `Add<Monster>` — runs top-down for every monster ever spawned.
@@ -140,6 +155,7 @@ impl EngineWorld {
         app.init_resource::<ScriptLog>();
         app.init_resource::<LayerMask>();
         app.init_resource::<OrderSerialAllocator>();
+        app.init_resource::<LocalIdAllocator>();
         app.insert_resource(SimRng { seed });
         app.init_resource::<SimTick>();
         {
@@ -224,6 +240,7 @@ impl EngineWorld {
         prefabs: &PrefabLibrary,
     ) -> Result<SceneLoadReport, SceneError> {
         let file = SceneFile::from_json_str(json)?;
+        let next_local_id = file.next_local_id;
         let resolved = match file.resolve(scene_guid, prefabs) {
             Ok(resolved) => resolved,
             Err(errors) => {
@@ -233,10 +250,72 @@ impl EngineWorld {
             }
         };
         let spawned = self.spawn_resolved_scene(&resolved);
+        self.observe_local_id(next_local_id);
         Ok(SceneLoadReport {
             nodes: spawned.by_local_id.len(),
             warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
         })
+    }
+
+    /// Raise the generated-node high-water mark to at least `used`.
+    fn observe_local_id(&mut self, used: u32) {
+        let next = self.next_node_id().max(used);
+        self.world_mut().insert_resource(LocalIdAllocator { next });
+    }
+
+    /// Next generated node id; the host uses it for one spawn's `local:` handle.
+    pub fn next_node_id(&self) -> u32 {
+        self.world()
+            .get_resource::<LocalIdAllocator>()
+            .copied()
+            .unwrap_or_default()
+            .next
+    }
+
+    /// Write one writable component leaf; globals are recomputed on success.
+    pub fn set_field(
+        &mut self,
+        registry: &ComponentRegistry,
+        handle: EntityHandle,
+        component: &str,
+        field: &str,
+        value: FieldValue,
+    ) -> Result<(), EditError> {
+        crate::edit::set_field(self.world_mut(), registry, handle, component, field, value)
+    }
+
+    /// Add one attachable component from its registry default.
+    pub fn add_component(
+        &mut self,
+        registry: &ComponentRegistry,
+        handle: EntityHandle,
+        component: &str,
+    ) -> Result<(), EditError> {
+        crate::edit::add_component(self.world_mut(), registry, handle, component)
+    }
+
+    /// Remove one attachable component.
+    pub fn remove_component(
+        &mut self,
+        registry: &ComponentRegistry,
+        handle: EntityHandle,
+        component: &str,
+    ) -> Result<(), EditError> {
+        crate::edit::remove_component(self.world_mut(), registry, handle, component)
+    }
+
+    /// Spawn one generated root node; expansion goes through the scene resolver.
+    pub fn spawn_node(
+        &mut self,
+        node: NewNode,
+        prefabs: &PrefabLibrary,
+    ) -> Result<SceneLoadReport, EditError> {
+        crate::edit::spawn_node(self.world_mut(), node, prefabs)
+    }
+
+    /// Despawn one live node and its descendants.
+    pub fn despawn_node(&mut self, handle: EntityHandle) -> Result<(), EditError> {
+        crate::edit::despawn_node(self.world_mut(), handle)
     }
 
     pub fn clear_monsters(&mut self) {

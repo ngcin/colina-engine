@@ -148,7 +148,7 @@ pub fn layer_info_json() -> String {
 }
 
 /// Component registry export for the host: every descriptor with its category,
-/// version and display field table, in registry display order.
+/// version, attachability and display field table, in registry display order.
 pub fn component_info_json(registry: &ComponentRegistry) -> String {
     let fields_of = |schema: &'static [FieldSchema]| -> Vec<FieldInfo> {
         schema.iter().map(field_info).collect()
@@ -160,6 +160,7 @@ pub fn component_info_json(registry: &ComponentRegistry) -> String {
             id: descriptor.id,
             version: descriptor.version,
             category: descriptor.category.as_str(),
+            attachable: descriptor.attachable(),
             fields: fields_of((descriptor.schema)()),
         })
         .collect();
@@ -283,6 +284,7 @@ struct ComponentInfo {
     id: &'static str,
     version: u32,
     category: &'static str,
+    attachable: bool,
     fields: Vec<FieldInfo>,
 }
 

@@ -200,6 +200,9 @@ struct NodeBundle {
     hitbox: bool,
 }
 
+/// The component registry builds an added component from its descriptor
+/// default through parsers in this family, so an edit and a scene load share
+/// one value shape.
 fn parse_f32(value: &Value) -> Result<f32, String> {
     let number = value
         .as_f64()
@@ -252,7 +255,7 @@ fn parse_transform(value: &Value) -> Result<LocalTransform, String> {
     Ok(local)
 }
 
-fn parse_sprite_size(value: &Value) -> Result<SpriteSize, String> {
+pub(crate) fn parse_sprite_size(value: &Value) -> Result<SpriteSize, String> {
     match value {
         Value::Object(map) => {
             let size = map
@@ -308,7 +311,7 @@ fn parse_visibility_layer(value: &Value) -> Result<VisibilityLayer, String> {
     Ok(VisibilityLayer(layer))
 }
 
-fn parse_team(value: &Value) -> Result<Team, String> {
+pub(crate) fn parse_team(value: &Value) -> Result<Team, String> {
     let raw = value
         .as_i64()
         .ok_or_else(|| format!("team expects an integer, got {value}"))?;
@@ -316,7 +319,7 @@ fn parse_team(value: &Value) -> Result<Team, String> {
     Ok(Team(team))
 }
 
-fn parse_health(value: &Value) -> Result<Health, String> {
+pub(crate) fn parse_health(value: &Value) -> Result<Health, String> {
     match value {
         Value::Array(items) if items.len() == 2 => {
             Ok(Health(parse_f32(&items[0])?, parse_f32(&items[1])?))
@@ -332,6 +335,6 @@ fn parse_health(value: &Value) -> Result<Health, String> {
     }
 }
 
-fn parse_velocity(value: &Value) -> Result<Velocity, String> {
+pub(crate) fn parse_velocity(value: &Value) -> Result<Velocity, String> {
     parse_pair(value, "velocity").map(Velocity)
 }

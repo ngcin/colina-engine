@@ -1,10 +1,12 @@
 //! Component registry tests: builtin defaults, version migration with
-//! unknown-field preservation, field metadata, live reads, plus
-//! `PrefabLibrary::insert` structural guards.
+//! unknown-field preservation, field metadata, live reads, the write surface,
+//! plus `PrefabLibrary::insert` structural guards.
 
 use std::collections::BTreeSet;
 
-use bevy_ecs::world::EntityRef;
+use bevy_ecs::component::Component;
+use bevy_ecs::entity::Entity;
+use bevy_ecs::world::{EntityRef, EntityWorldMut};
 use glam::Vec2;
 use serde_json::{json, Value};
 
@@ -12,12 +14,17 @@ use colina_engine::component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue,
 };
-use colina_engine::components::Hitbox;
+use colina_engine::components::{Health, Hitbox, Player, SpriteSize, Team, Velocity};
+use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
+use colina_engine::ordering::RenderOrder;
 use colina_engine::scene::{PrefabLibrary, SceneError, SceneFile, SceneKind};
-use colina_engine::transform::LocalTransform;
+use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::{AssetGuid, EngineWorld, SceneNodeMeta};
 
 const PREFAB_GUID: &str = "018f0000-0000-7000-8000-0000000000aa";
+
+/// Component leaves as the read surface reports them.
+type Leaves = Vec<(&'static str, FieldValue)>;
 
 fn prefab_guid() -> AssetGuid {
     AssetGuid::parse(PREFAB_GUID).expect("fixed guid literal parses")
@@ -43,6 +50,10 @@ fn renamed_descriptor() -> ComponentDescriptor {
         None
     }
 
+    fn write(_entity: &mut EntityWorldMut, field: &str, _value: FieldValue) -> Result<(), String> {
+        Err(format!("field \"{field}\" is not writable"))
+    }
+
     fn migrate(from: u32, value: &mut Value) -> Result<(), String> {
         if from != 1 {
             return Err(format!("unsupported source version {from}"));
@@ -64,8 +75,124 @@ fn renamed_descriptor() -> ComponentDescriptor {
         schema,
         category: ComponentCategory::ScriptData,
         read,
+        write,
+        insert: None,
+        remove: None,
         migrate: Some(migrate),
     }
+}
+
+/// Test-only string component: no builtin component has a writable string leaf.
+#[derive(Component, Clone, Debug, PartialEq)]
+struct Note(String);
+
+fn note_descriptor() -> ComponentDescriptor {
+    fn default_value() -> Value {
+        json!({ "text": "" })
+    }
+
+    fn schema() -> &'static [FieldSchema] {
+        static FIELDS: &[FieldSchema] = &[FieldSchema {
+            name: "text",
+            kind: FieldKind::String,
+            required: true,
+            read_only: false,
+        }];
+        FIELDS
+    }
+
+    fn read(entity: &EntityRef) -> Option<Leaves> {
+        entity
+            .get::<Note>()
+            .map(|note| vec![("text", FieldValue::String(note.0.clone()))])
+    }
+
+    fn write(entity: &mut EntityWorldMut, field: &str, value: FieldValue) -> Result<(), String> {
+        match (field, value) {
+            ("text", FieldValue::String(text)) => {
+                let mut note = entity
+                    .get_mut::<Note>()
+                    .ok_or_else(|| "entity has no component \"Note\"".to_owned())?;
+                note.0 = text;
+                Ok(())
+            }
+            ("text", other) => Err(format!("\"text\" expects a string, got {other:?}")),
+            (other, _) => Err(format!("\"Note\" has no writable field \"{other}\"")),
+        }
+    }
+
+    fn insert(entity: &mut EntityWorldMut) -> Result<(), String> {
+        entity.insert(Note(String::new()));
+        Ok(())
+    }
+
+    fn remove(entity: &mut EntityWorldMut) {
+        entity.remove::<Note>();
+    }
+
+    ComponentDescriptor {
+        id: "Note",
+        version: 1,
+        default: default_value,
+        schema,
+        category: ComponentCategory::ScriptData,
+        read,
+        write,
+        insert: Some(insert),
+        remove: Some(remove),
+        migrate: None,
+    }
+}
+
+fn read_leaves(
+    world: &EngineWorld,
+    registry: &ComponentRegistry,
+    id: &str,
+    entity: Entity,
+) -> Option<Leaves> {
+    let descriptor = registry.get(id).expect("descriptor is registered");
+    let entity_ref = world.world().get_entity(entity).ok()?;
+    (descriptor.read)(&entity_ref)
+}
+
+/// Every registered component's leaves on one entity, in registry order.
+fn entity_snapshot(
+    world: &EngineWorld,
+    registry: &ComponentRegistry,
+    entity: Entity,
+) -> Vec<(&'static str, Option<Leaves>)> {
+    registry
+        .ids()
+        .map(|id| (id, read_leaves(world, registry, id, entity)))
+        .collect()
+}
+
+/// Every writable and non-writable builtin component on one entity, with a
+/// derived global transform cached the way the scene loader leaves it.
+fn spawn_full_entity(world: &mut EngineWorld) -> Entity {
+    let local = LocalTransform {
+        translation: Vec2::new(5.0, -3.0),
+        rotation: 0.5,
+        scale: Vec2::new(2.0, 2.0),
+    };
+    world
+        .world_mut()
+        .spawn((
+            local,
+            GlobalTransform::from_local(local),
+            SpriteSize(24.0),
+            Team(0),
+            Health(7.0, 9.0),
+            Velocity(Vec2::new(1.0, 2.0)),
+            RenderOrder {
+                layer: 1,
+                z: -2,
+                y_sort: false,
+            },
+            VisibilityLayer(2),
+            Player,
+        ))
+        .id()
 }
 
 #[test]
@@ -597,4 +724,465 @@ fn prefab_insert_rejects_invalid_structure() {
         .and_then(|file| file.node(1))
         .map(|node| node.name.as_str());
     assert_eq!(stored, Some("valid"), "previous entry stays intact");
+}
+
+#[test]
+fn attachable_builtins_insert_their_default_and_remove_cleanly() {
+    let registry = ComponentRegistry::with_builtins();
+    let cases: Vec<(&str, Leaves)> = vec![
+        ("SpriteSize", vec![("size", FieldValue::F32(16.0))]),
+        ("Team", vec![("value", FieldValue::U8(1))]),
+        (
+            "Health",
+            vec![
+                ("current", FieldValue::F32(10.0)),
+                ("max", FieldValue::F32(10.0)),
+            ],
+        ),
+        (
+            "Velocity",
+            vec![
+                ("value.x", FieldValue::F32(0.0)),
+                ("value.y", FieldValue::F32(0.0)),
+            ],
+        ),
+        ("Player", Vec::new()),
+        ("Monster", Vec::new()),
+        ("Hitbox", Vec::new()),
+    ];
+
+    let mut world = EngineWorld::new();
+    for (id, default_leaves) in cases {
+        let descriptor = registry.get(id).expect("builtin descriptor is registered");
+        let insert = descriptor
+            .insert
+            .expect("attachable component has an insert");
+        let remove = descriptor
+            .remove
+            .expect("attachable component has a remove");
+        let entity = world.world_mut().spawn_empty().id();
+
+        assert_eq!(
+            read_leaves(&world, &registry, id, entity),
+            None,
+            "{id} reads nothing before the insert"
+        );
+        {
+            let mut entity_mut = world.world_mut().entity_mut(entity);
+            insert(&mut entity_mut).expect("the registry default inserts");
+        }
+        assert_eq!(
+            read_leaves(&world, &registry, id, entity),
+            Some(default_leaves),
+            "{id} reads its default after the insert"
+        );
+        {
+            let mut entity_mut = world.world_mut().entity_mut(entity);
+            remove(&mut entity_mut);
+        }
+        assert_eq!(
+            read_leaves(&world, &registry, id, entity),
+            None,
+            "{id} reads nothing after the remove"
+        );
+    }
+}
+
+#[test]
+fn builtin_descriptors_agree_on_attachable() {
+    let registry = ComponentRegistry::with_builtins();
+    let expected = [
+        ("Transform", false),
+        ("RenderOrder", false),
+        ("VisibilityLayer", false),
+        ("SpriteSize", true),
+        ("Health", true),
+        ("Hitbox", true),
+        ("Monster", true),
+        ("Player", true),
+        ("Team", true),
+        ("Velocity", true),
+        ("SceneNode", false),
+    ];
+    for (id, attachable) in expected {
+        let descriptor = registry.get(id).expect("builtin descriptor is registered");
+        assert_eq!(
+            descriptor.insert.is_some(),
+            descriptor.remove.is_some(),
+            "{id} keeps insert and remove together"
+        );
+        assert_eq!(descriptor.insert.is_some(), attachable, "{id} insert");
+        assert_eq!(descriptor.attachable(), attachable, "{id} attachable()");
+    }
+}
+
+#[test]
+fn adding_a_sprite_size_supplies_the_default_team() {
+    let registry = ComponentRegistry::with_builtins();
+    let insert = registry
+        .get("SpriteSize")
+        .expect("SpriteSize is registered")
+        .insert
+        .expect("SpriteSize is attachable");
+
+    let mut world = EngineWorld::new();
+    for (initial_team, expected_team) in [(None, 1), (Some(Team(4)), 4)] {
+        let node = world
+            .world_mut()
+            .spawn(SceneNodeMeta {
+                source_id: 1,
+                source_asset: AssetGuid::nil(),
+                local_id: 1,
+                name: "Node".to_owned(),
+                order: 0,
+            })
+            .id();
+        if let Some(team) = initial_team {
+            world.world_mut().entity_mut(node).insert(team);
+        }
+        {
+            let mut entity_mut = world.world_mut().entity_mut(node);
+            insert(&mut entity_mut).expect("SpriteSize inserts");
+        }
+        assert_eq!(
+            read_leaves(&world, &registry, "SpriteSize", node),
+            Some(vec![("size", FieldValue::F32(16.0))])
+        );
+        assert_eq!(
+            read_leaves(&world, &registry, "Team", node),
+            Some(vec![("value", FieldValue::U8(expected_team))]),
+            "a sprite gets the default team unless one was present"
+        );
+    }
+}
+
+#[test]
+fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
+    let registry = ComponentRegistry::with_builtins();
+    for (component, field, kind) in [
+        ("Transform", "translation.x", FieldKind::F32),
+        ("Transform", "translation.y", FieldKind::F32),
+        ("Transform", "rotation", FieldKind::F32),
+        ("Transform", "scale.x", FieldKind::F32),
+        ("Transform", "scale.y", FieldKind::F32),
+        ("SpriteSize", "size", FieldKind::F32),
+        ("RenderOrder", "layer", FieldKind::I16),
+        ("RenderOrder", "z", FieldKind::I32),
+        ("RenderOrder", "y_sort", FieldKind::Bool),
+        ("VisibilityLayer", "value", FieldKind::U8),
+        ("Team", "value", FieldKind::U8),
+        ("Health", "current", FieldKind::F32),
+        ("Health", "max", FieldKind::F32),
+        ("Velocity", "value.x", FieldKind::F32),
+        ("Velocity", "value.y", FieldKind::F32),
+    ] {
+        assert_eq!(
+            registry.leaf_kind(component, field),
+            Ok(kind),
+            "{component}.{field}"
+        );
+    }
+
+    // Derived leaves are read-only.
+    for (component, field) in [
+        ("Transform", "world_translation.x"),
+        ("Transform", "world_translation.y"),
+        ("Transform", "world_rotation"),
+        ("Transform", "world_scale.x"),
+        ("Transform", "world_scale.y"),
+        ("SceneNode", "name"),
+    ] {
+        match registry.leaf_kind(component, field) {
+            Err(ComponentError::ReadOnlyField {
+                id,
+                field: reported,
+            }) => {
+                assert_eq!(id, component);
+                assert_eq!(reported, field);
+            }
+            other => panic!("{component}.{field}: expected ReadOnlyField, got {other:?}"),
+        }
+    }
+
+    // Unknown leaves: a typo, a missing axis, a vector's bare name and the
+    // fields of a label (which has none).
+    for (component, field) in [
+        ("Transform", "translation.z"),
+        ("Transform", "translation"),
+        ("Transform", "Rotation"),
+        ("Velocity", "value"),
+        ("Team", "team"),
+        ("VisibilityLayer", "layer"),
+        ("Health", "max.0"),
+        ("Player", "value"),
+    ] {
+        match registry.leaf_kind(component, field) {
+            Err(ComponentError::UnknownField {
+                id,
+                field: reported,
+            }) => {
+                assert_eq!(id, component);
+                assert_eq!(reported, field);
+            }
+            other => panic!("{component}.{field}: expected UnknownField, got {other:?}"),
+        }
+    }
+
+    match registry.leaf_kind("NoSuchComponent", "size") {
+        Err(ComponentError::UnknownComponent(id)) => assert_eq!(id, "NoSuchComponent"),
+        other => panic!("expected UnknownComponent, got {other:?}"),
+    }
+}
+
+#[test]
+fn write_rejects_an_absent_component_without_touching_the_world() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = world.world_mut().spawn(Team(2)).id();
+    let before = entity_snapshot(&world, &registry, entity);
+
+    for (id, field, value) in [
+        ("SpriteSize", "size", FieldValue::F32(8.0)),
+        ("Health", "current", FieldValue::F32(1.0)),
+        ("Velocity", "value.x", FieldValue::F32(1.0)),
+        ("RenderOrder", "z", FieldValue::I32(1)),
+        ("Transform", "translation.x", FieldValue::F32(1.0)),
+        ("VisibilityLayer", "value", FieldValue::U8(3)),
+    ] {
+        let write = registry.get(id).expect("descriptor is registered").write;
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        assert!(
+            write(&mut entity_mut, field, value).is_err(),
+            "{id}.{field} fails when the entity carries no {id}"
+        );
+    }
+    assert_eq!(
+        entity_snapshot(&world, &registry, entity),
+        before,
+        "failed writes leave the world untouched"
+    );
+}
+
+#[test]
+fn write_rejects_a_value_kind_mismatch_without_touching_the_world() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = spawn_full_entity(&mut world);
+    let before = entity_snapshot(&world, &registry, entity);
+
+    for (id, field, value) in [
+        ("Transform", "translation.x", FieldValue::Bool(true)),
+        ("Transform", "rotation", FieldValue::I32(1)),
+        ("RenderOrder", "layer", FieldValue::F32(1.0)),
+        ("RenderOrder", "z", FieldValue::I16(1)),
+        ("RenderOrder", "y_sort", FieldValue::U8(1)),
+        ("SpriteSize", "size", FieldValue::I32(1)),
+        ("Team", "value", FieldValue::F32(1.0)),
+        ("VisibilityLayer", "value", FieldValue::I32(1)),
+        ("Health", "current", FieldValue::String("full".to_owned())),
+        ("Velocity", "value.y", FieldValue::Bool(false)),
+    ] {
+        let write = registry.get(id).expect("descriptor is registered").write;
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        assert!(
+            write(&mut entity_mut, field, value).is_err(),
+            "{id}.{field} rejects a value of another kind"
+        );
+    }
+    assert_eq!(
+        entity_snapshot(&world, &registry, entity),
+        before,
+        "failed writes leave the world untouched"
+    );
+}
+
+#[test]
+fn write_rejects_a_read_only_or_unknown_leaf_without_touching_the_world() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = world
+        .world_mut()
+        .spawn((
+            LocalTransform::default(),
+            SceneNodeMeta {
+                source_id: 1,
+                source_asset: AssetGuid::nil(),
+                local_id: 1,
+                name: "Node".to_owned(),
+                order: 0,
+            },
+        ))
+        .id();
+    let before = entity_snapshot(&world, &registry, entity);
+
+    for (id, field, value) in [
+        ("Transform", "world_translation.x", FieldValue::F32(9.0)),
+        ("Transform", "translation", FieldValue::F32(9.0)),
+        (
+            "SceneNode",
+            "name",
+            FieldValue::String("Renamed".to_owned()),
+        ),
+        ("Player", "value", FieldValue::U8(1)),
+    ] {
+        let write = registry.get(id).expect("descriptor is registered").write;
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        assert!(
+            write(&mut entity_mut, field, value).is_err(),
+            "{id}.{field} is not a writable leaf"
+        );
+    }
+    assert_eq!(
+        entity_snapshot(&world, &registry, entity),
+        before,
+        "failed writes leave the world untouched"
+    );
+}
+
+#[test]
+fn write_changes_only_the_targeted_leaf() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = spawn_full_entity(&mut world);
+
+    for (id, field, value) in [
+        ("Transform", "translation.x", FieldValue::F32(42.5)),
+        ("Transform", "rotation", FieldValue::F32(1.25)),
+        ("Transform", "scale.y", FieldValue::F32(3.0)),
+        ("RenderOrder", "layer", FieldValue::I16(7)),
+        ("RenderOrder", "z", FieldValue::I32(-5)),
+        ("RenderOrder", "y_sort", FieldValue::Bool(true)),
+        ("SpriteSize", "size", FieldValue::F32(8.0)),
+        ("Team", "value", FieldValue::U8(3)),
+        ("VisibilityLayer", "value", FieldValue::U8(1)),
+        ("Health", "current", FieldValue::F32(2.5)),
+        ("Health", "max", FieldValue::F32(11.0)),
+        ("Velocity", "value.x", FieldValue::F32(-1.5)),
+        ("Velocity", "value.y", FieldValue::F32(4.0)),
+    ] {
+        let before = entity_snapshot(&world, &registry, entity);
+        {
+            let write = registry.get(id).expect("descriptor is registered").write;
+            let mut entity_mut = world.world_mut().entity_mut(entity);
+            write(&mut entity_mut, field, value.clone())
+                .expect("a writable leaf accepts a value of its own kind");
+        }
+        let after = entity_snapshot(&world, &registry, entity);
+
+        let mut expected = before;
+        let (_, leaves) = expected
+            .iter_mut()
+            .find(|(component, _)| *component == id)
+            .expect("the component is in the snapshot");
+        let leaves = leaves.as_mut().expect("the entity carries the component");
+        let leaf = leaves
+            .iter_mut()
+            .find(|(path, _)| *path == field)
+            .expect("the leaf is in the read surface");
+        leaf.1 = value;
+        assert_eq!(after, expected, "{id}.{field} changes exactly one leaf");
+    }
+}
+
+#[test]
+fn visibility_layer_writes_stay_inside_the_masked_slots() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = spawn_full_entity(&mut world);
+    let write = registry
+        .get("VisibilityLayer")
+        .expect("VisibilityLayer is registered")
+        .write;
+
+    for slot in [0, LAYER_COUNT - 1] {
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        write(&mut entity_mut, "value", FieldValue::U8(slot))
+            .expect("a slot with a mask bit is writable");
+        assert_eq!(
+            read_leaves(&world, &registry, "VisibilityLayer", entity),
+            Some(vec![("value", FieldValue::U8(slot))])
+        );
+    }
+
+    let before = entity_snapshot(&world, &registry, entity);
+    for slot in [LAYER_COUNT, u8::MAX] {
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        assert!(
+            write(&mut entity_mut, "value", FieldValue::U8(slot)).is_err(),
+            "slot {slot} has no mask bit and is rejected"
+        );
+    }
+    assert_eq!(
+        entity_snapshot(&world, &registry, entity),
+        before,
+        "failed writes leave the world untouched"
+    );
+}
+
+#[test]
+fn a_test_registered_string_field_writes_through_the_same_path() {
+    let mut registry = ComponentRegistry::with_builtins();
+    registry
+        .register(note_descriptor())
+        .expect("the test component registers once");
+    let descriptor = registry.get("Note").expect("Note is registered");
+    assert_eq!(registry.leaf_kind("Note", "text"), Ok(FieldKind::String));
+
+    let mut world = EngineWorld::new();
+    let entity = world.world_mut().spawn_empty().id();
+    {
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        (descriptor.insert.expect("Note is attachable"))(&mut entity_mut)
+            .expect("the default inserts");
+    }
+    assert_eq!(
+        read_leaves(&world, &registry, "Note", entity),
+        Some(vec![("text", FieldValue::String(String::new()))]),
+        "the inserted note starts empty"
+    );
+
+    {
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        (descriptor.write)(
+            &mut entity_mut,
+            "text",
+            FieldValue::String("hello".to_owned()),
+        )
+        .expect("a string leaf accepts a string");
+    }
+    assert_eq!(
+        read_leaves(&world, &registry, "Note", entity),
+        Some(vec![("text", FieldValue::String("hello".to_owned()))])
+    );
+
+    {
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        assert!(
+            (descriptor.write)(&mut entity_mut, "text", FieldValue::Bool(true)).is_err(),
+            "a foreign kind is rejected"
+        );
+    }
+    {
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        assert!(
+            (descriptor.write)(
+                &mut entity_mut,
+                "body",
+                FieldValue::String("other".to_owned())
+            )
+            .is_err(),
+            "an unknown leaf is rejected"
+        );
+    }
+    assert_eq!(
+        read_leaves(&world, &registry, "Note", entity),
+        Some(vec![("text", FieldValue::String("hello".to_owned()))]),
+        "failed writes keep the previous value"
+    );
+
+    {
+        let mut entity_mut = world.world_mut().entity_mut(entity);
+        (descriptor.remove.expect("Note is attachable"))(&mut entity_mut);
+    }
+    assert_eq!(read_leaves(&world, &registry, "Note", entity), None);
 }

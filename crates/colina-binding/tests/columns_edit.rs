@@ -2,6 +2,31 @@
 //! simulation stands still) reaches the columns without a tick having run.
 
 use colina_binding::{AppSim, STEP};
+use colina_engine::component::{ComponentRegistry, FieldValue};
+use colina_engine::{AssetGuid, EntityHandle, PrefabLibrary};
+
+/// Two root nodes: `Arena` is a sprite at x = 100, `Marker` carries only a
+/// transform. Handles are the file-local ids (1 and 2).
+const SCENE: &str = r#"{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 3,
+  "nodes": [
+    {"id": 1, "parent": null, "order": 0, "name": "Arena", "components": {"Transform": {"translation": [100, 200]}, "SpriteSize": 16, "Team": 1}},
+    {"id": 2, "parent": null, "order": 1, "name": "Marker", "components": {"Transform": {"translation": [5, 6]}}}
+  ]
+}"#;
+
+fn scene_sim() -> AppSim {
+    let sim = AppSim::boot("function update(dt) {}");
+    sim.engine
+        .borrow_mut()
+        .spawn_scene_file(SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the two-node scene loads");
+    sim
+}
+
+fn builtin_registry() -> ComponentRegistry {
+    ComponentRegistry::with_builtins()
+}
 
 fn spawn_lattice(sim: &mut AppSim, n: usize) {
     let mut engine = sim.engine.borrow_mut();
@@ -87,6 +112,138 @@ fn refresh_columns_changes_nothing_when_the_columns_are_current() {
     assert!(sim.engine.borrow().sprites().lent());
     assert_eq!(sim.engine.borrow().sprites().generation(), generation);
     assert_eq!(sim.eval_script_f64("sumX()").unwrap(), before);
+}
+
+#[test]
+fn a_field_write_outside_tick_reaches_the_owned_columns() {
+    let mut sim = scene_sim();
+    for _ in 0..3 {
+        sim.tick(STEP);
+    }
+    let (elapsed, frames) = (sim.elapsed(), sim.frames);
+    let registry = builtin_registry();
+
+    sim.engine
+        .borrow_mut()
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "Transform",
+            "translation.x",
+            FieldValue::F32(640.0),
+        )
+        .expect("the translation writes");
+    sim.engine
+        .borrow_mut()
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SpriteSize",
+            "size",
+            FieldValue::F32(32.0),
+        )
+        .expect("the size writes");
+    // A field write leaves the structure revision alone, so a staleness-guarded
+    // refresh would skip it; the edit sync must re-read unconditionally.
+    sim.sync_after_edit();
+
+    let (x, size) = sim.with_sprite_columns(|cols| (cols.x[0], cols.size[0]));
+    assert_eq!(x, 640.0, "the written translation is in the x column");
+    assert_eq!(size, 32.0, "the written size is in the size column");
+    assert!(!sim.engine.borrow().sprites().lent());
+    assert_eq!(sim.elapsed(), elapsed, "the edit sync does not tick");
+    assert_eq!(sim.frames, frames, "the edit sync does not tick");
+}
+
+#[test]
+fn a_field_write_outside_tick_reaches_the_lent_buffers() {
+    let mut sim = scene_sim();
+    sim.tick(STEP);
+    sim.eval_script(LEND).expect("the columns lend");
+    let generation = sim.engine.borrow().sprites().generation();
+    let (elapsed, frames) = (sim.elapsed(), sim.frames);
+    assert_eq!(sim.eval_script_f64("sumX()").unwrap(), 100.0);
+
+    let registry = builtin_registry();
+    sim.engine
+        .borrow_mut()
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "Transform",
+            "translation.x",
+            FieldValue::F32(700.0),
+        )
+        .expect("the translation writes");
+    sim.sync_after_edit();
+
+    assert!(
+        sim.engine.borrow().sprites().lent(),
+        "a steady edit keeps the lent buffers"
+    );
+    assert_eq!(sim.engine.borrow().sprites().generation(), generation);
+    assert_eq!(sim.eval_script_f64("sumX()").unwrap(), 700.0);
+    assert_eq!(sim.elapsed(), elapsed, "the edit sync does not tick");
+    assert_eq!(sim.frames, frames, "the edit sync does not tick");
+}
+
+#[test]
+fn component_edits_move_the_sprite_set_without_a_tick() {
+    let mut sim = scene_sim();
+    sim.sync_after_edit();
+    assert_eq!(sim.sprite_count(), 1, "only the Arena node is a sprite");
+
+    let registry = builtin_registry();
+    let before = sim.engine.borrow().structure_rev();
+    sim.engine
+        .borrow_mut()
+        .add_component(&registry, EntityHandle::Local(2), "SpriteSize")
+        .expect("SpriteSize adds");
+    sim.sync_after_edit();
+    assert_eq!(sim.sprite_count(), 2, "the added sprite joins the columns");
+    assert!(sim.engine.borrow().structure_rev() > before);
+
+    let before = sim.engine.borrow().structure_rev();
+    sim.engine
+        .borrow_mut()
+        .remove_component(&registry, EntityHandle::Local(2), "SpriteSize")
+        .expect("SpriteSize removes");
+    sim.sync_after_edit();
+    assert_eq!(
+        sim.sprite_count(),
+        1,
+        "the removed sprite leaves the columns"
+    );
+    assert!(sim.engine.borrow().structure_rev() > before);
+    assert_eq!(sim.frames, 0, "no tick ran");
+}
+
+#[test]
+fn a_component_edit_rebuilds_lent_columns_and_tombstones_the_old_view() {
+    let mut sim = scene_sim();
+    sim.tick(STEP);
+    sim.eval_script(LEND).expect("the columns lend");
+    assert!(sim.engine.borrow().sprites().lent());
+    let generation = sim.engine.borrow().sprites().generation();
+
+    let registry = builtin_registry();
+    sim.engine
+        .borrow_mut()
+        .add_component(&registry, EntityHandle::Local(2), "SpriteSize")
+        .expect("SpriteSize adds");
+    sim.sync_after_edit();
+
+    assert!(
+        !sim.engine.borrow().sprites().lent(),
+        "the borrower rebuilt the rows"
+    );
+    assert!(
+        sim.engine.borrow().sprites().generation() > generation,
+        "the structural edit bumps the generation"
+    );
+    assert_eq!(sim.sprite_count(), 2);
+    let err = sim.eval_script_f64("sumX()").unwrap_err();
+    assert!(err.contains("stale"), "the old view is tombstoned: {err}");
 }
 
 #[test]

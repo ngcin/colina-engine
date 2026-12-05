@@ -182,26 +182,44 @@ impl AppSim {
     }
 
     /// One deterministic engine tick + one script `update(dt)` callback.
-    /// Lent-state follow-up (column-store lending channel): structural change -> detach + tombstone
-    /// + engine rebuild; steady state -> the no-JS window writes ECS values into the same JS memory.
     pub fn tick(&mut self, dt: f32) {
         let outcome = self.engine.borrow_mut().tick(dt);
-        if self.engine.borrow().sprites().lent() {
-            match outcome {
-                Refresh::Structural(new_gen) => self.reconcile_structural(new_gen),
-                Refresh::Steady(_) => {
-                    let Self { vm, engine, .. } = self;
-                    if let Some(vm) = vm.as_ref() {
-                        if let Err(msg) = vm.with_ctx(|js| crate::soa::write_lent_xy(js, engine)) {
-                            log::error!("[colina] SoA write window failed: {msg}");
-                        }
+        self.follow_lent(outcome);
+        self.call_callback("update", dt);
+        self.accumulator = (self.accumulator - dt).max(0.0);
+        self.frames += 1;
+    }
+
+    /// Lent-state follow-up after a column refresh (column-store lending channel): structural
+    /// change -> detach + tombstone + engine rebuild; steady state -> the no-JS window writes
+    /// ECS values into the same JS memory.
+    fn follow_lent(&mut self, outcome: Refresh) {
+        if !self.engine.borrow().sprites().lent() {
+            return;
+        }
+        match outcome {
+            Refresh::Structural(new_gen) => self.reconcile_structural(new_gen),
+            Refresh::Steady(_) => {
+                let Self { vm, engine, .. } = self;
+                if let Some(vm) = vm.as_ref() {
+                    if let Err(msg) = vm.with_ctx(|js| crate::soa::write_lent_xy(js, engine)) {
+                        log::error!("[colina] SoA write window failed: {msg}");
                     }
                 }
             }
         }
-        self.call_callback("update", dt);
-        self.accumulator = (self.accumulator - dt).max(0.0);
-        self.frames += 1;
+    }
+
+    /// Bring the column store to the current ECS state after an authoring edit
+    /// outside [`tick`](Self::tick). Unlike [`refresh_columns`](Self::refresh_columns)
+    /// this re-reads unconditionally: a field write leaves the structure
+    /// revision alone, so a staleness check would miss it. The refresh is
+    /// followed by the same lending step a tick runs. The simulation does not
+    /// advance: `frames`, the accumulator and `elapsed` stay put, and the next
+    /// `frame()` draws the edited world.
+    pub fn sync_after_edit(&mut self) {
+        let outcome = self.engine.borrow_mut().refresh_sprites();
+        self.follow_lent(outcome);
     }
 
     /// Bring the column store up to date after the ECS changed outside

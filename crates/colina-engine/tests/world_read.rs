@@ -352,6 +352,18 @@ fn component_info_json_exports_every_kind() {
         BTreeSet::from(["f32", "vec2", "bool", "i32", "i16", "u8", "string"])
     );
 
+    for component in components {
+        let id = component["id"].as_str().expect("every entry has an id");
+        let descriptor = registry
+            .get(id)
+            .expect("every exported component is registered");
+        assert_eq!(
+            component["attachable"].as_bool(),
+            Some(descriptor.attachable()),
+            "{id} exports the descriptor's attachability"
+        );
+    }
+
     let transform = components
         .iter()
         .find(|component| component["id"] == "Transform")
@@ -391,6 +403,7 @@ fn component_info_json_exports_every_kind() {
         "id",
         "version",
         "category",
+        "attachable",
         "fields",
         "name",
         "kind",

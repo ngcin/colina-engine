@@ -8,6 +8,7 @@
 pub mod component;
 pub mod components;
 pub mod det;
+pub mod edit;
 pub mod identity;
 pub mod inspect;
 pub mod layers;
@@ -27,13 +28,14 @@ pub mod world;
 
 pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
-    FieldSchema, FieldValue, ReadFn,
+    FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,
 };
 pub use components::{EntityKind, OverlayQuad};
 pub use det::{
     engine_10k, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED, ENGINE_10K_CHECKPOINTS,
     ENGINE_10K_MONSTERS,
 };
+pub use edit::{EditError, NewNode};
 pub use identity::{
     AssetGuid, AuthoringId, EntityHandle, EntityId, OrderSerial, OrderSerialAllocator,
 };
@@ -59,4 +61,4 @@ pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
     GlobalTransform, LocalTransform, TransformError,
 };
-pub use world::{EngineWorld, SpawnCounter};
+pub use world::{EngineWorld, LocalIdAllocator, SpawnCounter};

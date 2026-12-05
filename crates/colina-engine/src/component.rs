@@ -8,13 +8,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bevy_ecs::component::Component;
-use bevy_ecs::world::EntityRef;
+use bevy_ecs::world::{EntityRef, EntityWorldMut};
 use serde_json::Value;
 
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
-use crate::layers::VisibilityLayer;
+use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
-use crate::scene_runtime::SceneNodeMeta;
+use crate::scene_runtime::{
+    parse_health, parse_sprite_size, parse_team, parse_velocity, SceneNodeMeta,
+};
 use crate::transform::{GlobalTransform, LocalTransform};
 
 /// Field kind used to generate schemas / inspectors and to validate values.
@@ -128,6 +130,18 @@ impl serde::Serialize for FieldValue {
 /// `"translation.x"`); an entity without the component reads `None`.
 pub type ReadFn = fn(&EntityRef) -> Option<Vec<(&'static str, FieldValue)>>;
 
+/// Writes one writable leaf of a component present on one entity. A missing
+/// component, an unknown leaf and a value of another kind each fail without
+/// touching the world.
+pub type WriteFn = fn(&mut EntityWorldMut, &str, FieldValue) -> Result<(), String>;
+
+/// Adds the component to one entity, built from the descriptor's own default
+/// through the same parser the scene loader uses.
+pub type InsertFn = fn(&mut EntityWorldMut) -> Result<(), String>;
+
+/// Removes the component from one entity.
+pub type RemoveFn = fn(&mut EntityWorldMut);
+
 /// Migration callback from an older component version to the current one.
 pub type MigrateFn = fn(u32, &mut Value) -> Result<(), String>;
 
@@ -147,8 +161,24 @@ pub struct ComponentDescriptor {
     pub category: ComponentCategory,
     /// Live read of this component's fields (leaf paths) from one entity.
     pub read: ReadFn,
+    /// Writes one writable leaf; a descriptor without writable fields rejects
+    /// every write.
+    pub write: WriteFn,
+    /// Adds the component from [`ComponentDescriptor::default`]; `None` means
+    /// the component is not attachable.
+    pub insert: Option<InsertFn>,
+    /// Removes the component; `None` means the component is not attachable.
+    pub remove: Option<RemoveFn>,
     /// Optional migration from an older version; `None` means no migration path.
     pub migrate: Option<MigrateFn>,
+}
+
+impl ComponentDescriptor {
+    /// Whether an authoring edit may add and remove this component. Insert and
+    /// remove always travel together, so one of them answers for both.
+    pub fn attachable(&self) -> bool {
+        self.insert.is_some()
+    }
 }
 
 /// Registry of engine component descriptors, keyed by stable string id.
@@ -173,9 +203,9 @@ impl ComponentRegistry {
             team_descriptor(),
             health_descriptor(),
             velocity_descriptor(),
-            tag_descriptor("Player", read_tag::<Player>),
-            tag_descriptor("Monster", read_tag::<Monster>),
-            tag_descriptor("Hitbox", read_tag::<Hitbox>),
+            tag_descriptor::<Player>("Player"),
+            tag_descriptor::<Monster>("Monster"),
+            tag_descriptor::<Hitbox>("Hitbox"),
             scene_node_descriptor(),
         ] {
             // Builtin ids are distinct compile-time constants, so a duplicate
@@ -207,6 +237,20 @@ impl ComponentRegistry {
 
     pub fn default_value(&self, id: &str) -> Option<Value> {
         self.descriptors.get(id).map(|d| (d.default)())
+    }
+
+    /// Kind of one writable leaf of component `id`.
+    ///
+    /// A scalar field's writable leaf is its name; a vector field writes one
+    /// axis at a time as `"<name>.x"` / `"<name>.y"` and reports `f32`. A
+    /// derived (read-only) field, an unknown field and an unknown component
+    /// each fail.
+    pub fn leaf_kind(&self, id: &str, field: &str) -> Result<FieldKind, ComponentError> {
+        let descriptor = self
+            .descriptors
+            .get(id)
+            .ok_or_else(|| ComponentError::UnknownComponent(id.to_owned()))?;
+        leaf_kind_of(descriptor, field)
     }
 
     pub fn migrate(
@@ -252,11 +296,19 @@ impl ComponentRegistry {
     }
 }
 
-/// Registration / lookup / migration failures. Displayed as red text, never panics.
+/// Registration / lookup / write-plane failures. Displayed as red text, never panics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComponentError {
     DuplicateId(String),
     UnknownComponent(String),
+    UnknownField {
+        id: String,
+        field: String,
+    },
+    ReadOnlyField {
+        id: String,
+        field: String,
+    },
     MigrationFailed {
         id: String,
         from: u32,
@@ -271,6 +323,12 @@ impl fmt::Display for ComponentError {
                 write!(f, "component id \"{id}\" is registered twice")
             }
             ComponentError::UnknownComponent(id) => write!(f, "unknown component \"{id}\""),
+            ComponentError::UnknownField { id, field } => {
+                write!(f, "component \"{id}\" has no field \"{field}\"")
+            }
+            ComponentError::ReadOnlyField { id, field } => {
+                write!(f, "field \"{field}\" of component \"{id}\" is read-only")
+            }
             ComponentError::MigrationFailed { id, from, message } => {
                 write!(
                     f,
@@ -338,6 +396,9 @@ fn transform_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::Transform,
         read: read_transform,
+        write: write_transform,
+        insert: None,
+        remove: None,
         migrate: None,
     }
 }
@@ -358,6 +419,9 @@ fn sprite_size_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::Render,
         read: read_sprite_size,
+        write: write_sprite_size,
+        insert: Some(insert_sprite_size),
+        remove: Some(remove_sprite_size),
         migrate: None,
     }
 }
@@ -392,12 +456,16 @@ fn render_order_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::Render,
         read: read_render_order,
+        write: write_render_order,
+        insert: None,
+        remove: None,
         migrate: None,
     }
 }
 
 /// Visibility-layer slot as a plain integer; draw order stays on
-/// `RenderOrder`.
+/// `RenderOrder`. Every spawned node carries the component, so the slot is
+/// writable but the component is not attachable.
 fn visibility_layer_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         id: "VisibilityLayer",
@@ -414,6 +482,9 @@ fn visibility_layer_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::Render,
         read: read_visibility_layer,
+        write: write_visibility_layer,
+        insert: None,
+        remove: None,
         migrate: None,
     }
 }
@@ -434,6 +505,9 @@ fn team_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::Gameplay,
         read: read_team,
+        write: write_team,
+        insert: Some(insert_team),
+        remove: Some(remove_team),
         migrate: None,
     }
 }
@@ -462,6 +536,9 @@ fn health_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::Gameplay,
         read: read_health,
+        write: write_health,
+        insert: Some(insert_health),
+        remove: Some(remove_health),
         migrate: None,
     }
 }
@@ -482,12 +559,16 @@ fn velocity_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::Gameplay,
         read: read_velocity,
+        write: write_velocity,
+        insert: Some(insert_velocity),
+        remove: Some(remove_velocity),
         migrate: None,
     }
 }
 
-/// Label components carry presence only: no fields and no authoring payload.
-fn tag_descriptor(id: &'static str, read: ReadFn) -> ComponentDescriptor {
+/// Label components carry presence only: no fields, no authoring payload and no
+/// writable leaf. They are attachable; adding one inserts the marker component.
+fn tag_descriptor<T: Component + Default>(id: &'static str) -> ComponentDescriptor {
     static NO_FIELDS: &[FieldSchema] = &[];
     ComponentDescriptor {
         id,
@@ -495,7 +576,10 @@ fn tag_descriptor(id: &'static str, read: ReadFn) -> ComponentDescriptor {
         default: || Value::Null,
         schema: || NO_FIELDS,
         category: ComponentCategory::Gameplay,
-        read,
+        read: read_tag::<T>,
+        write: write_label,
+        insert: Some(insert_tag::<T>),
+        remove: Some(remove_tag::<T>),
         migrate: None,
     }
 }
@@ -520,6 +604,9 @@ fn scene_node_descriptor() -> ComponentDescriptor {
         },
         category: ComponentCategory::EditorMeta,
         read: read_scene_node,
+        write: write_scene_node,
+        insert: None,
+        remove: None,
         migrate: None,
     }
 }
@@ -602,4 +689,304 @@ fn read_scene_node(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>
     entity
         .get::<SceneNodeMeta>()
         .map(|meta| vec![("name", FieldValue::String(meta.name.clone()))])
+}
+
+/// Kind of a leaf value as it travels through the write plane. A vector field
+/// writes one axis at a time, so `Vec2` has no leaf form here.
+fn value_kind(value: &FieldValue) -> FieldKind {
+    match value {
+        FieldValue::F32(_) => FieldKind::F32,
+        FieldValue::Bool(_) => FieldKind::Bool,
+        FieldValue::I32(_) => FieldKind::I32,
+        FieldValue::I16(_) => FieldKind::I16,
+        FieldValue::U8(_) => FieldKind::U8,
+        FieldValue::String(_) => FieldKind::String,
+    }
+}
+
+/// Writable leaf kind of `field` inside `descriptor`; the shared rule behind
+/// [`ComponentRegistry::leaf_kind`] and every write function.
+fn leaf_kind_of(
+    descriptor: &ComponentDescriptor,
+    field: &str,
+) -> Result<FieldKind, ComponentError> {
+    for entry in (descriptor.schema)() {
+        let leaf = match entry.kind {
+            // A vector field writes one axis at a time, as an f32.
+            FieldKind::Vec2 => is_axis_leaf(field, entry.name).then_some(FieldKind::F32),
+            kind => (field == entry.name).then_some(kind),
+        };
+        let Some(kind) = leaf else { continue };
+        if entry.read_only {
+            return Err(ComponentError::ReadOnlyField {
+                id: descriptor.id.to_owned(),
+                field: field.to_owned(),
+            });
+        }
+        return Ok(kind);
+    }
+    Err(ComponentError::UnknownField {
+        id: descriptor.id.to_owned(),
+        field: field.to_owned(),
+    })
+}
+
+/// Whether `field` is `"<name>.x"` or `"<name>.y"` for the vector `name`.
+fn is_axis_leaf(field: &str, name: &str) -> bool {
+    field
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|axis| axis == "x" || axis == "y")
+}
+
+/// Rejects a field that is not a writable leaf of `descriptor`.
+fn accept_writable_leaf(descriptor: &ComponentDescriptor, field: &str) -> Result<(), String> {
+    leaf_kind_of(descriptor, field)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn kind_mismatch(id: &'static str, field: &str, expected: FieldKind, got: &FieldValue) -> String {
+    format!(
+        "field \"{field}\" of component \"{id}\" expects {}, got {}",
+        expected.as_str(),
+        value_kind(got).as_str()
+    )
+}
+
+fn absent_component(id: &'static str) -> String {
+    format!("entity has no component \"{id}\"")
+}
+
+fn unknown_leaf(id: &'static str, field: &str) -> String {
+    format!("component \"{id}\" has no writable field \"{field}\"")
+}
+
+fn expect_f32(id: &'static str, field: &str, value: FieldValue) -> Result<f32, String> {
+    match value {
+        FieldValue::F32(value) => Ok(value),
+        other => Err(kind_mismatch(id, field, FieldKind::F32, &other)),
+    }
+}
+
+fn expect_i32(id: &'static str, field: &str, value: FieldValue) -> Result<i32, String> {
+    match value {
+        FieldValue::I32(value) => Ok(value),
+        other => Err(kind_mismatch(id, field, FieldKind::I32, &other)),
+    }
+}
+
+fn expect_i16(id: &'static str, field: &str, value: FieldValue) -> Result<i16, String> {
+    match value {
+        FieldValue::I16(value) => Ok(value),
+        other => Err(kind_mismatch(id, field, FieldKind::I16, &other)),
+    }
+}
+
+fn expect_u8(id: &'static str, field: &str, value: FieldValue) -> Result<u8, String> {
+    match value {
+        FieldValue::U8(value) => Ok(value),
+        other => Err(kind_mismatch(id, field, FieldKind::U8, &other)),
+    }
+}
+
+fn expect_bool(id: &'static str, field: &str, value: FieldValue) -> Result<bool, String> {
+    match value {
+        FieldValue::Bool(value) => Ok(value),
+        other => Err(kind_mismatch(id, field, FieldKind::Bool, &other)),
+    }
+}
+
+fn write_transform(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&transform_descriptor(), field)?;
+    let value = expect_f32("Transform", field, value)?;
+    let mut local = entity
+        .get_mut::<LocalTransform>()
+        .ok_or_else(|| absent_component("Transform"))?;
+    match field {
+        "translation.x" => local.translation.x = value,
+        "translation.y" => local.translation.y = value,
+        "rotation" => local.rotation = value,
+        "scale.x" => local.scale.x = value,
+        "scale.y" => local.scale.y = value,
+        other => return Err(unknown_leaf("Transform", other)),
+    }
+    Ok(())
+}
+
+fn write_sprite_size(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&sprite_size_descriptor(), field)?;
+    let value = expect_f32("SpriteSize", field, value)?;
+    let mut size = entity
+        .get_mut::<SpriteSize>()
+        .ok_or_else(|| absent_component("SpriteSize"))?;
+    size.0 = value;
+    Ok(())
+}
+
+fn write_render_order(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&render_order_descriptor(), field)?;
+    let mut order = entity
+        .get_mut::<RenderOrder>()
+        .ok_or_else(|| absent_component("RenderOrder"))?;
+    match field {
+        "layer" => order.layer = expect_i16("RenderOrder", field, value)?,
+        "z" => order.z = expect_i32("RenderOrder", field, value)?,
+        "y_sort" => order.y_sort = expect_bool("RenderOrder", field, value)?,
+        other => return Err(unknown_leaf("RenderOrder", other)),
+    }
+    Ok(())
+}
+
+fn write_visibility_layer(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&visibility_layer_descriptor(), field)?;
+    let slot = expect_u8("VisibilityLayer", field, value)?;
+    // The same range the scene loader accepts: a wider slot has no mask bit.
+    if slot >= LAYER_COUNT {
+        return Err(format!(
+            "visibility layer {slot} is outside the 0..{LAYER_COUNT} slot range"
+        ));
+    }
+    let mut layer = entity
+        .get_mut::<VisibilityLayer>()
+        .ok_or_else(|| absent_component("VisibilityLayer"))?;
+    layer.0 = slot;
+    Ok(())
+}
+
+fn write_team(entity: &mut EntityWorldMut, field: &str, value: FieldValue) -> Result<(), String> {
+    accept_writable_leaf(&team_descriptor(), field)?;
+    let value = expect_u8("Team", field, value)?;
+    let mut team = entity
+        .get_mut::<Team>()
+        .ok_or_else(|| absent_component("Team"))?;
+    team.0 = value;
+    Ok(())
+}
+
+fn write_health(entity: &mut EntityWorldMut, field: &str, value: FieldValue) -> Result<(), String> {
+    accept_writable_leaf(&health_descriptor(), field)?;
+    let value = expect_f32("Health", field, value)?;
+    let mut health = entity
+        .get_mut::<Health>()
+        .ok_or_else(|| absent_component("Health"))?;
+    match field {
+        "current" => health.0 = value,
+        "max" => health.1 = value,
+        other => return Err(unknown_leaf("Health", other)),
+    }
+    Ok(())
+}
+
+fn write_velocity(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&velocity_descriptor(), field)?;
+    let value = expect_f32("Velocity", field, value)?;
+    let mut velocity = entity
+        .get_mut::<Velocity>()
+        .ok_or_else(|| absent_component("Velocity"))?;
+    match field {
+        "value.x" => velocity.0.x = value,
+        "value.y" => velocity.0.y = value,
+        other => return Err(unknown_leaf("Velocity", other)),
+    }
+    Ok(())
+}
+
+/// Labels carry presence only: no leaf exists to write.
+fn write_label(
+    _entity: &mut EntityWorldMut,
+    field: &str,
+    _value: FieldValue,
+) -> Result<(), String> {
+    Err(format!(
+        "label components have no writable field \"{field}\""
+    ))
+}
+
+/// The display name comes from the file and has no write path.
+fn write_scene_node(
+    _entity: &mut EntityWorldMut,
+    field: &str,
+    _value: FieldValue,
+) -> Result<(), String> {
+    match leaf_kind_of(&scene_node_descriptor(), field) {
+        Ok(_) => Err(unknown_leaf("SceneNode", field)),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Inserts the default through the loader's parser, so the registry stays the
+/// single source of default values.
+fn insert_sprite_size(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let size = parse_sprite_size(&(sprite_size_descriptor().default)())?;
+    entity.insert(size);
+    // The sprite columns are keyed by Team; defaulting keeps a sprite from
+    // silently disappearing when the author omitted it, same as the loader.
+    if entity.get::<Team>().is_none() {
+        entity.insert(Team::default());
+    }
+    Ok(())
+}
+
+fn insert_team(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let team = parse_team(&(team_descriptor().default)())?;
+    entity.insert(team);
+    Ok(())
+}
+
+fn insert_health(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let health = parse_health(&(health_descriptor().default)())?;
+    entity.insert(health);
+    Ok(())
+}
+
+fn insert_velocity(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let velocity = parse_velocity(&(velocity_descriptor().default)())?;
+    entity.insert(velocity);
+    Ok(())
+}
+
+fn insert_tag<T: Component + Default>(entity: &mut EntityWorldMut) -> Result<(), String> {
+    entity.insert(T::default());
+    Ok(())
+}
+
+fn remove_sprite_size(entity: &mut EntityWorldMut) {
+    entity.remove::<SpriteSize>();
+}
+
+fn remove_team(entity: &mut EntityWorldMut) {
+    entity.remove::<Team>();
+}
+
+fn remove_health(entity: &mut EntityWorldMut) {
+    entity.remove::<Health>();
+}
+
+fn remove_velocity(entity: &mut EntityWorldMut) {
+    entity.remove::<Velocity>();
+}
+
+fn remove_tag<T: Component>(entity: &mut EntityWorldMut) {
+    entity.remove::<T>();
 }
