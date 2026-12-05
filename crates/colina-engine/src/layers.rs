@@ -11,10 +11,12 @@
 //! so content authored outside the slot range can never be lost by a mask.
 
 use bevy_ecs::prelude::*;
+use schemars::JsonSchema;
 use serde::Serialize;
+use ts_rs::TS;
 
 /// One named visibility-layer slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, TS)]
 pub struct LayerDef {
     pub slot: u8,
     pub name: &'static str,

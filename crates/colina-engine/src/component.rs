@@ -9,7 +9,10 @@ use std::fmt;
 
 use bevy_ecs::component::Component;
 use bevy_ecs::world::{EntityRef, EntityWorldMut};
+use schemars::JsonSchema;
+use serde::Serialize;
 use serde_json::Value;
+use ts_rs::TS;
 
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
@@ -20,7 +23,8 @@ use crate::scene_runtime::{
 use crate::transform::{GlobalTransform, LocalTransform};
 
 /// Field kind used to generate schemas / inspectors and to validate values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "lowercase")]
 pub enum FieldKind {
     F32,
     Vec2,
@@ -68,7 +72,8 @@ pub struct FieldSchema {
 }
 
 /// Inspector grouping; the variant order is the display order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
 pub enum ComponentCategory {
     Transform,
     Render,
@@ -97,8 +102,13 @@ impl ComponentCategory {
     }
 }
 
-/// One field value read from a live entity.
-#[derive(Clone, Debug, PartialEq)]
+/// One field value read from a live entity. It serializes as the payload
+/// itself (`3.5`, not `{"F32":3.5}`), so the generators describe it as the
+/// union of the bare payloads; only they read those attributes, the manual
+/// `Serialize` impl keeps writing the bare payload.
+#[derive(Clone, Debug, PartialEq, JsonSchema, TS)]
+#[schemars(untagged)]
+#[ts(type = "number | boolean | string")]
 pub enum FieldValue {
     F32(f32),
     Bool(bool),

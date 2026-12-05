@@ -39,7 +39,9 @@ pub use edit::{EditError, NewNode};
 pub use identity::{
     AssetGuid, AuthoringId, EntityHandle, EntityId, OrderSerial, OrderSerialAllocator,
 };
-pub use inspect::{ComponentValues, NodeRow};
+pub use inspect::{
+    ComponentInfo, ComponentValues, FieldInfo, LoadError, LoadReport, NodeRow, NodeTable,
+};
 pub use ordering::{build_render_index, RenderKey, RenderOrder};
 pub use pick::EntitySnapshot;
 pub use rng::{

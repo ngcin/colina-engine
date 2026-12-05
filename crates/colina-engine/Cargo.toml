@@ -17,8 +17,10 @@ bevy_asset = { workspace = true }
 bevy_scene = { workspace = true }
 glam = { workspace = true }
 libm = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ts-rs = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

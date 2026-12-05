@@ -28,7 +28,7 @@ for s in tools/redline_*.sh; do bash "$s" || break; done
 
 ### wasm package
 
-`bash tools/build-wasm.sh` builds the engine to wasm and writes the JS glue, type declarations and the determinism goldens into one directory (default `dist/wasm/`, override with `COLINA_WASM_OUT`). Consumers need only that directory.
+`bash tools/build-wasm.sh` builds the engine to wasm and writes the JS glue, the generated host payload type declarations and JSON Schema, and the determinism goldens into one directory (default `dist/wasm/`, override with `COLINA_WASM_OUT`). Consumers need only that directory.
 
 On Apple hosts the QuickJS C sources are compiled through zig, and the test runner needs `wasm-bindgen-cli`:
 
@@ -76,7 +76,7 @@ for s in tools/redline_*.sh; do bash "$s" || break; done
 
 ### wasm 包
 
-`bash tools/build-wasm.sh` 把引擎编成 wasm 并连同 JS 胶水、类型声明和确定性 golden 写进一个目录（默认 `dist/wasm/`，用 `COLINA_WASM_OUT` 另行指定）。消费方只需要这个目录。
+`bash tools/build-wasm.sh` 把引擎编成 wasm 并连同 JS 胶水、生成的宿主载荷类型声明与 JSON Schema、确定性 golden 写进一个目录（默认 `dist/wasm/`，用 `COLINA_WASM_OUT` 另行指定）。消费方只需要这个目录。
 
 Apple 主机上 QuickJS 的 C 源需要 zig 来编译，测试运行器需要 `wasm-bindgen-cli`：
 

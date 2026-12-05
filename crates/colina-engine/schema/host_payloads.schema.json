@@ -1,0 +1,287 @@
+{
+  "$defs": {
+    "ComponentCategory": {
+      "description": "Inspector grouping; the variant order is the display order.",
+      "enum": [
+        "transform",
+        "render",
+        "physics",
+        "gameplay",
+        "script_data",
+        "editor_meta"
+      ],
+      "type": "string"
+    },
+    "ComponentInfo": {
+      "description": "One component registry entry as exported to a host.",
+      "properties": {
+        "attachable": {
+          "type": "boolean"
+        },
+        "category": {
+          "$ref": "#/$defs/ComponentCategory"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/FieldInfo"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "category",
+        "attachable",
+        "fields"
+      ],
+      "type": "object"
+    },
+    "ComponentValues": {
+      "description": "One component's field values as read from a live entity.",
+      "properties": {
+        "fields": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FieldValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": "Leaf path (`\"translation.x\"`) -> value; the outer `null` is the host's\nabsent-value slot (a non-finite float serializes as `null`).",
+          "type": "object"
+        },
+        "id": {
+          "description": "Registered component id (e.g. `\"Transform\"`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "fields"
+      ],
+      "type": "object"
+    },
+    "FieldInfo": {
+      "description": "One field of a registry entry; `min` / `max` are the inclusive display\nrange for the integer kinds and `null` elsewhere.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/FieldKind"
+        },
+        "max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "required",
+        "read_only"
+      ],
+      "type": "object"
+    },
+    "FieldKind": {
+      "description": "Field kind used to generate schemas / inspectors and to validate values.",
+      "enum": [
+        "f32",
+        "vec2",
+        "bool",
+        "i32",
+        "i16",
+        "u8",
+        "string"
+      ],
+      "type": "string"
+    },
+    "FieldValue": {
+      "anyOf": [
+        {
+          "format": "float",
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "format": "int32",
+          "type": "integer"
+        },
+        {
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768,
+          "type": "integer"
+        },
+        {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "string"
+        }
+      ],
+      "description": "One field value read from a live entity. It serializes as the payload\nitself (`3.5`, not `{\"F32\":3.5}`), so the generators describe it as the\nunion of the bare payloads; only they read those attributes, the manual\n`Serialize` impl keeps writing the bare payload."
+    },
+    "LayerDef": {
+      "description": "One named visibility-layer slot.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "slot": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slot",
+        "name"
+      ],
+      "type": "object"
+    },
+    "LoadError": {
+      "description": "A scene load that failed, carrying the error text.",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    },
+    "LoadReport": {
+      "description": "A scene load that succeeded: the spawned node count and the warning text.",
+      "properties": {
+        "nodes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "nodes",
+        "warnings"
+      ],
+      "type": "object"
+    },
+    "NodeRow": {
+      "description": "One row of the flat node table.",
+      "properties": {
+        "children": {
+          "description": "Direct child nodes of this row.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "handle": {
+          "description": "Canonical handle text (`local:<id>` / `entity:<bits>`).",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Entity kind (`player` / `monster` / `hitbox` / `other`).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Scene-file node name; a generated entity reports `null`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "Authoring order; a generated node reports the maximum value and sorts\nlast.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "parent": {
+          "description": "Parent handle text; a root (or a node whose parent is not a node)\nreports `null`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "handle",
+        "kind",
+        "order",
+        "children"
+      ],
+      "type": "object"
+    },
+    "NodeTable": {
+      "description": "The node table payload: the structure revision and the flat node rows in\ndisplay order.",
+      "properties": {
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/NodeRow"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "revision",
+        "nodes"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

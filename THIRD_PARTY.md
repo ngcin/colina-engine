@@ -19,6 +19,8 @@
 | rquickjs | 0.14.0（预生成绑定 `src/bindings/<target>.rs`；内嵌 quickjs-ng 0.16.2 C 源 + wasm32 档 vendor wasi-libc / wasm-shim，版本随 rquickjs-sys 钉进 Cargo.lock） | MIT | QuickJS 绑定（刻意不开 `parallel`，与「QuickJS 仅主线程」的红线相冲） |
 | serde | 1.0.229（derive） | MIT OR Apache-2.0 | 序列化框架（场景 / prefab JSON 与存档块体类型面） |
 | serde_json | 1.0.154（`Map` 默认 BTreeMap，保确定性键序） | MIT OR Apache-2.0 | 作者态 `.scene` / `.prefab` JSON 解析与 golden 往返（未知字段保留） |
+| schemars | 1.2.3（默认特性 derive + std） | MIT | 宿主载荷类型的 JSON Schema 派生（生成物入库） |
+| ts-rs | 12.0.1（`default-features = false`，仅 `serde-compat`） | MIT | 宿主载荷类型的 TypeScript 声明生成（生成物入库） |
 | uuid | 1.28.0（声明 features = serde，不启 v7 / rng；闭包内经 bevy_asset / bevy_reflect / bevy_scene 的特性统一仍传递引入 `getrandom 0.4.3`，可用 `cargo tree -p colina-engine -i getrandom@0.4.3` 查到。本仓不直接调用，红线只禁直接依赖） | Apache-2.0 OR MIT | `AssetGuid` 资产 GUID 类型（parse / display / serde；v7 的生成归后续资产管线） |
 | wasm-bindgen | 0.2.129 | MIT OR Apache-2.0 | wasm / JS 绑定（Web 目标入口） |
 | wasm-bindgen-futures | 0.4.79 | MIT OR Apache-2.0 | wasm 侧 async（wgpu 的 WebGPU 初始化不可阻塞） |

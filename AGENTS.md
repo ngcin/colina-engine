@@ -74,7 +74,11 @@ bash tools/det-check.sh                           # native + wasm against the go
 | `colina_engine_wasm.d.ts`, `colina_engine_wasm_bg.wasm.d.ts` | TypeScript bindings |
 | `env.js` | host import for the QuickJS clock |
 | `golden/det_golden.txt`, `golden/det_script_golden.txt` | copies of the determinism goldens so consumers can cross-check the module they run |
+| `types/*.d.ts` | generated host payload type declarations, copied from `crates/colina-engine/bindings/` |
+| `schema/host_payloads.schema.json` | generated JSON Schema of the host payloads, copied from `crates/colina-engine/schema/` |
 | `manifest.txt` | engine commit, dirty flag, build profile |
+
+The `types/` and `schema/` files are generated from the Rust host-payload structs and checked in under `crates/colina-engine/`; `cargo test -p colina-engine` fails when they drift from the source types. After an intentional payload type change, run `cargo test -p colina-engine --test type_export -- --ignored regenerate_type_artifacts` and commit the source and the artifacts together.
 
 Consumers only use this directory; they never read this repository's sources, test fixtures or tools. If a wasm-bindgen output change breaks the `env.js` rewrite, the script fails loudly.
 

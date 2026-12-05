@@ -21,6 +21,8 @@
 #   env.js                            assets/js/env.js (QuickJS host clock import)
 #   golden/det_golden.txt             crates/colina-engine/tests/fixtures
 #   golden/det_script_golden.txt      crates/colina-binding/tests/fixtures
+#   types/*.d.ts                      crates/colina-engine/bindings (generated payload types)
+#   schema/host_payloads.schema.json  crates/colina-engine/schema (generated payload schema)
 #   manifest.txt                      engine commit, dirty flag, build profile
 #
 # Apple clang has no wasm backend, so the quickjs C sources are compiled through
@@ -99,6 +101,18 @@ mkdir -p "$STAGE/golden"
 cp "$ROOT/crates/colina-engine/tests/fixtures/det_golden.txt" "$STAGE/golden/"
 cp "$ROOT/crates/colina-binding/tests/fixtures/det_script_golden.txt" "$STAGE/golden/"
 
+# The host payload types and their schema are generated from the engine sources
+# and checked in; the package ships those files as they are. A missing artifact
+# fails at the copy, so the package never silently loses a type.
+mkdir -p "$STAGE/types" "$STAGE/schema"
+TYPE_FILES=()
+for source in "$ROOT"/crates/colina-engine/bindings/*.d.ts; do
+  name="$(basename "$source")"
+  cp "$source" "$STAGE/types/$name"
+  TYPE_FILES+=("types/$name")
+done
+cp "$ROOT/crates/colina-engine/schema/host_payloads.schema.json" "$STAGE/schema/"
+
 commit="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
   tree="dirty"
@@ -114,6 +128,7 @@ fi
 FILES=(
   "$BIN"_bg.wasm "$BIN.js" "$BIN.d.ts" "$BIN"_bg.wasm.d.ts env.js
   golden/det_golden.txt golden/det_script_golden.txt manifest.txt
+  schema/host_payloads.schema.json "${TYPE_FILES[@]}"
 )
 for f in "${FILES[@]}"; do
   [ -f "$STAGE/$f" ] || { echo "error: package is missing $f" >&2; exit 1; }
@@ -121,11 +136,11 @@ done
 
 # Publish: replace only the files this script owns; a neighbour in a shared
 # output directory survives.
-mkdir -p "$OUT/golden"
+mkdir -p "$OUT/golden" "$OUT/types" "$OUT/schema"
 for f in "${FILES[@]}"; do
   cp "$STAGE/$f" "$OUT/$f"
 done
 
 echo
 echo "wasm package ($MODE) -> $OUT"
-ls -lh "$OUT" "$OUT/golden"
+ls -lh "$OUT" "$OUT/golden" "$OUT/types" "$OUT/schema"
