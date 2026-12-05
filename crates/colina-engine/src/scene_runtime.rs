@@ -8,13 +8,18 @@
 //!
 //! Every spawned node entity carries its authoring identity in
 //! [`SceneNodeMeta`], the projection source for node tables and local handles.
+//!
+//! One dispatch table is the single list of recognized component ids; it also
+//! records the loaded value shape, so the exporter can compare live leaves with
+//! the state each node had right after loading.
 
 use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
 use glam::Vec2;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::component::FieldValue;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
@@ -75,52 +80,9 @@ pub fn spawn_resolved_scene(
     // `resolved.nodes` is parent-before-child, so a node's parent entity is
     // already in `by_local_id` when its own node is spawned.
     for node in &resolved.nodes {
-        let mut bundle = NodeBundle::default();
-        for (component, value) in &node.components {
-            let outcome: Result<(), String> = match component.as_str() {
-                "Transform" => parse_transform(value).map(|parsed| bundle.local = parsed),
-                "SpriteSize" => {
-                    parse_sprite_size(value).map(|parsed| bundle.sprite_size = Some(parsed))
-                }
-                "RenderOrder" => {
-                    parse_render_order(value).map(|parsed| bundle.render_order = parsed)
-                }
-                "VisibilityLayer" => {
-                    parse_visibility_layer(value).map(|parsed| bundle.visibility_layer = parsed)
-                }
-                "Team" => parse_team(value).map(|parsed| bundle.team = Some(parsed)),
-                "Health" => parse_health(value).map(|parsed| bundle.health = Some(parsed)),
-                "Velocity" => parse_velocity(value).map(|parsed| bundle.velocity = Some(parsed)),
-                "Player" => {
-                    bundle.player = true;
-                    Ok(())
-                }
-                "Monster" => {
-                    bundle.monster = true;
-                    Ok(())
-                }
-                "Hitbox" => {
-                    bundle.hitbox = true;
-                    Ok(())
-                }
-                _ => {
-                    report.warnings.push(SceneWarning::UnknownComponent {
-                        node: node.source_id,
-                        component: component.clone(),
-                    });
-                    continue;
-                }
-            };
-            // A malformed recognized component keeps its default (or is
-            // skipped) and is reported; the node still spawns.
-            if let Err(message) = outcome {
-                report.warnings.push(SceneWarning::MalformedComponent {
-                    node: node.source_id,
-                    component: component.clone(),
-                    message,
-                });
-            }
-        }
+        let loaded = load_node_state(&node.components, node.source_id);
+        report.warnings.extend(loaded.warnings().iter().cloned());
+        let bundle = *loaded.bundle();
 
         let mut entity = world.spawn_empty();
         // Every node carries the full transform/order metadata so renderers and
@@ -186,7 +148,7 @@ pub fn spawn_resolved_scene(
 }
 
 /// Runtime patch harvested from one node's authoring component map.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct NodeBundle {
     local: LocalTransform,
     render_order: RenderOrder,
@@ -198,6 +160,516 @@ struct NodeBundle {
     player: bool,
     monster: bool,
     hitbox: bool,
+}
+
+/// Writable leaf values of one component as the loader produces them.
+pub(crate) type ComponentLeaves = Vec<(&'static str, FieldValue)>;
+
+/// One loader-known authoring component. The spawner and the exporter share
+/// this table: it is the single list of recognized ids and the single source of
+/// the value shape each id loads into.
+pub(crate) struct ComponentSpec {
+    pub(crate) id: &'static str,
+    /// Parses the authoring value into the node bundle; a failure leaves the
+    /// bundle field untouched.
+    apply: fn(&Value, &mut NodeBundle) -> Result<(), String>,
+    /// Writable leaf values of the bundle state this spec produced.
+    leaves: fn(&NodeBundle) -> ComponentLeaves,
+    /// Writes one writable leaf into an authoring value, preserving the array
+    /// or object shape and unknown fields; `leaves` supplies the sibling axes
+    /// when a vector slot has to be created. `false` means the source shape
+    /// cannot take the leaf.
+    pub(crate) write_leaf: WriteLeafFn,
+    /// The loader gives every spawned node this component even when the file
+    /// omits it.
+    implicit: bool,
+}
+
+type WriteLeafFn = fn(&mut Value, &str, &FieldValue, &BTreeMap<&'static str, FieldValue>) -> bool;
+
+const TRANSFORM_ID: &str = "Transform";
+const SPRITE_SIZE_ID: &str = "SpriteSize";
+const RENDER_ORDER_ID: &str = "RenderOrder";
+const VISIBILITY_LAYER_ID: &str = "VisibilityLayer";
+const TEAM_ID: &str = "Team";
+const HEALTH_ID: &str = "Health";
+const VELOCITY_ID: &str = "Velocity";
+const PLAYER_ID: &str = "Player";
+const MONSTER_ID: &str = "Monster";
+const HITBOX_ID: &str = "Hitbox";
+
+/// Every authoring component the loader understands, in the loader's own
+/// dispatch order.
+static COMPONENT_SPECS: &[ComponentSpec] = &[
+    ComponentSpec {
+        id: TRANSFORM_ID,
+        apply: apply_transform,
+        leaves: transform_leaves,
+        write_leaf: write_transform_leaf,
+        implicit: true,
+    },
+    ComponentSpec {
+        id: SPRITE_SIZE_ID,
+        apply: apply_sprite_size,
+        leaves: sprite_size_leaves,
+        write_leaf: write_sprite_size_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: RENDER_ORDER_ID,
+        apply: apply_render_order,
+        leaves: render_order_leaves,
+        write_leaf: write_render_order_leaf,
+        implicit: true,
+    },
+    ComponentSpec {
+        id: VISIBILITY_LAYER_ID,
+        apply: apply_visibility_layer,
+        leaves: visibility_layer_leaves,
+        write_leaf: write_bare_leaf,
+        implicit: true,
+    },
+    ComponentSpec {
+        id: TEAM_ID,
+        apply: apply_team,
+        leaves: team_leaves,
+        write_leaf: write_bare_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: HEALTH_ID,
+        apply: apply_health,
+        leaves: health_leaves,
+        write_leaf: write_health_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: VELOCITY_ID,
+        apply: apply_velocity,
+        leaves: velocity_leaves,
+        write_leaf: write_velocity_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: PLAYER_ID,
+        apply: apply_player,
+        leaves: empty_leaves,
+        write_leaf: write_no_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: MONSTER_ID,
+        apply: apply_monster,
+        leaves: empty_leaves,
+        write_leaf: write_no_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: HITBOX_ID,
+        apply: apply_hitbox,
+        leaves: empty_leaves,
+        write_leaf: write_no_leaf,
+        implicit: false,
+    },
+];
+
+/// The loader's component dispatch table.
+pub(crate) fn component_specs() -> &'static [ComponentSpec] {
+    COMPONENT_SPECS
+}
+
+fn component_spec(id: &str) -> Option<&'static ComponentSpec> {
+    COMPONENT_SPECS.iter().find(|spec| spec.id == id)
+}
+
+/// How one loader-known component stood right after the node was loaded.
+pub(crate) enum LoadedState {
+    /// Parsed successfully; these are the writable leaves on the live entity.
+    Parsed(ComponentLeaves),
+    /// Recognized but malformed: `Some` holds the degraded default the loader
+    /// inserted anyway, `None` marks a component the loader skipped.
+    Degraded(Option<ComponentLeaves>),
+}
+
+/// Load-time state of one authoring node: the bundle the spawner installs plus
+/// the per-component leaf values the exporter compares live data against.
+pub(crate) struct LoadedNode {
+    bundle: NodeBundle,
+    states: BTreeMap<&'static str, LoadedState>,
+    warnings: Vec<SceneWarning>,
+}
+
+impl LoadedNode {
+    fn bundle(&self) -> &NodeBundle {
+        &self.bundle
+    }
+
+    pub(crate) fn state(&self, id: &str) -> Option<&LoadedState> {
+        self.states.get(id)
+    }
+
+    pub(crate) fn warnings(&self) -> &[SceneWarning] {
+        &self.warnings
+    }
+}
+
+/// Parse one authoring component map the way the spawner does, recording what
+/// each recognized component looked like at load time.
+pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> LoadedNode {
+    let mut bundle = NodeBundle::default();
+    let mut states = BTreeMap::new();
+    let mut warnings = Vec::new();
+
+    for (component, value) in components {
+        let Some(spec) = component_spec(component) else {
+            warnings.push(SceneWarning::UnknownComponent {
+                node,
+                component: component.clone(),
+            });
+            continue;
+        };
+        match (spec.apply)(value, &mut bundle) {
+            Ok(()) => {
+                states.insert(spec.id, LoadedState::Parsed((spec.leaves)(&bundle)));
+            }
+            // A malformed recognized component keeps its default (or is
+            // skipped) and is reported; the node still spawns.
+            Err(message) => {
+                warnings.push(SceneWarning::MalformedComponent {
+                    node,
+                    component: component.clone(),
+                    message,
+                });
+                states.insert(spec.id, LoadedState::Degraded(None));
+            }
+        }
+    }
+
+    // Transform, render order and visibility slot are on every spawned node,
+    // written by the file or not.
+    for spec in COMPONENT_SPECS.iter().filter(|spec| spec.implicit) {
+        if !states.contains_key(spec.id) {
+            states.insert(spec.id, LoadedState::Parsed((spec.leaves)(&bundle)));
+        } else if matches!(states.get(spec.id), Some(LoadedState::Degraded(_))) {
+            states.insert(spec.id, LoadedState::Degraded(Some((spec.leaves)(&bundle))));
+        }
+    }
+
+    // A sprite always reaches the sprite columns with a team; the loader
+    // inserts the default when the file omitted (or malformed) it.
+    if bundle.sprite_size.is_some() && !matches!(states.get(TEAM_ID), Some(LoadedState::Parsed(_)))
+    {
+        bundle.team = Some(Team::default());
+        let leaves = team_leaves(&bundle);
+        let state = match states.get(TEAM_ID) {
+            Some(LoadedState::Degraded(_)) => LoadedState::Degraded(Some(leaves)),
+            _ => LoadedState::Parsed(leaves),
+        };
+        states.insert(TEAM_ID, state);
+    }
+
+    LoadedNode {
+        bundle,
+        states,
+        warnings,
+    }
+}
+
+fn apply_transform(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.local = parse_transform(value)?;
+    Ok(())
+}
+
+fn apply_sprite_size(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.sprite_size = Some(parse_sprite_size(value)?);
+    Ok(())
+}
+
+fn apply_render_order(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.render_order = parse_render_order(value)?;
+    Ok(())
+}
+
+fn apply_visibility_layer(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.visibility_layer = parse_visibility_layer(value)?;
+    Ok(())
+}
+
+fn apply_team(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.team = Some(parse_team(value)?);
+    Ok(())
+}
+
+fn apply_health(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.health = Some(parse_health(value)?);
+    Ok(())
+}
+
+fn apply_velocity(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.velocity = Some(parse_velocity(value)?);
+    Ok(())
+}
+
+fn apply_player(_value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.player = true;
+    Ok(())
+}
+
+fn apply_monster(_value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.monster = true;
+    Ok(())
+}
+
+fn apply_hitbox(_value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.hitbox = true;
+    Ok(())
+}
+
+fn transform_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    let local = bundle.local;
+    vec![
+        ("translation.x", FieldValue::F32(local.translation.x)),
+        ("translation.y", FieldValue::F32(local.translation.y)),
+        ("rotation", FieldValue::F32(local.rotation)),
+        ("scale.x", FieldValue::F32(local.scale.x)),
+        ("scale.y", FieldValue::F32(local.scale.y)),
+    ]
+}
+
+fn sprite_size_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.sprite_size {
+        Some(size) => vec![("size", FieldValue::F32(size.0))],
+        None => Vec::new(),
+    }
+}
+
+fn render_order_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    let order = bundle.render_order;
+    vec![
+        ("layer", FieldValue::I16(order.layer)),
+        ("z", FieldValue::I32(order.z)),
+        ("y_sort", FieldValue::Bool(order.y_sort)),
+    ]
+}
+
+fn visibility_layer_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    vec![("value", FieldValue::U8(bundle.visibility_layer.0))]
+}
+
+fn team_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.team {
+        Some(team) => vec![("value", FieldValue::U8(team.0))],
+        None => Vec::new(),
+    }
+}
+
+fn health_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.health {
+        Some(health) => vec![
+            ("current", FieldValue::F32(health.0)),
+            ("max", FieldValue::F32(health.1)),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn velocity_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.velocity {
+        Some(velocity) => vec![
+            ("value.x", FieldValue::F32(velocity.0.x)),
+            ("value.y", FieldValue::F32(velocity.0.y)),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn empty_leaves(_bundle: &NodeBundle) -> ComponentLeaves {
+    Vec::new()
+}
+
+/// JSON form of one leaf value. An `f32` is printed through its own shortest
+/// round-trip text and parsed back as `f64`, so `0.2f32` serializes as `0.2`,
+/// never as the widened `0.20000000298023224`.
+fn json_value(value: &FieldValue) -> Value {
+    match value {
+        FieldValue::F32(number) if number.is_finite() => number
+            .to_string()
+            .parse::<f64>()
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        // JSON has no non-finite numbers; the host sees the null slot.
+        FieldValue::F32(_) => Value::Null,
+        FieldValue::Bool(value) => Value::from(*value),
+        FieldValue::I32(value) => Value::from(*value),
+        FieldValue::I16(value) => Value::from(*value),
+        FieldValue::U8(value) => Value::from(*value),
+        FieldValue::String(value) => Value::from(value.clone()),
+    }
+}
+
+/// Live leaves keyed by leaf path, used to fill sibling slots of a vector.
+type LeafMap = BTreeMap<&'static str, FieldValue>;
+
+/// Authoring pair from the live leaves of the same vector; missing axes fall
+/// back to `null`, which the loader reports as malformed instead of panicking.
+fn pair_from_leaves(leaves: &LeafMap, x: &'static str, y: &'static str) -> Value {
+    let x = leaves.get(x).map(json_value).unwrap_or(Value::Null);
+    let y = leaves.get(y).map(json_value).unwrap_or(Value::Null);
+    Value::Array(vec![x, y])
+}
+
+/// Writes one axis of an existing `[x, y]` / `{x, y}` pair.
+fn write_pair_axis(target: &mut Value, axis: usize, value: &FieldValue) -> bool {
+    match target {
+        Value::Array(items) => match items.get_mut(axis) {
+            Some(slot) => {
+                *slot = json_value(value);
+                true
+            }
+            None => false,
+        },
+        Value::Object(map) => {
+            map.insert(axis_name(axis).to_owned(), json_value(value));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn axis_name(axis: usize) -> &'static str {
+    if axis == 0 {
+        "x"
+    } else {
+        "y"
+    }
+}
+
+fn write_transform_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    leaves: &LeafMap,
+) -> bool {
+    let Value::Object(map) = target else {
+        return false;
+    };
+    match path {
+        "translation.x" | "translation.y" => {
+            let axis = usize::from(path == "translation.y");
+            let slot = map
+                .entry("translation".to_owned())
+                .or_insert_with(|| pair_from_leaves(leaves, "translation.x", "translation.y"));
+            write_pair_axis(slot, axis, value)
+        }
+        "scale.x" | "scale.y" => {
+            let axis = usize::from(path == "scale.y");
+            let slot = map
+                .entry("scale".to_owned())
+                .or_insert_with(|| pair_from_leaves(leaves, "scale.x", "scale.y"));
+            write_pair_axis(slot, axis, value)
+        }
+        "rotation" => {
+            map.insert("rotation".to_owned(), json_value(value));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn write_sprite_size_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if path != "size" {
+        return false;
+    }
+    match target {
+        // The `{ "size": n }` authoring shape keeps its object.
+        Value::Object(map) => {
+            map.insert("size".to_owned(), json_value(value));
+            true
+        }
+        // The bare-number shape replaces the whole value.
+        _ => {
+            *target = json_value(value);
+            true
+        }
+    }
+}
+
+fn write_render_order_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if !matches!(path, "layer" | "z" | "y_sort") {
+        return false;
+    }
+    match target {
+        Value::Object(map) => {
+            map.insert(path.to_owned(), json_value(value));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Visibility layer and team are bare integers in authoring data.
+fn write_bare_leaf(target: &mut Value, path: &str, value: &FieldValue, _leaves: &LeafMap) -> bool {
+    if path != "value" {
+        return false;
+    }
+    *target = json_value(value);
+    true
+}
+
+fn write_health_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    match path {
+        "current" | "max" => {
+            let index = usize::from(path == "max");
+            match target {
+                Value::Array(items) => match items.get_mut(index) {
+                    Some(slot) => {
+                        *slot = json_value(value);
+                        true
+                    }
+                    None => false,
+                },
+                Value::Object(map) => {
+                    map.insert(path.to_owned(), json_value(value));
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn write_velocity_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    match path {
+        "value.x" => write_pair_axis(target, 0, value),
+        "value.y" => write_pair_axis(target, 1, value),
+        _ => false,
+    }
+}
+
+/// Label components carry presence only, so no leaf exists to write.
+fn write_no_leaf(_target: &mut Value, _path: &str, _value: &FieldValue, _leaves: &LeafMap) -> bool {
+    false
 }
 
 /// The component registry builds an added component from its descriptor

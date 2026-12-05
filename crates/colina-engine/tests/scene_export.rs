@@ -1,0 +1,685 @@
+//! Scene export: an untouched document round-trips byte for byte, edits rewrite
+//! only the leaves that differ, source shapes and unknown data survive, and new
+//! nodes append after the source rows. Every result is either a valid document
+//! or an `Err`; nothing here panics on document or world content.
+
+use bevy_ecs::prelude::*;
+use serde_json::{json, Map, Value};
+
+use colina_engine::component::{ComponentRegistry, FieldValue};
+use colina_engine::pick::resolve_handle;
+use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind, SceneNode};
+use colina_engine::{
+    export_scene_file, AssetGuid, EngineWorld, EntityHandle, LocalIdAllocator, LocalTransform,
+    NewNode, SceneError,
+};
+
+const FIXTURE: &str = include_str!("fixtures/scene_roundtrip.scene");
+
+const MALFORMED: &str = r#"{
+  "format": "colina",
+  "version": 1,
+  "kind": "scene",
+  "next_local_id": 4,
+  "nodes": [
+    {
+      "id": 1,
+      "parent": null,
+      "order": 0,
+      "name": "Broken",
+      "components": {
+        "Health": "oops",
+        "SpriteSize": "big",
+        "Transform": {
+          "translation": [
+            1
+          ]
+        }
+      }
+    }
+  ]
+}"#;
+
+fn registry() -> ComponentRegistry {
+    ComponentRegistry::with_builtins()
+}
+
+fn source_file() -> SceneFile {
+    SceneFile::from_json_str(FIXTURE).expect("the round-trip fixture parses")
+}
+
+fn load_fixture() -> EngineWorld {
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(FIXTURE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the round-trip fixture loads");
+    world
+}
+
+fn export_source(
+    world: &EngineWorld,
+    registry: &ComponentRegistry,
+    source: &SceneFile,
+) -> SceneFile {
+    export_scene_file(world.world(), registry, Some(source)).expect("export succeeds")
+}
+
+fn export(world: &EngineWorld, registry: &ComponentRegistry) -> SceneFile {
+    export_source(world, registry, &source_file())
+}
+
+fn node(file: &SceneFile, id: u32) -> &SceneNode {
+    file.node(id)
+        .unwrap_or_else(|| panic!("node {id} is in the document"))
+}
+
+fn components(file: &SceneFile, id: u32) -> &Map<String, Value> {
+    &node(file, id).components
+}
+
+fn component<'a>(file: &'a SceneFile, id: u32, name: &str) -> &'a Value {
+    components(file, id)
+        .get(name)
+        .unwrap_or_else(|| panic!("node {id} has component {name}"))
+}
+
+#[test]
+fn canonical_fixture_round_trips_byte_for_byte() {
+    let parsed = source_file();
+    let pretty = parsed
+        .to_json_string_pretty()
+        .expect("the fixture serializes");
+    assert_eq!(
+        format!("{pretty}\n"),
+        FIXTURE,
+        "the fixture is canonical pretty JSON plus one newline"
+    );
+
+    let world = load_fixture();
+    let registry = registry();
+    let text = world
+        .export_scene_text(&registry)
+        .expect("export text succeeds");
+    assert_eq!(
+        text, FIXTURE,
+        "an untouched world exports the document verbatim"
+    );
+    assert_eq!(
+        export(&world, &registry),
+        parsed,
+        "the exported document equals the source document"
+    );
+}
+
+#[test]
+fn edited_leaves_keep_source_shapes_and_unknown_fields() {
+    let registry = registry();
+    let mut world = load_fixture();
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "Transform",
+            "translation.x",
+            FieldValue::F32(110.0),
+        )
+        .expect("the local x writes");
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SpriteSize",
+            "size",
+            FieldValue::F32(250.0),
+        )
+        .expect("the sprite size writes");
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(2),
+            "SpriteSize",
+            "size",
+            FieldValue::F32(24.0),
+        )
+        .expect("the object-shaped sprite size writes");
+
+    let source = source_file();
+    let exported = export_source(&world, &registry, &source);
+    let transform = component(&exported, 1, "Transform");
+    assert_eq!(transform["tag"], json!(7), "unknown component fields stay");
+    let translation = transform["translation"]
+        .as_array()
+        .expect("the array shape stays an array");
+    assert_eq!(translation.len(), 2);
+    assert_eq!(translation[0].as_f64(), Some(110.0));
+    assert_eq!(
+        translation[1].as_i64(),
+        Some(360),
+        "an untouched integer stays an integer"
+    );
+    assert_eq!(transform["scale"], json!([2, 1]), "untouched leaves stay");
+    assert_eq!(
+        component(&exported, 1, "SpriteSize").as_f64(),
+        Some(250.0),
+        "the bare-number authoring shape stays"
+    );
+    assert_eq!(
+        component(&exported, 2, "SpriteSize"),
+        &json!({ "size": 24.0 }),
+        "the object authoring shape stays an object"
+    );
+    assert_eq!(
+        node(&exported, 1).extra,
+        node(&source, 1).extra,
+        "node extra stays"
+    );
+}
+
+#[test]
+fn a_missing_leaf_slot_is_added_on_edit() {
+    let registry = registry();
+    let mut world = load_fixture();
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "Transform",
+            "rotation",
+            FieldValue::F32(0.25),
+        )
+        .expect("the rotation writes");
+
+    let exported = export(&world, &registry);
+    let transform = component(&exported, 1, "Transform");
+    assert_eq!(
+        transform["rotation"].as_f64(),
+        Some(0.25),
+        "a leaf without a source slot is added"
+    );
+    assert_eq!(transform["tag"], json!(7));
+    assert_eq!(transform["translation"], json!([640, 360]));
+    assert_eq!(transform["scale"], json!([2, 1]));
+}
+
+#[test]
+fn component_additions_and_removals_reach_the_file() {
+    let registry = registry();
+    let mut world = load_fixture();
+    world
+        .remove_component(&registry, EntityHandle::Local(2), "Velocity")
+        .expect("the velocity removes");
+    world
+        .add_component(&registry, EntityHandle::Local(5), "Health")
+        .expect("the health adds");
+    world
+        .add_component(&registry, EntityHandle::Local(5), "Monster")
+        .expect("the tag adds");
+
+    let exported = export(&world, &registry);
+    assert!(
+        !components(&exported, 2).contains_key("Velocity"),
+        "a removed component leaves the file"
+    );
+    assert_eq!(
+        component(&exported, 5, "Health"),
+        &json!([10.0, 10.0]),
+        "an added component starts at its default"
+    );
+    assert_eq!(
+        component(&exported, 5, "Monster"),
+        &Value::Null,
+        "an added label writes its canonical null"
+    );
+}
+
+#[test]
+fn implicit_components_only_materialize_when_edited() {
+    let registry = registry();
+    let mut world = load_fixture();
+
+    let untouched = export(&world, &registry);
+    assert!(
+        components(&untouched, 5).is_empty(),
+        "implicit defaults never inflate an untouched row"
+    );
+    assert!(
+        !components(&untouched, 2).contains_key("Team"),
+        "a sprite's implicit team stays out of the file"
+    );
+
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(5),
+            "Transform",
+            "translation.x",
+            FieldValue::F32(5.0),
+        )
+        .expect("the implicit transform writes");
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(2),
+            "RenderOrder",
+            "z",
+            FieldValue::I32(9),
+        )
+        .expect("the implicit render order writes");
+    let edited = export(&world, &registry);
+    let transform = component(&edited, 5, "Transform");
+    assert_eq!(transform["translation"][0].as_f64(), Some(5.0));
+    assert_eq!(transform["translation"][1].as_f64(), Some(0.0));
+    assert_eq!(transform["rotation"].as_f64(), Some(0.0));
+    assert_eq!(transform["scale"], json!([1.0, 1.0]));
+    assert_eq!(
+        component(&edited, 2, "RenderOrder"),
+        &json!({ "layer": 0, "z": 9, "y_sort": false }),
+        "an edited implicit component writes its canonical shape"
+    );
+
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(2),
+            "Team",
+            "value",
+            FieldValue::U8(3),
+        )
+        .expect("the implicit team writes");
+    assert_eq!(component(&export(&world, &registry), 2, "Team"), &json!(3));
+
+    // Sprites regain the default team on the next load, so removing it must
+    // not delete a file key that was never there.
+    world
+        .remove_component(&registry, EntityHandle::Local(2), "Team")
+        .expect("the implicit team removes from the live world");
+    assert!(
+        !components(&export(&world, &registry), 2).contains_key("Team"),
+        "removing an implicit team leaves no file difference"
+    );
+
+    // An explicit team on another sprite node is a real file key, so the
+    // removal deletes it; the loader will default it again on reopen.
+    world
+        .remove_component(&registry, EntityHandle::Local(1), "Team")
+        .expect("the explicit team removes from the live world");
+    assert!(
+        !components(&export(&world, &registry), 1).contains_key("Team"),
+        "removing an explicit team deletes the file key"
+    );
+}
+
+#[test]
+fn unknown_data_survives_an_edit() {
+    let registry = registry();
+    let mut world = load_fixture();
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "Transform",
+            "translation.y",
+            FieldValue::F32(42.0),
+        )
+        .expect("the local y writes");
+
+    let source = source_file();
+    let exported = export_source(&world, &registry, &source);
+    assert_eq!(exported.extra, source.extra, "top-level extra stays");
+    assert_eq!(
+        node(&exported, 1).extra,
+        node(&source, 1).extra,
+        "node extra stays"
+    );
+    assert_eq!(
+        component(&exported, 8, "Future"),
+        component(&source, 8, "Future"),
+        "an unknown component stays"
+    );
+    assert_eq!(
+        node(&exported, 6).prefab,
+        node(&source, 6).prefab,
+        "prefab guid, overrides and extra stay"
+    );
+    assert_eq!(
+        component(&exported, 2, "Monster"),
+        &Value::Null,
+        "a label component stays"
+    );
+}
+
+#[test]
+fn malformed_source_values_stay_verbatim_until_edited() {
+    let registry = registry();
+    let source = SceneFile::from_json_str(MALFORMED).expect("the malformed fixture parses");
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(MALFORMED, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("malformed component values still load");
+
+    let untouched = export_source(&world, &registry, &source);
+    assert_eq!(
+        components(&untouched, 1),
+        &node(&source, 1).components,
+        "degraded source values stay verbatim while untouched"
+    );
+
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "Transform",
+            "translation.x",
+            FieldValue::F32(2.0),
+        )
+        .expect("the malformed transform is editable through its default");
+    world
+        .add_component(&registry, EntityHandle::Local(1), "Health")
+        .expect("health adds over the malformed value");
+    world
+        .add_component(&registry, EntityHandle::Local(1), "SpriteSize")
+        .expect("the sprite adds over the malformed value");
+
+    let edited = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&edited, 1, "Transform"),
+        &json!({
+            "translation": [2.0, 0.0],
+            "rotation": 0.0,
+            "scale": [1.0, 1.0],
+        }),
+        "an edited malformed component is rewritten in canonical shape"
+    );
+    assert_eq!(component(&edited, 1, "Health"), &json!([10.0, 10.0]));
+    assert_eq!(
+        component(&edited, 1, "SpriteSize"),
+        &json!({ "size": 16.0 })
+    );
+    assert_eq!(
+        component(&edited, 1, "Team"),
+        &json!(1),
+        "adding a sprite also writes the default team"
+    );
+}
+
+#[test]
+fn source_rows_without_live_entities_stay_verbatim() {
+    let registry = registry();
+    let mut world = load_fixture();
+    let source = source_file();
+    world
+        .despawn_node(EntityHandle::Local(2))
+        .expect("the child despawns");
+
+    let exported = export_source(&world, &registry, &source);
+    assert_eq!(
+        exported.nodes.len(),
+        source.nodes.len(),
+        "no row disappears"
+    );
+    assert_eq!(
+        node(&exported, 2),
+        node(&source, 2),
+        "a row without a live entity stays whole"
+    );
+    assert_eq!(
+        node(&exported, 1).components,
+        node(&source, 1).components,
+        "other live rows still export unchanged"
+    );
+}
+
+#[test]
+fn new_nodes_append_in_order_and_carry_their_metadata() {
+    let registry = registry();
+    let mut world = load_fixture();
+    // Spawn in reverse so the append sort cannot come from spawn order.
+    world
+        .spawn_node(
+            NewNode {
+                id: 13,
+                name: "Later".to_owned(),
+                prefab: None,
+            },
+            &PrefabLibrary::new(),
+        )
+        .expect("the first generated node spawns");
+    world
+        .spawn_node(
+            NewNode {
+                id: 12,
+                name: "Earlier".to_owned(),
+                prefab: None,
+            },
+            &PrefabLibrary::new(),
+        )
+        .expect("the second generated node spawns");
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(13),
+            "Transform",
+            "translation.x",
+            FieldValue::F32(7.5),
+        )
+        .expect("the generated transform writes");
+
+    let parent = resolve_handle(world.world(), EntityHandle::Local(1)).expect("root 1 is live");
+    let child = resolve_handle(world.world(), EntityHandle::Local(12)).expect("node 12 is live");
+    world.world_mut().entity_mut(child).insert(ChildOf(parent));
+
+    let source = source_file();
+    let exported = export_source(&world, &registry, &source);
+    assert_eq!(exported.nodes.len(), source.nodes.len() + 2);
+    let appended: Vec<u32> = exported.nodes[source.nodes.len()..]
+        .iter()
+        .map(|node| node.id)
+        .collect();
+    assert_eq!(appended, vec![13, 12], "append order is (order, id)");
+
+    let later = node(&exported, 13);
+    assert_eq!(later.name, "Later");
+    assert_eq!(later.order, 4, "one past the largest live root order");
+    assert_eq!(later.parent, None);
+    let transform = component(&exported, 13, "Transform");
+    assert_eq!(transform["translation"][0].as_f64(), Some(7.5));
+    assert_eq!(
+        component(&exported, 13, "RenderOrder"),
+        &json!({ "layer": 0, "z": 0, "y_sort": false })
+    );
+    assert_eq!(component(&exported, 13, "VisibilityLayer"), &json!(0));
+
+    let earlier = node(&exported, 12);
+    assert_eq!(earlier.parent, Some(1), "the child link is written");
+    assert_eq!(earlier.order, 5);
+    assert_eq!(
+        exported.next_local_id, 14,
+        "max(allocator 14, source 12, max id + 1)"
+    );
+}
+
+#[test]
+fn source_less_worlds_export_only_authoring_nodes() {
+    let registry = registry();
+    let mut world = EngineWorld::new();
+    world
+        .spawn_node(
+            NewNode {
+                id: 1,
+                name: "Only".to_owned(),
+                prefab: None,
+            },
+            &PrefabLibrary::new(),
+        )
+        .expect("the generated node spawns");
+    // A runtime entity carries no authoring metadata and is not a node.
+    let runtime = world.world_mut().spawn_empty().id();
+    world
+        .world_mut()
+        .entity_mut(runtime)
+        .insert(LocalTransform::default());
+
+    let exported =
+        export_scene_file(world.world(), &registry, None).expect("a source-less export succeeds");
+    assert_eq!(exported.kind, SceneKind::Scene);
+    assert_eq!(exported.nodes.len(), 1, "runtime entities never export");
+    assert_eq!(node(&exported, 1).name, "Only");
+    assert_eq!(exported.next_local_id, 2);
+
+    let text = world
+        .export_scene_text(&registry)
+        .expect("export text succeeds");
+    assert!(text.ends_with('\n'), "the text ends with one newline");
+    let parsed = SceneFile::from_json_str(&text).expect("the exported text parses");
+    assert_eq!(parsed.nodes.len(), 1);
+}
+
+#[test]
+fn f32_leaves_use_shortest_round_trip_text() {
+    let registry = registry();
+    let cases: &[(f32, &str)] = &[(0.2, "0.2"), (0.1, "0.1"), (1.0 / 3.0, "0.33333334")];
+
+    for &(value, expected) in cases {
+        let mut world = load_fixture();
+        world
+            .set_field(
+                &registry,
+                EntityHandle::Local(1),
+                "Transform",
+                "translation.x",
+                FieldValue::F32(value),
+            )
+            .expect("the local x writes");
+        let text = world
+            .export_scene_text(&registry)
+            .expect("export text succeeds");
+        assert!(
+            text.contains(expected),
+            "{value:?} serializes as {expected}"
+        );
+        let widened = f64::from(value).to_string();
+        if widened != expected {
+            assert!(
+                !text.contains(&widened),
+                "{value:?} must not serialize as the widened {widened}"
+            );
+        }
+
+        let reloaded = SceneFile::from_json_str(&text).expect("the exported text parses");
+        let round_tripped = component(&reloaded, 1, "Transform")["translation"][0]
+            .as_f64()
+            .expect("the leaf is a number") as f32;
+        assert_eq!(round_tripped, value, "the text reads back as the same f32");
+    }
+}
+
+#[test]
+fn export_never_panics_and_returns_a_valid_document() {
+    let registry = registry();
+    let source = source_file();
+
+    // A world that never loaded the document keeps every source row.
+    let empty = EngineWorld::new();
+    let passthrough = export_scene_file(empty.world(), &registry, Some(&source))
+        .expect("untouched source rows stay valid");
+    passthrough
+        .validate()
+        .expect("the untouched source document is valid");
+
+    // Duplicate ids are refused instead of written.
+    let mut duplicate = SceneFile::new(SceneKind::Scene);
+    duplicate.next_local_id = 2;
+    let row = SceneNode {
+        id: 1,
+        parent: None,
+        order: 0,
+        name: "Twice".to_owned(),
+        components: Map::new(),
+        prefab: None,
+        extra: Map::new(),
+    };
+    duplicate.nodes.push(row.clone());
+    duplicate.nodes.push(row);
+    assert!(matches!(
+        export_scene_file(empty.world(), &registry, Some(&duplicate)),
+        Err(SceneError::DuplicateNodeId(1))
+    ));
+
+    // A non-finite live leaf degrades to a null slot instead of a panic.
+    let mut nan_world = load_fixture();
+    let entity = resolve_handle(nan_world.world(), EntityHandle::Local(1)).expect("node 1 is live");
+    nan_world
+        .world_mut()
+        .get_mut::<LocalTransform>(entity)
+        .expect("the node has a local transform")
+        .translation
+        .x = f32::NAN;
+    match export_scene_file(nan_world.world(), &registry, Some(&source)) {
+        Ok(file) => file
+            .validate()
+            .expect("the NaN export is still a valid file"),
+        Err(error) => assert!(!error.to_string().is_empty()),
+    }
+
+    // A self-parent on a generated node degrades to a root.
+    let mut cyclic = EngineWorld::new();
+    cyclic
+        .spawn_node(
+            NewNode {
+                id: 1,
+                name: "Loop".to_owned(),
+                prefab: None,
+            },
+            &PrefabLibrary::new(),
+        )
+        .expect("the generated node spawns");
+    let entity = resolve_handle(cyclic.world(), EntityHandle::Local(1)).expect("node 1 is live");
+    cyclic
+        .world_mut()
+        .entity_mut(entity)
+        .insert(ChildOf(entity));
+    let exported = export_scene_file(cyclic.world(), &registry, None)
+        .expect("a self-parenting node still exports");
+    exported
+        .validate()
+        .expect("the exported document drops the self-parent");
+    assert_eq!(node(&exported, 1).parent, None);
+}
+
+#[test]
+fn next_local_id_takes_the_largest_of_three_sources() {
+    let registry = registry();
+    let source = source_file();
+
+    // The source document's mark wins.
+    let mut world = load_fixture();
+    world
+        .world_mut()
+        .insert_resource(LocalIdAllocator { next: 3 });
+    assert_eq!(export_source(&world, &registry, &source).next_local_id, 12);
+
+    // The live allocator wins.
+    world
+        .world_mut()
+        .insert_resource(LocalIdAllocator { next: 20 });
+    assert_eq!(export_source(&world, &registry, &source).next_local_id, 20);
+
+    // The largest node id + 1 wins.
+    let mut generated = EngineWorld::new();
+    generated
+        .spawn_node(
+            NewNode {
+                id: 5,
+                name: "Five".to_owned(),
+                prefab: None,
+            },
+            &PrefabLibrary::new(),
+        )
+        .expect("the generated node spawns");
+    generated
+        .world_mut()
+        .insert_resource(LocalIdAllocator { next: 1 });
+    let exported = export_scene_file(generated.world(), &registry, None)
+        .expect("the source-less export succeeds");
+    assert_eq!(exported.next_local_id, 6);
+}

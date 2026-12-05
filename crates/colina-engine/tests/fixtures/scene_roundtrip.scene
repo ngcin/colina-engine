@@ -1,0 +1,104 @@
+{
+  "format": "colina",
+  "version": 1,
+  "kind": "scene",
+  "next_local_id": 12,
+  "nodes": [
+    {
+      "id": 1,
+      "parent": null,
+      "order": 0,
+      "name": "Arena",
+      "components": {
+        "Health": {
+          "current": 80,
+          "max": 80
+        },
+        "RenderOrder": {
+          "layer": -1,
+          "y_sort": true,
+          "z": -5
+        },
+        "SpriteSize": 200,
+        "Team": 0,
+        "Transform": {
+          "scale": [
+            2,
+            1
+          ],
+          "tag": 7,
+          "translation": [
+            640,
+            360
+          ]
+        }
+      },
+      "authoring_note": "keep me"
+    },
+    {
+      "id": 2,
+      "parent": 1,
+      "order": 0,
+      "name": "Turret",
+      "components": {
+        "Monster": null,
+        "SpriteSize": {
+          "size": 16
+        },
+        "Transform": {
+          "rotation": 0.5,
+          "translation": [
+            100,
+            0
+          ]
+        },
+        "Velocity": [
+          3,
+          -4
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "parent": null,
+      "order": 1,
+      "name": "Backdrop",
+      "components": {}
+    },
+    {
+      "id": 6,
+      "parent": null,
+      "order": 2,
+      "name": "Ghost",
+      "components": {},
+      "prefab": {
+        "guid": "018f0000-0000-7000-8000-0000000000aa",
+        "overrides": [
+          {
+            "node": 1,
+            "component": "Transform",
+            "field": "translation.x",
+            "value": 10,
+            "note": "override"
+          }
+        ],
+        "provenance": "fixture"
+      }
+    },
+    {
+      "id": 8,
+      "parent": null,
+      "order": 3,
+      "name": "Forever",
+      "components": {
+        "Future": {
+          "speed": 9
+        },
+        "Player": null
+      }
+    }
+  ],
+  "project": {
+    "name": "sample"
+  }
+}

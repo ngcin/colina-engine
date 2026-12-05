@@ -457,6 +457,18 @@ impl EngineHost {
         self.sim.refresh_columns();
     }
 
+    /// The current world as scene-file text (pretty JSON plus a trailing
+    /// newline): the document it was loaded from with every authoring edit
+    /// written back, or an empty document for a world that never loaded one.
+    /// A failure is its English text; document content never throws.
+    pub fn save_scene(&self) -> Result<String, JsValue> {
+        self.sim
+            .engine
+            .borrow()
+            .export_scene_text(&self.registry)
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.view.resize(width, height);
     }

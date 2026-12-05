@@ -17,6 +17,7 @@ pub mod pick;
 pub mod prefabs;
 pub mod rng;
 pub mod scene;
+pub mod scene_export;
 pub mod scene_runtime;
 pub mod script;
 pub mod sim;
@@ -52,6 +53,7 @@ pub use scene::{
     PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,
     SceneKind, SceneNode, SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
 };
+pub use scene_export::export_scene_file;
 pub use scene_runtime::{SceneLoadReport, SceneNodeMeta, SpawnedScene};
 pub use script::ScriptApi;
 pub use sim_order::{

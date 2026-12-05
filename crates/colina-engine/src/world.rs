@@ -127,6 +127,8 @@ pub struct EngineWorld {
     app: App,
     sprites: SpriteSoa,
     sim_order: Result<SimOrderReport, SimOrderViolation>,
+    /// Document the world was last loaded from; `None` until a file loads.
+    scene_source: Option<SceneFile>,
 }
 
 impl Default for EngineWorld {
@@ -173,6 +175,7 @@ impl EngineWorld {
             app,
             sprites: SpriteSoa::default(),
             sim_order,
+            scene_source: None,
         }
     }
 
@@ -251,10 +254,27 @@ impl EngineWorld {
         };
         let spawned = self.spawn_resolved_scene(&resolved);
         self.observe_local_id(next_local_id);
+        // The parsed document is the export base, edits and generated nodes
+        // included; a failed load never replaces the previous source.
+        self.scene_source = Some(file);
         Ok(SceneLoadReport {
             nodes: spawned.by_local_id.len(),
             warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
         })
+    }
+
+    /// Authoring text of the current world: the document it was loaded from
+    /// (an empty scene when it never loaded one) with live edits applied.
+    /// Pretty JSON plus one trailing newline.
+    pub fn export_scene_text(&self, registry: &ComponentRegistry) -> Result<String, SceneError> {
+        let file = crate::scene_export::export_scene_file(
+            self.world(),
+            registry,
+            self.scene_source.as_ref(),
+        )?;
+        let mut text = file.to_json_string_pretty()?;
+        text.push('\n');
+        Ok(text)
     }
 
     /// Raise the generated-node high-water mark to at least `used`.

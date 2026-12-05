@@ -1,0 +1,281 @@
+//! Scene export: the live world plus the document it was loaded from.
+//!
+//! The source document is the base. Node rows, component shapes and unknown
+//! data stay verbatim; only writable leaves whose live value differs from the
+//! load-time value are rewritten. A world loaded from a file therefore
+//! round-trips byte for byte until something is edited, and an older tool never
+//! loses data it does not understand.
+//!
+//! Every failure is a [`SceneError`]: document or world content never panics,
+//! and the result is validated before it is returned, so a bad file is refused
+//! instead of written. A source row without a live entity is kept as it was;
+//! deleting rows is not an export operation.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bevy_ecs::prelude::*;
+use bevy_ecs::world::EntityRef;
+use serde_json::{Map, Value};
+
+use crate::component::{ComponentRegistry, FieldValue};
+use crate::identity::EntityHandle;
+use crate::pick::resolve_handle;
+use crate::scene::{SceneError, SceneFile, SceneKind, SceneNode};
+use crate::scene_runtime::{self, LoadedState, SceneNodeMeta};
+use crate::world::LocalIdAllocator;
+
+/// Writable leaf values keyed by leaf path.
+type Leaves = BTreeMap<&'static str, FieldValue>;
+
+/// Export the live world as an authoring file based on `source`.
+///
+/// With no source the file starts empty (a `scene` with no nodes); live nodes
+/// that carry [`SceneNodeMeta`] are still exported, runtime-only entities are
+/// not. The returned file always passes [`SceneFile::validate`].
+pub fn export_scene_file(
+    world: &World,
+    registry: &ComponentRegistry,
+    source: Option<&SceneFile>,
+) -> Result<SceneFile, SceneError> {
+    let mut file = source
+        .cloned()
+        .unwrap_or_else(|| SceneFile::new(SceneKind::Scene));
+    let source_ids: BTreeSet<u32> = file.nodes.iter().map(|node| node.id).collect();
+
+    for node in &mut file.nodes {
+        // A node whose entity is gone (despawned or never spawned) keeps its
+        // whole row: the exporter only rewrites component leaves.
+        let Some(entity) = resolve_handle(world, EntityHandle::Local(node.id)) else {
+            continue;
+        };
+        let Ok(entity_ref) = world.get_entity(entity) else {
+            continue;
+        };
+        let loaded = scene_runtime::load_node_state(&node.components, node.id);
+        export_components(registry, &entity_ref, &loaded, &mut node.components);
+    }
+
+    let new_nodes = collect_new_nodes(world, &source_ids);
+    let new_ids: BTreeSet<u32> = new_nodes.iter().map(|(_, id)| *id).collect();
+    for (_, id) in new_nodes {
+        let Some(entity) = resolve_handle(world, EntityHandle::Local(id)) else {
+            continue;
+        };
+        let Ok(entity_ref) = world.get_entity(entity) else {
+            continue;
+        };
+        let Some(meta) = entity_ref.get::<SceneNodeMeta>() else {
+            continue;
+        };
+        // A parent that will not exist in the exported file (a runtime entity
+        // or a self-link) degrades to a root, so the result stays valid.
+        let parent = entity_ref
+            .get::<ChildOf>()
+            .map(ChildOf::parent)
+            .and_then(|parent| world.get::<SceneNodeMeta>(parent))
+            .map(|meta| meta.source_id)
+            .filter(|parent| *parent != id)
+            .filter(|parent| source_ids.contains(parent) || new_ids.contains(parent));
+        file.nodes.push(SceneNode {
+            id,
+            parent,
+            order: meta.order,
+            name: meta.name.clone(),
+            components: canonical_components(registry, &entity_ref),
+            prefab: None,
+            extra: Map::new(),
+        });
+    }
+
+    let max_id = file.nodes.iter().map(|node| node.id).max().unwrap_or(0);
+    let allocator_next = world
+        .get_resource::<LocalIdAllocator>()
+        .copied()
+        .unwrap_or_default()
+        .next;
+    file.next_local_id = file
+        .next_local_id
+        .max(allocator_next)
+        .max(max_id.saturating_add(1));
+
+    // Never hand out a file the loader itself would reject.
+    if let Err(errors) = file.validate() {
+        if let Some(first) = errors.into_iter().next() {
+            return Err(first);
+        }
+    }
+    Ok(file)
+}
+
+/// Ids of live authoring nodes the source does not declare, paired with their
+/// authoring order for the append sort. Runtime-only entities (no
+/// [`SceneNodeMeta`]) are not authoring nodes and never appear.
+fn collect_new_nodes(world: &World, source_ids: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+    let mut ids = BTreeSet::new();
+    if let Some(query) = QueryState::<(Entity, &SceneNodeMeta)>::try_new(world) {
+        for (_, meta) in query.iter_manual(world) {
+            if !source_ids.contains(&meta.source_id) {
+                ids.insert(meta.source_id);
+            }
+        }
+    }
+
+    let mut nodes: Vec<(u32, u32)> = ids
+        .into_iter()
+        .map(|id| {
+            let order = resolve_handle(world, EntityHandle::Local(id))
+                .and_then(|entity| world.get::<SceneNodeMeta>(entity))
+                .map(|meta| meta.order)
+                .unwrap_or(0);
+            (order, id)
+        })
+        .collect();
+    nodes.sort_unstable();
+    nodes
+}
+
+/// Rewrite one node's component map from the live entity.
+fn export_components(
+    registry: &ComponentRegistry,
+    entity: &EntityRef,
+    loaded: &scene_runtime::LoadedNode,
+    components: &mut Map<String, Value>,
+) {
+    for spec in scene_runtime::component_specs() {
+        let Some(descriptor) = registry.get(spec.id) else {
+            // A registry without this descriptor cannot read the live leaves;
+            // the source value passes through untouched.
+            continue;
+        };
+        let Some(raw) = (descriptor.read)(entity) else {
+            // The live entity no longer carries the component. A component the
+            // file declared and the loader installed was removed by an edit;
+            // an implicit or malformed one stays as the file had it.
+            if matches!(loaded.state(spec.id), Some(LoadedState::Parsed(_))) {
+                components.remove(spec.id);
+            }
+            continue;
+        };
+        let live = writable_leaves(registry, spec.id, raw);
+        let Some(state) = loaded.state(spec.id) else {
+            // Absent at load, present now: an edit added the component.
+            components.insert(
+                spec.id.to_owned(),
+                canonical_component(registry, spec, &live),
+            );
+            continue;
+        };
+
+        match state {
+            LoadedState::Parsed(load) => {
+                let load: Leaves = load
+                    .iter()
+                    .map(|(path, value)| (*path, value.clone()))
+                    .collect();
+                if load == live {
+                    continue;
+                }
+                let Some(source_value) = components.get_mut(spec.id) else {
+                    // An implicit component only materializes once edited.
+                    components.insert(
+                        spec.id.to_owned(),
+                        canonical_component(registry, spec, &live),
+                    );
+                    continue;
+                };
+                if edit_in_place(spec, source_value, &load, &live) {
+                    continue;
+                }
+                // A source shape that cannot take the leaf: fall back to the
+                // canonical component so the live value still lands.
+                components.insert(
+                    spec.id.to_owned(),
+                    canonical_component(registry, spec, &live),
+                );
+            }
+            LoadedState::Degraded(degraded) => {
+                if let Some(degraded) = degraded {
+                    let degraded: Leaves = degraded
+                        .iter()
+                        .map(|(path, value)| (*path, value.clone()))
+                        .collect();
+                    if degraded == live {
+                        // The loader degraded the source value and nothing was
+                        // edited: keep the author's text verbatim.
+                        continue;
+                    }
+                }
+                // A malformed source value that was edited is rewritten whole in
+                // the canonical shape; there is no trustworthy shape to edit.
+                components.insert(
+                    spec.id.to_owned(),
+                    canonical_component(registry, spec, &live),
+                );
+            }
+        }
+    }
+}
+
+/// Live writable leaves in registry leaf order; derived (read-only) leaves such
+/// as `world_*` never reach a file.
+fn writable_leaves(
+    registry: &ComponentRegistry,
+    id: &str,
+    leaves: Vec<(&'static str, FieldValue)>,
+) -> Leaves {
+    leaves
+        .into_iter()
+        .filter(|(path, _)| registry.leaf_kind(id, path).is_ok())
+        .collect()
+}
+
+/// Writes every changed leaf into the source value in place; returns `false`
+/// when the source shape rejects one of them.
+fn edit_in_place(
+    spec: &scene_runtime::ComponentSpec,
+    source: &mut Value,
+    load: &Leaves,
+    live: &Leaves,
+) -> bool {
+    let mut ok = true;
+    for (path, value) in live {
+        if load.get(path) == Some(value) {
+            continue;
+        }
+        ok &= (spec.write_leaf)(&mut *source, path, value, live);
+    }
+    ok
+}
+
+/// The component's authoring value in its canonical shape: the registry default
+/// overlaid with every live writable leaf.
+fn canonical_component(
+    registry: &ComponentRegistry,
+    spec: &scene_runtime::ComponentSpec,
+    live: &Leaves,
+) -> Value {
+    let mut value = registry.default_value(spec.id).unwrap_or(Value::Null);
+    for (path, leaf) in live {
+        (spec.write_leaf)(&mut value, path, leaf, live);
+    }
+    value
+}
+
+/// Every known component on the live entity, in canonical shape.
+fn canonical_components(registry: &ComponentRegistry, entity: &EntityRef) -> Map<String, Value> {
+    let mut components = Map::new();
+    for spec in scene_runtime::component_specs() {
+        let Some(descriptor) = registry.get(spec.id) else {
+            continue;
+        };
+        let Some(raw) = (descriptor.read)(entity) else {
+            continue;
+        };
+        let live = writable_leaves(registry, spec.id, raw);
+        components.insert(
+            spec.id.to_owned(),
+            canonical_component(registry, spec, &live),
+        );
+    }
+    components
+}
