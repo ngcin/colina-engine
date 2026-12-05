@@ -236,15 +236,6 @@ fn collect_nodes(world: &World) -> Vec<Entity> {
     nodes
 }
 
-/// Handle of one live entity: an authoring node answers with its file id, a
-/// generated entity with its generational id.
-fn handle_of(world: &World, entity: Entity) -> EntityHandle {
-    match world.get::<SceneNodeMeta>(entity) {
-        Some(meta) => EntityHandle::Local(meta.source_id),
-        None => EntityHandle::Runtime(EntityId::from_entity(entity)),
-    }
-}
-
 /// Sibling sort key: authoring order, then creation serial, then entity bits.
 fn node_key(world: &World, entity: Entity) -> (u32, u64, u64) {
     let order = world
@@ -266,10 +257,10 @@ fn node_row(
 ) -> NodeRow {
     let meta = world.get::<SceneNodeMeta>(entity);
     NodeRow {
-        handle: handle_of(world, entity).to_text(),
+        handle: pick::handle_of(world, entity).to_text(),
         parent: parent_of
             .get(&entity)
-            .map(|parent| handle_of(world, *parent).to_text()),
+            .map(|parent| pick::handle_of(world, *parent).to_text()),
         name: meta.map(|meta| meta.name.clone()),
         kind: pick::entity_kind(world, entity),
         order: meta.map(|meta| meta.order).unwrap_or(u32::MAX),
@@ -341,4 +332,66 @@ pub struct LoadError {
     #[ts(type = "false")]
     pub ok: bool,
     pub error: String,
+}
+
+/// Which handle namespace a [`SnapshotPayload`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HandleKind {
+    /// A node declared by the open scene: `local:<id>`.
+    Local,
+    /// A generated entity: `entity:<bits>`.
+    Entity,
+}
+
+/// One entity's details in the shape a host details panel reads.
+///
+/// `children` counts direct children; a generated entity has no `name`.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema, TS)]
+pub struct SnapshotPayload {
+    /// Handle namespace; the inline union keeps the generated declaration
+    /// self-contained.
+    #[ts(type = "\"local\" | \"entity\"")]
+    pub handle_kind: HandleKind,
+    /// File-local node id for a `local:` handle, `null` otherwise.
+    pub local_id: Option<u32>,
+    /// Generational id for an `entity:` handle, `null` otherwise. A u64 can
+    /// leave the JavaScript safe integer range, so it crosses as a `bigint`.
+    #[ts(type = "bigint | null")]
+    pub entity_id: Option<EntityId>,
+    /// Entity kind (`player` / `monster` / `hitbox` / `other`).
+    pub kind: &'static str,
+    pub x: f32,
+    pub y: f32,
+    /// Sprite edge length in pixels; `0` when the entity has no sprite.
+    pub size: f32,
+    pub team: u8,
+    pub hp: f32,
+    pub hp_max: f32,
+    pub children: u32,
+    /// Scene-file node name; a generated entity reports `null`.
+    pub name: Option<String>,
+}
+
+impl From<&pick::EntitySnapshot> for SnapshotPayload {
+    fn from(snapshot: &pick::EntitySnapshot) -> Self {
+        let (handle_kind, local_id, entity_id) = match snapshot.handle {
+            EntityHandle::Local(id) => (HandleKind::Local, Some(id), None),
+            EntityHandle::Runtime(id) => (HandleKind::Entity, None, Some(id)),
+        };
+        Self {
+            handle_kind,
+            local_id,
+            entity_id,
+            kind: snapshot.kind,
+            x: snapshot.x,
+            y: snapshot.y,
+            size: snapshot.size,
+            team: snapshot.team,
+            hp: snapshot.hp,
+            hp_max: snapshot.hp_max,
+            children: u32::try_from(snapshot.children).unwrap_or(u32::MAX),
+            name: snapshot.name.clone(),
+        }
+    }
 }

@@ -112,6 +112,16 @@ pub fn entity_kind(world: &World, entity: Entity) -> &'static str {
     }
 }
 
+/// Authoring handle of one live entity: a node declared by the open scene
+/// answers with its file-local id, a generated entity with its generational
+/// id. Node tables, entity snapshots and per-entity digests share this rule.
+pub fn handle_of(world: &World, entity: Entity) -> EntityHandle {
+    match world.get::<SceneNodeMeta>(entity) {
+        Some(meta) => EntityHandle::Local(meta.source_id),
+        None => EntityHandle::Runtime(EntityId::from_entity(entity)),
+    }
+}
+
 /// Read one entity into a plain struct (no borrows escape to the caller).
 ///
 /// `None` only when the entity no longer exists. Transform-less entities (a
@@ -137,15 +147,12 @@ pub fn snapshot(world: &World, entity: Entity) -> Option<EntitySnapshot> {
 
     // Authoring metadata names the scene node and supplies its stable handle;
     // an entity spawned by a script or prefab has neither.
-    let meta = entity_ref.get::<SceneNodeMeta>();
-    let handle = match meta {
-        Some(meta) => EntityHandle::Local(meta.source_id),
-        None => EntityHandle::Runtime(EntityId::from_entity(entity)),
-    };
-    let name = meta.map(|meta| meta.name.clone());
+    let name = entity_ref
+        .get::<SceneNodeMeta>()
+        .map(|meta| meta.name.clone());
 
     Some(EntitySnapshot {
-        handle,
+        handle: handle_of(world, entity),
         name,
         kind: entity_kind(world, entity),
         x: position.x,

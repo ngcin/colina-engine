@@ -13,9 +13,12 @@ use std::path::Path;
 
 use colina_engine::component::{ComponentCategory, FieldKind, FieldValue};
 use colina_engine::inspect::{
-    ComponentInfo, ComponentValues, FieldInfo, LoadError, LoadReport, NodeRow, NodeTable,
+    ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodeRow,
+    NodeTable, SnapshotPayload,
 };
 use colina_engine::layers::{LayerDef, LAYERS};
+use colina_engine::play::{PlayEnter, PlayExit, PlayFailure};
+use colina_engine::stats::{GpuCounts, StatsPayload};
 use schemars::generate::SchemaSettings;
 use schemars::SchemaGenerator;
 use serde_json::{json, Map, Value};
@@ -35,6 +38,12 @@ fn typescript_artifacts() -> Vec<(&'static str, String)> {
         ("NodeTable.d.ts", export::<NodeTable>(&cfg)),
         ("LoadReport.d.ts", export::<LoadReport>(&cfg)),
         ("LoadError.d.ts", export::<LoadError>(&cfg)),
+        ("SnapshotPayload.d.ts", export::<SnapshotPayload>(&cfg)),
+        ("StatsPayload.d.ts", export::<StatsPayload>(&cfg)),
+        ("GpuCounts.d.ts", export::<GpuCounts>(&cfg)),
+        ("PlayEnter.d.ts", export::<PlayEnter>(&cfg)),
+        ("PlayExit.d.ts", export::<PlayExit>(&cfg)),
+        ("PlayFailure.d.ts", export::<PlayFailure>(&cfg)),
         ("LayerDef.d.ts", export::<LayerDef>(&cfg)),
         ("LAYERS.d.ts", layers_declaration()),
     ]
@@ -75,6 +84,12 @@ fn schema_artifact() -> String {
     generator.subschema_for::<NodeTable>();
     generator.subschema_for::<LoadReport>();
     generator.subschema_for::<LoadError>();
+    generator.subschema_for::<SnapshotPayload>();
+    generator.subschema_for::<StatsPayload>();
+    generator.subschema_for::<GpuCounts>();
+    generator.subschema_for::<PlayEnter>();
+    generator.subschema_for::<PlayExit>();
+    generator.subschema_for::<PlayFailure>();
     generator.subschema_for::<LayerDef>();
 
     let mut root = Map::new();
@@ -106,6 +121,12 @@ fn checked_in(name: &str) -> &'static str {
         "NodeTable.d.ts" => include_str!("../bindings/NodeTable.d.ts"),
         "LoadReport.d.ts" => include_str!("../bindings/LoadReport.d.ts"),
         "LoadError.d.ts" => include_str!("../bindings/LoadError.d.ts"),
+        "SnapshotPayload.d.ts" => include_str!("../bindings/SnapshotPayload.d.ts"),
+        "StatsPayload.d.ts" => include_str!("../bindings/StatsPayload.d.ts"),
+        "GpuCounts.d.ts" => include_str!("../bindings/GpuCounts.d.ts"),
+        "PlayEnter.d.ts" => include_str!("../bindings/PlayEnter.d.ts"),
+        "PlayExit.d.ts" => include_str!("../bindings/PlayExit.d.ts"),
+        "PlayFailure.d.ts" => include_str!("../bindings/PlayFailure.d.ts"),
         "LayerDef.d.ts" => include_str!("../bindings/LayerDef.d.ts"),
         "LAYERS.d.ts" => include_str!("../bindings/LAYERS.d.ts"),
         other => panic!("no checked-in artifact named {other}"),
@@ -178,6 +199,14 @@ fn payload_enums_serialize_under_their_stable_ids() {
             serialized,
             json!(category.as_str()),
             "{category:?} serializes as its stable id"
+        );
+    }
+    for (kind, id) in [(HandleKind::Local, "local"), (HandleKind::Entity, "entity")] {
+        let serialized = serde_json::to_value(kind).expect("a handle kind serializes");
+        assert_eq!(
+            serialized,
+            json!(id),
+            "{kind:?} serializes as its stable id"
         );
     }
 }

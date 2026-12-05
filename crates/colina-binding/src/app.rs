@@ -78,7 +78,27 @@ impl AppSim {
 
     /// Like [`AppSim::boot`], with an explicit simulation seed.
     pub fn boot_with_seed(src: &str, seed: u64) -> Self {
-        let engine = Rc::new(RefCell::new(EngineWorld::with_seed(seed)));
+        let mut sim = Self::with_context(Rc::new(RefCell::new(EngineWorld::with_seed(seed))), src);
+        sim.call_callback("init", 0.0);
+        sim
+    }
+
+    /// Run a simulation on an existing world in a fresh script context: a
+    /// host's play session starts from a copy of its authoring world.
+    ///
+    /// `src` is evaluated like a boot script (a failure counts toward the
+    /// fuse), but `init` is NOT called — the world was already composed, and
+    /// the construction hook would compose it a second time. Script state
+    /// starts clean: globals, closures and counters are those of the new
+    /// context. The world's columns must not be lent to another context; a
+    /// lent store degrades to empty frames until its next structural rebuild.
+    pub fn resume(engine: EngineWorld, src: &str) -> Self {
+        Self::with_context(Rc::new(RefCell::new(engine)), src)
+    }
+
+    /// The shared construction: a fresh QuickJS context bound to `engine`,
+    /// with `src` evaluated and no callback called yet.
+    fn with_context(engine: Rc<RefCell<EngineWorld>>, src: &str) -> Self {
         let mut sim = Self {
             engine,
             vm: None,
@@ -112,7 +132,6 @@ impl AppSim {
         if let Err(err) = sim.eval_boot(src) {
             log::error!("[colina] boot evaluation failed: {err}");
         }
-        sim.call_callback("init", 0.0);
         sim
     }
 

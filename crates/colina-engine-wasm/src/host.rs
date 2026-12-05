@@ -9,18 +9,29 @@
 //! const host = await create_host(canvas, canvas.width, canvas.height);
 //! const loop = (t) => { host.frame(dt); requestAnimationFrame(loop); };
 //! ```
+//!
+//! Payload structs (`SnapshotPayload`, `StatsPayload`) cross as JS objects:
+//! the Rust struct is the single source of both the object and the host's
+//! generated type declarations. Reports that pair a success and a failure
+//! shape cross as JSON text, like the scene load report.
 
 use bevy_ecs::entity::Entity;
 use colina_engine::component::ComponentRegistry;
 use colina_engine::identity::{EntityHandle, EntityId};
 use colina_engine::inspect;
+use colina_engine::play::{
+    enter_warnings, play_enter_json, play_exit_json, play_failure_json, reconcile_play_exit,
+    PlayEnter, PlayFailure,
+};
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
-    engine_10k, AssetGuid, EditError, EntitySnapshot, NewNode, OverlayQuad, DEFAULT_SEED,
+    engine_10k, entity_hashes, AssetGuid, EditError, EntityHash, EntitySnapshot, GpuCounts,
+    NewNode, OverlayQuad, SnapshotPayload, StatsPayload, DEFAULT_SEED,
 };
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-use colina_binding::{script_boot, AppSim};
+use colina_binding::{script_boot, AppSim, BOOT_JS};
 
 use crate::field_value::{to_field_value, LeafInput};
 use crate::renderer::CanvasRenderer;
@@ -33,6 +44,48 @@ const SELECTION_TEAM: u8 = 2;
 /// tick count must be bounded.
 const MAX_PROBE_TICKS: u32 = 4_096;
 
+/// How payload structs become JS objects: the JSON-compatible shape (an
+/// absent optional reads `null`, as the generated declarations say) with
+/// 64-bit integers as `bigint` — the one that crosses is a runtime entity id,
+/// which a `number` could not carry past 2^53.
+fn to_js<T: Serialize>(value: &T) -> Option<JsValue> {
+    value
+        .serialize(
+            &serde_wasm_bindgen::Serializer::json_compatible()
+                .serialize_large_number_types_as_bigints(true),
+        )
+        .ok()
+}
+
+/// Script source of the running simulation. A play session evaluates the same
+/// source in its fresh context, so a world keeps the script it was built with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptSource {
+    /// The built-in boot script (the start world and the scene presets).
+    Boot,
+    /// No script: a world loaded from a scene file.
+    None,
+}
+
+impl ScriptSource {
+    fn src(self) -> &'static str {
+        match self {
+            Self::Boot => BOOT_JS,
+            Self::None => "",
+        }
+    }
+}
+
+/// The authoring simulation while a play session runs, parked with everything
+/// the exit reconciles against.
+struct Parked {
+    sim: AppSim,
+    /// Per-entity digests of the authoring world as the session started.
+    entry: Vec<EntityHash>,
+    /// GPU objects the renderer owned as the session started.
+    gpu: GpuCounts,
+}
+
 #[wasm_bindgen(start)]
 pub fn start() {
     console_error_panic_hook::set_once();
@@ -41,6 +94,10 @@ pub fn start() {
 #[wasm_bindgen]
 pub struct EngineHost {
     sim: AppSim,
+    /// Script the current simulation runs; see [`ScriptSource`].
+    script: ScriptSource,
+    /// `Some` exactly while a play session runs: `sim` is then the session.
+    parked: Option<Parked>,
     /// Component registry shared by the component-info export and per-entity reads.
     registry: ComponentRegistry,
     view: CanvasRenderer,
@@ -64,6 +121,8 @@ pub async fn create_host(
         .map_err(|e| JsValue::from_str(&e))?;
     Ok(EngineHost {
         sim: AppSim::new(),
+        script: ScriptSource::Boot,
+        parked: None,
         registry: ComponentRegistry::with_builtins(),
         view,
         paused: false,
@@ -74,39 +133,10 @@ pub async fn create_host(
     })
 }
 
+/// One entity's details as a JS object; `null` when it cannot be serialized
+/// (reads as "nothing selected" — never a throw).
 fn snapshot_to_js(snap: &EntitySnapshot) -> JsValue {
-    let obj = js_sys::Object::new();
-    let set = |k: &str, v: JsValue| {
-        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str(k), &v);
-    };
-    let (handle_kind, local_id, entity_id) = match snap.handle {
-        EntityHandle::Local(id) => ("local", JsValue::from_f64(f64::from(id)), JsValue::NULL),
-        // A u64 id does not survive an f64 hop; the BigInt keeps every bit.
-        EntityHandle::Runtime(id) => (
-            "entity",
-            JsValue::NULL,
-            js_sys::BigInt::from(id.bits()).into(),
-        ),
-    };
-    set("handle_kind", JsValue::from_str(handle_kind));
-    set("local_id", local_id);
-    set("entity_id", entity_id);
-    set("kind", JsValue::from_str(snap.kind));
-    set("x", JsValue::from_f64(snap.x as f64));
-    set("y", JsValue::from_f64(snap.y as f64));
-    set("size", JsValue::from_f64(snap.size as f64));
-    set("team", JsValue::from_f64(snap.team as f64));
-    set("hp", JsValue::from_f64(snap.hp as f64));
-    set("hp_max", JsValue::from_f64(snap.hp_max as f64));
-    set("children", JsValue::from_f64(snap.children as f64));
-    set(
-        "name",
-        match &snap.name {
-            Some(name) => JsValue::from_str(name),
-            None => JsValue::NULL,
-        },
-    );
-    obj.into()
+    to_js(&SnapshotPayload::from(snap)).unwrap_or(JsValue::NULL)
 }
 
 /// The handle named by a host call: exactly one of the two slots, and a
@@ -300,6 +330,7 @@ impl EngineHost {
         field: &str,
         value: &JsValue,
     ) -> Result<(), JsValue> {
+        self.require_authoring("set_component_field")?;
         let handle = required_handle(local_id, entity_id)?;
         let kind = self
             .registry
@@ -322,6 +353,7 @@ impl EngineHost {
         entity_id: Option<u64>,
         component: &str,
     ) -> Result<(), JsValue> {
+        self.require_authoring("add_component")?;
         let handle = required_handle(local_id, entity_id)?;
         let outcome = self
             .sim
@@ -338,6 +370,7 @@ impl EngineHost {
         entity_id: Option<u64>,
         component: &str,
     ) -> Result<(), JsValue> {
+        self.require_authoring("remove_component")?;
         let handle = required_handle(local_id, entity_id)?;
         let outcome =
             self.sim
@@ -350,6 +383,7 @@ impl EngineHost {
     /// Spawn one generated root node; the handle is its `local:<id>` id and a
     /// prefab expands against an empty library, same as a scene load.
     pub fn spawn_node(&mut self, id: u32, name: &str) -> Result<(), JsValue> {
+        self.require_authoring("spawn_node")?;
         let node = NewNode {
             id,
             name: name.to_owned(),
@@ -371,6 +405,7 @@ impl EngineHost {
         local_id: Option<u32>,
         entity_id: Option<u64>,
     ) -> Result<(), JsValue> {
+        self.require_authoring("despawn_node")?;
         let handle = required_handle(local_id, entity_id)?;
         let outcome = self.sim.engine.borrow_mut().despawn_node(handle);
         self.after_edit(outcome)
@@ -379,6 +414,18 @@ impl EngineHost {
     /// Next generated node id; a spawn's `local:` handle comes from here.
     pub fn next_node_id(&self) -> u32 {
         self.sim.engine.borrow().next_node_id()
+    }
+
+    /// A play session runs a copy of the authoring world: nothing may edit the
+    /// document, replace the world or export it until the session ends. The
+    /// call is refused with English text and the worlds stay as they are.
+    fn require_authoring(&self, call: &str) -> Result<(), JsValue> {
+        if self.parked.is_some() {
+            return Err(JsValue::from_str(&format!(
+                "{call} is unavailable while a play session runs; stop Play first"
+            )));
+        }
+        Ok(())
     }
 
     /// Finish one authoring call: a success resyncs the display columns; a
@@ -425,10 +472,17 @@ impl EngineHost {
     /// resolve against an empty library, so a prefab node loads as an empty
     /// node with a warning). The new world is built first and swapped in only
     /// when the file loads; on failure the current world is untouched. The
-    /// visibility mask carries over to the new world.
+    /// visibility mask carries over to the new world. A scene file carries no
+    /// script, so the new world runs without one.
     /// Returns `{"ok":true,"nodes":<n>,"warnings":[…]}` or
     /// `{"ok":false,"error":"…"}` — never throws.
     pub fn load_scene(&mut self, json: &str) -> String {
+        if let Err(err) = self.require_authoring("load_scene") {
+            return play_failure_json(&PlayFailure {
+                ok: false,
+                error: err.as_string().unwrap_or_default(),
+            });
+        }
         let mask = self.sim.engine.borrow().layer_mask();
         let sim = AppSim::boot_with_seed("", DEFAULT_SEED);
         let loaded =
@@ -438,6 +492,7 @@ impl EngineHost {
         match loaded {
             Ok(report) => {
                 sim.engine.borrow_mut().set_layer_mask(mask);
+                self.script = ScriptSource::None;
                 self.sim = sim;
                 self.selected = None;
                 self.sim.refresh_columns();
@@ -448,20 +503,115 @@ impl EngineHost {
     }
 
     /// Replace the running world with the built-in boot world; the visibility
-    /// mask carries over.
-    pub fn reset_scene(&mut self) {
+    /// mask carries over. Refused while a play session runs.
+    pub fn reset_scene(&mut self) -> Result<(), JsValue> {
+        self.require_authoring("reset_scene")?;
         let mask = self.sim.engine.borrow().layer_mask();
         self.sim = AppSim::new();
+        self.script = ScriptSource::Boot;
         self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
         self.sim.refresh_columns();
+        Ok(())
+    }
+
+    /// Start a play session. The authoring simulation is parked whole; the
+    /// host then runs a snapshot of its world in a fresh script context that
+    /// evaluates the same script source without calling `init` (the world was
+    /// already composed). Per-entity digests of the authoring world and the
+    /// renderer's GPU counts are taken now, for `exit_play` to reconcile
+    /// against. Nothing is journaled here: a session is the host's transient
+    /// state. The host selection is cleared (it named an entity of the parked
+    /// world).
+    ///
+    /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — more than ten
+    /// thousand entities produce one soft warning — or
+    /// `{"ok":false,"error":"…"}` when a session already runs or the authoring
+    /// world cannot be hashed or copied. A refusal leaves the world untouched.
+    /// Never throws.
+    pub fn enter_play(&mut self) -> String {
+        if self.parked.is_some() {
+            return play_failure_json(&PlayFailure {
+                ok: false,
+                error: "a play session is already running".to_owned(),
+            });
+        }
+        let started = {
+            let engine = self.sim.engine.borrow();
+            entity_hashes(engine.world())
+                .map_err(|error| format!("the authoring world does not hash: {error}"))
+                .and_then(|entry| {
+                    engine
+                        .snapshot_world()
+                        .map(|world| (entry, world))
+                        .map_err(|error| format!("the authoring world does not copy: {error}"))
+                })
+        };
+        let (entry, world) = match started {
+            Ok(started) => started,
+            Err(error) => return play_failure_json(&PlayFailure { ok: false, error }),
+        };
+        let entities = entry.len();
+        let warnings = enter_warnings(entities);
+        let gpu = self.view.gpu_counts();
+        let session = AppSim::resume(world, self.script.src());
+        self.parked = Some(Parked {
+            sim: std::mem::replace(&mut self.sim, session),
+            entry,
+            gpu,
+        });
+        self.selected = None;
+        self.sim.refresh_columns();
+        play_enter_json(&PlayEnter {
+            ok: true,
+            entities,
+            warnings,
+        })
+    }
+
+    /// End the play session. The play simulation is dropped and the parked
+    /// authoring simulation is swapped back in — whatever the reconciliation
+    /// says, the host never keeps showing the play copy. Then the authoring
+    /// world's per-entity digests and the renderer's GPU counts are compared
+    /// with the readings taken on entry.
+    ///
+    /// Returns `{"ok":true,"entities":<n>,"gpu_enter":{…},"gpu_exit":{…}}`, or
+    /// `{"ok":false,"error":"…"}` when no session runs, an entity's state
+    /// differs from the entry reading, or a GPU count moved. The host
+    /// selection is cleared. Never throws.
+    pub fn exit_play(&mut self) -> String {
+        let Some(parked) = self.parked.take() else {
+            return play_failure_json(&PlayFailure {
+                ok: false,
+                error: "no play session is running".to_owned(),
+            });
+        };
+        self.sim = parked.sim;
+        self.selected = None;
+        self.sim.refresh_columns();
+        // A session changes nothing the renderer keeps, so the exit reading is
+        // taken once the play simulation is gone.
+        let reconciled = entity_hashes(self.sim.engine.borrow().world())
+            .map_err(|error| PlayFailure {
+                ok: false,
+                error: format!("the authoring world does not hash after the play session: {error}"),
+            })
+            .and_then(|after| {
+                reconcile_play_exit(&parked.entry, &after, parked.gpu, self.view.gpu_counts())
+            });
+        match reconciled {
+            Ok(exit) => play_exit_json(&exit),
+            Err(failure) => play_failure_json(&failure),
+        }
     }
 
     /// The current world as scene-file text (pretty JSON plus a trailing
     /// newline): the document it was loaded from with every authoring edit
     /// written back, or an empty document for a world that never loaded one.
-    /// A failure is its English text; document content never throws.
+    /// A failure is its English text; document content never throws. Refused
+    /// while a play session runs (the play copy is not the document).
     pub fn save_scene(&self) -> Result<String, JsValue> {
+        self.require_authoring("save_scene")?;
         self.sim
             .engine
             .borrow()
@@ -659,43 +809,31 @@ impl EngineHost {
         self.sim.drain_script_log()
     }
 
-    /// Snapshot for host statistics displays.
+    /// Snapshot for host statistics displays, as a JS object shaped like
+    /// `StatsPayload`: counters, script state, the time controls, whether a
+    /// play session runs, and the renderer's live GPU objects. Never throws;
+    /// a payload that cannot be serialized degrades to an empty object.
     pub fn stats(&self) -> JsValue {
-        let obj = js_sys::Object::new();
-        let set = |k: &str, v: JsValue| {
-            let _ = js_sys::Reflect::set(&obj, &JsValue::from_str(k), &v);
+        let engine = self.sim.engine.borrow();
+        let payload = StatsPayload {
+            entities: engine.entity_count() as f64,
+            monsters: engine.count_monsters() as f64,
+            players: engine.count_players() as f64,
+            sprites: engine.sprites().len() as f64,
+            structure: engine.structure_rev() as f64,
+            script_available: self.sim.script_available(),
+            elapsed: engine.elapsed(),
+            frames: self.frames as f64,
+            paused: self.paused,
+            playing: self.parked.is_some(),
+            arena_w: ARENA_W,
+            arena_h: ARENA_H,
+            frame_ms: self.last_frame_ms,
+            script_errors: self.sim.script_error_count(),
+            fuse_tripped: self.sim.fuse_tripped(),
+            script_error: self.sim.last_script_error().map(str::to_owned),
+            gpu: self.view.gpu_counts(),
         };
-        set("entities", JsValue::from_f64(self.sim.entities() as f64));
-        set("monsters", JsValue::from_f64(self.sim.monsters() as f64));
-        set("players", JsValue::from_f64(self.sim.players() as f64));
-        set("sprites", JsValue::from_f64(self.sim.sprite_count() as f64));
-        set(
-            "structure",
-            JsValue::from_f64(self.sim.engine.borrow().structure_rev() as f64),
-        );
-        set(
-            "script_available",
-            JsValue::from_bool(self.sim.script_available()),
-        );
-        set("elapsed", JsValue::from_f64(self.sim.elapsed() as f64));
-        set("frames", JsValue::from_f64(self.frames as f64));
-        set("paused", JsValue::from_bool(self.paused));
-        set("arena_w", JsValue::from_f64(ARENA_W as f64));
-        set("arena_h", JsValue::from_f64(ARENA_H as f64));
-        // fail-soft state: the host UI shows red text and fuse state from this.
-        set("frame_ms", JsValue::from_f64(self.last_frame_ms));
-        set(
-            "script_errors",
-            JsValue::from_f64(self.sim.script_error_count() as f64),
-        );
-        set("fuse_tripped", JsValue::from_bool(self.sim.fuse_tripped()));
-        set(
-            "script_error",
-            match self.sim.last_script_error() {
-                Some(err) => JsValue::from_str(err),
-                None => JsValue::NULL,
-            },
-        );
-        obj.into()
+        to_js(&payload).unwrap_or_else(|| js_sys::Object::new().into())
     }
 }

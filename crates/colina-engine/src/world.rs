@@ -283,6 +283,18 @@ impl EngineWorld {
         self.world_mut().insert_resource(LocalIdAllocator { next });
     }
 
+    /// Export-base document of this world: the last scene file that loaded
+    /// successfully, edits and generated nodes included.
+    pub(crate) fn scene_source(&self) -> Option<&SceneFile> {
+        self.scene_source.as_ref()
+    }
+
+    /// Replace the export-base document; a world snapshot carries the source
+    /// document over so both worlds export the same edits.
+    pub(crate) fn set_scene_source(&mut self, source: Option<SceneFile>) {
+        self.scene_source = source;
+    }
+
     /// Next generated node id; the host uses it for one spawn's `local:` handle.
     pub fn next_node_id(&self) -> u32 {
         self.world()

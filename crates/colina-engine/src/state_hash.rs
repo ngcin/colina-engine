@@ -57,6 +57,20 @@ impl std::fmt::Display for StateDigest {
     }
 }
 
+/// One audited entity's handle and digest, for play-exit reconciliation.
+///
+/// The digest is the same [`COMPONENT_TABLE`] walk [`state_hash`] performs,
+/// applied to one entity with a fresh [`StateHasher`]; the row therefore says
+/// which entity drifted without depending on raw entity numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityHash {
+    /// Canonical handle text: `local:<id>` for an authoring node,
+    /// `entity:<bits>` for a generated entity.
+    pub handle: String,
+    /// 32 lowercase hex digits.
+    pub hash: String,
+}
+
 /// Why no digest could be produced. Reported as red text, never a panic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateHashError {
@@ -350,6 +364,54 @@ pub fn state_hash(world: &World) -> Result<StateDigest, StateHashError> {
     }
     audit_coverage(world, &seen)?;
     Ok(hasher.finish())
+}
+
+/// One row per audited entity, sorted by `(handle, hash)`.
+///
+/// Each entity runs the component table on its own fresh hasher, so rows stay
+/// comparable across worlds whose raw entity numbers differ. The coverage
+/// audit is the same one [`state_hash`] applies: a component outside the table
+/// is reported here too, never dropped silently.
+pub fn entity_hashes(world: &World) -> Result<Vec<EntityHash>, StateHashError> {
+    let entities = audited_entities(world);
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::with_capacity(entities.len());
+    for entity in entities {
+        let mut hasher = StateHasher::new();
+        hash_entity(world, entity, &mut hasher, &mut seen)?;
+        rows.push(EntityHash {
+            handle: crate::pick::handle_of(world, entity).to_text(),
+            hash: hasher.finish().to_hex(),
+        });
+    }
+    audit_coverage(world, &seen)?;
+    rows.sort_unstable_by(|a, b| (&a.handle, &a.hash).cmp(&(&b.handle, &b.hash)));
+    Ok(rows)
+}
+
+/// Every audited entity (everything except resource and observer entities),
+/// ascending by raw bits. The order never enters a digest; sorting keeps row
+/// construction and error text stable.
+pub(crate) fn audited_entities(world: &World) -> Vec<Entity> {
+    let mut entities: Vec<Entity> =
+        match QueryState::<Entity, (Without<IsResource>, Without<Observer>)>::try_new(world) {
+            Some(query) => query.iter_manual(world).collect(),
+            None => world
+                .iter_entities()
+                .filter(|entity| !entity.contains::<IsResource>() && !entity.contains::<Observer>())
+                .map(|entity| entity.id())
+                .collect(),
+        };
+    entities.sort_unstable_by_key(|entity| entity.to_bits());
+    entities
+}
+
+/// The hashed component table as `(name, type id)` pairs. A world snapshot
+/// mirrors this list and checks the alignment at runtime.
+pub(crate) fn hashed_components() -> impl Iterator<Item = (&'static str, TypeId)> {
+    COMPONENT_TABLE
+        .iter()
+        .map(|entry| (entry.name, entry.type_id))
 }
 
 /// Entities carrying an `OrderSerial`, ascending by serial. Equal serials are

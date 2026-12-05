@@ -24,6 +24,7 @@
 | uuid | 1.28.0（声明 features = serde，不启 v7 / rng；闭包内经 bevy_asset / bevy_reflect / bevy_scene 的特性统一仍传递引入 `getrandom 0.4.3`，可用 `cargo tree -p colina-engine -i getrandom@0.4.3` 查到。本仓不直接调用，红线只禁直接依赖） | Apache-2.0 OR MIT | `AssetGuid` 资产 GUID 类型（parse / display / serde；v7 的生成归后续资产管线） |
 | wasm-bindgen | 0.2.129 | MIT OR Apache-2.0 | wasm / JS 绑定（Web 目标入口） |
 | wasm-bindgen-futures | 0.4.79 | MIT OR Apache-2.0 | wasm 侧 async（wgpu 的 WebGPU 初始化不可阻塞） |
+| serde-wasm-bindgen | 0.6.5 | MIT OR Apache-2.0 | 宿主载荷结构体（选中快照、统计）直接序列化成 JS 对象（仅 `colina-engine-wasm` 的 wasm32 目标依赖；64 位实体 id 走 `bigint`） |
 | web-sys | 0.3.106（Document / Window / HtmlCanvasElement / console） | MIT OR Apache-2.0 | 浏览器 API 绑定（canvas 与 console） |
 | js-sys | 0.3.106 | MIT OR Apache-2.0 | JS 内建类型绑定（wasm 档 QuickJS 时钟的宿主导入） |
 | console_error_panic_hook | 0.1.7 | MIT OR Apache-2.0 | wasm panic → console 红字 |

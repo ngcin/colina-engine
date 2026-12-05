@@ -1,0 +1,47 @@
+//! Host statistics payload: simulation counters plus the GPU resource ledger.
+//!
+//! Counters are `f64` because they cross to a host as JavaScript numbers; the
+//! only 64-bit integer a payload carries is [`crate::EntityId`], which widens
+//! to a `bigint`.
+
+use schemars::JsonSchema;
+use serde::Serialize;
+use ts_rs::TS;
+
+/// Live GPU objects the renderer owns, one counter per wgpu object kind.
+///
+/// Counts are taken before a play session starts and after it ends; the two
+/// readings must match, so a leaked or duplicated object is visible without a
+/// GPU profiler.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, JsonSchema, TS)]
+pub struct GpuCounts {
+    pub buffers: u32,
+    pub bind_groups: u32,
+    pub bind_group_layouts: u32,
+    pub pipeline_layouts: u32,
+    pub render_pipelines: u32,
+    pub shader_modules: u32,
+}
+
+/// One host statistics snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema, TS)]
+pub struct StatsPayload {
+    pub entities: f64,
+    pub monsters: f64,
+    pub players: f64,
+    pub sprites: f64,
+    pub structure: f64,
+    pub script_available: bool,
+    pub elapsed: f32,
+    pub frames: f64,
+    pub paused: bool,
+    /// Whether the world is a play-session snapshot rather than authored state.
+    pub playing: bool,
+    pub arena_w: f32,
+    pub arena_h: f32,
+    pub frame_ms: f64,
+    pub script_errors: u32,
+    pub fuse_tripped: bool,
+    pub script_error: Option<String>,
+    pub gpu: GpuCounts,
+}

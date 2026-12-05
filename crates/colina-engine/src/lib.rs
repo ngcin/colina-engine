@@ -14,6 +14,7 @@ pub mod inspect;
 pub mod layers;
 pub mod ordering;
 pub mod pick;
+pub mod play;
 pub mod prefabs;
 pub mod rng;
 pub mod scene;
@@ -22,8 +23,10 @@ pub mod scene_runtime;
 pub mod script;
 pub mod sim;
 pub mod sim_order;
+pub mod snapshot;
 pub mod soa;
 pub mod state_hash;
+pub mod stats;
 pub mod transform;
 pub mod world;
 
@@ -41,10 +44,15 @@ pub use identity::{
     AssetGuid, AuthoringId, EntityHandle, EntityId, OrderSerial, OrderSerialAllocator,
 };
 pub use inspect::{
-    ComponentInfo, ComponentValues, FieldInfo, LoadError, LoadReport, NodeRow, NodeTable,
+    ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodeRow,
+    NodeTable, SnapshotPayload,
 };
 pub use ordering::{build_render_index, RenderKey, RenderOrder};
-pub use pick::EntitySnapshot;
+pub use pick::{handle_of, EntitySnapshot};
+pub use play::{
+    enter_warnings, play_enter_json, play_exit_json, play_failure_json, reconcile_play_exit,
+    PlayEnter, PlayExit, PlayFailure, PLAY_ENTITY_SOFT_LIMIT,
+};
 pub use rng::{
     mix, splitmix64_out, to_u32, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick,
     DEFAULT_SEED, GAMMA,
@@ -60,7 +68,11 @@ pub use sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
 };
 pub use soa::{Refresh, SpriteCols, SpriteSoa, StructureRev};
-pub use state_hash::{state_hash, StateDigest, StateHashError, StateHasher, STATE_HASH_FORMAT};
+pub use state_hash::{
+    entity_hashes, state_hash, EntityHash, StateDigest, StateHashError, StateHasher,
+    STATE_HASH_FORMAT,
+};
+pub use stats::{GpuCounts, StatsPayload};
 pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
     GlobalTransform, LocalTransform, TransformError,

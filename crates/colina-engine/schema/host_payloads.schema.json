@@ -73,6 +73,12 @@
       ],
       "type": "object"
     },
+    "EntityId": {
+      "description": "Opaque runtime handle exposed to scripts. `None`/`Err` once stale.\n\nThe raw bits travel as one integer; a host payload inlines the `bigint`\nwidening because a u64 can leave the JavaScript safe integer range.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "FieldInfo": {
       "description": "One field of a registry entry; `min` / `max` are the inclusive display\nrange for the integer kinds and `null` elsewhere.",
       "properties": {
@@ -154,6 +160,65 @@
         }
       ],
       "description": "One field value read from a live entity. It serializes as the payload\nitself (`3.5`, not `{\"F32\":3.5}`), so the generators describe it as the\nunion of the bare payloads; only they read those attributes, the manual\n`Serialize` impl keeps writing the bare payload."
+    },
+    "GpuCounts": {
+      "description": "Live GPU objects the renderer owns, one counter per wgpu object kind.\n\nCounts are taken before a play session starts and after it ends; the two\nreadings must match, so a leaked or duplicated object is visible without a\nGPU profiler.",
+      "properties": {
+        "bind_group_layouts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bind_groups": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "buffers": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pipeline_layouts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "render_pipelines": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shader_modules": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "buffers",
+        "bind_groups",
+        "bind_group_layouts",
+        "pipeline_layouts",
+        "render_pipelines",
+        "shader_modules"
+      ],
+      "type": "object"
+    },
+    "HandleKind": {
+      "description": "Which handle namespace a [`SnapshotPayload`] names.",
+      "oneOf": [
+        {
+          "const": "local",
+          "description": "A node declared by the open scene: `local:<id>`.",
+          "type": "string"
+        },
+        {
+          "const": "entity",
+          "description": "A generated entity: `entity:<bits>`.",
+          "type": "string"
+        }
+      ]
     },
     "LayerDef": {
       "description": "One named visibility-layer slot.",
@@ -279,6 +344,248 @@
       "required": [
         "revision",
         "nodes"
+      ],
+      "type": "object"
+    },
+    "PlayEnter": {
+      "description": "A play session that started: the audited entity count and soft warnings.",
+      "properties": {
+        "entities": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "entities",
+        "warnings"
+      ],
+      "type": "object"
+    },
+    "PlayExit": {
+      "description": "A play session that ended cleanly: both entity digests and both GPU counts.",
+      "properties": {
+        "entities": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gpu_enter": {
+          "$ref": "#/$defs/GpuCounts"
+        },
+        "gpu_exit": {
+          "$ref": "#/$defs/GpuCounts"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "entities",
+        "gpu_enter",
+        "gpu_exit"
+      ],
+      "type": "object"
+    },
+    "PlayFailure": {
+      "description": "A play session that failed to start or failed its exit reconciliation.",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    },
+    "SnapshotPayload": {
+      "description": "One entity's details in the shape a host details panel reads.\n\n`children` counts direct children; a generated entity has no `name`.",
+      "properties": {
+        "children": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entity_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntityId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Generational id for an `entity:` handle, `null` otherwise. A u64 can\nleave the JavaScript safe integer range, so it crosses as a `bigint`."
+        },
+        "handle_kind": {
+          "$ref": "#/$defs/HandleKind",
+          "description": "Handle namespace; the inline union keeps the generated declaration\nself-contained."
+        },
+        "hp": {
+          "format": "float",
+          "type": "number"
+        },
+        "hp_max": {
+          "format": "float",
+          "type": "number"
+        },
+        "kind": {
+          "description": "Entity kind (`player` / `monster` / `hitbox` / `other`).",
+          "type": "string"
+        },
+        "local_id": {
+          "description": "File-local node id for a `local:` handle, `null` otherwise.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Scene-file node name; a generated entity reports `null`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Sprite edge length in pixels; `0` when the entity has no sprite.",
+          "format": "float",
+          "type": "number"
+        },
+        "team": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "x": {
+          "format": "float",
+          "type": "number"
+        },
+        "y": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "handle_kind",
+        "kind",
+        "x",
+        "y",
+        "size",
+        "team",
+        "hp",
+        "hp_max",
+        "children"
+      ],
+      "type": "object"
+    },
+    "StatsPayload": {
+      "description": "One host statistics snapshot.",
+      "properties": {
+        "arena_h": {
+          "format": "float",
+          "type": "number"
+        },
+        "arena_w": {
+          "format": "float",
+          "type": "number"
+        },
+        "elapsed": {
+          "format": "float",
+          "type": "number"
+        },
+        "entities": {
+          "format": "double",
+          "type": "number"
+        },
+        "frame_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "frames": {
+          "format": "double",
+          "type": "number"
+        },
+        "fuse_tripped": {
+          "type": "boolean"
+        },
+        "gpu": {
+          "$ref": "#/$defs/GpuCounts"
+        },
+        "monsters": {
+          "format": "double",
+          "type": "number"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "players": {
+          "format": "double",
+          "type": "number"
+        },
+        "playing": {
+          "description": "Whether the world is a play-session snapshot rather than authored state.",
+          "type": "boolean"
+        },
+        "script_available": {
+          "type": "boolean"
+        },
+        "script_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "script_errors": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sprites": {
+          "format": "double",
+          "type": "number"
+        },
+        "structure": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "entities",
+        "monsters",
+        "players",
+        "sprites",
+        "structure",
+        "script_available",
+        "elapsed",
+        "frames",
+        "paused",
+        "playing",
+        "arena_w",
+        "arena_h",
+        "frame_ms",
+        "script_errors",
+        "fuse_tripped",
+        "gpu"
       ],
       "type": "object"
     }

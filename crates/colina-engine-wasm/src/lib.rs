@@ -16,6 +16,11 @@
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod field_value;
 
+/// The GPU resource ledger wraps no wgpu type, so native tests can pin its
+/// counting; only the wasm renderer instantiates it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod gpu_ledger;
+
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(target_arch = "wasm32")]

@@ -4,8 +4,10 @@
 //! camera uniform), but the surface comes from a canvas instead of a winit
 //! window, so a host viewport is the *same* renderer the game ships with.
 
-use colina_engine::{OverlayQuad, SpriteCols};
+use colina_engine::{GpuCounts, OverlayQuad, SpriteCols};
 use web_sys::HtmlCanvasElement;
+
+use crate::gpu_ledger::{GpuKind, GpuLedger, Tracked};
 
 const CAMERA_BINDING: u32 = 0;
 const MAX_INSTANCES: u64 = 1 << 16;
@@ -39,10 +41,13 @@ pub struct CanvasRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    camera: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
-    instance_buffer: wgpu::Buffer,
+    /// Every object the renderer keeps is counted in `ledger` for as long as
+    /// it lives, so a host can tell that nothing leaks across a play session.
+    ledger: GpuLedger,
+    pipeline: Tracked<wgpu::RenderPipeline>,
+    camera: Tracked<wgpu::Buffer>,
+    camera_bind_group: Tracked<wgpu::BindGroup>,
+    instance_buffer: Tracked<wgpu::Buffer>,
     capacity: u64,
     /// Column-store -> GPU interleaved packing buffer (persistent reuse: no per-frame alloc).
     pack: Vec<f32>,
@@ -83,7 +88,12 @@ impl CanvasRenderer {
             .ok_or_else(|| "canvas surface unsupported by adapter".to_string())?;
         config.present_mode = wgpu::PresentMode::AutoVsync;
 
-        let camera_bind_group_layout =
+        let ledger = GpuLedger::default();
+        // The layout, the shader module and the pipeline layout live only for
+        // this construction; they are tracked all the same, so the ledger
+        // covers every object the renderer ever creates.
+        let camera_bind_group_layout = ledger.clone().track(
+            GpuKind::BindGroupLayout,
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("camera layout"),
                 entries: &[wgpu::BindGroupLayoutEntry {
@@ -96,84 +106,104 @@ impl CanvasRenderer {
                     },
                     count: None,
                 }],
-            });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sprite shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                "../../../assets/shaders/sprite.wgsl"
-            ))),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sprite layout"),
-            bind_group_layouts: &[Some(&camera_bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sprite pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: STRIDE,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x2,
-                        1 => Float32,
-                        2 => Float32x4,
-                    ],
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
-            cache: None,
-            multiview_mask: None,
-        });
+        );
 
-        let camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("camera"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera bind group"),
-            layout: &camera_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: CAMERA_BINDING,
-                resource: camera.as_entire_binding(),
-            }],
-        });
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: MAX_INSTANCES * STRIDE,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let shader = ledger.clone().track(
+            GpuKind::ShaderModule,
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sprite shader"),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
+                    "../../../assets/shaders/sprite.wgsl"
+                ))),
+            }),
+        );
+
+        let pipeline_layout = ledger.clone().track(
+            GpuKind::PipelineLayout,
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sprite layout"),
+                bind_group_layouts: &[Some(&camera_bind_group_layout)],
+                immediate_size: 0,
+            }),
+        );
+
+        let pipeline = ledger.clone().track(
+            GpuKind::RenderPipeline,
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sprite pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: STRIDE,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x2,
+                            1 => Float32,
+                            2 => Float32x4,
+                        ],
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                cache: None,
+                multiview_mask: None,
+            }),
+        );
+
+        let camera = ledger.clone().track(
+            GpuKind::Buffer,
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("camera"),
+                size: 64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        );
+        let camera_bind_group = ledger.clone().track(
+            GpuKind::BindGroup,
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("camera bind group"),
+                layout: &camera_bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: CAMERA_BINDING,
+                    resource: camera.as_entire_binding(),
+                }],
+            }),
+        );
+        let instance_buffer = ledger.clone().track(
+            GpuKind::Buffer,
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("instances"),
+                size: MAX_INSTANCES * STRIDE,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        );
 
         let renderer = Self {
             surface,
             device,
             queue,
             config,
+            ledger,
             pipeline,
             camera,
             camera_bind_group,
@@ -192,6 +222,11 @@ impl CanvasRenderer {
         self.config.width = width.max(1);
         self.config.height = height.max(1);
         self.surface.configure(&self.device, &self.config);
+    }
+
+    /// GPU objects the renderer created and still owns, by kind.
+    pub fn gpu_counts(&self) -> GpuCounts {
+        self.ledger.counts()
     }
 
     /// Set the world rectangle the viewport shows and the surface-pixel rectangle
@@ -251,12 +286,18 @@ impl CanvasRenderer {
         let upper = (n + usize::from(overlay.is_some())) as u64;
         if upper > self.capacity {
             let capacity = upper.next_power_of_two();
-            self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: capacity * STRIDE,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            // the larger buffer replaces the old one, which drops with the
+            // assignment: the instance buffer stays one live object
+            let grown = self.ledger.clone().track(
+                GpuKind::Buffer,
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("instances"),
+                    size: capacity * STRIDE,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
+            self.instance_buffer = grown;
             self.capacity = capacity;
         }
 
@@ -347,8 +388,10 @@ impl CanvasRenderer {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            // The bind group sits behind a generic parameter, where no
+            // auto-deref applies; the other handles deref on their own.
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_bind_group(0, &*self.camera_bind_group, &[]);
             if let Some((x, y, w, h)) = letterbox {
                 pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
                 pass.set_scissor_rect(x, y, w, h);

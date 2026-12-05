@@ -9,6 +9,7 @@
 //! with their generational id.
 
 use bevy_ecs::prelude::*;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Stable asset identity: UUID v7 in authoring data, never a runtime entity id.
@@ -68,6 +69,12 @@ impl OrderSerialAllocator {
         Self::default()
     }
 
+    /// Allocator restored to `next`; a world snapshot copies the high-water
+    /// mark so both worlds hand out the same serials afterwards.
+    pub fn with_next(next: u64) -> Self {
+        Self { next }
+    }
+
     pub fn alloc(&mut self) -> OrderSerial {
         let serial = OrderSerial(self.next);
         // Saturating keeps the sequence monotonic at u64 exhaustion instead of
@@ -83,7 +90,11 @@ impl OrderSerialAllocator {
 }
 
 /// Opaque runtime handle exposed to scripts. `None`/`Err` once stale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// The raw bits travel as one integer; a host payload inlines the `bigint`
+/// widening because a u64 can leave the JavaScript safe integer range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
 pub struct EntityId(u64);
 
 impl EntityId {
