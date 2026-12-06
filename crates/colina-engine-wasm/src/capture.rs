@@ -11,7 +11,7 @@ use colina_render::Renderer;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
-use crate::renderer::CanvasRenderer;
+use crate::renderer::{BackendChoice, CanvasRenderer};
 
 /// One captured frame, laid out as tightly packed RGBA8 every row.
 #[wasm_bindgen]
@@ -66,13 +66,37 @@ pub fn reference_frame_size() -> Vec<u32> {
 
 /// Render the reference frame offscreen and return its pixels. `canvas` is a
 /// detached canvas at the reference size; its device and queue are used for
-/// the capture, no surface frame is presented.
+/// the capture, no surface frame is presented. The backend is the default
+/// selection (`auto`).
 #[wasm_bindgen]
 pub async fn capture_reference_frame(canvas: HtmlCanvasElement) -> Result<CapturedFrame, JsValue> {
-    let canvas_renderer =
-        CanvasRenderer::new(canvas, reference::FRAME_WIDTH, reference::FRAME_HEIGHT)
-            .await
-            .map_err(|error| JsValue::from_str(&error))?;
+    capture_reference_frame_on(canvas, BackendChoice::Auto).await
+}
+
+/// The same capture on an explicit backend: `auto`, `webgpu` or `webgl2`. An
+/// explicit backend never falls back; if it cannot be acquired the capture
+/// fails instead of answering with another end.
+#[wasm_bindgen]
+pub async fn capture_reference_frame_with_backend(
+    canvas: HtmlCanvasElement,
+    backend: &str,
+) -> Result<CapturedFrame, JsValue> {
+    let choice = BackendChoice::parse(backend).map_err(|error| JsValue::from_str(&error))?;
+    capture_reference_frame_on(canvas, choice).await
+}
+
+async fn capture_reference_frame_on(
+    canvas: HtmlCanvasElement,
+    backend: BackendChoice,
+) -> Result<CapturedFrame, JsValue> {
+    let canvas_renderer = CanvasRenderer::with_backend(
+        canvas,
+        reference::FRAME_WIDTH,
+        reference::FRAME_HEIGHT,
+        backend,
+    )
+    .await
+    .map_err(|error| JsValue::from_str(&error))?;
     let mut renderer = Renderer::new(
         canvas_renderer.device().clone(),
         canvas_renderer.queue().clone(),

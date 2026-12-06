@@ -24,6 +24,9 @@ mod host;
 mod renderer;
 
 #[cfg(target_arch = "wasm32")]
-pub use capture::{capture_reference_frame, reference_frame_size, CapturedFrame};
+pub use capture::{
+    capture_reference_frame, capture_reference_frame_with_backend, reference_frame_size,
+    CapturedFrame,
+};
 #[cfg(target_arch = "wasm32")]
-pub use host::{create_host, EngineHost};
+pub use host::{create_host, create_host_with_backend, EngineHost};

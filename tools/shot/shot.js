@@ -1,7 +1,11 @@
 // Capture the reference frame through the engine's web renderer and hand the
 // pixels to the local collector. Served next to the built wasm package.
+//
+// The backend comes from the page URL (`?backend=auto|webgpu|webgl2`) so a
+// round pins exactly one end. The engine entry never falls back for an
+// explicit name, so a page cannot quietly answer with another backend.
 import init, {
-  capture_reference_frame,
+  capture_reference_frame_with_backend,
   reference_frame_size,
 } from "./colina_engine_wasm.js";
 
@@ -25,13 +29,17 @@ function base64(bytes) {
 }
 
 async function main() {
+  const backend = new URLSearchParams(window.location.search).get("backend");
+  if (backend === null) {
+    throw new Error("the shot page needs ?backend=auto|webgpu|webgl2");
+  }
   await init();
   // Detached on purpose: only the GPU device and queue are used.
   const [width, height] = reference_frame_size();
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  const shot = await capture_reference_frame(canvas);
+  const shot = await capture_reference_frame_with_backend(canvas, backend);
   await post({
     ok: true,
     end: shot.backend,

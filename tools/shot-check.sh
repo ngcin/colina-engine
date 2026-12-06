@@ -6,6 +6,9 @@
 #                  backend, no window and no surface.
 #   wasm-webgpu  — the hand-off wasm package (dev profile) in headless Chrome
 #                  over WebGPU; the page hands the pixels to a local collector.
+#   wasm-webgl2  — the same package and page over WebGL2; the page asks the
+#                  engine for that backend explicitly, so the WebGPU host
+#                  cannot answer for this round.
 #
 # The comparison lives in crates/colina-render/tests/shot_golden.rs and is an
 # `#[ignore]` test, so `cargo test --workspace` and the L0 gate never need a
@@ -87,61 +90,74 @@ fi
 cp tools/shot/index.html tools/shot/shot.js "$STAGE/"
 echo "ok wasm package ($(( $(date +%s) - t0 ))s)"
 
-# Serve the package and collect one capture --------------------------------
-python3 -I tools/shot/collect.py \
-  --root "$STAGE" \
-  --out "$RUN/wasm-webgpu.shot" \
-  --error "$RUN/harness-error.txt" \
-  --port-file "$RUN/port" >"$RUN/collector.log" 2>&1 &
-COLLECTOR=$!
-for _ in $(seq 1 200); do
-  [ -s "$RUN/port" ] && break
-  if ! kill -0 "$COLLECTOR" 2>/dev/null; then
-    tail -20 "$RUN/collector.log" >&2
-    fail "collector did not start"
-  fi
-  sleep 0.05
-done
-[ -s "$RUN/port" ] || fail "collector did not report a port"
-PORT="$(cat "$RUN/port")"
+# One wasm round: its own collector, Chrome profile and capture files; the
+# comparison stays the single Rust implementation and takes only the end name.
+run_wasm_round() {
+  local end="$1"
+  local backend="$2"
+  local out="$RUN/$end.shot"
+  local error="$RUN/$end-error.txt"
+  local port_file="$RUN/$end-port"
+  local t0
 
-t0=$(date +%s)
-"$CHROME" --headless=new --no-first-run --no-default-browser-check \
-  --user-data-dir="$RUN/chrome-profile" --window-size=1280,720 \
-  "http://127.0.0.1:$PORT/" >"$RUN/chrome.log" 2>&1 &
-CHROME_PID=$!
+  python3 -I tools/shot/collect.py \
+    --root "$STAGE" \
+    --out "$out" \
+    --error "$error" \
+    --port-file "$port_file" >"$RUN/$end-collector.log" 2>&1 &
+  COLLECTOR=$!
+  for _ in $(seq 1 200); do
+    [ -s "$port_file" ] && break
+    if ! kill -0 "$COLLECTOR" 2>/dev/null; then
+      tail -20 "$RUN/$end-collector.log" >&2
+      fail "collector for $end did not start"
+    fi
+    sleep 0.05
+  done
+  [ -s "$port_file" ] || fail "collector for $end did not report a port"
+  local port
+  port="$(cat "$port_file")"
 
-deadline=$(( $(date +%s) + 120 ))
-while [ ! -s "$RUN/wasm-webgpu.shot" ]; do
-  if [ -s "$RUN/harness-error.txt" ]; then
-    echo "--- harness error" >&2
-    cat "$RUN/harness-error.txt" >&2
-    tail -30 "$RUN/chrome.log" >&2
-    fail "the harness could not capture the frame"
-  fi
-  if ! kill -0 "$CHROME_PID" 2>/dev/null; then
-    tail -30 "$RUN/chrome.log" >&2
-    fail "Chrome exited before a capture"
-  fi
-  if [ "$(date +%s)" -ge "$deadline" ]; then
-    tail -30 "$RUN/chrome.log" >&2
-    fail "timed out waiting for the capture"
-  fi
-  sleep 0.2
-done
-stop_chrome
-stop_collector
-echo "ok wasm capture ($(( $(date +%s) - t0 ))s)"
+  t0=$(date +%s)
+  "$CHROME" --headless=new --no-first-run --no-default-browser-check \
+    --user-data-dir="$RUN/chrome-$end" --window-size=1280,720 \
+    "http://127.0.0.1:$port/?backend=$backend" >"$RUN/$end-chrome.log" 2>&1 &
+  CHROME_PID=$!
 
-# Compare in Rust (structure + baseline) -----------------------------------
-t0=$(date +%s)
-if ! COLINA_SHOT_CAPTURE="$RUN/wasm-webgpu.shot" COLINA_SHOT_END=wasm-webgpu \
-  cargo test -p colina-render --test shot_golden -- \
-  --ignored --exact --nocapture web_shot_matches_baseline 2>&1 | tee "$RUN/check-wasm.log"; then
-  fail "wasm-webgpu golden check"
-fi
-echo "ok wasm-webgpu golden ($(( $(date +%s) - t0 ))s)"
+  local deadline=$(( $(date +%s) + 120 ))
+  while [ ! -s "$out" ]; do
+    if [ -s "$error" ]; then
+      echo "--- $end harness error" >&2
+      cat "$error" >&2
+      tail -30 "$RUN/$end-chrome.log" >&2
+      fail "the $end harness could not capture the frame"
+    fi
+    if ! kill -0 "$CHROME_PID" 2>/dev/null; then
+      tail -30 "$RUN/$end-chrome.log" >&2
+      fail "Chrome exited before the $end capture"
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      tail -30 "$RUN/$end-chrome.log" >&2
+      fail "timed out waiting for the $end capture"
+    fi
+    sleep 0.2
+  done
+  stop_chrome
+  stop_collector
+  echo "ok $end capture ($(( $(date +%s) - t0 ))s)"
 
-ENDS="native-metal wasm-webgpu"
+  t0=$(date +%s)
+  if ! COLINA_SHOT_CAPTURE="$out" COLINA_SHOT_END="$end" \
+    cargo test -p colina-render --test shot_golden -- \
+    --ignored --exact --nocapture web_shot_matches_baseline 2>&1 | tee "$RUN/check-$end.log"; then
+    fail "$end golden check"
+  fi
+  echo "ok $end golden ($(( $(date +%s) - t0 ))s)"
+}
+
+run_wasm_round wasm-webgpu webgpu
+run_wasm_round wasm-webgl2 webgl2
+
+ENDS="native-metal wasm-webgpu wasm-webgl2"
 SUCCESS=1
 echo "SHOT CHECK OK: $ENDS"

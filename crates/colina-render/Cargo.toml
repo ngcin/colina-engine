@@ -16,6 +16,11 @@ bytemuck = { workspace = true }
 glam = { workspace = true }
 wgpu = { workspace = true }
 
+# The GL backend is not compiled on wasm by default; the web host needs it for
+# WebGL2. Target-gated so native builds keep their backend set unchanged.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgl"] }
+
 [dev-dependencies]
 png = "0.18"
 pollster = { workspace = true }

@@ -34,7 +34,7 @@ use wasm_bindgen::prelude::*;
 use colina_binding::{script_boot, AppSim, BOOT_JS};
 
 use crate::field_value::{to_field_value, LeafInput};
-use crate::renderer::CanvasRenderer;
+use crate::renderer::{BackendChoice, CanvasRenderer};
 
 const ARENA_W: f32 = 1280.0;
 const ARENA_H: f32 = 720.0;
@@ -110,13 +110,38 @@ pub struct EngineHost {
 }
 
 /// Build the host + viewport. Async because wgpu's adapter/device request is.
+/// This is the default backend selection (`auto`): WebGPU first, WebGL2 when
+/// no WebGPU adapter can be obtained.
 #[wasm_bindgen]
 pub async fn create_host(
     canvas: web_sys::HtmlCanvasElement,
     width: u32,
     height: u32,
 ) -> Result<EngineHost, JsValue> {
-    let view = CanvasRenderer::new(canvas, width, height)
+    create_host_on(canvas, width, height, BackendChoice::Auto).await
+}
+
+/// Build the host + viewport on an explicit backend: `auto`, `webgpu` or
+/// `webgl2`. An explicit backend never falls back; if it cannot be acquired
+/// the call fails with an English error.
+#[wasm_bindgen]
+pub async fn create_host_with_backend(
+    canvas: web_sys::HtmlCanvasElement,
+    width: u32,
+    height: u32,
+    backend: &str,
+) -> Result<EngineHost, JsValue> {
+    let choice = BackendChoice::parse(backend).map_err(|error| JsValue::from_str(&error))?;
+    create_host_on(canvas, width, height, choice).await
+}
+
+async fn create_host_on(
+    canvas: web_sys::HtmlCanvasElement,
+    width: u32,
+    height: u32,
+    backend: BackendChoice,
+) -> Result<EngineHost, JsValue> {
+    let view = CanvasRenderer::with_backend(canvas, width, height, backend)
         .await
         .map_err(|e| JsValue::from_str(&e))?;
     Ok(EngineHost {
