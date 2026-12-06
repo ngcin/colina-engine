@@ -40,6 +40,7 @@ use colina_binding::{script_boot, AppSim, BOOT_JS};
 use colina_render::TextureFilter;
 
 use crate::field_value::{to_field_value, LeafInput};
+use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
 
 const ARENA_W: f32 = 1280.0;
@@ -90,6 +91,8 @@ struct Parked {
     entry: Vec<EntityHash>,
     /// GPU objects the renderer owned as the session started.
     gpu: GpuCounts,
+    /// Texture assets that held a renderer slot as the session started.
+    textures: u32,
 }
 
 #[wasm_bindgen(start)]
@@ -841,11 +844,11 @@ impl EngineHost {
     /// Start a play session. The authoring simulation is parked whole; the
     /// host then runs a snapshot of its world in a fresh script context that
     /// evaluates the same script source without calling `init` (the world was
-    /// already composed). Per-entity digests of the authoring world and the
-    /// renderer's GPU counts are taken now, for `exit_play` to reconcile
-    /// against. Nothing is journaled here: a session is the host's transient
-    /// state. The host selection is cleared (it named an entity of the parked
-    /// world).
+    /// already composed). Per-entity digests of the authoring world, the
+    /// renderer's GPU counts and the number of texture assets holding a slot
+    /// are taken now, for `exit_play` to reconcile against. Nothing is
+    /// journaled here: a session is the host's transient state. The host
+    /// selection is cleared (it named an entity of the parked world).
     ///
     /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — more than ten
     /// thousand entities produce one soft warning — or
@@ -877,11 +880,13 @@ impl EngineHost {
         let entities = entry.len();
         let warnings = enter_warnings(entities);
         let gpu = self.view.gpu_counts();
+        let textures = self.textures.bound_count();
         let session = AppSim::resume(world, self.script.src());
         self.parked = Some(Parked {
             sim: std::mem::replace(&mut self.sim, session),
             entry,
             gpu,
+            textures,
         });
         self.selected = None;
         self.apply_texture_slots();
@@ -898,10 +903,15 @@ impl EngineHost {
     /// world's per-entity digests and the renderer's GPU counts are compared
     /// with the readings taken on entry.
     ///
-    /// Returns `{"ok":true,"entities":<n>,"gpu_enter":{…},"gpu_exit":{…}}`, or
-    /// `{"ok":false,"error":"…"}` when no session runs, an entity's state
-    /// differs from the entry reading, or a GPU count moved. The host
-    /// selection is cleared. Never throws.
+    /// A session may upload textures through the host, and those objects are
+    /// legitimately new: the entry reading is shifted by the host's net upload
+    /// count before the comparison, so one texture, view, sampler and bind
+    /// group per new asset reconcile while every other difference still fails.
+    ///
+    /// Returns `{"ok":true,"entities":<n>,"gpu_enter":{…},"gpu_exit":{…}}` —
+    /// `gpu_enter` is the shifted entry reading — or `{"ok":false,"error":"…"}`
+    /// when no session runs, an entity's state differs from the entry reading,
+    /// or a GPU count moved. The host selection is cleared. Never throws.
     pub fn exit_play(&mut self) -> String {
         let Some(parked) = self.parked.take() else {
             return play_failure_json(&PlayFailure {
@@ -912,16 +922,18 @@ impl EngineHost {
         self.sim = parked.sim;
         self.selected = None;
         self.apply_texture_slots();
-        // A session changes nothing the renderer keeps, so the exit reading is
-        // taken once the play simulation is gone.
+        // The exit reading is taken once the play simulation is gone.
+        let exit_gpu = self.view.gpu_counts();
+        // No release path exists yet, so the net can only grow today; the
+        // signed difference keeps a future release path from underflowing.
+        let net_uploads = i64::from(self.textures.bound_count()) - i64::from(parked.textures);
+        let expected_enter = shift_for_uploads(parked.gpu, net_uploads);
         let reconciled = entity_hashes(self.sim.engine.borrow().world())
             .map_err(|error| PlayFailure {
                 ok: false,
                 error: format!("the authoring world does not hash after the play session: {error}"),
             })
-            .and_then(|after| {
-                reconcile_play_exit(&parked.entry, &after, parked.gpu, self.view.gpu_counts())
-            });
+            .and_then(|after| reconcile_play_exit(&parked.entry, &after, expected_enter, exit_gpu));
         match reconciled {
             Ok(exit) => play_exit_json(&exit),
             Err(failure) => play_failure_json(&failure),

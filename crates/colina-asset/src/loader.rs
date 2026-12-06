@@ -94,6 +94,19 @@ impl TextureLibrary {
             .map_or(0, |entry| entry.regions.len())
     }
 
+    /// Assets that currently hold a renderer slot: a successful first upload
+    /// binds one, and only a failed first load or read gives it back. A pending
+    /// load holds none; a reload keeps its slot throughout.
+    pub fn bound_count(&self) -> u32 {
+        let count = self
+            .entries
+            .values()
+            .filter(|entry| entry.slot.is_some())
+            .count();
+        // Slots are capped by MAX_SLOTS, so the count fits a u32.
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     /// Start the first load of one asset. `Unloaded` and `Failed` may start; a
     /// load in flight or a ready texture refuses (a bound texture reloads).
     pub fn begin(&mut self, guid: AssetGuid) -> Result<(), String> {
@@ -453,6 +466,47 @@ mod tests {
         assert_eq!(
             library.entries().collect::<Vec<_>>(),
             vec![(a, LoadState::Failed, None, 0, Some("baked file not found"))]
+        );
+    }
+
+    #[test]
+    fn bound_count_follows_begin_finish_fail_and_reload() {
+        let mut library = TextureLibrary::new();
+        let a = guid(1);
+        let b = guid(2);
+        assert_eq!(library.bound_count(), 0, "a new library holds no slot");
+
+        library.begin(a).expect("begin");
+        assert_eq!(library.bound_count(), 0, "a load in flight holds no slot");
+        library.finish(a, &baked(), upload).expect("finish");
+        assert_eq!(library.bound_count(), 1);
+
+        library.reload(a).expect("reload");
+        assert_eq!(library.bound_count(), 1, "a reload keeps its slot");
+        library.finish(a, &baked(), upload).expect("finish reload");
+        assert_eq!(library.bound_count(), 1);
+
+        library.begin(b).expect("begin b");
+        assert!(library
+            .finish(b, &baked(), |_, _| Err("device lost".to_owned()))
+            .is_err());
+        assert_eq!(
+            library.bound_count(),
+            1,
+            "a failed first upload gives the slot back"
+        );
+
+        let c = guid(3);
+        library.begin(c).expect("begin c");
+        library.fail(c, "baked file not found");
+        assert_eq!(library.bound_count(), 1, "a failed first read holds none");
+
+        library.reload(a).expect("reload a");
+        library.fail(a, "baked file not found");
+        assert_eq!(
+            library.bound_count(),
+            1,
+            "a failed reload keeps the last good slot"
         );
     }
 

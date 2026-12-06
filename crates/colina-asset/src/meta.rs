@@ -64,23 +64,22 @@ impl AtlasGrid {
     /// Per-axis limit; a 256x256 grid is already 65,536 regions.
     pub const MAX_AXIS: u32 = 256;
 
-    /// The importer accepts a non-empty grid only when it divides the image
-    /// evenly, so every region is the same size.
-    pub fn validate(&self, width: u32, height: u32) -> Result<(), String> {
-        if self.columns == 0 || self.rows == 0 {
+    /// The axis range rule, shared by [`Self::validate`] and the sidecar
+    /// parser so the two gates cannot drift: every axis is 1..=MAX_AXIS.
+    fn check_axes(columns: u32, rows: u32) -> Result<(), String> {
+        if !(1..=Self::MAX_AXIS).contains(&columns) || !(1..=Self::MAX_AXIS).contains(&rows) {
             return Err(format!(
-                "atlas grid {}x{} must have at least one column and row",
-                self.columns, self.rows
-            ));
-        }
-        if self.columns > Self::MAX_AXIS || self.rows > Self::MAX_AXIS {
-            return Err(format!(
-                "atlas grid {}x{} is above the {}-per-axis limit",
-                self.columns,
-                self.rows,
+                "atlas grid {columns}x{rows} is outside the 1..={} per-axis range",
                 Self::MAX_AXIS
             ));
         }
+        Ok(())
+    }
+
+    /// The importer accepts a non-empty grid only when it divides the image
+    /// evenly, so every region is the same size.
+    pub fn validate(&self, width: u32, height: u32) -> Result<(), String> {
+        Self::check_axes(self.columns, self.rows)?;
         if !width.is_multiple_of(self.columns) || !height.is_multiple_of(self.rows) {
             return Err(format!(
                 "atlas grid {}x{} does not divide the {width}x{height} image evenly",
@@ -161,6 +160,8 @@ pub enum MetaError {
     Json(String),
     WrongFormat(String),
     UnsupportedVersion(u32),
+    /// The import block declares an atlas grid outside the axis range.
+    Atlas(String),
 }
 
 impl std::fmt::Display for MetaError {
@@ -174,6 +175,7 @@ impl std::fmt::Display for MetaError {
                 f,
                 ".meta version {version} is not supported (expected {META_VERSION})"
             ),
+            Self::Atlas(err) => write!(f, ".meta atlas settings are invalid: {err}"),
         }
     }
 }
@@ -208,7 +210,14 @@ pub fn parse_meta(text: &str) -> Result<AssetMeta, MetaError> {
             ));
         }
     }
-    serde_json::from_value(value).map_err(|err| MetaError::Json(err.to_string()))
+    serde_json::from_value(value)
+        .map_err(|err| MetaError::Json(err.to_string()))
+        .and_then(|meta: AssetMeta| {
+            if let Some(grid) = meta.import.as_ref().and_then(|import| import.atlas) {
+                AtlasGrid::check_axes(grid.columns, grid.rows).map_err(MetaError::Atlas)?;
+            }
+            Ok(meta)
+        })
 }
 
 /// Serialize one sidecar (pretty, deterministic key order). The fields are
