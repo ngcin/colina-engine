@@ -59,6 +59,7 @@ Apple clang has no wasm32 backend, so the QuickJS C sources are compiled through
 cargo install wasm-bindgen-cli                    # version must match wasm-bindgen in Cargo.lock; provides the test runner
 mkdir -p .cargo && cp tools/cargo-config.toml .cargo/config.toml
 bash tools/det-check.sh                           # native + wasm against the goldens, four steps
+bash tools/save-check.sh                          # native + wasm against the save fixture, three steps
 ```
 
 `.cargo/` is not tracked. Locally the wasm package goes to `dist/wasm/` by default (not tracked).

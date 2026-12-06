@@ -37,6 +37,7 @@ On Apple hosts the QuickJS C sources are compiled through zig, and the test runn
 cargo install wasm-bindgen-cli   # version must match wasm-bindgen in Cargo.lock
 mkdir -p .cargo && cp tools/cargo-config.toml .cargo/config.toml
 bash tools/det-check.sh
+bash tools/save-check.sh
 ```
 
 ### Determinism
@@ -86,6 +87,7 @@ Apple 主机上 QuickJS 的 C 源需要 zig 来编译，测试运行器需要 `w
 cargo install wasm-bindgen-cli   # 版本须与 Cargo.lock 的 wasm-bindgen 一致
 mkdir -p .cargo && cp tools/cargo-config.toml .cargo/config.toml
 bash tools/det-check.sh
+bash tools/save-check.sh
 ```
 
 ### 确定性
