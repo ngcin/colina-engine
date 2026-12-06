@@ -103,6 +103,9 @@ pub struct Renderer {
     capacity: u64,
     /// Column-store -> GPU interleaved packing buffer (persistent reuse: no per-frame alloc).
     pack: Vec<f32>,
+    /// Draw runs `(texture slot, first instance)` of the last frame (persistent
+    /// reuse: no per-frame alloc).
+    runs: Vec<(u32, u32)>,
     view: Option<ViewSpec>,
 }
 
@@ -291,6 +294,7 @@ impl Renderer {
             instance_buffer,
             capacity: MAX_INSTANCES,
             pack: Vec::new(),
+            runs: Vec::new(),
             view: None,
         })
     }
@@ -459,13 +463,13 @@ impl Renderer {
         }
 
         let mut count = 0u32;
-        let mut runs: Vec<(u32, u32)> = Vec::new();
         if upper > 0 {
             self.pack.clear();
+            self.runs.clear();
             self.pack.reserve(upper as usize * INSTANCE_FLOATS);
             if let Some(o) = overlay {
                 let (r, g, b) = palette::team_color_linear(o.team);
-                runs.push((DEFAULT_TEXTURE_SLOT, 0));
+                self.runs.push((DEFAULT_TEXTURE_SLOT, 0));
                 push_instance(
                     &mut self.pack,
                     o.x,
@@ -496,9 +500,9 @@ impl Renderer {
                     cols.tint.get(row).copied().unwrap_or(WHITE_TINT)
                 };
                 let start = self.pack.len() as u32 / INSTANCE_FLOATS as u32;
-                match runs.last() {
+                match self.runs.last() {
                     Some((last, _)) if *last == texture => {}
-                    _ => runs.push((texture, start)),
+                    _ => self.runs.push((texture, start)),
                 }
                 push_instance(
                     &mut self.pack,
@@ -580,8 +584,9 @@ impl Renderer {
             }
             if count > 0 && (self.view.is_none() || letterbox.is_some()) {
                 pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-                for (index, &(texture, start)) in runs.iter().enumerate() {
-                    let end = runs
+                for (index, &(texture, start)) in self.runs.iter().enumerate() {
+                    let end = self
+                        .runs
                         .get(index + 1)
                         .map_or(count, |(_, next_start)| *next_start);
                     if end <= start {
