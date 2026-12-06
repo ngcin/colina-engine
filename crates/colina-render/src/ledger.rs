@@ -23,6 +23,9 @@ pub enum GpuKind {
     PipelineLayout,
     RenderPipeline,
     ShaderModule,
+    Texture,
+    TextureView,
+    Sampler,
 }
 
 impl GpuKind {
@@ -34,6 +37,9 @@ impl GpuKind {
             Self::PipelineLayout => &mut counts.pipeline_layouts,
             Self::RenderPipeline => &mut counts.render_pipelines,
             Self::ShaderModule => &mut counts.shader_modules,
+            Self::Texture => &mut counts.textures,
+            Self::TextureView => &mut counts.texture_views,
+            Self::Sampler => &mut counts.samplers,
         }
     }
 }
@@ -110,13 +116,16 @@ where
 mod tests {
     use super::*;
 
-    const KINDS: [GpuKind; 6] = [
+    const KINDS: [GpuKind; 9] = [
         GpuKind::Buffer,
         GpuKind::BindGroup,
         GpuKind::BindGroupLayout,
         GpuKind::PipelineLayout,
         GpuKind::RenderPipeline,
         GpuKind::ShaderModule,
+        GpuKind::Texture,
+        GpuKind::TextureView,
+        GpuKind::Sampler,
     ];
 
     /// `counts` with exactly one object of `kind` and nothing else.
@@ -179,6 +188,7 @@ mod tests {
                 pipeline_layouts: 0,
                 render_pipelines: 1,
                 shader_modules: 0,
+                ..GpuCounts::default()
             }
         );
         drop(group);

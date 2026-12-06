@@ -61,6 +61,15 @@ pub struct SpriteCols<'a> {
     pub linear: &'a [Mat2],
     pub size: &'a [f32],
     pub team: &'a [u8],
+    /// Texture slot per row. An empty slice means slot 0 (the white texture)
+    /// for every row: the renderer must keep drawing solid sprites.
+    pub texture: &'a [u32],
+    /// Texture rectangle per row (`u0`, `v0`, `u1`, `v1`). An empty slice
+    /// means the full texture for every row.
+    pub uv: &'a [[f32; 4]],
+    /// Linear RGBA tint per row, used by textured sprites. An empty slice
+    /// means white; solid sprites keep their team colour.
+    pub tint: &'a [[f32; 4]],
     pub render_index: &'a [u32],
     pub generation: u64,
 }
@@ -153,6 +162,11 @@ impl SpriteSoa {
             linear: &self.linear,
             size: &self.size,
             team: &self.team,
+            // Texture columns arrive with the asset pipeline; until then every
+            // row is the solid default (slot 0, full UV, white tint).
+            texture: &[],
+            uv: &[],
+            tint: &[],
             render_index: &self.render_index,
             generation: self.generation,
         }

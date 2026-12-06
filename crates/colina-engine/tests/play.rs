@@ -213,6 +213,9 @@ fn play_reports_pin_their_json_shape() {
                 "pipeline_layouts": 0,
                 "render_pipelines": 0,
                 "shader_modules": 0,
+                "textures": 0,
+                "texture_views": 0,
+                "samplers": 0,
             },
             "gpu_exit": {
                 "buffers": 0,
@@ -221,6 +224,9 @@ fn play_reports_pin_their_json_shape() {
                 "pipeline_layouts": 0,
                 "render_pipelines": 0,
                 "shader_modules": 0,
+                "textures": 0,
+                "texture_views": 0,
+                "samplers": 0,
             },
         })
     );

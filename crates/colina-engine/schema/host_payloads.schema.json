@@ -189,7 +189,22 @@
           "minimum": 0,
           "type": "integer"
         },
+        "samplers": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "shader_modules": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "texture_views": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "textures": {
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -201,7 +216,10 @@
         "bind_group_layouts",
         "pipeline_layouts",
         "render_pipelines",
-        "shader_modules"
+        "shader_modules",
+        "textures",
+        "texture_views",
+        "samplers"
       ],
       "type": "object"
     },

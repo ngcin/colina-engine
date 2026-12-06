@@ -17,4 +17,4 @@ pub mod renderer;
 
 pub use capture::{backend_label, Captured};
 pub use ledger::{GpuKind, GpuLedger, Tracked};
-pub use renderer::{Renderer, Target};
+pub use renderer::{Renderer, Target, TextureFilter};

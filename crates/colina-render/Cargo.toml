@@ -14,6 +14,7 @@ path = "src/lib.rs"
 colina-engine = { path = "../colina-engine" }
 bytemuck = { workspace = true }
 glam = { workspace = true }
+libm = { workspace = true }
 wgpu = { workspace = true }
 
 # The GL backend is not compiled on wasm by default; the web host needs it for

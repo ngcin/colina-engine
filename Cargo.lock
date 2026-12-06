@@ -945,6 +945,7 @@ dependencies = [
  "bytemuck",
  "colina-engine",
  "glam 0.34.1",
+ "libm",
  "png",
  "pollster",
  "wgpu",

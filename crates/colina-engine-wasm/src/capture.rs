@@ -1,10 +1,12 @@
 //! Tool entries: capture the reference frame to RGBA8 bytes through the shared
 //! renderer.
 //!
-//! The capture runs on an offscreen `rgba8unorm` texture (plain values, no
-//! sRGB conversion), reads it back with `copy_texture_to_buffer` and returns
-//! tightly packed pixels plus the end name of the backend from the adapter
-//! info. Browsers map buffers asynchronously, so the entry is a future.
+//! The capture runs on an offscreen `rgba8unorm` texture; the fragment shader
+//! encodes linear output to sRGB for that target, so the stored bytes are the
+//! display values the baseline checks. Reads it back with
+//! `copy_texture_to_buffer` and returns tightly packed pixels plus the end
+//! name of the backend from the adapter info. Browsers map buffers
+//! asynchronously, so the entry is a future.
 
 use colina_render::reference;
 use colina_render::Renderer;
@@ -103,6 +105,7 @@ async fn capture_reference_frame_on(
         wgpu::TextureFormat::Rgba8Unorm,
     )
     .map_err(|error| JsValue::from_str(&error))?;
+    reference::upload_texture(&mut renderer).map_err(|error| JsValue::from_str(&error))?;
     let view = reference::VIEW.set_view_args();
     renderer.set_view(
         view[0], view[1], view[2], view[3], view[4], view[5], view[6], view[7],

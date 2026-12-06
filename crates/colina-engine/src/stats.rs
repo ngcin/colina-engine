@@ -21,6 +21,9 @@ pub struct GpuCounts {
     pub pipeline_layouts: u32,
     pub render_pipelines: u32,
     pub shader_modules: u32,
+    pub textures: u32,
+    pub texture_views: u32,
+    pub samplers: u32,
 }
 
 /// One host statistics snapshot.

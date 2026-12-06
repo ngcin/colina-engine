@@ -2,9 +2,10 @@
 //! it back as tightly packed RGBA8, through the same drawing code every
 //! viewport uses.
 //!
-//! The target is plain unorm, not sRGB, so the bytes are the values the shader
-//! writes. On native the readback blocks on the device poll; on the web the
-//! map callback runs from the page's event loop, so the call is a future.
+//! The target is plain unorm, not sRGB, so the fragment shader encodes its
+//! linear output for this end; the readback bytes are display values. On
+//! native the readback blocks on the device poll; on the web the map callback
+//! runs from the page's event loop, so the call is a future.
 
 use colina_engine::{OverlayQuad, SpriteCols};
 

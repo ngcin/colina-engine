@@ -2,7 +2,9 @@
 //! camera uniform, the column-store packing and the letterbox draw rules.
 //!
 //! Every sprite is drawn as its `size` quad carried by the linear part of its
-//! global transform — the placement the host pick hit-tests.
+//! global transform — the placement the host pick hit-tests. The quad samples
+//! a texture rectangle and multiplies it by a linear tint; solid sprites use a
+//! built-in 1x1 white texture, so the same pipeline paints both.
 //!
 //! The renderer creates no surface and requests no adapter. A host acquires a
 //! device, a queue and a target, then hands them in: the surface frame of a
@@ -15,10 +17,42 @@ use crate::ledger::{GpuKind, GpuLedger, Tracked};
 use crate::palette;
 
 const CAMERA_BINDING: u32 = 0;
+const TEXTURE_BINDING: u32 = 0;
+const SAMPLER_BINDING: u32 = 1;
 const MAX_INSTANCES: u64 = 1 << 16;
-/// Floats per instance: centre (2), the two axis vectors (4), size (1), colour (4).
-const INSTANCE_FLOATS: usize = 11;
+/// Floats per instance: centre (2), the two axis vectors (4), size (1), colour (4), uv (4).
+const INSTANCE_FLOATS: usize = 15;
 const STRIDE: u64 = INSTANCE_FLOATS as u64 * 4;
+/// Slot 0 is the built-in white texture every solid sprite samples.
+const DEFAULT_TEXTURE_SLOT: u32 = 0;
+const MAX_TEXTURE_SLOTS: u32 = 1 << 12;
+const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// How a texture is sampled. Per texture for now; an atlas page owns one
+/// sampler, so a page never mixes filter modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureFilter {
+    Nearest,
+    Linear,
+}
+
+impl TextureFilter {
+    fn mode(self) -> wgpu::FilterMode {
+        match self {
+            Self::Nearest => wgpu::FilterMode::Nearest,
+            Self::Linear => wgpu::FilterMode::Linear,
+        }
+    }
+}
+
+/// The pixels and sampling mode one upload carries.
+struct TextureUpload<'a> {
+    width: u32,
+    height: u32,
+    rgba: &'a [u8],
+    filter: TextureFilter,
+}
 
 /// One frame's destination: a texture view and its size in pixels.
 pub struct Target<'a> {
@@ -41,6 +75,16 @@ struct ViewSpec {
     surface_h: f32,
 }
 
+/// A texture and the bind group that samples it. The texture, view and
+/// sampler stay alive with the entry so the bind group never points at a
+/// dropped resource; every one of them is counted by the ledger.
+struct TextureEntry {
+    bind_group: Tracked<wgpu::BindGroup>,
+    _texture: Tracked<wgpu::Texture>,
+    _view: Tracked<wgpu::TextureView>,
+    _sampler: Tracked<wgpu::Sampler>,
+}
+
 /// The sprite pipeline and its per-frame state.
 pub struct Renderer {
     pub(crate) device: wgpu::Device,
@@ -52,6 +96,9 @@ pub struct Renderer {
     pipeline: Tracked<wgpu::RenderPipeline>,
     camera: Tracked<wgpu::Buffer>,
     camera_bind_group: Tracked<wgpu::BindGroup>,
+    /// Kept so uploaded textures can create their bind groups after `new`.
+    texture_layout: Tracked<wgpu::BindGroupLayout>,
+    textures: Vec<Option<TextureEntry>>,
     instance_buffer: Tracked<wgpu::Buffer>,
     capacity: u64,
     /// Column-store -> GPU interleaved packing buffer (persistent reuse: no per-frame alloc).
@@ -94,6 +141,31 @@ impl Renderer {
             }),
         );
 
+        let texture_layout = ledger.clone().track(
+            GpuKind::BindGroupLayout,
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("sprite texture layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: TEXTURE_BINDING,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: SAMPLER_BINDING,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            }),
+        );
+
         let shader = ledger.clone().track(
             GpuKind::ShaderModule,
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -108,11 +180,18 @@ impl Renderer {
             GpuKind::PipelineLayout,
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("sprite layout"),
-                bind_group_layouts: &[Some(&camera_bind_group_layout)],
+                bind_group_layouts: &[Some(&camera_bind_group_layout), Some(&texture_layout)],
                 immediate_size: 0,
             }),
         );
 
+        // An sRGB target lets the hardware encode linear shader output; the
+        // capture target is plain unorm, so that end encodes in the fragment.
+        let fragment_entry = if format.is_srgb() {
+            "fs_main"
+        } else {
+            "fs_main_srgb"
+        };
         let pipeline = ledger.clone().track(
             GpuKind::RenderPipeline,
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -129,6 +208,7 @@ impl Renderer {
                             1 => Float32x4,
                             2 => Float32,
                             3 => Float32x4,
+                            4 => Float32x4,
                         ],
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -141,7 +221,7 @@ impl Renderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fragment_entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -184,6 +264,20 @@ impl Renderer {
             }),
         );
 
+        let default_texture = make_texture(
+            &device,
+            &queue,
+            &ledger,
+            &texture_layout,
+            TextureUpload {
+                width: 1,
+                height: 1,
+                rgba: &[255, 255, 255, 255],
+                filter: TextureFilter::Nearest,
+            },
+        )?;
+        let textures = vec![Some(default_texture)];
+
         Ok(Self {
             device,
             queue,
@@ -192,6 +286,8 @@ impl Renderer {
             pipeline,
             camera,
             camera_bind_group,
+            texture_layout,
+            textures,
             instance_buffer,
             capacity: MAX_INSTANCES,
             pack: Vec::new(),
@@ -208,6 +304,76 @@ impl Renderer {
     /// GPU objects the renderer created and still owns, by kind.
     pub fn gpu_counts(&self) -> GpuCounts {
         self.ledger.counts()
+    }
+
+    /// Upload RGBA8 sRGB pixels into a texture slot. Slot 0 is the built-in
+    /// white texture and cannot be replaced. A bad size or a short buffer is
+    /// an error that leaves the previous texture in place.
+    pub fn upload_texture(
+        &mut self,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: TextureFilter,
+    ) -> Result<(), String> {
+        if slot == DEFAULT_TEXTURE_SLOT {
+            return Err("texture slot 0 is the built-in white texture".to_owned());
+        }
+        if slot >= MAX_TEXTURE_SLOTS {
+            return Err(format!(
+                "texture slot {slot} is outside the {MAX_TEXTURE_SLOTS}-slot table"
+            ));
+        }
+        let entry = make_texture(
+            &self.device,
+            &self.queue,
+            &self.ledger,
+            &self.texture_layout,
+            TextureUpload {
+                width,
+                height,
+                rgba,
+                filter,
+            },
+        )?;
+        let slot = slot as usize;
+        if self.textures.len() <= slot {
+            self.textures.resize_with(slot + 1, || None);
+        }
+        self.textures[slot] = Some(entry);
+        Ok(())
+    }
+
+    /// Drop a texture slot (slot 0 stays). Sprites that still name the slot
+    /// fall back to the white texture until they are updated.
+    pub fn release_texture(&mut self, slot: u32) {
+        if slot == DEFAULT_TEXTURE_SLOT {
+            return;
+        }
+        if let Some(entry) = self.textures.get_mut(slot as usize) {
+            *entry = None;
+        }
+    }
+
+    fn texture_entry(&self, slot: u32) -> Option<&TextureEntry> {
+        self.textures
+            .get(slot as usize)
+            .and_then(Option::as_ref)
+            .or_else(|| self.textures.first().and_then(Option::as_ref))
+    }
+
+    fn resolve_texture_slot(&self, slot: u32) -> u32 {
+        if self
+            .textures
+            .get(slot as usize)
+            .and_then(Option::as_ref)
+            .is_some()
+        {
+            slot
+        } else {
+            DEFAULT_TEXTURE_SLOT
+        }
     }
 
     /// Set the world rectangle the viewport shows and the surface-pixel rectangle
@@ -253,6 +419,10 @@ impl Renderer {
     /// same placement as its sprite, covered by it, leaving the outline).
     /// Rows come only from `render_index` (visible rows in draw order): an empty index draws
     /// no sprites while the overlay still draws, and out-of-range rows are skipped.
+    ///
+    /// Sprites with different textures are not re-sorted: the draw list is split
+    /// into contiguous runs at each texture change, so overlapping sprites keep
+    /// the order `render_index` gave them.
     pub fn render(
         &mut self,
         target: Target<'_>,
@@ -288,13 +458,23 @@ impl Renderer {
             self.capacity = capacity;
         }
 
-        let mut count = 0u64;
+        let mut count = 0u32;
+        let mut runs: Vec<(u32, u32)> = Vec::new();
         if upper > 0 {
             self.pack.clear();
             self.pack.reserve(upper as usize * INSTANCE_FLOATS);
             if let Some(o) = overlay {
-                let (r, g, b) = palette::team_color(o.team);
-                push_instance(&mut self.pack, o.x, o.y, o.linear, o.size, (r, g, b));
+                let (r, g, b) = palette::team_color_linear(o.team);
+                runs.push((DEFAULT_TEXTURE_SLOT, 0));
+                push_instance(
+                    &mut self.pack,
+                    o.x,
+                    o.y,
+                    o.linear,
+                    o.size,
+                    [r, g, b, 1.0],
+                    FULL_UV,
+                );
             }
             for &packed in cols.render_index {
                 // Sort permutation maps pack position → SoA row; a bad index is skipped.
@@ -302,17 +482,35 @@ impl Renderer {
                 if row >= n {
                     continue;
                 }
-                let (r, g, b) = palette::team_color(cols.team[row]);
+                let texture = self.resolve_texture_slot(
+                    cols.texture
+                        .get(row)
+                        .copied()
+                        .unwrap_or(DEFAULT_TEXTURE_SLOT),
+                );
+                let uv = cols.uv.get(row).copied().unwrap_or(FULL_UV);
+                let color = if texture == DEFAULT_TEXTURE_SLOT {
+                    let (r, g, b) = palette::team_color_linear(cols.team[row]);
+                    [r, g, b, 1.0]
+                } else {
+                    cols.tint.get(row).copied().unwrap_or(WHITE_TINT)
+                };
+                let start = self.pack.len() as u32 / INSTANCE_FLOATS as u32;
+                match runs.last() {
+                    Some((last, _)) if *last == texture => {}
+                    _ => runs.push((texture, start)),
+                }
                 push_instance(
                     &mut self.pack,
                     cols.x[row] as f32,
                     cols.y[row] as f32,
                     cols.linear[row],
                     cols.size[row],
-                    (r, g, b),
+                    color,
+                    uv,
                 );
             }
-            count = (self.pack.len() / INSTANCE_FLOATS) as u64;
+            count = (self.pack.len() / INSTANCE_FLOATS) as u32;
             if count > 0 {
                 self.queue
                     .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&self.pack));
@@ -346,7 +544,13 @@ impl Renderer {
             });
 
         {
-            let clear = palette::CLEAR_COLOR;
+            // An sRGB target takes linear clear values and encodes them; the
+            // capture target is unorm and takes the display values directly.
+            let clear = if self.format.is_srgb() {
+                palette::clear_color_linear()
+            } else {
+                palette::CLEAR_COLOR
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -376,7 +580,18 @@ impl Renderer {
             }
             if count > 0 && (self.view.is_none() || letterbox.is_some()) {
                 pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-                pass.draw(0..6, 0..count as u32);
+                for (index, &(texture, start)) in runs.iter().enumerate() {
+                    let end = runs
+                        .get(index + 1)
+                        .map_or(count, |(_, next_start)| *next_start);
+                    if end <= start {
+                        continue;
+                    }
+                    if let Some(entry) = self.texture_entry(texture) {
+                        pass.set_bind_group(1, &*entry.bind_group, &[]);
+                        pass.draw(0..6, start..end);
+                    }
+                }
             }
         }
 
@@ -385,15 +600,131 @@ impl Renderer {
     }
 }
 
-/// Append one opaque instance: the quad of full `size` centred on `(x, y)`,
-/// its corners placed by `linear`, the global linear transform.
+/// Create one sampled texture and its bind group. The texture is RGBA8 sRGB;
+/// the sampler clamps to the edge and this first path has no mipmaps.
+fn make_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    ledger: &GpuLedger,
+    layout: &wgpu::BindGroupLayout,
+    upload: TextureUpload<'_>,
+) -> Result<TextureEntry, String> {
+    let TextureUpload {
+        width,
+        height,
+        rgba,
+        filter,
+    } = upload;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "texture is {width}x{height}, both dimensions must be positive"
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "texture dimensions overflow".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "texture is {} bytes, {width}x{height} RGBA8 needs {expected}",
+            rgba.len()
+        ));
+    }
+    let max = device.limits().max_texture_dimension_2d;
+    if width > max || height > max {
+        return Err(format!(
+            "texture is {width}x{height}, the device allows at most {max} per dimension"
+        ));
+    }
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| "texture row is too wide".to_owned())?;
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = ledger.clone().track(
+        GpuKind::Texture,
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sprite texture"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+    );
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row_bytes),
+            rows_per_image: Some(height),
+        },
+        extent,
+    );
+    let view = ledger.clone().track(
+        GpuKind::TextureView,
+        texture.create_view(&wgpu::TextureViewDescriptor::default()),
+    );
+    let filter = filter.mode();
+    let sampler = ledger.clone().track(
+        GpuKind::Sampler,
+        device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sprite sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        }),
+    );
+    let bind_group = ledger.clone().track(
+        GpuKind::BindGroup,
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sprite texture bind group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: TEXTURE_BINDING,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: SAMPLER_BINDING,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        }),
+    );
+    Ok(TextureEntry {
+        bind_group,
+        _texture: texture,
+        _view: view,
+        _sampler: sampler,
+    })
+}
+
+/// Append one instance: the quad of full `size` centred on `(x, y)`, its
+/// corners placed by `linear`, the global linear transform.
 fn push_instance(
     pack: &mut Vec<f32>,
     x: f32,
     y: f32,
     linear: Mat2,
     size: f32,
-    rgb: (f32, f32, f32),
+    color: [f32; 4],
+    uv: [f32; 4],
 ) {
     pack.extend_from_slice(&[
         x,
@@ -403,10 +734,14 @@ fn push_instance(
         linear.y_axis.x,
         linear.y_axis.y,
         size,
-        rgb.0,
-        rgb.1,
-        rgb.2,
-        1.0,
+        color[0],
+        color[1],
+        color[2],
+        color[3],
+        uv[0],
+        uv[1],
+        uv[2],
+        uv[3],
     ]);
 }
 

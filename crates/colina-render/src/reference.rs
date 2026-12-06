@@ -3,10 +3,11 @@
 //! The frame is 640x360 and shows every colour the sprite pipeline can paint:
 //! the clear colour in the letterbox margin, blue and red team sprites, a
 //! yellow selection ring, two sprites that overlap so draw order decides what
-//! is visible, and two sprites that carry a transform: one turned 45 degrees,
-//! one stretched. It is built from the engine's render input types only
-//! (`SpriteCols` and `OverlayQuad`): no simulation and no script runs to
-//! produce it.
+//! is visible, two sprites that carry a transform (one turned 45 degrees, one
+//! stretched), and one sprite that samples a 2x2 texture whose quadrants are
+//! blue, red, yellow and transparent. It is built from the engine's render
+//! input types only (`SpriteCols` and `OverlayQuad`): no simulation and no
+//! script runs to produce it.
 //!
 //! Every quad is sized in whole pixels and centred on a whole pixel, so the
 //! expected coverage and the colour at any pixel follow from the geometry
@@ -18,10 +19,40 @@ use std::f32::consts::FRAC_PI_4;
 use colina_engine::{LocalTransform, OverlayQuad, SpriteCols};
 use glam::{Affine2, Mat2, Vec2};
 
+use crate::renderer::{Renderer, TextureFilter};
+
 /// Width of the captured frame in pixels.
 pub const FRAME_WIDTH: u32 = 640;
 /// Height of the captured frame in pixels.
 pub const FRAME_HEIGHT: u32 = 360;
+
+/// The fixture texture slot in the reference frame. Slot 0 is the renderer's
+/// built-in white texture, so the fixture starts at 1.
+pub const SPRITE_TEXTURE_SLOT: u32 = 1;
+/// The fixture texture is 2x2: blue, red / yellow, transparent.
+pub const SPRITE_TEXTURE_WIDTH: u32 = 2;
+pub const SPRITE_TEXTURE_HEIGHT: u32 = 2;
+/// sRGB bytes: the three team colours and one transparent texel.
+pub const SPRITE_TEXTURE_RGBA: [u8; 16] = [
+    54, 138, 221, 255, // blue (team 0)
+    226, 75, 74, 255, // red (team 1)
+    255, 211, 61, 255, // yellow (team 2)
+    0, 0, 0, 0, // transparent: the clear colour shows through
+];
+/// What each opaque texel paints; `None` is the transparent texel. Row-major,
+/// matching [`SPRITE_TEXTURE_RGBA`].
+pub const TEXTURE_TEXELS: [Option<u8>; 4] = [Some(0), Some(1), Some(2), None];
+
+/// Upload the fixture texture to the renderer before capturing the frame.
+pub fn upload_texture(renderer: &mut Renderer) -> Result<(), String> {
+    renderer.upload_texture(
+        SPRITE_TEXTURE_SLOT,
+        SPRITE_TEXTURE_WIDTH,
+        SPRITE_TEXTURE_HEIGHT,
+        &SPRITE_TEXTURE_RGBA,
+        TextureFilter::Nearest,
+    )
+}
 
 /// The world rectangle a frame shows and the surface rectangle it is drawn
 /// into. Both are 512x288, so one world unit is one pixel; the margin around
@@ -95,8 +126,9 @@ impl Rect {
 }
 
 /// One quad of the reference frame: a world-space centre, a full size in
-/// world units, the team whose colour it is painted with, and the rotation
-/// (radians) and scale that place it.
+/// world units, the team whose colour it is painted with, the rotation
+/// (radians) and scale that place it, and the texture slot and rectangle it
+/// samples (slot 0 = the solid team colour).
 #[derive(Clone, Copy, Debug)]
 pub struct RefQuad {
     pub name: &'static str,
@@ -106,6 +138,8 @@ pub struct RefQuad {
     pub size: f32,
     pub rotation: f32,
     pub scale: [f32; 2],
+    pub texture: u32,
+    pub uv: [f32; 4],
 }
 
 impl RefQuad {
@@ -137,6 +171,35 @@ impl RefQuad {
         local.x.abs() <= half && local.y.abs() <= half
     }
 
+    /// The fixture texel a world-space point samples, or `None` when the point
+    /// is outside the quad or the quad is solid (texture slot 0). Nearest
+    /// sampling: the point is mapped into the texture rectangle and floored.
+    pub fn texture_texel(&self, point: Vec2) -> Option<usize> {
+        if self.texture == 0 {
+            return None;
+        }
+        let inverse = self.placement().matrix2.try_inverse()?;
+        let local = inverse * (point - Vec2::new(self.x, self.y));
+        let half = self.size / 2.0;
+        if local.x.abs() > half || local.y.abs() > half {
+            return None;
+        }
+        let u01 = (local.x / self.size + 0.5).clamp(0.0, 1.0);
+        let v01 = (local.y / self.size + 0.5).clamp(0.0, 1.0);
+        let u = self.uv[0] + u01 * (self.uv[2] - self.uv[0]);
+        let v = self.uv[1] + v01 * (self.uv[3] - self.uv[1]);
+        let x = ((u * SPRITE_TEXTURE_WIDTH as f32).floor() as u32).min(SPRITE_TEXTURE_WIDTH - 1);
+        let y = ((v * SPRITE_TEXTURE_HEIGHT as f32).floor() as u32).min(SPRITE_TEXTURE_HEIGHT - 1);
+        Some((y * SPRITE_TEXTURE_WIDTH + x) as usize)
+    }
+
+    /// The team colour a textured quad paints at a point; `None` when the
+    /// texel is transparent or the point is outside the quad.
+    pub fn texture_team(&self, point: Vec2) -> Option<u8> {
+        self.texture_texel(point)
+            .and_then(|texel| TEXTURE_TEXELS[texel])
+    }
+
     /// The pixel rectangle this quad covers on the captured frame. Only an
     /// upright quad (`rotation` 0, `scale` `[1, 1]`) has one.
     pub fn surface_rect(&self) -> Rect {
@@ -162,6 +225,8 @@ pub const RING: RefQuad = RefQuad {
     size: 76.0,
     rotation: 0.0,
     scale: [1.0, 1.0],
+    texture: 0,
+    uv: [0.0, 0.0, 1.0, 1.0],
 };
 
 /// Sprites in draw order (the order `render_index` yields). `blue-mid` is
@@ -172,7 +237,7 @@ pub const RING: RefQuad = RefQuad {
 /// half as tall as its size. Each covers as many pixels as the upright quad of
 /// the same size would, so only their shape shows whether the transform was
 /// applied; [`PROBES`] are the points that tell the two apart.
-pub const SPRITES: [RefQuad; 6] = [
+pub const SPRITES: [RefQuad; 7] = [
     RefQuad {
         name: "blue-left",
         team: 0,
@@ -181,6 +246,8 @@ pub const SPRITES: [RefQuad; 6] = [
         size: 40.0,
         rotation: 0.0,
         scale: [1.0, 1.0],
+        texture: 0,
+        uv: [0.0, 0.0, 1.0, 1.0],
     },
     RefQuad {
         name: "blue-mid",
@@ -190,6 +257,8 @@ pub const SPRITES: [RefQuad; 6] = [
         size: 60.0,
         rotation: 0.0,
         scale: [1.0, 1.0],
+        texture: 0,
+        uv: [0.0, 0.0, 1.0, 1.0],
     },
     RefQuad {
         name: "red-mid",
@@ -199,6 +268,8 @@ pub const SPRITES: [RefQuad; 6] = [
         size: 80.0,
         rotation: 0.0,
         scale: [1.0, 1.0],
+        texture: 0,
+        uv: [0.0, 0.0, 1.0, 1.0],
     },
     RefQuad {
         name: "red-right",
@@ -208,6 +279,8 @@ pub const SPRITES: [RefQuad; 6] = [
         size: 48.0,
         rotation: 0.0,
         scale: [1.0, 1.0],
+        texture: 0,
+        uv: [0.0, 0.0, 1.0, 1.0],
     },
     RefQuad {
         name: "blue-diamond",
@@ -217,6 +290,8 @@ pub const SPRITES: [RefQuad; 6] = [
         size: 40.0,
         rotation: FRAC_PI_4,
         scale: [1.0, 1.0],
+        texture: 0,
+        uv: [0.0, 0.0, 1.0, 1.0],
     },
     RefQuad {
         name: "red-stretch",
@@ -226,6 +301,22 @@ pub const SPRITES: [RefQuad; 6] = [
         size: 40.0,
         rotation: 0.0,
         scale: [2.0, 0.5],
+        texture: 0,
+        uv: [0.0, 0.0, 1.0, 1.0],
+    },
+    // A 64x64 quad sampling the 2x2 fixture: four 32x32 quadrants, the last
+    // one transparent. No other sprite overlaps it, so `analytic_coverage`
+    // can resolve each pixel to its texel without a second renderer.
+    RefQuad {
+        name: "texture-quad",
+        team: 0,
+        x: 320.0,
+        y: 80.0,
+        size: 64.0,
+        rotation: 0.0,
+        scale: [1.0, 1.0],
+        texture: SPRITE_TEXTURE_SLOT,
+        uv: [0.0, 0.0, 1.0, 1.0],
     },
 ];
 
@@ -233,7 +324,7 @@ pub const SPRITES: [RefQuad; 6] = [
 /// It differs from the draw order on purpose, so a renderer that packs rows
 /// instead of following `render_index` puts the wrong sprite on top at the
 /// overlap.
-pub const ROW_ORDER: [usize; 6] = [4, 2, 0, 5, 1, 3];
+pub const ROW_ORDER: [usize; 7] = [4, 2, 0, 5, 1, 3, 6];
 
 /// One probe of a transformed sprite: a whole-pixel offset from the sprite's
 /// centre, and whether the sprite covers the pixel there. The pixel centre is
@@ -303,6 +394,9 @@ pub struct RefFrame {
     linear: Vec<Mat2>,
     size: Vec<f32>,
     team: Vec<u8>,
+    texture: Vec<u32>,
+    uv: Vec<[f32; 4]>,
+    tint: Vec<[f32; 4]>,
     render_index: Vec<u32>,
     pub overlay: OverlayQuad,
 }
@@ -316,6 +410,9 @@ impl RefFrame {
         let mut linear = Vec::with_capacity(SPRITES.len());
         let mut size = Vec::with_capacity(SPRITES.len());
         let mut team = Vec::with_capacity(SPRITES.len());
+        let mut texture = Vec::with_capacity(SPRITES.len());
+        let mut uv = Vec::with_capacity(SPRITES.len());
+        let mut tint = Vec::with_capacity(SPRITES.len());
         for &draw_position in &ROW_ORDER {
             let quad = &SPRITES[draw_position];
             x.push(f64::from(quad.x));
@@ -323,6 +420,9 @@ impl RefFrame {
             linear.push(quad.linear());
             size.push(quad.size);
             team.push(quad.team);
+            texture.push(quad.texture);
+            uv.push(quad.uv);
+            tint.push([1.0, 1.0, 1.0, 1.0]);
         }
 
         // The inverse of ROW_ORDER: draw position -> storage row.
@@ -337,6 +437,9 @@ impl RefFrame {
             linear,
             size,
             team,
+            texture,
+            uv,
+            tint,
             render_index,
             overlay: OverlayQuad {
                 x: RING.x,
@@ -358,6 +461,9 @@ impl RefFrame {
             linear: &self.linear,
             size: &self.size,
             team: &self.team,
+            texture: &self.texture,
+            uv: &self.uv,
+            tint: &self.tint,
             render_index: &self.render_index,
             generation: 0,
         }
@@ -395,5 +501,24 @@ mod tests {
                 probe.label
             );
         }
+    }
+
+    #[test]
+    fn texture_quadrants_map_to_their_texels() {
+        let quad = &SPRITES[6];
+        assert_eq!(quad.texture, SPRITE_TEXTURE_SLOT);
+        let at = |dx: f32, dy: f32| Vec2::new(quad.x + dx, quad.y + dy);
+        assert_eq!(quad.texture_team(at(-16.0, -16.0)), Some(0));
+        assert_eq!(quad.texture_team(at(16.0, -16.0)), Some(1));
+        assert_eq!(quad.texture_team(at(-16.0, 16.0)), Some(2));
+        assert_eq!(quad.texture_team(at(16.0, 16.0)), None);
+        assert!(
+            quad.texture_texel(at(16.0, 16.0)).is_some(),
+            "the transparent texel is inside the quad"
+        );
+        assert!(
+            quad.texture_texel(at(40.0, 0.0)).is_none(),
+            "a point outside the quad samples nothing"
+        );
     }
 }

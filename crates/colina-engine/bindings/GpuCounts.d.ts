@@ -7,4 +7,4 @@
  * readings must match, so a leaked or duplicated object is visible without a
  * GPU profiler.
  */
-export type GpuCounts = { buffers: number, bind_groups: number, bind_group_layouts: number, pipeline_layouts: number, render_pipelines: number, shader_modules: number, };
+export type GpuCounts = { buffers: number, bind_groups: number, bind_group_layouts: number, pipeline_layouts: number, render_pipelines: number, shader_modules: number, textures: number, texture_views: number, samplers: number, };

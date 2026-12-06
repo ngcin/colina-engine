@@ -20,9 +20,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use glam::{Mat2, Vec2};
+
+use colina_engine::SpriteCols;
 use colina_render::palette::{team_color, unorm8, CLEAR_COLOR};
 use colina_render::reference::{
-    RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, PROBES, RING, SPRITES, VIEW,
+    upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, PROBES, RING, SPRITES, VIEW,
 };
 
 /// The capture container the collector writes and these tests read.
@@ -96,6 +99,7 @@ fn render_native_shot() -> Shot {
     let (device, queue) = native_device();
     let mut renderer = colina_render::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)
         .expect("create the capture renderer");
+    upload_texture(&mut renderer).expect("upload the reference texture");
     let view = VIEW.set_view_args();
     renderer.set_view(
         view[0], view[1], view[2], view[3], view[4], view[5], view[6], view[7],
@@ -119,22 +123,125 @@ fn native_end_renderer_footprint() {
     let renderer = colina_render::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)
         .expect("create the capture renderer");
     // The steady-state objects a play session reconciles on exit, by kind:
-    // the camera and instance buffers, the camera bind group and the pipeline.
-    // The bind-group layout, shader module and pipeline layout are counted
-    // while construction runs and dropped before the renderer is returned, so
-    // they never appear in the enter/exit readings.
+    // the camera and instance buffers, the camera and default-texture bind
+    // groups, the kept texture layout, the pipeline and the built-in white
+    // texture with its view and sampler. The camera bind-group layout, shader
+    // module and pipeline layout are counted while construction runs and
+    // dropped before the renderer is returned, so they never appear in the
+    // enter/exit readings.
     assert_eq!(
         renderer.gpu_counts(),
         colina_engine::GpuCounts {
             buffers: 2,
-            bind_groups: 1,
-            bind_group_layouts: 0,
+            bind_groups: 2,
+            bind_group_layouts: 1,
             pipeline_layouts: 0,
             render_pipelines: 1,
             shader_modules: 0,
+            textures: 1,
+            texture_views: 1,
+            samplers: 1,
         },
         "the renderer's GPU footprint changed"
     );
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_texture_slots() {
+    let (device, queue) = native_device();
+    let mut renderer = colina_render::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    let baseline = renderer.gpu_counts();
+
+    assert!(
+        renderer
+            .upload_texture(
+                0,
+                1,
+                1,
+                &[255, 255, 255, 255],
+                colina_render::TextureFilter::Nearest
+            )
+            .is_err(),
+        "slot 0 is the built-in white texture"
+    );
+    assert!(
+        renderer
+            .upload_texture(1, 2, 2, &[0; 3], colina_render::TextureFilter::Nearest)
+            .is_err(),
+        "a short buffer is rejected"
+    );
+    assert!(
+        renderer
+            .upload_texture(1, 0, 1, &[], colina_render::TextureFilter::Nearest)
+            .is_err(),
+        "a zero dimension is rejected"
+    );
+    assert!(
+        renderer
+            .upload_texture(4096, 1, 1, &[255; 4], colina_render::TextureFilter::Nearest)
+            .is_err(),
+        "a slot outside the table is rejected"
+    );
+    assert_eq!(
+        renderer.gpu_counts(),
+        baseline,
+        "a rejected upload must not create GPU objects"
+    );
+
+    renderer
+        .upload_texture(
+            1,
+            2,
+            2,
+            &colina_render::reference::SPRITE_TEXTURE_RGBA,
+            colina_render::TextureFilter::Linear,
+        )
+        .expect("upload a fixture texture");
+    let uploaded = renderer.gpu_counts();
+    assert_eq!(uploaded.textures, baseline.textures + 1);
+    assert_eq!(uploaded.texture_views, baseline.texture_views + 1);
+    assert_eq!(uploaded.samplers, baseline.samplers + 1);
+    assert_eq!(uploaded.bind_groups, baseline.bind_groups + 1);
+
+    renderer.release_texture(1);
+    assert_eq!(
+        renderer.gpu_counts(),
+        baseline,
+        "releasing the slot returns the ledger to its baseline"
+    );
+
+    // A sprite still naming the released slot falls back to the white texture:
+    // the quad is painted with its team colour, not skipped or panicked.
+    renderer.set_view(0.0, 0.0, 32.0, 32.0, 0.0, 0.0, 32.0, 32.0);
+    let cols = SpriteCols {
+        x: &[16.0],
+        y: &[16.0],
+        prev_x: &[],
+        prev_y: &[],
+        linear: &[Mat2::IDENTITY],
+        size: &[16.0],
+        team: &[0],
+        texture: &[1],
+        uv: &[[0.0, 0.0, 1.0, 1.0]],
+        tint: &[[1.0, 1.0, 1.0, 1.0]],
+        render_index: &[0],
+        generation: 0,
+    };
+    let shot = renderer
+        .capture(32, 32, cols, None)
+        .expect("capture the fallback frame");
+    let offset = (16 * 32 + 16) * 4;
+    let pixel = &shot.rgba[offset..offset + 4];
+    let (r, g, b) = team_color(0);
+    let expected = [unorm8(r), unorm8(g), unorm8(b)];
+    for (captured, expected) in pixel[..3].iter().zip(expected) {
+        assert!(
+            captured.abs_diff(expected) <= 2,
+            "released texture slot did not fall back to the team colour: {pixel:?}"
+        );
+    }
 }
 
 /// A device and queue on this machine's Metal backend, with no surface.
@@ -333,6 +440,7 @@ fn key_points() -> Vec<(&'static str, (u32, u32), Paint)> {
     let red_mid = SPRITES[2].surface_rect();
     let red_right = SPRITES[3].surface_rect();
     let ring = RING.surface_rect();
+    let texture = SPRITES[6].surface_rect();
     let overlap = blue_mid
         .intersection(&red_mid)
         .expect("the reference frame has overlapping sprites");
@@ -370,6 +478,26 @@ fn key_points() -> Vec<(&'static str, (u32, u32), Paint)> {
         ),
         ("letterbox margin", (4, 4), Paint::Clear),
         ("empty letterbox", (450, 50), Paint::Clear),
+        (
+            "texture blue quadrant",
+            (texture.x0 + 16, texture.y0 + 16),
+            Paint::Team(0),
+        ),
+        (
+            "texture red quadrant",
+            (texture.x0 + 48, texture.y0 + 16),
+            Paint::Team(1),
+        ),
+        (
+            "texture yellow quadrant",
+            (texture.x0 + 16, texture.y0 + 48),
+            Paint::Team(2),
+        ),
+        (
+            "texture transparent quadrant",
+            (texture.x0 + 48, texture.y0 + 48),
+            Paint::Clear,
+        ),
     ];
     // A probe off the sprite must show the clear colour: nothing else covers it.
     points.extend(PROBES.iter().map(|probe| {
@@ -383,22 +511,34 @@ fn key_points() -> Vec<(&'static str, (u32, u32), Paint)> {
     points
 }
 
+/// What one quad paints at a world point: a solid quad is its team colour; a
+/// textured quad samples the 2x2 fixture (the transparent texel is clear).
+fn quad_paint(quad: &RefQuad, point: Vec2) -> Paint {
+    if quad.texture == 0 {
+        return Paint::Team(quad.team);
+    }
+    match quad.texture_team(point) {
+        Some(team) => Paint::Team(team),
+        None => Paint::Clear,
+    }
+}
+
 /// The coverage the geometry predicts, by painting the quads on paper: ring
 /// first, then the sprites in draw order, later quads covering earlier ones.
 /// A pixel takes a quad's colour when its centre lies on the quad, whichever
-/// way the quad is turned or stretched.
+/// way the quad is turned or stretched; a textured quad takes the colour of
+/// the texel its centre samples.
 fn analytic_coverage() -> [usize; 4] {
-    let mut order: Vec<(&RefQuad, Paint)> = vec![(&RING, Paint::Team(RING.team))];
-    order.extend(SPRITES.iter().map(|quad| (quad, Paint::Team(quad.team))));
+    let order: Vec<&RefQuad> = std::iter::once(&RING).chain(SPRITES.iter()).collect();
 
     let mut counts = [0usize; 4];
     for y in 0..FRAME_HEIGHT {
         for x in 0..FRAME_WIDTH {
             let point = VIEW.pixel_centre(x, y);
             let mut paint = Paint::Clear;
-            for (quad, quad_paint) in &order {
+            for quad in &order {
                 if quad.contains(point) {
-                    paint = *quad_paint;
+                    paint = quad_paint(quad, point);
                 }
             }
             counts[paint_index(paint)] += 1;
