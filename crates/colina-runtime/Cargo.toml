@@ -12,9 +12,8 @@ path = "src/main.rs"
 [dependencies]
 colina-engine = { path = "../colina-engine" }
 colina-binding = { path = "../colina-binding" }
-bytemuck = { workspace = true }
+colina-render = { path = "../colina-render" }
 env_logger = { workspace = true }
-glam = { workspace = true }
 pollster = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }

@@ -12,6 +12,7 @@ Target genres: incremental · survivors · tower defense · RPG. No 3D, no heavy
 |---|---|
 | `colina-engine` | core: bevy ECS, BSN prefab scenes, script API surface, deterministic simulation |
 | `colina-binding` | QuickJS facade: binds the `engine.*` script table to the engine, fail-soft |
+| `colina-render` | the 2D sprite renderer every host draws through: pipeline, packing, letterbox, GPU ledger, offscreen capture |
 | `colina-runtime` | native shipping shell (winit + wgpu) |
 | `colina-engine-wasm` | web engine host: renders to a canvas, no UI |
 | `colina-save` | save-file container: one checksummed zstd frame around length-framed, versioned postcard blocks |
@@ -62,6 +63,7 @@ MIT. See [LICENSE-MIT](./LICENSE-MIT).
 |---|---|
 | `colina-engine` | 核心：bevy ECS、BSN prefab 场景、脚本 API 面、确定性模拟 |
 | `colina-binding` | QuickJS 门面：把 `engine.*` 脚本表绑到引擎上，fail-soft |
+| `colina-render` | 所有宿主共用的 2D 精灵渲染器：管线、打包、letterbox、GPU 资源账本、离屏捕获 |
 | `colina-runtime` | 原生出货壳（winit + wgpu） |
 | `colina-engine-wasm` | Web 引擎宿主：在 canvas 上渲染，零 UI |
 | `colina-save` | 存档容器：一帧带 checksum 的 zstd，包住按长度分帧、带版本的 postcard 块 |

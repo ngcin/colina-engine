@@ -1,0 +1,226 @@
+//! Offscreen capture: draw a frame into a fresh `rgba8unorm` texture and read
+//! it back as tightly packed RGBA8, through the same drawing code every
+//! viewport uses.
+//!
+//! The target is plain unorm, not sRGB, so the bytes are the values the shader
+//! writes. On native the readback blocks on the device poll; on the web the
+//! map callback runs from the page's event loop, so the call is a future.
+
+use colina_engine::{OverlayQuad, SpriteCols};
+
+use crate::renderer::{Renderer, Target};
+
+/// One captured frame, with the backend label taken from the adapter info.
+pub struct Captured {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed rows: `width * height * 4` bytes of RGBA8.
+    pub rgba: Vec<u8>,
+    /// The wgpu backend that produced the pixels (`metal`, `webgpu`, `webgl2`, …).
+    pub backend: &'static str,
+}
+
+/// The backend label used in capture names. wgpu calls the browser's GL
+/// backend `gl`; on the web that is WebGL2.
+pub fn backend_label(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Gl => "webgl2",
+        other => other.to_str(),
+    }
+}
+
+impl Renderer {
+    /// The wgpu backend this renderer's device came from.
+    pub fn backend_name(&self) -> &'static str {
+        backend_label(self.device.adapter_info().backend)
+    }
+
+    /// Capture one frame into a new offscreen `rgba8unorm` texture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture(
+        &mut self,
+        width: u32,
+        height: u32,
+        cols: SpriteCols<'_>,
+        overlay: Option<OverlayQuad>,
+    ) -> Result<Captured, String> {
+        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay)?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("poll capture device: {error}"))?;
+        receiver
+            .recv()
+            .map_err(|_| "capture map callback was dropped".to_owned())?
+            .map_err(|error| format!("map capture buffer: {error}"))?;
+        self.read_back(&readback, padded_row, width, height)
+    }
+
+    /// Capture one frame into a new offscreen `rgba8unorm` texture. The map
+    /// callback runs from the page's event loop, so the result is awaited.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn capture(
+        &mut self,
+        width: u32,
+        height: u32,
+        cols: SpriteCols<'_>,
+        overlay: Option<OverlayQuad>,
+    ) -> Result<Captured, String> {
+        use std::future::poll_fn;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Poll, Waker};
+
+        /// Where the buffer map callback leaves its result for the future.
+        #[derive(Default)]
+        struct MapState {
+            result: Option<Result<(), wgpu::BufferAsyncError>>,
+            waker: Option<Waker>,
+        }
+
+        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay)?;
+        let slice = readback.slice(..);
+        let state = Arc::new(Mutex::new(MapState::default()));
+        {
+            let state = Arc::clone(&state);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+                state.result = Some(result);
+                if let Some(waker) = state.waker.take() {
+                    waker.wake();
+                }
+            });
+        }
+        // On WebGPU this is a no-op: the map callback runs from the event loop
+        // and wakes the future below.
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("poll capture device: {error}"))?;
+        poll_fn(|context| {
+            let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+            match state.result.take() {
+                Some(result) => Poll::Ready(result),
+                None => {
+                    state.waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+        .map_err(|error| format!("map capture buffer: {error}"))?;
+        self.read_back(&readback, padded_row, width, height)
+    }
+
+    /// Draw the frame, then copy it into a readback buffer. Returns that buffer
+    /// and its row stride (RGB8 rows are padded to the copy alignment).
+    fn encode_capture(
+        &mut self,
+        width: u32,
+        height: u32,
+        cols: SpriteCols<'_>,
+        overlay: Option<OverlayQuad>,
+    ) -> Result<(wgpu::Buffer, u32), String> {
+        if self.format != wgpu::TextureFormat::Rgba8Unorm {
+            return Err(format!(
+                "capture needs a renderer with an rgba8unorm target, this one draws {:?}",
+                self.format
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err("capture target has a zero dimension".to_owned());
+        }
+
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render(
+            Target {
+                view: &target,
+                width,
+                height,
+            },
+            cols,
+            overlay,
+        )?;
+
+        let unpadded_row = width * 4;
+        let padded_row = unpadded_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("capture copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            extent,
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok((readback, padded_row))
+    }
+
+    /// Copy the mapped rows into a tightly packed RGBA8 buffer.
+    fn read_back(
+        &self,
+        readback: &wgpu::Buffer,
+        padded_row: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Captured, String> {
+        let slice = readback.slice(..);
+        let data = slice
+            .get_mapped_range()
+            .map_err(|error| format!("read mapped capture buffer: {error}"))?;
+        let row_bytes = width as usize * 4;
+        let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+        for row in 0..height as usize {
+            let start = row * padded_row as usize;
+            rgba.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        drop(data);
+        readback.unmap();
+        Ok(Captured {
+            width,
+            height,
+            rgba,
+            backend: self.backend_name(),
+        })
+    }
+}

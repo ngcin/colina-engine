@@ -5,7 +5,7 @@
 //! handle dropping.
 //!
 //! The wrapper knows no wgpu type, so it compiles and tests on every target;
-//! only the wasm renderer instantiates it.
+//! the renderer instantiates it.
 
 use std::cell::Cell;
 use std::fmt;

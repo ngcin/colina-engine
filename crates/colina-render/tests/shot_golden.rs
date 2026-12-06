@@ -1,0 +1,549 @@
+//! Screenshot golden: the two-stage check for every render backend.
+//!
+//! Stage two (structure) runs on every capture, independent of the backend:
+//! the four reference-frame colours exist with the coverage the geometry
+//! predicts, chosen points show the expected sprite, and the later sprite of
+//! the overlapping pair is the one visible there.
+//!
+//! Stage one (baseline) compares the capture with its committed PNG: at least
+//! 99.5% of the pixels must be within 2/255 per channel.
+//!
+//! Every test here needs a GPU or a browser, so they are `#[ignore]` and run
+//! only through `tools/shot-check.sh`; `cargo test --workspace` never touches
+//! a GPU.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use colina_render::palette::{team_color, unorm8, CLEAR_COLOR};
+use colina_render::reference::{Rect, RefFrame, FRAME_HEIGHT, FRAME_WIDTH, RING, SPRITES, VIEW};
+
+/// The capture container the collector writes and these tests read.
+const SHOT_MAGIC: [u8; 8] = *b"CLNSHOT\0";
+const SHOT_VERSION: u32 = 1;
+
+/// A channel this far off still counts as the same colour.
+const CHANNEL_TOLERANCE: u8 = 2;
+/// Per-colour coverage may differ from the geometry by this many pixels
+/// (0.5% of the frame). A missing element is at least 1,600 pixels.
+const COVERAGE_TOLERANCE: usize = (FRAME_WIDTH as usize * FRAME_HEIGHT as usize) / 200;
+/// A baseline pass needs this share of the pixels within tolerance.
+const BASELINE_MIN_MATCH: f64 = 0.995;
+
+/// One captured frame plus the backend that produced it.
+struct Shot {
+    end: String,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn web_shot_matches_baseline() {
+    let shot = read_shot(&env_path("COLINA_SHOT_CAPTURE"));
+    verify(&shot, &env_string("COLINA_SHOT_END"));
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn record_shot() {
+    let shot = read_shot(&env_path("COLINA_SHOT_CAPTURE"));
+    let path = baseline_path(&shot.end);
+    write_png(&path, shot.width, shot.height, &shot.rgba);
+    println!(
+        "recorded {} ({}x{}, {} bytes)",
+        path.display(),
+        shot.width,
+        shot.height,
+        shot.rgba.len()
+    );
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_matches_baseline() {
+    let shot = render_native_shot();
+    verify(&shot, &env_string("COLINA_SHOT_END"));
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn capture_native_shot() {
+    let shot = render_native_shot();
+    let path = PathBuf::from(env_string("COLINA_SHOT_OUT"));
+    fs::write(&path, encode_shot(&shot))
+        .unwrap_or_else(|error| panic!("write capture {}: {error}", path.display()));
+    println!(
+        "captured {} ({}x{}, end {})",
+        path.display(),
+        shot.width,
+        shot.height,
+        shot.end
+    );
+}
+
+/// Render the reference frame offscreen on this machine's Metal backend; no
+/// window and no surface takes part.
+fn render_native_shot() -> Shot {
+    let (device, queue) = native_device();
+    let mut renderer = colina_render::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    let view = VIEW.set_view_args();
+    renderer.set_view(
+        view[0], view[1], view[2], view[3], view[4], view[5], view[6], view[7],
+    );
+    let frame = RefFrame::build();
+    let captured = renderer
+        .capture(FRAME_WIDTH, FRAME_HEIGHT, frame.cols(), Some(frame.overlay))
+        .expect("capture the reference frame");
+    Shot {
+        end: format!("native-{}", captured.backend),
+        width: captured.width,
+        height: captured.height,
+        rgba: captured.rgba,
+    }
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_renderer_footprint() {
+    let (device, queue) = native_device();
+    let renderer = colina_render::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    // The steady-state objects a play session reconciles on exit, by kind:
+    // the camera and instance buffers, the camera bind group and the pipeline.
+    // The bind-group layout, shader module and pipeline layout are counted
+    // while construction runs and dropped before the renderer is returned, so
+    // they never appear in the enter/exit readings.
+    assert_eq!(
+        renderer.gpu_counts(),
+        colina_engine::GpuCounts {
+            buffers: 2,
+            bind_groups: 1,
+            bind_group_layouts: 0,
+            pipeline_layouts: 0,
+            render_pipelines: 1,
+            shader_modules: 0,
+        },
+        "the renderer's GPU footprint changed"
+    );
+}
+
+/// A device and queue on this machine's Metal backend, with no surface.
+fn native_device() -> (wgpu::Device, wgpu::Queue) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::METAL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .expect("no Metal adapter");
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("colina shot device"),
+        ..Default::default()
+    }))
+    .expect("no Metal device")
+}
+
+// Capture container ---------------------------------------------------------
+
+fn env_string(name: &str) -> String {
+    std::env::var(name)
+        .unwrap_or_else(|_| panic!("{name} is not set; run through tools/shot-check.sh"))
+}
+
+fn env_path(name: &str) -> PathBuf {
+    PathBuf::from(env_string(name))
+}
+
+fn read_shot(path: &Path) -> Shot {
+    let bytes =
+        fs::read(path).unwrap_or_else(|error| panic!("read capture {}: {error}", path.display()));
+    parse_shot(&bytes).unwrap_or_else(|error| panic!("parse capture {}: {error}", path.display()))
+}
+
+fn parse_shot(bytes: &[u8]) -> Result<Shot, String> {
+    let header = 8 + 4 * 4;
+    if bytes.len() < header {
+        return Err(format!(
+            "capture is {} bytes, needs a {header}-byte header",
+            bytes.len()
+        ));
+    }
+    if bytes[..8] != SHOT_MAGIC {
+        return Err("capture does not start with the shot magic".to_owned());
+    }
+    let field = |offset: usize| -> Result<u32, String> {
+        let slice = bytes
+            .get(offset..offset + 4)
+            .ok_or_else(|| format!("capture has no u32 at offset {offset}"))?;
+        Ok(u32::from_le_bytes(
+            slice.try_into().map_err(|_| "short u32 field".to_owned())?,
+        ))
+    };
+    let version = field(8)?;
+    if version != SHOT_VERSION {
+        return Err(format!(
+            "capture version {version}, expected {SHOT_VERSION}"
+        ));
+    }
+    let width = field(12)?;
+    let height = field(16)?;
+    let end_length = field(20)? as usize;
+    let end_start = header;
+    let end_stop = end_start
+        .checked_add(end_length)
+        .ok_or_else(|| "capture backend name length overflows".to_owned())?;
+    let end = bytes
+        .get(end_start..end_stop)
+        .ok_or_else(|| "capture is shorter than its backend name".to_owned())?;
+    let end = String::from_utf8(end.to_vec())
+        .map_err(|error| format!("capture backend name is not UTF-8: {error}"))?;
+    let expected_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "capture dimensions overflow".to_owned())?;
+    let pixels = bytes
+        .get(end_stop..)
+        .ok_or_else(|| "capture has no pixel data".to_owned())?;
+    if pixels.len() != expected_pixels {
+        return Err(format!(
+            "capture has {} pixel bytes, {width}x{height} needs {expected_pixels}",
+            pixels.len()
+        ));
+    }
+    Ok(Shot {
+        end,
+        width,
+        height,
+        rgba: pixels.to_vec(),
+    })
+}
+
+fn encode_shot(shot: &Shot) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8 + 16 + shot.end.len() + shot.rgba.len());
+    bytes.extend_from_slice(&SHOT_MAGIC);
+    for value in [SHOT_VERSION, shot.width, shot.height, shot.end.len() as u32] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(shot.end.as_bytes());
+    bytes.extend_from_slice(&shot.rgba);
+    bytes
+}
+
+// Verification --------------------------------------------------------------
+fn verify(shot: &Shot, expected_end: &str) {
+    assert_eq!(
+        shot.end, expected_end,
+        "capture came from {} but this round requires {expected_end}",
+        shot.end
+    );
+    assert_eq!(
+        (shot.width, shot.height),
+        (FRAME_WIDTH, FRAME_HEIGHT),
+        "capture is {}x{}, the reference frame is {FRAME_WIDTH}x{FRAME_HEIGHT}",
+        shot.width,
+        shot.height
+    );
+
+    let mut failures = structural_failures(shot);
+    match baseline_summary(shot) {
+        Ok(summary) => {
+            if failures.is_empty() {
+                println!(
+                    "SHOT {}: {}x{}, structural checks passed, {summary}",
+                    shot.end, shot.width, shot.height
+                );
+            }
+        }
+        Err(mut baseline_failures) => failures.append(&mut baseline_failures),
+    }
+    if !failures.is_empty() {
+        panic!(
+            "SHOT {}: {}x{} failed:\n  {}",
+            shot.end,
+            shot.width,
+            shot.height,
+            failures.join("\n  ")
+        );
+    }
+}
+
+// Stage two: structure ------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paint {
+    Clear,
+    Team(u8),
+}
+
+const PAINTS: [Paint; 4] = [Paint::Clear, Paint::Team(0), Paint::Team(1), Paint::Team(2)];
+
+fn paint_index(paint: Paint) -> usize {
+    match paint {
+        Paint::Clear => 0,
+        Paint::Team(team) => team as usize + 1,
+    }
+}
+
+fn paint_name(index: usize) -> &'static str {
+    ["clear", "team 0 (blue)", "team 1 (red)", "team 2 (yellow)"][index]
+}
+
+fn paint_pixel(paint: Paint) -> [u8; 3] {
+    match paint {
+        Paint::Clear => [
+            unorm8(CLEAR_COLOR.0 as f32),
+            unorm8(CLEAR_COLOR.1 as f32),
+            unorm8(CLEAR_COLOR.2 as f32),
+        ],
+        Paint::Team(team) => {
+            let (r, g, b) = team_color(team);
+            [unorm8(r), unorm8(g), unorm8(b)]
+        }
+    }
+}
+
+/// Classify one pixel by the closest reference colour; `None` when it is not
+/// one of the four.
+fn classify(rgba: &[u8], offset: usize) -> Option<Paint> {
+    let pixel = rgba.get(offset..offset + 4)?;
+    PAINTS.into_iter().find(|&paint| {
+        let target = paint_pixel(paint);
+        (0..3).all(|channel| pixel[channel].abs_diff(target[channel]) <= CHANNEL_TOLERANCE)
+    })
+}
+
+/// Points that must show one colour, with the rule each one pins.
+fn key_points() -> Vec<(&'static str, (u32, u32), Paint)> {
+    let blue_left = SPRITES[0].surface_rect();
+    let blue_mid = SPRITES[1].surface_rect();
+    let red_mid = SPRITES[2].surface_rect();
+    let red_right = SPRITES[3].surface_rect();
+    let ring = RING.surface_rect();
+    let overlap = blue_mid
+        .intersection(&red_mid)
+        .expect("the reference frame has overlapping sprites");
+    vec![
+        (
+            "blue sprite centre",
+            blue_left.center(),
+            Paint::Team(SPRITES[0].team),
+        ),
+        (
+            "blue sprite outside the overlap",
+            (blue_mid.x0 + 3, blue_mid.center().1),
+            Paint::Team(SPRITES[1].team),
+        ),
+        (
+            "red sprite outside the overlap",
+            (red_mid.x1 - 5, red_mid.center().1),
+            Paint::Team(SPRITES[2].team),
+        ),
+        (
+            "red sprite centre",
+            red_right.center(),
+            Paint::Team(SPRITES[3].team),
+        ),
+        (
+            "selection ring band",
+            (ring.x0 + 6, ring.center().1),
+            Paint::Team(RING.team),
+        ),
+        // SPRITES is in draw order, so the later sprite of the pair is on top.
+        (
+            "sprite overlap",
+            overlap.center(),
+            Paint::Team(SPRITES[2].team),
+        ),
+        ("letterbox margin", (4, 4), Paint::Clear),
+        ("empty letterbox", (450, 50), Paint::Clear),
+    ]
+}
+
+/// The coverage the geometry predicts, by painting the quads on paper: ring
+/// first, then the sprites in draw order, later quads covering earlier ones.
+fn analytic_coverage() -> [usize; 4] {
+    let mut order: Vec<(Rect, Paint)> = vec![(RING.surface_rect(), Paint::Team(RING.team))];
+    order.extend(
+        SPRITES
+            .iter()
+            .map(|quad| (quad.surface_rect(), Paint::Team(quad.team))),
+    );
+
+    let mut counts = [0usize; 4];
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            let mut paint = Paint::Clear;
+            for (rect, quad_paint) in &order {
+                if rect.contains(x, y) {
+                    paint = *quad_paint;
+                }
+            }
+            counts[paint_index(paint)] += 1;
+        }
+    }
+    counts
+}
+
+fn structural_failures(shot: &Shot) -> Vec<String> {
+    let mut failures = Vec::new();
+
+    for (label, (x, y), expected) in key_points() {
+        if x >= shot.width || y >= shot.height {
+            failures.push(format!("{label}: ({x}, {y}) is outside the frame"));
+            continue;
+        }
+        let offset = (y as usize * shot.width as usize + x as usize) * 4;
+        match classify(&shot.rgba, offset) {
+            Some(paint) if paint == expected => {}
+            Some(paint) => failures.push(format!(
+                "{label} at ({x}, {y}): shows {}, expected {}",
+                paint_name(paint_index(paint)),
+                paint_name(paint_index(expected))
+            )),
+            None => failures.push(format!(
+                "{label} at ({x}, {y}): {:#?} is none of the four colours",
+                &shot.rgba[offset..offset + 4]
+            )),
+        }
+    }
+
+    let expected = analytic_coverage();
+    let mut measured = [0usize; 4];
+    let mut unclassified = 0usize;
+    for offset in (0..shot.rgba.len()).step_by(4) {
+        match classify(&shot.rgba, offset) {
+            Some(paint) => measured[paint_index(paint)] += 1,
+            None => unclassified += 1,
+        }
+    }
+    for (index, expected) in expected.iter().enumerate() {
+        let difference = measured[index].abs_diff(*expected);
+        if difference > COVERAGE_TOLERANCE {
+            failures.push(format!(
+                "coverage of {}: geometry predicts {expected} px, capture has {} px (allowed {COVERAGE_TOLERANCE})",
+                paint_name(index),
+                measured[index]
+            ));
+        }
+    }
+    if unclassified > 0 {
+        failures.push(format!(
+            "{unclassified} pixels are none of the four reference colours"
+        ));
+    }
+
+    failures
+}
+
+// Stage one: baseline -------------------------------------------------------
+
+fn baseline_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shots")
+}
+
+fn baseline_path(end: &str) -> PathBuf {
+    baseline_dir().join(format!("{end}.png"))
+}
+
+fn baseline_summary(shot: &Shot) -> Result<String, Vec<String>> {
+    let path = baseline_path(&shot.end);
+    if !path.exists() {
+        return Err(vec![format!(
+            "baseline {} is missing (record it first)",
+            path.display()
+        )]);
+    }
+    let (width, height, baseline) = decode_png(&path);
+    if (width, height) != (shot.width, shot.height) {
+        return Err(vec![format!(
+            "baseline {} is {width}x{height}, capture is {}x{}",
+            path.display(),
+            shot.width,
+            shot.height
+        )]);
+    }
+
+    let mut matching = 0usize;
+    for (captured, stored) in shot
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(baseline.as_chunks::<4>().0)
+    {
+        let within = captured
+            .iter()
+            .zip(stored)
+            .all(|(left, right)| left.abs_diff(*right) <= CHANNEL_TOLERANCE);
+        matching += usize::from(within);
+    }
+    let total = (shot.width as usize) * (shot.height as usize);
+    let ratio = matching as f64 / total as f64;
+    if ratio < BASELINE_MIN_MATCH {
+        return Err(vec![format!(
+            "baseline {}: {:.3}% of {total} pixels within tolerance, needs {:.1}%",
+            path.display(),
+            ratio * 100.0,
+            BASELINE_MIN_MATCH * 100.0
+        )]);
+    }
+    Ok(format!(
+        "baseline match {:.3}% ({matching}/{total} pixels within {CHANNEL_TOLERANCE}/255)",
+        ratio * 100.0
+    ))
+}
+
+fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
+    let bytes =
+        fs::read(path).unwrap_or_else(|error| panic!("read baseline {}: {error}", path.display()));
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .unwrap_or_else(|error| panic!("decode baseline {}: {error}", path.display()));
+    let size = reader
+        .output_buffer_size()
+        .unwrap_or_else(|| panic!("baseline {} is too large", path.display()));
+    let mut buffer = vec![0; size];
+    let info = reader
+        .next_frame(&mut buffer)
+        .unwrap_or_else(|error| panic!("decode baseline {}: {error}", path.display()));
+    assert_eq!(
+        info.color_type,
+        png::ColorType::Rgba,
+        "baseline {} must store RGBA",
+        path.display()
+    );
+    assert_eq!(
+        info.bit_depth,
+        png::BitDepth::Eight,
+        "baseline {} must store 8-bit channels",
+        path.display()
+    );
+    buffer.truncate(info.buffer_size());
+    (info.width, info.height, buffer)
+}
+
+fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .unwrap_or_else(|error| panic!("create {}: {error}", parent.display()));
+    }
+    let file =
+        fs::File::create(path).unwrap_or_else(|error| panic!("create {}: {error}", path.display()));
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .unwrap_or_else(|error| panic!("write header {}: {error}", path.display()));
+    writer
+        .write_image_data(rgba)
+        .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+}

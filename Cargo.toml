@@ -5,6 +5,7 @@ members = [
     "crates/colina-binding",
     "crates/colina-runtime",
     "crates/colina-engine-wasm",
+    "crates/colina-render",
     "crates/colina-save",
 ]
 

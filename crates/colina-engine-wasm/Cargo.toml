@@ -13,9 +13,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 colina-engine = { path = "../colina-engine" }
 colina-binding = { path = "../colina-binding" }
+colina-render = { path = "../colina-render" }
 bevy_ecs = { workspace = true }
-bytemuck = { workspace = true }
-glam = { workspace = true }
 wgpu = { workspace = true }
 log = { workspace = true }
 

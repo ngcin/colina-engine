@@ -4,7 +4,7 @@
 //! the host application. Here we only expose:
 //!
 //! * the headless simulation (`colina_binding::AppSim`: bevy ECS + QuickJS),
-//! * a wgpu sprite viewport bound to a `<canvas>`,
+//! * a wgpu sprite viewport bound to a `<canvas>`, drawn by `colina-render`,
 //! * a small JS-facing command surface (spawn / clear / tick / eval / stats /
 //!   authoring edits).
 //!
@@ -16,15 +16,14 @@
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod field_value;
 
-/// The GPU resource ledger wraps no wgpu type, so native tests can pin its
-/// counting; only the wasm renderer instantiates it.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod gpu_ledger;
-
+#[cfg(target_arch = "wasm32")]
+mod capture;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(target_arch = "wasm32")]
 mod renderer;
 
+#[cfg(target_arch = "wasm32")]
+pub use capture::{capture_reference_frame, reference_frame_size, CapturedFrame};
 #[cfg(target_arch = "wasm32")]
 pub use host::{create_host, EngineHost};

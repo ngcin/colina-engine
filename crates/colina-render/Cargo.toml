@@ -1,0 +1,21 @@
+[package]
+name = "colina-render"
+version = "0.1.0"
+edition = "2021"
+description = "colina 2D renderer: the instanced sprite pipeline every host draws through"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_render"
+path = "src/lib.rs"
+
+[dependencies]
+colina-engine = { path = "../colina-engine" }
+bytemuck = { workspace = true }
+glam = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+png = "0.18"
+pollster = { workspace = true }

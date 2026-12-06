@@ -7,10 +7,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use colina_binding::AppSim;
-
-use crate::renderer::Renderer;
-
-mod renderer;
+use colina_engine::SpriteCols;
+use colina_render::{Renderer, Target};
 
 const ARENA_W: f32 = 1280.0;
 const ARENA_H: f32 = 720.0;
@@ -21,8 +19,9 @@ fn main() {
     let headless = args.iter().any(|a| a == "--headless" || a == "-h");
     if headless {
         run_headless();
-    } else {
-        run_window();
+    } else if let Err(error) = run_window() {
+        eprintln!("error: {error}");
+        std::process::exit(1);
     }
 }
 
@@ -43,23 +42,116 @@ fn run_headless() {
     sim.call_script("report");
 }
 
+/// The window's surface and device, plus the sprite renderer they feed.
+struct Viewport {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    renderer: Renderer,
+}
+
+impl Viewport {
+    async fn new(window: &'static Window) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = instance
+            .create_surface(window)
+            .map_err(|error| format!("create window surface: {error}"))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|error| format!("request adapter: {error}"))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("colina device"),
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| format!("request device: {error}"))?;
+
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or_else(|| "window surface format is unsupported by the adapter".to_string())?;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        surface.configure(&device, &config);
+
+        let renderer = Renderer::new(device.clone(), queue.clone(), config.format)?;
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            renderer,
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        self.config.width = width.max(1);
+        self.config.height = height.max(1);
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    fn render(&mut self, cols: SpriteCols<'_>) -> Result<(), String> {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            other => return Err(format!("acquire surface: {other:?}")),
+        };
+        {
+            let view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            // The native shell has no view and no overlay: the whole arena in
+            // the fixed 1280x720 orthographic projection.
+            self.renderer.render(
+                Target {
+                    view: &view,
+                    width: self.config.width,
+                    height: self.config.height,
+                },
+                cols,
+                None,
+            )?;
+        }
+        self.queue.present(frame);
+        Ok(())
+    }
+}
+
 struct WindowApp {
     window: Option<&'static Window>,
-    renderer: Option<Renderer>,
+    viewport: Option<Viewport>,
     sim: AppSim,
     last_frame: Instant,
     frame: u64,
+    /// Rendering setup failure; the event loop stops and `main` exits non-zero.
+    fatal: Option<String>,
 }
 
 impl WindowApp {
     fn new() -> Self {
         Self {
             window: None,
-            renderer: None,
+            viewport: None,
             sim: AppSim::new(),
             last_frame: Instant::now(),
             frame: 0,
+            fatal: None,
         }
+    }
+
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: String) {
+        self.fatal = Some(error);
+        event_loop.exit();
     }
 }
 
@@ -68,16 +160,23 @@ impl ApplicationHandler for WindowApp {
         let attrs = Window::default_attributes()
             .with_title("colina — Rust route skeleton")
             .with_inner_size(winit::dpi::LogicalSize::new(ARENA_W as f64, ARENA_H as f64));
-        let window = event_loop
-            .create_window(attrs)
-            .expect("create_window failed");
-        // Leak the window: wgpu's Surface is 'static, and the window must
-        // outlive it. One window per app run, freed at process exit.
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => window,
+            Err(error) => {
+                let message = format!("create window: {error}");
+                self.fail(event_loop, message);
+                return;
+            }
+        };
         let window: &'static Window = Box::leak(Box::new(window));
         window.request_redraw();
-        let renderer = pollster::block_on(Renderer::new(window));
-        self.window = Some(window);
-        self.renderer = Some(renderer);
+        match pollster::block_on(Viewport::new(window)) {
+            Ok(viewport) => {
+                self.window = Some(window);
+                self.viewport = Some(viewport);
+            }
+            Err(error) => self.fail(event_loop, error),
+        }
     }
 
     fn window_event(
@@ -104,12 +203,12 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::Resized(size) => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.resize(size.width.max(1), size.height.max(1));
+                if let Some(viewport) = self.viewport.as_mut() {
+                    viewport.resize(size.width.max(1), size.height.max(1));
                 }
             }
             WindowEvent::RedrawRequested => {
-                let (Some(renderer), Some(window)) = (self.renderer.as_mut(), self.window.as_ref())
+                let (Some(viewport), Some(window)) = (self.viewport.as_mut(), self.window.as_ref())
                 else {
                     return;
                 };
@@ -129,11 +228,8 @@ impl ApplicationHandler for WindowApp {
                     );
                 }
 
-                if let Err(err) = self
-                    .sim
-                    .with_sprite_columns(|cols| renderer.render(cols, None))
-                {
-                    eprintln!("render error: {err}");
+                if let Err(error) = self.sim.with_sprite_columns(|cols| viewport.render(cols)) {
+                    eprintln!("render error: {error}");
                 }
                 window.request_redraw();
             }
@@ -142,9 +238,15 @@ impl ApplicationHandler for WindowApp {
     }
 }
 
-fn run_window() {
-    let event_loop = EventLoop::new().expect("event loop");
+fn run_window() -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|error| format!("create event loop: {error}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = WindowApp::new();
-    event_loop.run_app(&mut app).expect("event loop run failed");
+    event_loop
+        .run_app(&mut app)
+        .map_err(|error| format!("event loop: {error}"))?;
+    match app.fatal {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
