@@ -8,7 +8,7 @@ use colina_engine::{
     state_hash, EngineWorld, Refresh, SpriteCols, StateDigest, StateHashError, DEFAULT_SEED,
 };
 
-use crate::quickjs::QuickJsVm;
+use crate::quickjs::{QuickJsVm, ScriptError};
 
 pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
 pub const STEP: f32 = 1.0 / 60.0;
@@ -29,6 +29,18 @@ impl ScriptFuse {
     fn record(&mut self, err: String) {
         self.errors += 1;
         self.last_error = Some(err);
+    }
+
+    /// Count a failed script entry under `line`. A throw adds one strike; a
+    /// watchdog cut trips the fuse at once — the runaway script would burn the
+    /// whole step budget again on every call, so there is nothing to wait for.
+    fn record_failure(&mut self, err: &ScriptError, line: String) {
+        if err.watchdog {
+            self.errors = SCRIPT_FUSE_THRESHOLD;
+        } else {
+            self.errors += 1;
+        }
+        self.last_error = Some(line);
     }
 
     fn reset(&mut self) {
@@ -142,9 +154,10 @@ impl AppSim {
         };
         match vm.eval(src) {
             Ok(()) => Ok(()),
-            Err(msg) => {
-                self.fuse.record(msg.clone());
-                Err(msg)
+            Err(err) => {
+                let line = err.message.clone();
+                self.fuse.record_failure(&err, line);
+                Err(err.message)
             }
         }
     }
@@ -160,7 +173,7 @@ impl AppSim {
                 self.fuse.reset();
                 Ok(())
             }
-            Err(msg) => Err(msg),
+            Err(err) => Err(err.message),
         }
     }
 
@@ -172,6 +185,15 @@ impl AppSim {
         vm.eval_f64(src)
     }
 
+    /// Step budget for one entry into script code (see
+    /// [`crate::DEFAULT_STEP_BUDGET`]). A smaller budget makes a runaway
+    /// script cost less per cut; a host that runs heavy scripts may raise it.
+    pub fn set_script_step_budget(&mut self, steps: u64) {
+        if let Some(vm) = &self.vm {
+            vm.set_step_budget(steps);
+        }
+    }
+
     /// Call a user callback (init/update/exports): throw -> red text + count; no calls once fused.
     fn call_callback(&mut self, name: &str, dt: f32) {
         if self.fuse.tripped() {
@@ -180,10 +202,11 @@ impl AppSim {
         let Some(vm) = &self.vm else {
             return;
         };
-        if let Err(msg) = vm.call(name, dt) {
-            let line = format!("[colina] script '{name}' throw: {msg}");
+        if let Err(err) = vm.call(name, dt) {
+            let kind = if err.watchdog { "watchdog" } else { "throw" };
+            let line = format!("[colina] script '{name}' {kind}: {}", err.message);
             log::error!("{line}");
-            self.fuse.record(line);
+            self.fuse.record_failure(&err, line);
         }
     }
 

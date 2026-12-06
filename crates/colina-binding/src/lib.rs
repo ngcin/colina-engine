@@ -11,3 +11,4 @@ pub mod quickjs;
 pub mod soa;
 
 pub use app::{script_boot, AppSim, ScriptFuse, BOOT_JS, SCRIPT_FUSE_THRESHOLD, STEP};
+pub use quickjs::{DEFAULT_STEP_BUDGET, STRUCTURAL_CALL_STEPS};

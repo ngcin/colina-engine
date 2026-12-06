@@ -898,6 +898,7 @@ dependencies = [
  "colina-engine",
  "log",
  "rquickjs",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

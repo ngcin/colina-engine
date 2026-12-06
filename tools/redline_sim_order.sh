@@ -97,13 +97,16 @@ else
 fi
 
 # (d) The deterministic simulation may not touch wall clock or persistent RNG state.
+# The script VM counts too: user scripts run inside the fixed-step simulation,
+# so a wall-clock read there (a deadline on the script watchdog, say) makes the
+# same replay diverge between hosts.
 NONDET_DENY='(^|[^A-Za-z0-9_])rand::|rand_core|thread_rng|SmallRng|StdRng|fastrand|getrandom|SystemTime::now|Instant::now'
-nondet_hits=$(matches "$NONDET_DENY" crates/colina-engine/src)
+nondet_hits=$(matches "$NONDET_DENY" crates/colina-engine/src crates/colina-binding/src)
 if [ -n "$nondet_hits" ]; then
-  fail "sim_order(d): non-deterministic source in colina-engine/src:"
+  fail "sim_order(d): non-deterministic source in colina-engine/src or colina-binding/src:"
   echo "$nondet_hits" >&2
 else
-  echo "PASS sim_order(d): colina-engine has no non-deterministic source"
+  echo "PASS sim_order(d): colina-engine and colina-binding have no non-deterministic source"
 fi
 
 exit "$STATUS"

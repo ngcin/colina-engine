@@ -32,4 +32,4 @@
 | web-sys | 0.3.106（Document / Window / HtmlCanvasElement / console） | MIT OR Apache-2.0 | 浏览器 API 绑定（canvas 与 console） |
 | js-sys | 0.3.106 | MIT OR Apache-2.0 | JS 内建类型绑定（wasm 档 QuickJS 时钟的宿主导入） |
 | console_error_panic_hook | 0.1.7 | MIT OR Apache-2.0 | wasm panic → console 红字 |
-| wasm-bindgen-test | 0.3.79 | MIT OR Apache-2.0 | wasm 测试通道：`colina-engine` 的 `det_golden` 在 wasm32 上经 Node 实跑，仅 wasm32 target 的 dev-dependency，由 `tools/det-check.sh` 调用；配套 wasm-bindgen-cli |
+| wasm-bindgen-test | 0.3.79 | MIT OR Apache-2.0 | wasm 测试通道：`colina-engine` 的 `det_golden` 与 `colina-binding` 的 `watchdog` 在 wasm32 上经 Node 实跑，仅 wasm32 target 的 dev-dependency，由 `tools/det-check.sh` / `tools/watchdog-check.sh` 调用；配套 wasm-bindgen-cli |

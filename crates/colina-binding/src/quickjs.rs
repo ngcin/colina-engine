@@ -7,8 +7,13 @@
 //! Fail-soft: every eval/call error is turned into a descriptive string (throw ->
 //! `Error: <message>`, ported from the fail-soft prototype's `describe_exception`) — the Debug form
 //! of rquickjs's native `Error::Exception` is just a bare "Exception", unreadable as red text.
+//!
+//! Watchdog: every entry into script code gets a step budget. QuickJS polls an
+//! interrupt handler while it interprets, and past the budget the handler makes
+//! it unwind with an uncatchable error, so a runaway loop costs one budget per
+//! entry instead of never returning.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use colina_engine::{EngineWorld, ScriptApi};
@@ -68,9 +73,42 @@ const DISABLE_MATH_RANDOM: &str = r#"Object.defineProperty(Math, "random", {
 });
 "#;
 
+/// Interpreter steps between two interrupt polls. QuickJS polls its handler
+/// once per this many steps (loop back-edges, function entries, array builtins,
+/// regexp backtracks), and each poll charges the same number to the budget.
+const POLL_STEPS: u64 = 10_000;
+
+/// Steps charged to one structural engine call (`engine.spawn`, `engine.kill`).
+/// A poll only sees interpreter steps, so a loop whose work is a native call
+/// gets ten thousand costly calls per poll: uncharged, a loop that spawns
+/// forever runs for minutes and exhausts memory before the cut. Ten is
+/// deliberately far below the call's cost in interpreter steps (hundreds), so
+/// a script can still build a scene of tens of thousands of entities call by
+/// call.
+pub const STRUCTURAL_CALL_STEPS: u64 = 10;
+
+/// Step budget for one entry into script code, in the steps defined above. A
+/// step count and not a deadline on purpose: this VM runs inside the
+/// deterministic simulation, and a deadline would cut the same script on a
+/// slow host but let it finish on a fast one. Generous on purpose too — the
+/// watchdog is for runaway loops, and cutting a script that is merely heavy
+/// breaks a working game: a per-frame callback that spends a million steps is
+/// already too slow for sixty frames a second.
+pub const DEFAULT_STEP_BUDGET: u64 = 1_000_000;
+
+/// Why an entry into script code failed.
+pub struct ScriptError {
+    pub message: String,
+    /// The watchdog cut the script: it ran past its step budget.
+    pub watchdog: bool,
+}
+
 pub struct QuickJsVm {
     _rt: Runtime,
     ctx: Context,
+    /// Steps charged since the current entry began, and how many it may take.
+    steps_used: Rc<Cell<u64>>,
+    step_budget: Rc<Cell<u64>>,
 }
 
 impl QuickJsVm {
@@ -81,27 +119,91 @@ impl QuickJsVm {
         // detection (deep recursion becomes a hard trap instead of RangeError).
         rt.set_max_stack_size(256 * 1024);
         let ctx = Context::full(&rt)?;
+        let steps_used = Rc::new(Cell::new(0u64));
+        let step_budget = Rc::new(Cell::new(DEFAULT_STEP_BUDGET));
+        {
+            let used = Rc::clone(&steps_used);
+            let budget = Rc::clone(&step_budget);
+            rt.set_interrupt_handler(Some(Box::new(move || {
+                used.set(used.get() + POLL_STEPS);
+                used.get() > budget.get()
+            })));
+        }
+        let vm = Self {
+            _rt: rt,
+            ctx,
+            steps_used,
+            step_budget,
+        };
         // Fail-soft: a failed guard eval only disables this VM (the caller
         // reports it as red text); it never panics.
-        ctx.with(|ctx| ctx.eval::<(), _>(DISABLE_MATH_RANDOM))?;
-        Ok(Self { _rt: rt, ctx })
+        vm.enter(|ctx| ctx.eval::<(), _>(DISABLE_MATH_RANDOM))?;
+        Ok(vm)
+    }
+
+    /// Run `f` inside the context on a fresh step budget. Every entry into JS
+    /// goes through here, engine-owned snippets included: a budget left spent
+    /// by a cut would otherwise leak into the next internal eval. A running
+    /// script cannot renew its own budget — nothing reachable from script code
+    /// holds this wrapper, the bound natives carry the world and the step
+    /// counter, never the VM.
+    fn enter<R>(&self, f: impl FnOnce(Ctx<'_>) -> R) -> R {
+        self.steps_used.set(0);
+        self.ctx.with(f)
+    }
+
+    /// Step budget for one entry.
+    pub fn set_step_budget(&self, steps: u64) {
+        self.step_budget.set(steps);
+    }
+
+    /// Describe a failed entry. A cut is reported from the watchdog's own
+    /// state: `describe_exception` is a script eval, which a spent budget
+    /// would cut again, so its pending exception is only taken and dropped.
+    fn failure(&self, ctx: &Ctx<'_>, err: JsError) -> ScriptError {
+        if self.over_budget() {
+            let _ = ctx.catch();
+            return ScriptError {
+                message: format!(
+                    "ran past its step budget of {} steps and was interrupted",
+                    self.step_budget.get()
+                ),
+                watchdog: true,
+            };
+        }
+        ScriptError {
+            message: describe_err(ctx, err),
+            watchdog: false,
+        }
+    }
+
+    /// The handler has been answering "interrupt" since the budget ran out in
+    /// the current entry, so what unwound was the watchdog's cut.
+    fn over_budget(&self) -> bool {
+        self.steps_used.get() > self.step_budget.get()
     }
 
     /// Install the global `engine` table bound to a shared native API.
     pub fn bind_api<A: ScriptApi + 'static>(&self, api: Rc<RefCell<A>>) -> Result<(), JsError> {
-        self.ctx.with(|ctx| {
+        self.enter(|ctx| {
             let table = Object::new(ctx.clone())?;
 
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move |kind: String, x: f64, y: f64| -> i64 {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     api.borrow_mut().api_spawn(&kind, x as f32, y as f32)
                 })?;
                 table.set("spawn", f)?;
             }
             {
                 let api = Rc::clone(&api);
-                let f = Function::new(ctx.clone(), move |id: i64| api.borrow_mut().api_kill(id))?;
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |id: i64| {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_kill(id)
+                })?;
                 table.set("kill", f)?;
             }
             {
@@ -144,7 +246,7 @@ impl QuickJsVm {
     /// Bind the native half of `engine.positions()` (column-store lending channel); the JS wrapper
     /// lives in the shim (installed by bind_api). Returns () — view assembly stays in JS.
     pub fn bind_positions(&self, engine: &Rc<RefCell<EngineWorld>>) -> Result<(), JsError> {
-        self.ctx.with(|ctx| {
+        self.enter(|ctx| {
             let engine = Rc::clone(engine);
             let f = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
                 positions_impl(ctx, &engine)
@@ -156,33 +258,33 @@ impl QuickJsVm {
 
     /// ctx window (host facilities: shim/lending follow-up; no user code — used by the lending protocol).
     pub fn with_ctx<R>(&self, f: impl FnOnce(&Ctx<'_>) -> R) -> R {
-        self.ctx.with(|c| f(&c))
+        self.enter(|ctx| f(&ctx))
     }
 
     /// Evaluate an expression to an f64 result (test/diagnostic; errors use the same describe chain).
     pub fn eval_f64(&self, code: &str) -> Result<f64, String> {
-        self.ctx.with(|ctx| match ctx.eval::<f64, _>(code) {
+        self.enter(|ctx| match ctx.eval::<f64, _>(code) {
             Ok(v) => Ok(v),
-            Err(err) => Err(describe_err(&ctx, err)),
+            Err(err) => Err(self.failure(&ctx, err).message),
         })
     }
 
     /// Evaluate a script (defines globals; does not call anything).
-    pub fn eval(&self, code: &str) -> Result<(), String> {
-        self.ctx.with(|ctx| match ctx.eval::<(), _>(code) {
+    pub fn eval(&self, code: &str) -> Result<(), ScriptError> {
+        self.enter(|ctx| match ctx.eval::<(), _>(code) {
             Ok(()) => Ok(()),
-            Err(err) => Err(describe_err(&ctx, err)),
+            Err(err) => Err(self.failure(&ctx, err)),
         })
     }
 
     /// Call a global JS function `name(dt)` if it exists.
-    pub fn call(&self, name: &str, dt: f32) -> Result<(), String> {
-        self.ctx.with(|ctx| {
+    pub fn call(&self, name: &str, dt: f32) -> Result<(), ScriptError> {
+        self.enter(|ctx| {
             let globals = ctx.globals();
             let func: Option<Function> = globals.get(name).ok();
             if let Some(func) = func {
                 if let Err(err) = func.call::<_, ()>((dt as f64,)) {
-                    return Err(describe_err(&ctx, err));
+                    return Err(self.failure(&ctx, err));
                 }
             }
             Ok(())
@@ -206,7 +308,7 @@ fn describe_exception(js: &Ctx<'_>) -> String {
     if js.globals().set("__colina_exc", v).is_err() {
         return "<exception stash failed, unreadable>".into();
     }
-    js.eval::<String, _>(
+    let described = js.eval::<String, _>(
         r#"(() => { const e = globalThis.__colina_exc;
             try {
                 return (e && e.message !== undefined)
@@ -215,6 +317,11 @@ fn describe_exception(js: &Ctx<'_>) -> String {
             } catch {
                 try { return String(e); } catch { return "<exception not printable>"; }
             } })()"#,
-    )
-    .unwrap_or_else(|_| "<exception not printable>".into())
+    );
+    // The describe snippet is itself a script eval. If it is cut — an entry
+    // that failed right at the step budget — its own exception must not stay pending.
+    if js.has_exception() {
+        let _ = js.catch();
+    }
+    described.unwrap_or_else(|_| "<exception not printable>".into())
 }
