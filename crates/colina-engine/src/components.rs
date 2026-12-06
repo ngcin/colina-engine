@@ -1,5 +1,5 @@
 use bevy_ecs::prelude::*;
-use glam::Vec2;
+use glam::{Mat2, Vec2};
 
 /// Logical entity kinds exposed to the scripting layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,10 +65,15 @@ pub struct Monster;
 pub struct Hitbox;
 
 /// Host overlay draw (selection outline ring etc.): draws one extra quad **under** the sprites.
+/// Placed like a sprite: the `size` x `size` quad centered on `(x, y)` is
+/// carried by `linear`, the linear part of the sprite's global transform, so
+/// the ring of a rotated or scaled sprite is rotated or scaled with it.
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayQuad {
     pub x: f32,
     pub y: f32,
+    /// Linear part of the placement; the identity draws an upright quad.
+    pub linear: Mat2,
     pub size: f32,
     pub team: u8,
 }

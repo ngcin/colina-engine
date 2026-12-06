@@ -230,11 +230,14 @@ impl EngineHost {
                 let engine = self.sim.engine.borrow();
                 match engine.snapshot(entity) {
                     // Drawn below every sprite: the bigger quad gets covered, leaving a ring.
-                    // A hidden visibility-layer slot hides the ring too; the selection itself stays.
+                    // The ring is placed by the sprite's own global transform, so a rotated
+                    // or scaled sprite gets a rotated or scaled ring. A hidden visibility-layer
+                    // slot hides the ring too; the selection itself stays.
                     Some(snap) if snap.size > 0.0 && engine.entity_layer_visible(entity) => (
                         Some(OverlayQuad {
                             x: snap.x,
                             y: snap.y,
+                            linear: engine.global_linear(entity).unwrap_or_default(),
                             size: snap.size * 1.9,
                             team: SELECTION_TEAM,
                         }),

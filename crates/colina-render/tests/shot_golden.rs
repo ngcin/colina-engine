@@ -3,7 +3,12 @@
 //! Stage two (structure) runs on every capture, independent of the backend:
 //! the four reference-frame colours exist with the coverage the geometry
 //! predicts, chosen points show the expected sprite, and the later sprite of
-//! the overlapping pair is the one visible there.
+//! the overlapping pair is the one visible there. Two sprites carry a
+//! transform (turned, stretched); the probes that separate each from the
+//! upright quad of the same size pin that the transform reached the pixels.
+//! The baseline alone cannot be counted on for this: both cover as many
+//! pixels as the upright quad, and the turned one differs from it in 0.24%
+//! of the frame, below the baseline allowance.
 //!
 //! Stage one (baseline) compares the capture with its committed PNG: at least
 //! 99.5% of the pixels must be within 2/255 per channel.
@@ -16,7 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use colina_render::palette::{team_color, unorm8, CLEAR_COLOR};
-use colina_render::reference::{Rect, RefFrame, FRAME_HEIGHT, FRAME_WIDTH, RING, SPRITES, VIEW};
+use colina_render::reference::{
+    RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, PROBES, RING, SPRITES, VIEW,
+};
 
 /// The capture container the collector writes and these tests read.
 const SHOT_MAGIC: [u8; 8] = *b"CLNSHOT\0";
@@ -329,7 +336,7 @@ fn key_points() -> Vec<(&'static str, (u32, u32), Paint)> {
     let overlap = blue_mid
         .intersection(&red_mid)
         .expect("the reference frame has overlapping sprites");
-    vec![
+    let mut points = vec![
         (
             "blue sprite centre",
             blue_left.center(),
@@ -363,25 +370,34 @@ fn key_points() -> Vec<(&'static str, (u32, u32), Paint)> {
         ),
         ("letterbox margin", (4, 4), Paint::Clear),
         ("empty letterbox", (450, 50), Paint::Clear),
-    ]
+    ];
+    // A probe off the sprite must show the clear colour: nothing else covers it.
+    points.extend(PROBES.iter().map(|probe| {
+        let expected = if probe.on_sprite {
+            Paint::Team(SPRITES[probe.sprite].team)
+        } else {
+            Paint::Clear
+        };
+        (probe.label, probe.pixel(), expected)
+    }));
+    points
 }
 
 /// The coverage the geometry predicts, by painting the quads on paper: ring
 /// first, then the sprites in draw order, later quads covering earlier ones.
+/// A pixel takes a quad's colour when its centre lies on the quad, whichever
+/// way the quad is turned or stretched.
 fn analytic_coverage() -> [usize; 4] {
-    let mut order: Vec<(Rect, Paint)> = vec![(RING.surface_rect(), Paint::Team(RING.team))];
-    order.extend(
-        SPRITES
-            .iter()
-            .map(|quad| (quad.surface_rect(), Paint::Team(quad.team))),
-    );
+    let mut order: Vec<(&RefQuad, Paint)> = vec![(&RING, Paint::Team(RING.team))];
+    order.extend(SPRITES.iter().map(|quad| (quad, Paint::Team(quad.team))));
 
     let mut counts = [0usize; 4];
     for y in 0..FRAME_HEIGHT {
         for x in 0..FRAME_WIDTH {
+            let point = VIEW.pixel_centre(x, y);
             let mut paint = Paint::Clear;
-            for (rect, quad_paint) in &order {
-                if rect.contains(x, y) {
+            for (quad, quad_paint) in &order {
+                if quad.contains(point) {
                     paint = *quad_paint;
                 }
             }

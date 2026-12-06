@@ -73,6 +73,12 @@ impl GlobalTransform {
         self.0
     }
 
+    /// Linear part: the image of the unit x axis and of the unit y axis. A
+    /// local corner `c` lands at `translation() + linear() * c`.
+    pub fn linear(self) -> Mat2 {
+        self.0.matrix2
+    }
+
     pub fn translation(self) -> Vec2 {
         self.0.translation
     }

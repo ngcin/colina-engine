@@ -10,6 +10,11 @@
 //! draw order (rows whose visibility-layer slot the mask hides are absent), so
 //! sorting and hiding never renumber the simulation columns.
 //!
+//! Each row also carries `linear`, the linear part of its `GlobalTransform`
+//! (rotation, scale, mirror and inherited shear): a sprite corner `c` lies at
+//! `(x, y) + linear * c`, the placement the host pick hit-tests. Like
+//! `size` / `team` it stays here while x/y are lent.
+//!
 //! Lending protocol (ownership transfer, lending-channel prototype):
 //! - `take_xy` moves the x/y `Vec`s out (→ `ArrayBuffer::from_source`, zero-copy
 //!   into the QuickJS GC); while lent, the engine writes x/y through the
@@ -18,12 +23,13 @@
 //!   detaches the old buffers and calls `rebuild` (generation already bumped).
 //! - `prev_x`/`prev_y` keep the previous tick for render interpolation. While
 //!   lent they stay at the last owned values (contract: lent steady frames only
-//!   refresh size/team/order/serial/global_y).
+//!   refresh size/team/linear/order/serial/global_y).
 //!
 //! x/y are f64 (the Float64Array lending shape); the renderer shrinks to f32.
 
 use bevy_ecs::entity::{Entity, EntityHashMap};
 use bevy_ecs::prelude::*;
+use glam::Mat2;
 
 use crate::components::{SpriteSize, Team};
 use crate::identity::OrderSerial;
@@ -51,6 +57,8 @@ pub struct SpriteCols<'a> {
     pub y: &'a [f64],
     pub prev_x: &'a [f64],
     pub prev_y: &'a [f64],
+    /// Linear part of each row's `GlobalTransform`, in row order.
+    pub linear: &'a [Mat2],
     pub size: &'a [f32],
     pub team: &'a [u8],
     pub render_index: &'a [u32],
@@ -79,6 +87,7 @@ struct RowEntry {
     entity: Entity,
     x: f64,
     y: f64,
+    linear: Mat2,
     size: f32,
     team: u8,
     visibility: VisibilityLayer,
@@ -93,6 +102,7 @@ pub struct SpriteSoa {
     y: Vec<f64>,
     prev_x: Vec<f64>,
     prev_y: Vec<f64>,
+    linear: Vec<Mat2>,
     size: Vec<f32>,
     team: Vec<u8>,
     visibility: Vec<VisibilityLayer>,
@@ -140,6 +150,7 @@ impl SpriteSoa {
             y: &self.y,
             prev_x: &self.prev_x,
             prev_y: &self.prev_y,
+            linear: &self.linear,
             size: &self.size,
             team: &self.team,
             render_index: &self.render_index,
@@ -195,6 +206,7 @@ impl SpriteSoa {
                     entity,
                     x: translation.x as f64,
                     y: translation.y as f64,
+                    linear: global.linear(),
                     size: size.0,
                     team: team.0,
                     visibility: visibility.copied().unwrap_or_default(),
@@ -239,6 +251,7 @@ impl SpriteSoa {
     fn apply_rows(&mut self, entries: &[RowEntry], order: &[u32], mask: u32) {
         self.x.clear();
         self.y.clear();
+        self.linear.clear();
         self.size.clear();
         self.team.clear();
         self.visibility.clear();
@@ -251,6 +264,7 @@ impl SpriteSoa {
             let entry = &entries[index as usize];
             self.x.push(entry.x);
             self.y.push(entry.y);
+            self.linear.push(entry.linear);
             self.size.push(entry.size);
             self.team.push(entry.team);
             self.visibility.push(entry.visibility);
@@ -296,6 +310,7 @@ impl SpriteSoa {
             let translation = global.translation();
             self.x[row] = translation.x as f64;
             self.y[row] = translation.y as f64;
+            self.linear[row] = global.linear();
             self.size[row] = size.0;
             self.team[row] = team.0;
             self.visibility[row] = visibility.copied().unwrap_or_default();
@@ -331,6 +346,7 @@ impl SpriteSoa {
                 continue;
             };
             let row = row as usize;
+            self.linear[row] = global.linear();
             self.size[row] = size.0;
             self.team[row] = team.0;
             self.visibility[row] = visibility.copied().unwrap_or_default();
@@ -412,7 +428,7 @@ impl SpriteSoa {
     }
 
     /// Lend: x/y column ownership moves out (zero-copy JS ArrayBuffer source).
-    /// size/team/prev/order stay here (render upload needs them, and they have
+    /// linear/size/team/prev/order stay here (render upload needs them, and they have
     /// no JS shape constraint).
     pub fn take_xy(&mut self) -> (Vec<f64>, Vec<f64>) {
         self.lent = true;

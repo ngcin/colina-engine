@@ -333,6 +333,7 @@ impl AppSim {
                 y: &[],
                 prev_x: &[],
                 prev_y: &[],
+                linear: &[],
                 size: cols.size,
                 team: cols.team,
                 render_index: cols.render_index,
@@ -345,11 +346,12 @@ impl AppSim {
             return f(soa.cols());
         }
         let generation = soa.generation();
-        let (size, team, prev_x, prev_y, render_index) = {
+        let (size, team, linear, prev_x, prev_y, render_index) = {
             let cols = soa.cols();
             (
                 cols.size,
                 cols.team,
+                cols.linear,
                 cols.prev_x,
                 cols.prev_y,
                 cols.render_index,
@@ -374,6 +376,7 @@ impl AppSim {
                     y: &*y,
                     prev_x,
                     prev_y,
+                    linear,
                     size,
                     team,
                     render_index,
@@ -410,6 +413,7 @@ fn degrade_frame<R>(f: impl FnOnce(SpriteCols<'_>) -> R, msg: String, generation
         y: &[],
         prev_x: &[],
         prev_y: &[],
+        linear: &[],
         size: &[],
         team: &[],
         render_index: &[],

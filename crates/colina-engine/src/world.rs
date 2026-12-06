@@ -9,6 +9,7 @@ use bevy_asset::AssetPlugin;
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_scene::{prelude::*, ScenePlugin};
+use glam::Mat2;
 
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::*;
@@ -513,6 +514,14 @@ impl EngineWorld {
     /// Details payload for one entity (`None` once it is despawned).
     pub fn snapshot(&self, entity: Entity) -> Option<crate::pick::EntitySnapshot> {
         crate::pick::snapshot(self.world(), entity)
+    }
+
+    /// Linear part of one entity's global transform — what its sprite's
+    /// corners are placed by. `None` without a global transform.
+    pub fn global_linear(&self, entity: Entity) -> Option<Mat2> {
+        self.world()
+            .get::<GlobalTransform>(entity)
+            .map(|global| global.linear())
     }
 
     /// Take the `engine.log` lines buffered since the last call, oldest first.

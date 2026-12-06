@@ -2,9 +2,17 @@
 //! Budget basis = the column-store subset of the "10k full sim @60fps, cpu p99 <= 6ms" budget: steady
 //! refresh (unchanged structure, zero-alloc path) median; one-off structural frames excluded.
 
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::time::Instant;
 
-use colina_engine::{EngineWorld, Refresh};
+use bevy_ecs::prelude::ChildOf;
+use bevy_scene::prelude::bsn;
+use colina_engine::components::SpriteSize;
+use colina_engine::{
+    ComponentRegistry, EngineWorld, EntityHandle, EntityId, FieldValue, GlobalTransform,
+    LocalTransform, Refresh,
+};
+use glam::{Mat2, Vec2};
 
 fn spawn_lattice(world: &mut EngineWorld, n: usize) {
     for i in 0..n {
@@ -154,4 +162,89 @@ fn columns_stale_reports_an_edit_no_tick_has_published() {
 
     w.clear_monsters();
     assert!(w.columns_stale());
+}
+
+/// The renderer places a sprite's corners by the `linear` column, so the
+/// column is the sprite's `GlobalTransform` linear part — own rotation and
+/// scale, the parent's included — and follows an edit at once, on the owned
+/// path and on the lent one alike.
+#[test]
+fn columns_carry_the_global_linear_part_and_follow_edits() {
+    let mut w = EngineWorld::new();
+    let registry = ComponentRegistry::with_builtins();
+    let parent = w.spawn_scene(bsn! {
+        LocalTransform {
+            translation: { Vec2::new(100.0, 50.0) },
+            rotation: { 0.0f32 },
+            scale: { Vec2::new(2.0, 0.5) }
+        }
+        SpriteSize(40.0)
+    });
+    let child = w.spawn_scene(bsn! {
+        LocalTransform {
+            translation: { Vec2::new(10.0, 0.0) },
+            rotation: { FRAC_PI_4 },
+            scale: { Vec2::ONE }
+        }
+        SpriteSize(20.0)
+    });
+    w.world_mut().entity_mut(child).insert(ChildOf(parent));
+    let _ = w.tick(1.0 / 60.0);
+
+    let linear_of = |w: &EngineWorld, entity| -> Mat2 {
+        let row = w.sprites().row_of(entity).expect("the sprite has a row") as usize;
+        w.sprites().cols().linear[row]
+    };
+    for entity in [parent, child] {
+        assert_eq!(
+            linear_of(&w, entity),
+            w.world().get::<GlobalTransform>(entity).unwrap().linear(),
+            "columns disagree with the global transform of {entity}"
+        );
+    }
+    // The parent's stretch shears the turned child: its axes are not perpendicular.
+    let sheared = linear_of(&w, child);
+    assert!(sheared.x_axis.dot(sheared.y_axis).abs() > 0.1);
+
+    // An edit while the simulation stands still (a paused editor): the owned
+    // steady refresh publishes it without a tick.
+    let handle = EntityHandle::Runtime(EntityId::from_entity(parent));
+    w.set_field(
+        &registry,
+        handle,
+        "Transform",
+        "rotation",
+        FieldValue::F32(FRAC_PI_2),
+    )
+    .unwrap();
+    w.refresh_sprites();
+    assert_close_axes(
+        linear_of(&w, parent),
+        Vec2::new(0.0, 2.0),
+        Vec2::new(-0.5, 0.0),
+    );
+
+    // The same on the lent path, where x/y live in the script's buffers.
+    let (x, y) = w.sprites_mut().take_xy();
+    w.set_field(
+        &registry,
+        handle,
+        "Transform",
+        "scale.x",
+        FieldValue::F32(3.0),
+    )
+    .unwrap();
+    w.refresh_sprites();
+    assert_close_axes(
+        linear_of(&w, parent),
+        Vec2::new(0.0, 3.0),
+        Vec2::new(-0.5, 0.0),
+    );
+    w.sprites_mut().restore_xy(x, y);
+}
+
+/// `libm` trigonometry leaves a rounding residue, so the axes are compared with a tolerance.
+fn assert_close_axes(got: Mat2, x_axis: Vec2, y_axis: Vec2) {
+    assert!((got.x_axis - x_axis).length() < 1e-5, "x axis is {got:?}");
+    assert!((got.y_axis - y_axis).length() < 1e-5, "y axis is {got:?}");
 }
