@@ -14,7 +14,7 @@
 # Regenerate the goldens (native only, never from wasm):
 #   cargo test -p colina-engine --test det_golden -- --ignored regenerate_golden
 #   cargo test -p colina-binding --test det_script -- --ignored regenerate_golden
-# Then record the reason in the DevLog and rerun this script.
+# Then rerun this script and state the reason in the commit body.
 #
 # Fail-closed: any missing dependency or red test exits non-zero.
 set -euo pipefail

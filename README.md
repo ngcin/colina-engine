@@ -22,10 +22,8 @@ Workspace rules and redlines: [AGENTS.md](./AGENTS.md).
 ### Build
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --target wasm32-unknown-unknown -p colina-engine-wasm
-for s in tools/redline_*.sh; do bash "$s" || break; done
+bash tools/gate.sh                              # batch close-out: lint + tests + redlines + golden, one verdict line per group
+bash tools/l0.sh colina-engine colina-binding   # while developing: the affected crates only
 ```
 
 ### wasm package
@@ -73,10 +71,8 @@ MIT. See [LICENSE-MIT](./LICENSE-MIT).
 ### 构建
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --target wasm32-unknown-unknown -p colina-engine-wasm
-for s in tools/redline_*.sh; do bash "$s" || break; done
+bash tools/gate.sh                              # 批收口：lint + 测试 + 红线 + golden，每组一行判决
+bash tools/l0.sh colina-engine colina-binding   # 开发中：只跑受影响的 crate
 ```
 
 ### wasm 包

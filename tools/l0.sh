@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One-shot L0 gate (AGENTS "hard discipline": <30s budget before save/commit,
-# cold-start excepted).
+# Fast gate for development (the batch gate is tools/gate.sh): seconds when
+# warm, cold-start excepted.
 # Usage: bash tools/l0.sh colina-engine colina-binding
 # Runs: repo-wide fmt --check + check + clippy(-D warnings) + test for the
 # affected crate subset.
