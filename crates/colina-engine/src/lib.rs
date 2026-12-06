@@ -5,6 +5,7 @@
 //! - `binding` depends on `engine` only.
 //! - downstream hosts (runtime, tooling) depend on `engine` + `binding`.
 
+pub mod assets;
 pub mod component;
 pub mod components;
 pub mod det;
@@ -30,6 +31,7 @@ pub mod stats;
 pub mod transform;
 pub mod world;
 
+pub use assets::{SpriteTexture, TextureSlots};
 pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,

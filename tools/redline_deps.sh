@@ -6,7 +6,8 @@
 #   (c) colina-binding closure bans render/UI/wasm boundaries (the VM facade sees only engine);
 #   (d) colina-engine-wasm closure bans UI (the wasm host has no UI; chrome lives in the host application).
 #   (g) colina-save closure bans VM/render/UI/wasm boundaries (byte framing only; outside the main-line DAG);
-#   (h) colina-render closure bans VM/UI (the renderer sees no script and no chrome; the wasm boundary is allowed).
+#   (h) colina-render closure bans VM/UI (the renderer sees no script and no chrome; the wasm boundary is allowed);
+#   (i) colina-asset closure bans VM/render/UI/wasm boundaries (pure data + decode; hosts own IO and the GPU).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -79,6 +80,7 @@ check_closure colina-binding     "$UPPER_DENY"          c
 check_closure colina-engine-wasm "$UI_DENY"             d
 check_closure colina-save        "$VM_DENY|$UPPER_DENY" g
 check_closure colina-render      "$VM_DENY|$UI_DENY"    h
+check_closure colina-asset       "$VM_DENY|$UPPER_DENY" i
 
 # (e) colina-engine must not depend on RNG / entropy crates directly. The full
 #     closure cannot be checked: bevy pulls fastrand (bevy_tasks) and getrandom

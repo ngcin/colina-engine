@@ -7,6 +7,7 @@ members = [
     "crates/colina-engine-wasm",
     "crates/colina-render",
     "crates/colina-save",
+    "crates/colina-asset",
 ]
 
 [workspace.package]
@@ -64,7 +65,7 @@ schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 ts-rs = { version = "12.0.1", default-features = false, features = ["serde-compat"] }
-uuid = { version = "1.28.0", features = ["serde"] } # serde only; UUID v7 generation belongs to the asset pipeline
+uuid = { version = "1.28.0", features = ["serde"] } # serde here; v7 generation lives in colina-asset (v7 + js on wasm)
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = "0.3"

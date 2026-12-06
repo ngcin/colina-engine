@@ -32,4 +32,9 @@ esac
 case " $* " in
   *" colina-render "*) cargo clippy -p colina-render --target wasm32-unknown-unknown -- -D warnings ;;
 esac
+# colina-asset's UUID v7 uses the uuid `js` backend on wasm32; a native lint
+# never sees that configuration.
+case " $* " in
+  *" colina-asset "*) cargo clippy -p colina-asset --target wasm32-unknown-unknown -- -D warnings ;;
+esac
 echo "L0 OK: $* ($(( $(date +%s) - t0 ))s)"

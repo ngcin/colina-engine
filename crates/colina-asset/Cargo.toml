@@ -1,0 +1,25 @@
+[package]
+name = "colina-asset"
+version = "0.1.0"
+edition = "2021"
+description = "colina asset pipeline: identity, sidecar metadata, generated index, PNG import and the baked texture loader"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_asset"
+path = "src/lib.rs"
+
+[dependencies]
+colina-engine = { path = "../colina-engine" }
+colina-save = { path = "../colina-save" }
+png = "0.18"
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+
+# UUID v7 needs randomness: getrandom on native targets, the browser
+# crypto.getRandomValues path on wasm32 (uuid gates its wasm-bindgen/js-sys
+# dependencies to that target, so the native closure stays wasm-free).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { workspace = true, features = ["v7", "js"] }

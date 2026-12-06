@@ -7,7 +7,7 @@
 //! cannot drift apart.
 
 use colina_engine::{GpuCounts, OverlayQuad, SpriteCols};
-use colina_render::{Renderer, Target};
+use colina_render::{Renderer, Target, TextureFilter};
 use web_sys::HtmlCanvasElement;
 
 /// Which graphics backend the canvas viewport acquires.
@@ -197,6 +197,21 @@ impl CanvasRenderer {
     /// GPU objects the renderer created and still owns, by kind.
     pub fn gpu_counts(&self) -> GpuCounts {
         self.renderer.gpu_counts()
+    }
+
+    /// Upload RGBA8 sRGB pixels into a texture slot; the asset loader calls
+    /// this once per finished bake. Every rule (slot bounds, size, row stride)
+    /// stays in the shared renderer.
+    pub fn upload_texture(
+        &mut self,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: TextureFilter,
+    ) -> Result<(), String> {
+        self.renderer
+            .upload_texture(slot, width, height, rgba, filter)
     }
 
     /// Set the world rectangle the viewport shows and the surface-pixel rectangle

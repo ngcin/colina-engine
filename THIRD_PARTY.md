@@ -22,10 +22,10 @@
 | postcard | 1.2.0（`default-features = false`，只开 `use-std`；硬依赖 `cobs 0.3.0`；可选的 `embedded-io` 进锁文件但不参与构建） | MIT OR Apache-2.0 | 存档块体的紧凑序列化（`colina-save`；容器格式自身是裸字节帧法，不绑 serde schema 演进） |
 | zstd | 0.13.6（经 `zstd-safe 7.4.2` 到 `zstd-sys 2.2.0+zstd.1.6.0`，内嵌 libzstd 的 C 源；wasm32 档走 `tools/zig-wasm-cc.sh`） | BSD-3-Clause（三者同）；zstd-sys 另含 BSD-2-Clause | 存档容器整层压缩：单帧、带 content checksum |
 | criterion | 0.7.0（`colina-save` 的 dev-dependency，仅非 wasm 目标；关默认特性，只开 `cargo_bench_support`；bench 专用，不进任何发布闭包） | Apache-2.0 OR MIT | 存档往返 microbench 的统计框架（`tools/bench-save.sh` 的判据来源） |
-| png | 0.18.1（`colina-render` 的 dev-dependency，仅基准截图编解码；传递 `flate2` / `miniz_oxide` / `fdeflate` / `crc32fast` 均为宽松许可，无需放宽白名单） | MIT OR Apache-2.0 | 截图 golden 的基线 PNG 读写（`tools/shot-check.sh`） |
+| png | 0.18.1（`colina-asset` 的运行时依赖（纹理导入解码）+ `colina-render` 的 dev-dependency（基准截图编解码）；传递 `flate2` / `miniz_oxide` / `fdeflate` / `crc32fast` 均为宽松许可，无需放宽白名单） | MIT OR Apache-2.0 | PNG 导入解码与截图 golden 的基线读写（`tools/shot-check.sh`） |
 | schemars | 1.2.3（默认特性 derive + std） | MIT | 宿主载荷类型的 JSON Schema 派生（生成物入库） |
 | ts-rs | 12.0.1（`default-features = false`，仅 `serde-compat`） | MIT | 宿主载荷类型的 TypeScript 声明生成（生成物入库） |
-| uuid | 1.28.0（声明 features = serde，不启 v7 / rng；闭包内经 bevy_asset / bevy_reflect / bevy_scene 的特性统一仍传递引入 `getrandom 0.4.3`，可用 `cargo tree -p colina-engine -i getrandom@0.4.3` 查到。本仓不直接调用，红线只禁直接依赖） | Apache-2.0 OR MIT | `AssetGuid` 资产 GUID 类型（parse / display / serde；v7 的生成归后续资产管线） |
+| uuid | 1.28.0（workspace 声明 features = serde；`colina-asset` 另开 v7，wasm32 目标再加 js（uuid 的 wasm-bindgen / js-sys 依赖是目标门控）。native 闭包经 v7 传递引入 `getrandom 0.4.3`（此前经 bevy_asset / bevy_reflect / bevy_scene 已在闭包内，可用 `cargo tree -p colina-engine -i getrandom@0.4.3` 查到）。红线只禁 `colina-engine` 直接依赖随机源） | Apache-2.0 OR MIT | `AssetGuid` 资产 GUID 类型（parse / display / serde）与资产管线里的 UUID v7 生成 |
 | wasm-bindgen | 0.2.129 | MIT OR Apache-2.0 | wasm / JS 绑定（Web 目标入口） |
 | wasm-bindgen-futures | 0.4.79 | MIT OR Apache-2.0 | wasm 侧 async（wgpu 的 WebGPU 初始化不可阻塞） |
 | serde-wasm-bindgen | 0.6.5 | MIT OR Apache-2.0 | 宿主载荷结构体（选中快照、统计）直接序列化成 JS 对象（仅 `colina-engine-wasm` 的 wasm32 目标依赖；64 位实体 id 走 `bigint`） |

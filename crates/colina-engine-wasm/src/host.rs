@@ -16,6 +16,7 @@
 //! shape cross as JSON text, like the scene load report.
 
 use bevy_ecs::entity::Entity;
+use colina_asset::{encode_baked, import_png, BakedTexture, TextureFilterSetting, TextureLibrary};
 use colina_engine::component::ComponentRegistry;
 use colina_engine::identity::{EntityHandle, EntityId};
 use colina_engine::inspect;
@@ -26,12 +27,13 @@ use colina_engine::play::{
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, entity_hashes, AssetGuid, EditError, EntityHash, EntitySnapshot, GpuCounts,
-    NewNode, OverlayQuad, SnapshotPayload, StatsPayload, DEFAULT_SEED,
+    NewNode, OverlayQuad, SnapshotPayload, SpriteTexture, StatsPayload, TextureSlots, DEFAULT_SEED,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 use colina_binding::{script_boot, AppSim, BOOT_JS};
+use colina_render::TextureFilter;
 
 use crate::field_value::{to_field_value, LeafInput};
 use crate::renderer::{BackendChoice, CanvasRenderer};
@@ -101,6 +103,9 @@ pub struct EngineHost {
     /// Component registry shared by the component-info export and per-entity reads.
     registry: ComponentRegistry,
     view: CanvasRenderer,
+    /// Baked-texture states and the GUID-to-slot table the active world binds
+    /// against; host-owned, so it survives play sessions and world swaps.
+    textures: TextureLibrary,
     paused: bool,
     frames: u64,
     last_error: Option<String>,
@@ -150,6 +155,7 @@ async fn create_host_on(
         parked: None,
         registry: ComponentRegistry::with_builtins(),
         view,
+        textures: TextureLibrary::new(),
         paused: false,
         frames: 0,
         last_error: None,
@@ -180,6 +186,26 @@ fn required_handle(local_id: Option<u32>, entity_id: Option<u64>) -> Result<Enti
     handle_from_args(local_id, entity_id).ok_or_else(|| {
         JsValue::from_str("name the entity with exactly one of local_id and entity_id")
     })
+}
+
+/// One texture row of [`EngineHost::asset_report`].
+#[derive(Serialize)]
+struct TextureReportRow<'a> {
+    guid: String,
+    state: &'static str,
+    slot: Option<u32>,
+    error: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct TextureReport<'a> {
+    textures: Vec<TextureReportRow<'a>>,
+}
+
+/// Parse a GUID string from the JS side with English error text.
+fn parse_guid(text: &str) -> Result<AssetGuid, JsValue> {
+    AssetGuid::parse(text)
+        .map_err(|error| JsValue::from_str(&format!("invalid asset GUID {text:?}: {error}")))
 }
 
 /// Reduce a JS value to the shapes a field write can carry; every other JS
@@ -468,6 +494,140 @@ impl EngineHost {
         }
     }
 
+    /// Reinstall the host's GUID-to-slot table into the active world and
+    /// re-read the columns. World swaps (scene load/reset, play enter/exit)
+    /// and finished uploads go through here: none of them bump `StructureRev`,
+    /// so a staleness check would skip the update.
+    fn apply_texture_slots(&mut self) {
+        let slots: TextureSlots = self.textures.slots().collect();
+        let mut engine = self.sim.engine.borrow_mut();
+        engine.world_mut().insert_resource(slots);
+        drop(engine);
+        self.sim.sync_after_edit();
+    }
+
+    /// A fresh asset identity (UUID v7) for a new `.meta` sidecar.
+    pub fn new_asset_guid(&self) -> String {
+        colina_asset::new_guid().to_string()
+    }
+
+    /// Import one PNG into baked bytes (the body of a `.baked` file). `filter`
+    /// is `nearest` or `linear`; a bad image or an unknown filter is an
+    /// English error, never a panic and never a killed host.
+    pub fn import_texture(&self, png: &[u8], filter: &str) -> Result<Vec<u8>, JsValue> {
+        let filter =
+            TextureFilterSetting::parse(filter).map_err(|error| JsValue::from_str(&error))?;
+        let image = import_png(png).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let texture = BakedTexture {
+            width: image.width,
+            height: image.height,
+            filter,
+            rgba: image.rgba,
+        };
+        encode_baked(&texture).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Mark one asset as loading. The host application owns the IO: it calls
+    /// this before it starts reading the `.baked` bytes.
+    pub fn begin_texture_load(&mut self, guid: &str) -> Result<(), JsValue> {
+        let guid = parse_guid(guid)?;
+        self.textures
+            .begin(guid)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Hand over the baked bytes a pending request produced: decode, upload
+    /// into a fresh texture slot, bind the GUID and redraw. A corrupt bake or
+    /// a rejected upload lands in the failed list and throws the reason.
+    pub fn finish_texture_load(&mut self, guid: &str, baked: &[u8]) -> Result<u32, JsValue> {
+        let guid = parse_guid(guid)?;
+        let Self { textures, view, .. } = self;
+        let outcome = textures.finish(guid, baked, |texture, slot| {
+            view.upload_texture(
+                slot,
+                texture.width,
+                texture.height,
+                &texture.rgba,
+                match texture.filter {
+                    TextureFilterSetting::Nearest => TextureFilter::Nearest,
+                    TextureFilterSetting::Linear => TextureFilter::Linear,
+                },
+            )
+        });
+        match outcome {
+            Ok(slot) => {
+                self.apply_texture_slots();
+                Ok(slot)
+            }
+            Err(reason) => Err(JsValue::from_str(&reason)),
+        }
+    }
+
+    /// Report a read that will produce no bytes (missing file, denied access).
+    pub fn fail_texture_load(&mut self, guid: &str, reason: &str) -> Result<(), JsValue> {
+        let guid = parse_guid(guid)?;
+        self.textures.fail(guid, reason);
+        Ok(())
+    }
+
+    /// Bind a texture asset to one sprite by GUID; null or an empty string
+    /// clears the binding. An unmapped GUID draws the white default.
+    pub fn set_sprite_texture(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        guid: Option<String>,
+    ) -> Result<(), JsValue> {
+        self.require_authoring("set_sprite_texture")?;
+        let handle = required_handle(local_id, entity_id)?;
+        let binding = match guid.as_deref() {
+            None | Some("") => None,
+            Some(text) => Some(parse_guid(text)?),
+        };
+        let entity = {
+            let engine = self.sim.engine.borrow();
+            colina_engine::pick::resolve_handle(engine.world(), handle)
+        };
+        let entity = entity.ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "no live entity for handle \"{}\"",
+                handle.to_text()
+            ))
+        })?;
+        {
+            let mut engine = self.sim.engine.borrow_mut();
+            let mut entity_mut = engine.world_mut().entity_mut(entity);
+            match binding {
+                Some(guid) => {
+                    entity_mut.insert(SpriteTexture { guid });
+                }
+                None => {
+                    entity_mut.remove::<SpriteTexture>();
+                }
+            }
+        }
+        self.sim.sync_after_edit();
+        Ok(())
+    }
+
+    /// Texture states for host UI and the gates, shaped
+    /// `{textures:[{guid,state,slot,error}]}`; failures are rows, not throws.
+    pub fn asset_report(&self) -> JsValue {
+        let report = TextureReport {
+            textures: self
+                .textures
+                .entries()
+                .map(|(guid, state, slot, error)| TextureReportRow {
+                    guid: guid.to_string(),
+                    state: state.as_str(),
+                    slot,
+                    error,
+                })
+                .collect(),
+        };
+        to_js(&report).unwrap_or(JsValue::NULL)
+    }
+
     /// Component registry export for host property panels: every component
     /// with its category, version and display field table, as JSON text.
     pub fn component_info(&self) -> String {
@@ -523,7 +683,7 @@ impl EngineHost {
                 self.script = ScriptSource::None;
                 self.sim = sim;
                 self.selected = None;
-                self.sim.refresh_columns();
+                self.apply_texture_slots();
                 inspect::load_report_json(&report)
             }
             Err(err) => inspect::load_error_json(&err),
@@ -539,7 +699,7 @@ impl EngineHost {
         self.script = ScriptSource::Boot;
         self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
-        self.sim.refresh_columns();
+        self.apply_texture_slots();
         Ok(())
     }
 
@@ -589,7 +749,7 @@ impl EngineHost {
             gpu,
         });
         self.selected = None;
-        self.sim.refresh_columns();
+        self.apply_texture_slots();
         play_enter_json(&PlayEnter {
             ok: true,
             entities,
@@ -616,7 +776,7 @@ impl EngineHost {
         };
         self.sim = parked.sim;
         self.selected = None;
-        self.sim.refresh_columns();
+        self.apply_texture_slots();
         // A session changes nothing the renderer keeps, so the exit reading is
         // taken once the play simulation is gone.
         let reconciled = entity_hashes(self.sim.engine.borrow().world())
@@ -797,8 +957,9 @@ impl EngineHost {
     }
 
     /// Bulk column-store snapshot (dual-channel data path): copy whole columns out in one
-    /// call — `{gen, count, x: Float64Array, y: Float64Array, team: Uint8Array}` — for the
-    /// host scene views/charts; on demand, not per frame (in-frame render uses the wasm-internal path).
+    /// call — `{gen, count, x: Float64Array, y: Float64Array, team: Uint8Array,
+    /// texture: Uint32Array}` — for the host scene views/charts and the asset gates; on
+    /// demand, not per frame (in-frame render uses the wasm-internal path).
     pub fn soa_snapshot(&mut self) -> JsValue {
         let obj = js_sys::Object::new();
         let set = |k: &str, v: JsValue| {
@@ -812,7 +973,7 @@ impl EngineHost {
             // view (zero-copy) + set (one memcpy in the JS engine) = stable snapshot, no per-element traffic
             // unsafe-reason: typed-array view dangling guard — window protocol: cols slices live inside
             // the closure, no wasm memory growth in the window (JS-side allocs only), set copies at once
-            let (x, y, team) = unsafe {
+            let (x, y, team, texture) = unsafe {
                 let xv = js_sys::Float64Array::view(cols.x);
                 let x = js_sys::Float64Array::new_with_length(n as u32);
                 x.set(&xv, 0);
@@ -822,11 +983,16 @@ impl EngineHost {
                 let tv = js_sys::Uint8Array::view(cols.team);
                 let team = js_sys::Uint8Array::new_with_length(n as u32);
                 team.set(&tv, 0);
-                (x, y, team)
+                let tlen = cols.texture.len().min(n);
+                let uv = js_sys::Uint32Array::view(&cols.texture[..tlen]);
+                let texture = js_sys::Uint32Array::new_with_length(tlen as u32);
+                texture.set(&uv, 0);
+                (x, y, team, texture)
             };
             set("x", x.into());
             set("y", y.into());
             set("team", team.into());
+            set("texture", texture.into());
         });
         obj.into()
     }

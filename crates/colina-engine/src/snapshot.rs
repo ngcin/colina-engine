@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bevy_ecs::component::ComponentId;
 use bevy_ecs::prelude::*;
 
+use crate::assets::SpriteTexture;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer};
@@ -60,7 +61,7 @@ const fn copy_entry<T: Component + Clone>() -> CopyEntry {
 /// Components copied value by value. It is the digest's component table plus
 /// the authoring metadata, minus `ChildOf`: links are rebuilt from `Children`
 /// so their order survives, and `Children` itself is derived by bevy.
-const COPY_TABLE: [CopyEntry; 13] = [
+const COPY_TABLE: [CopyEntry; 14] = [
     copy_entry::<LocalTransform>(),
     copy_entry::<GlobalTransform>(),
     copy_entry::<SpriteSize>(),
@@ -74,6 +75,7 @@ const COPY_TABLE: [CopyEntry; 13] = [
     copy_entry::<Monster>(),
     copy_entry::<Hitbox>(),
     copy_entry::<SceneNodeMeta>(),
+    copy_entry::<SpriteTexture>(),
 ];
 
 impl EngineWorld {

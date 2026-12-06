@@ -23,7 +23,7 @@
 //!   detaches the old buffers and calls `rebuild` (generation already bumped).
 //! - `prev_x`/`prev_y` keep the previous tick for render interpolation. While
 //!   lent they stay at the last owned values (contract: lent steady frames only
-//!   refresh size/team/linear/order/serial/global_y).
+//!   refresh size/team/texture/uv/tint/linear/order/serial/global_y).
 //!
 //! x/y are f64 (the Float64Array lending shape); the renderer shrinks to f32.
 
@@ -31,6 +31,7 @@ use bevy_ecs::entity::{Entity, EntityHashMap};
 use bevy_ecs::prelude::*;
 use glam::Mat2;
 
+use crate::assets::{SpriteTexture, TextureSlots};
 use crate::components::{SpriteSize, Team};
 use crate::identity::OrderSerial;
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
@@ -61,14 +62,15 @@ pub struct SpriteCols<'a> {
     pub linear: &'a [Mat2],
     pub size: &'a [f32],
     pub team: &'a [u8],
-    /// Texture slot per row. An empty slice means slot 0 (the white texture)
-    /// for every row: the renderer must keep drawing solid sprites.
+    /// Texture slot per row. Slot 0 is the built-in white texture, which the
+    /// renderer paints in the sprite's team colour; a slice shorter than the
+    /// rows (including an empty one) means slot 0 for the missing rows.
     pub texture: &'a [u32],
-    /// Texture rectangle per row (`u0`, `v0`, `u1`, `v1`). An empty slice
-    /// means the full texture for every row.
+    /// Texture rectangle per row (`u0`, `v0`, `u1`, `v1`). A missing row means
+    /// the full texture.
     pub uv: &'a [[f32; 4]],
-    /// Linear RGBA tint per row, used by textured sprites. An empty slice
-    /// means white; solid sprites keep their team colour.
+    /// Linear RGBA tint per row, used by textured sprites. A missing row means
+    /// white; solid sprites keep their team colour.
     pub tint: &'a [[f32; 4]],
     pub render_index: &'a [u32],
     pub generation: u64,
@@ -90,6 +92,23 @@ impl Refresh {
     }
 }
 
+/// The default texture rectangle and tint of a column row: the whole texture,
+/// untinted. Solid sprites (slot 0) never read either value.
+const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// Resolve one row's texture binding: the slot comes from the host's table via
+/// the entity's asset identity; an unmapped (or absent) GUID draws slot 0.
+fn resolve_texture(
+    slots: Option<&TextureSlots>,
+    texture: Option<&SpriteTexture>,
+) -> (u32, [f32; 4], [f32; 4]) {
+    let slot = texture
+        .and_then(|texture| slots.and_then(|slots| slots.get(texture.guid)))
+        .unwrap_or(0);
+    (slot, FULL_UV, WHITE_TINT)
+}
+
 /// One row's values gathered from the ECS before a structural rebuild.
 #[derive(Clone, Copy)]
 struct RowEntry {
@@ -99,6 +118,9 @@ struct RowEntry {
     linear: Mat2,
     size: f32,
     team: u8,
+    texture: u32,
+    uv: [f32; 4],
+    tint: [f32; 4],
     visibility: VisibilityLayer,
     order: RenderOrder,
     serial: OrderSerial,
@@ -114,6 +136,9 @@ pub struct SpriteSoa {
     linear: Vec<Mat2>,
     size: Vec<f32>,
     team: Vec<u8>,
+    texture: Vec<u32>,
+    uv: Vec<[f32; 4]>,
+    tint: Vec<[f32; 4]>,
     visibility: Vec<VisibilityLayer>,
     render_index: Vec<u32>,
     order: Vec<RenderOrder>,
@@ -162,11 +187,9 @@ impl SpriteSoa {
             linear: &self.linear,
             size: &self.size,
             team: &self.team,
-            // Texture columns arrive with the asset pipeline; until then every
-            // row is the solid default (slot 0, full UV, white tint).
-            texture: &[],
-            uv: &[],
-            tint: &[],
+            texture: &self.texture,
+            uv: &self.uv,
+            tint: &self.tint,
             render_index: &self.render_index,
             generation: self.generation,
         }
@@ -180,6 +203,10 @@ impl SpriteSoa {
     pub fn refresh(&mut self, world: &mut World, rev: u64) -> Refresh {
         let structural = rev != self.last_rev;
         let mask = layer_mask_of(world);
+        // Texture uploads do not bump `StructureRev`; the slot table is read
+        // again on every refresh (cloned: one buffer) so a finished load
+        // reaches steady rows without a structural rebuild.
+        let slots = world.get_resource::<TextureSlots>().cloned();
         if structural {
             self.last_rev = rev;
             self.generation += 1;
@@ -187,13 +214,13 @@ impl SpriteSoa {
         }
         if self.lent {
             if !self.rebuild_pending {
-                self.refresh_columns_only(world, mask);
+                self.refresh_columns_only(world, mask, slots.as_ref());
             }
         } else if structural {
-            let entries = Self::collect(world);
+            let entries = Self::collect(world, slots.as_ref());
             self.rebuild_rows(&entries, mask);
         } else {
-            self.refresh_steady(world, mask);
+            self.refresh_steady(world, mask, slots.as_ref());
         }
         if structural {
             Refresh::Structural(self.generation)
@@ -202,7 +229,7 @@ impl SpriteSoa {
         }
     }
 
-    fn collect(world: &mut World) -> Vec<RowEntry> {
+    fn collect(world: &mut World, slots: Option<&TextureSlots>) -> Vec<RowEntry> {
         let mut query = world.query::<(
             Entity,
             &GlobalTransform,
@@ -211,24 +238,31 @@ impl SpriteSoa {
             &RenderOrder,
             &OrderSerial,
             Option<&VisibilityLayer>,
+            Option<&SpriteTexture>,
         )>();
         query
             .iter(world)
-            .map(|(entity, global, size, team, order, serial, visibility)| {
-                let translation = global.translation();
-                RowEntry {
-                    entity,
-                    x: translation.x as f64,
-                    y: translation.y as f64,
-                    linear: global.linear(),
-                    size: size.0,
-                    team: team.0,
-                    visibility: visibility.copied().unwrap_or_default(),
-                    order: *order,
-                    serial: *serial,
-                    global_y: translation.y,
-                }
-            })
+            .map(
+                |(entity, global, size, team, order, serial, visibility, texture)| {
+                    let translation = global.translation();
+                    let (texture, uv, tint) = resolve_texture(slots, texture);
+                    RowEntry {
+                        entity,
+                        x: translation.x as f64,
+                        y: translation.y as f64,
+                        linear: global.linear(),
+                        size: size.0,
+                        team: team.0,
+                        texture,
+                        uv,
+                        tint,
+                        visibility: visibility.copied().unwrap_or_default(),
+                        order: *order,
+                        serial: *serial,
+                        global_y: translation.y,
+                    }
+                },
+            )
             .collect()
     }
 
@@ -268,6 +302,9 @@ impl SpriteSoa {
         self.linear.clear();
         self.size.clear();
         self.team.clear();
+        self.texture.clear();
+        self.uv.clear();
+        self.tint.clear();
         self.visibility.clear();
         self.order.clear();
         self.serial.clear();
@@ -281,6 +318,9 @@ impl SpriteSoa {
             self.linear.push(entry.linear);
             self.size.push(entry.size);
             self.team.push(entry.team);
+            self.texture.push(entry.texture);
+            self.uv.push(entry.uv);
+            self.tint.push(entry.tint);
             self.visibility.push(entry.visibility);
             self.order.push(entry.order);
             self.serial.push(entry.serial);
@@ -297,7 +337,7 @@ impl SpriteSoa {
 
     /// Steady frame: prev = old current (`mem::swap`, O(1)), then current is
     /// rewritten by stable row.
-    fn refresh_steady(&mut self, world: &mut World, mask: u32) {
+    fn refresh_steady(&mut self, world: &mut World, mask: u32, slots: Option<&TextureSlots>) {
         let len = self.len();
         std::mem::swap(&mut self.x, &mut self.prev_x);
         std::mem::swap(&mut self.y, &mut self.prev_y);
@@ -315,8 +355,9 @@ impl SpriteSoa {
             &RenderOrder,
             &OrderSerial,
             Option<&VisibilityLayer>,
+            Option<&SpriteTexture>,
         )>();
-        for (entity, global, size, team, order, serial, visibility) in query.iter(world) {
+        for (entity, global, size, team, order, serial, visibility, texture) in query.iter(world) {
             let Some(row) = self.row_of.get(&entity).copied() else {
                 continue;
             };
@@ -327,6 +368,10 @@ impl SpriteSoa {
             self.linear[row] = global.linear();
             self.size[row] = size.0;
             self.team[row] = team.0;
+            let (texture, uv, tint) = resolve_texture(slots, texture);
+            self.texture[row] = texture;
+            self.uv[row] = uv;
+            self.tint[row] = tint;
             self.visibility[row] = visibility.copied().unwrap_or_default();
             self.order[row] = *order;
             self.serial[row] = *serial;
@@ -345,7 +390,7 @@ impl SpriteSoa {
 
     /// Lent steady frame: x/y own memory is out; refresh the owning columns and
     /// the sort index only.
-    fn refresh_columns_only(&mut self, world: &mut World, mask: u32) {
+    fn refresh_columns_only(&mut self, world: &mut World, mask: u32, slots: Option<&TextureSlots>) {
         let mut query = world.query::<(
             Entity,
             &GlobalTransform,
@@ -354,8 +399,9 @@ impl SpriteSoa {
             &RenderOrder,
             &OrderSerial,
             Option<&VisibilityLayer>,
+            Option<&SpriteTexture>,
         )>();
-        for (entity, global, size, team, order, serial, visibility) in query.iter(world) {
+        for (entity, global, size, team, order, serial, visibility, texture) in query.iter(world) {
             let Some(row) = self.row_of.get(&entity).copied() else {
                 continue;
             };
@@ -363,6 +409,10 @@ impl SpriteSoa {
             self.linear[row] = global.linear();
             self.size[row] = size.0;
             self.team[row] = team.0;
+            let (texture, uv, tint) = resolve_texture(slots, texture);
+            self.texture[row] = texture;
+            self.uv[row] = uv;
+            self.tint[row] = tint;
             self.visibility[row] = visibility.copied().unwrap_or_default();
             self.order[row] = *order;
             self.serial[row] = *serial;
@@ -434,7 +484,8 @@ impl SpriteSoa {
     /// was already bumped by the structural refresh (not repeated here).
     pub fn rebuild(&mut self, world: &mut World) -> u64 {
         let mask = layer_mask_of(world);
-        let entries = Self::collect(world);
+        let slots = world.get_resource::<TextureSlots>().cloned();
+        let entries = Self::collect(world, slots.as_ref());
         self.rebuild_rows(&entries, mask);
         self.lent = false;
         self.rebuild_pending = false;

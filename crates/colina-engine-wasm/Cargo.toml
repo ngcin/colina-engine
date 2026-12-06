@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 colina-engine = { path = "../colina-engine" }
 colina-binding = { path = "../colina-binding" }
 colina-render = { path = "../colina-render" }
+colina-asset = { path = "../colina-asset" }
 bevy_ecs = { workspace = true }
 wgpu = { workspace = true }
 log = { workspace = true }

@@ -27,6 +27,7 @@ use bevy_ecs::observer::Observer;
 use bevy_ecs::prelude::*;
 use bevy_ecs::resource::IsResource;
 
+use crate::assets::SpriteTexture;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -232,10 +233,13 @@ fn hash_field<T: Component>(
 /// Present on hashed entities but deliberately not hashed: `Children` mirrors
 /// `ChildOf` (whose sink writes the parent serial) and its element order
 /// already decides the order of the serial-less children below; `SceneNodeMeta`
-/// is authoring identity for the host, not simulation state.
-const EXEMPT: [(&str, TypeId); 2] = [
+/// is authoring identity for the host, not simulation state; `SpriteTexture`
+/// binds an entity to an asset the host uploads, which the simulation never
+/// reads or changes.
+const EXEMPT: [(&str, TypeId); 3] = [
     ("Children", TypeId::of::<Children>()),
     ("SceneNodeMeta", TypeId::of::<SceneNodeMeta>()),
+    ("SpriteTexture", TypeId::of::<SpriteTexture>()),
 ];
 
 /// Register a new simulation component here or it fails the coverage audit.

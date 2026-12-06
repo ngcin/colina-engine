@@ -892,6 +892,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "colina-asset"
+version = "0.1.0"
+dependencies = [
+ "colina-engine",
+ "colina-save",
+ "png",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "colina-binding"
 version = "0.1.0"
 dependencies = [
@@ -924,6 +936,7 @@ name = "colina-engine-wasm"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "colina-asset",
  "colina-binding",
  "colina-engine",
  "colina-render",
