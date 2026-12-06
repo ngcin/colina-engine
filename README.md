@@ -14,6 +14,7 @@ Target genres: incremental · survivors · tower defense · RPG. No 3D, no heavy
 | `colina-binding` | QuickJS facade: binds the `engine.*` script table to the engine, fail-soft |
 | `colina-runtime` | native shipping shell (winit + wgpu) |
 | `colina-engine-wasm` | web engine host: renders to a canvas, no UI |
+| `colina-save` | save-file container: one checksummed zstd frame around length-framed, versioned postcard blocks |
 
 Workspace rules and redlines: [AGENTS.md](./AGENTS.md).
 
@@ -62,6 +63,7 @@ MIT. See [LICENSE-MIT](./LICENSE-MIT).
 | `colina-binding` | QuickJS 门面：把 `engine.*` 脚本表绑到引擎上，fail-soft |
 | `colina-runtime` | 原生出货壳（winit + wgpu） |
 | `colina-engine-wasm` | Web 引擎宿主：在 canvas 上渲染，零 UI |
+| `colina-save` | 存档容器：一帧带 checksum 的 zstd，包住按长度分帧、带版本的 postcard 块 |
 
 工作区规则与红线见 [AGENTS.md](./AGENTS.md)。
 

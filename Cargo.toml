@@ -5,6 +5,7 @@ members = [
     "crates/colina-binding",
     "crates/colina-runtime",
     "crates/colina-engine-wasm",
+    "crates/colina-save",
 ]
 
 [workspace.package]
@@ -55,6 +56,7 @@ js-sys = "0.3"
 libm = "0.2.16"
 log = "0.4"
 pollster = "1.0"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 rquickjs = "0.14"
 serde-wasm-bindgen = "0.6.5"
 schemars = "1.2.3"
@@ -67,3 +69,4 @@ wasm-bindgen-futures = "0.4"
 web-sys = "0.3"
 wgpu = "30.0"
 winit = "0.30"
+zstd = "0.13.6"

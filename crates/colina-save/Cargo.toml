@@ -1,0 +1,16 @@
+[package]
+name = "colina-save"
+version = "0.1.0"
+edition = "2021"
+description = "save-file container: one zstd frame around length-framed, versioned postcard blocks"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_save"
+path = "src/lib.rs"
+
+[dependencies]
+postcard = { workspace = true }
+serde = { workspace = true }
+zstd = { workspace = true }
