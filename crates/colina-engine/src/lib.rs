@@ -31,7 +31,7 @@ pub mod stats;
 pub mod transform;
 pub mod world;
 
-pub use assets::{SpriteTexture, TextureSlots};
+pub use assets::{SpriteTexture, TextureBinding, TextureSlots};
 pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,

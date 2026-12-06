@@ -184,6 +184,9 @@ fn gpu_differences(enter: GpuCounts, exit: GpuCounts) -> Vec<String> {
             exit.render_pipelines,
         ),
         ("shader_modules", enter.shader_modules, exit.shader_modules),
+        ("textures", enter.textures, exit.textures),
+        ("texture_views", enter.texture_views, exit.texture_views),
+        ("samplers", enter.samplers, exit.samplers),
     ];
     categories
         .iter()

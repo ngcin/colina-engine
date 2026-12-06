@@ -25,9 +25,10 @@ pub fn meta_path(asset_path: &str) -> String {
 
 /// How a texture is sampled; the importer records it and the runtime picks the
 /// matching renderer filter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextureFilterSetting {
+    #[default]
     Nearest,
     Linear,
 }
@@ -51,10 +52,52 @@ impl TextureFilterSetting {
     }
 }
 
+/// Slice a source image into a row-major grid of equally sized regions; the
+/// region index (`row * columns + col`) is the sub-asset's stable local id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtlasGrid {
+    pub columns: u32,
+    pub rows: u32,
+}
+
+impl AtlasGrid {
+    /// Per-axis limit; a 256x256 grid is already 65,536 regions.
+    pub const MAX_AXIS: u32 = 256;
+
+    /// The importer accepts a non-empty grid only when it divides the image
+    /// evenly, so every region is the same size.
+    pub fn validate(&self, width: u32, height: u32) -> Result<(), String> {
+        if self.columns == 0 || self.rows == 0 {
+            return Err(format!(
+                "atlas grid {}x{} must have at least one column and row",
+                self.columns, self.rows
+            ));
+        }
+        if self.columns > Self::MAX_AXIS || self.rows > Self::MAX_AXIS {
+            return Err(format!(
+                "atlas grid {}x{} is above the {}-per-axis limit",
+                self.columns,
+                self.rows,
+                Self::MAX_AXIS
+            ));
+        }
+        if !width.is_multiple_of(self.columns) || !height.is_multiple_of(self.rows) {
+            return Err(format!(
+                "atlas grid {}x{} does not divide the {width}x{height} image evenly",
+                self.columns, self.rows
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Importer settings for a texture asset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextureImportSettings {
     pub filter: TextureFilterSetting,
+    /// Grid slicing; `None` imports the image as one whole-texture region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas: Option<AtlasGrid>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -63,6 +106,7 @@ impl Default for TextureImportSettings {
     fn default() -> Self {
         Self {
             filter: TextureFilterSetting::Nearest,
+            atlas: None,
             extra: Map::new(),
         }
     }
@@ -177,6 +221,43 @@ mod tests {
             Some(&json!({ "n": 1 })),
             "unknown top-level fields survive"
         );
+    }
+
+    #[test]
+    fn atlas_settings_round_trip_and_validate() {
+        let mut meta = AssetMeta::texture(guid(8), TextureFilterSetting::Nearest);
+        let import = meta.import.as_mut().expect("import settings");
+        import.atlas = Some(AtlasGrid {
+            columns: 4,
+            rows: 2,
+        });
+        let text = write_meta(&meta);
+        let parsed = parse_meta(&text).expect("round trip parses");
+        assert_eq!(parsed.import, meta.import);
+
+        let grid = parsed
+            .import
+            .as_ref()
+            .and_then(|import| import.atlas)
+            .expect("atlas");
+        assert_eq!(grid.validate(8, 4), Ok(()));
+        assert!(
+            grid.validate(7, 4).is_err(),
+            "columns must divide the width"
+        );
+        assert!(grid.validate(8, 3).is_err(), "rows must divide the height");
+        assert!(AtlasGrid {
+            columns: 0,
+            rows: 2
+        }
+        .validate(8, 4)
+        .is_err());
+        assert!(AtlasGrid {
+            columns: AtlasGrid::MAX_AXIS + 1,
+            rows: 1
+        }
+        .validate(4096, 1)
+        .is_err());
     }
 
     #[test]

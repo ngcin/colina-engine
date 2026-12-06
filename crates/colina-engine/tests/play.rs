@@ -47,6 +47,29 @@ fn identical_tables_and_gpu_counts_pass() {
 }
 
 #[test]
+fn texture_objects_are_reconciled_with_the_other_gpu_counts() {
+    // A texture upload during a session moves three ledger categories; a
+    // reconciliation that only watched the first six object kinds would pass
+    // silently (the asset loader can finish a read while Play runs).
+    let before = vec![row("local:1", "aa")];
+    let exit_gpu = GpuCounts {
+        textures: 1,
+        texture_views: 1,
+        samplers: 1,
+        ..GpuCounts::default()
+    };
+    let failure = fail(reconcile_play_exit(
+        &before,
+        &before,
+        GpuCounts::default(),
+        exit_gpu,
+    ));
+    for category in ["textures 0 -> 1", "texture_views 0 -> 1", "samplers 0 -> 1"] {
+        assert!(failure.error.contains(category), "{}", failure.error);
+    }
+}
+
+#[test]
 fn duplicate_rows_pair_up_as_a_multiset() {
     let doubled = vec![row("local:1", "aa"), row("local:1", "aa")];
     let single = vec![row("local:1", "aa")];

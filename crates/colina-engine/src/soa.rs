@@ -97,16 +97,21 @@ impl Refresh {
 const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
-/// Resolve one row's texture binding: the slot comes from the host's table via
-/// the entity's asset identity; an unmapped (or absent) GUID draws slot 0.
+/// Resolve one row's texture binding: the slot and the region rectangle come
+/// from the host's table via the entity's asset identity; an unmapped (or
+/// absent) GUID draws slot 0 with the whole image.
 fn resolve_texture(
     slots: Option<&TextureSlots>,
     texture: Option<&SpriteTexture>,
 ) -> (u32, [f32; 4], [f32; 4]) {
-    let slot = texture
-        .and_then(|texture| slots.and_then(|slots| slots.get(texture.guid)))
-        .unwrap_or(0);
-    (slot, FULL_UV, WHITE_TINT)
+    match texture.and_then(|texture| {
+        slots
+            .and_then(|slots| slots.get(texture.guid))
+            .map(|binding| (binding, texture.region))
+    }) {
+        Some((binding, region)) => (binding.slot, binding.uv(region), WHITE_TINT),
+        None => (0, FULL_UV, WHITE_TINT),
+    }
 }
 
 /// One row's values gathered from the ECS before a structural rebuild.

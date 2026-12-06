@@ -16,7 +16,10 @@
 //! shape cross as JSON text, like the scene load report.
 
 use bevy_ecs::entity::Entity;
-use colina_asset::{encode_baked, import_png, BakedTexture, TextureFilterSetting, TextureLibrary};
+use colina_asset::{
+    atlas_regions, encode_baked, import_png, new_guid, write_meta, AssetIndex, AssetMeta,
+    AtlasGrid, BakedTexture, TextureFilterSetting, TextureLibrary,
+};
 use colina_engine::component::ComponentRegistry;
 use colina_engine::identity::{EntityHandle, EntityId};
 use colina_engine::inspect;
@@ -27,7 +30,8 @@ use colina_engine::play::{
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, entity_hashes, AssetGuid, EditError, EntityHash, EntitySnapshot, GpuCounts,
-    NewNode, OverlayQuad, SnapshotPayload, SpriteTexture, StatsPayload, TextureSlots, DEFAULT_SEED,
+    NewNode, OverlayQuad, SnapshotPayload, SpriteTexture, StatsPayload, TextureBinding,
+    TextureSlots, DEFAULT_SEED,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -194,12 +198,45 @@ struct TextureReportRow<'a> {
     guid: String,
     state: &'static str,
     slot: Option<u32>,
+    /// Region count of the last good bake; 0 = the whole image. `u32` on
+    /// purpose: a `usize` would cross the JS boundary as a bigint.
+    regions: u32,
     error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 struct TextureReport<'a> {
     textures: Vec<TextureReportRow<'a>>,
+}
+
+/// One `rebuild_asset_index` input row: a project-relative path and the
+/// `.meta` text found beside it.
+#[derive(serde::Deserialize)]
+struct IndexEntryInput {
+    path: String,
+    meta: String,
+}
+
+#[derive(Serialize)]
+struct AtlasGridReport {
+    columns: u32,
+    rows: u32,
+}
+
+/// One indexed asset as the editor's asset browser consumes it.
+#[derive(Serialize)]
+struct AssetIndexRow<'a> {
+    path: &'a str,
+    guid: String,
+    kind: &'a str,
+    filter: Option<&'static str>,
+    atlas: Option<AtlasGridReport>,
+}
+
+#[derive(Serialize)]
+struct AssetIndexReport<'a> {
+    assets: Vec<AssetIndexRow<'a>>,
+    errors: Vec<String>,
 }
 
 /// Parse a GUID string from the JS side with English error text.
@@ -499,7 +536,10 @@ impl EngineHost {
     /// and finished uploads go through here: none of them bump `StructureRev`,
     /// so a staleness check would skip the update.
     fn apply_texture_slots(&mut self) {
-        let slots: TextureSlots = self.textures.slots().collect();
+        let mut slots = TextureSlots::new();
+        for (guid, slot, regions) in self.textures.bindings() {
+            slots.set_binding(guid, TextureBinding::with_regions(slot, regions));
+        }
         let mut engine = self.sim.engine.borrow_mut();
         engine.world_mut().insert_resource(slots);
         drop(engine);
@@ -511,18 +551,97 @@ impl EngineHost {
         colina_asset::new_guid().to_string()
     }
 
+    /// A fresh texture `.meta` text: format/version, a new UUID v7, the
+    /// `texture` kind and default importer settings. The editor writes it
+    /// beside a source image that has no sidecar yet.
+    pub fn new_texture_meta(&self) -> String {
+        write_meta(&AssetMeta::texture(
+            new_guid(),
+            TextureFilterSetting::Nearest,
+        ))
+    }
+
+    /// Rebuild the generated asset index from `[{path, meta}]` rows with the
+    /// same Rust parser the rest of the pipeline trusts. Returns JSON text
+    /// `{assets:[{path,guid,kind,filter,atlas}],errors:[…]}`; malformed input
+    /// degrades to an error list, never a throw.
+    pub fn rebuild_asset_index(&self, entries_json: &str) -> String {
+        let entries: Vec<IndexEntryInput> = match serde_json::from_str(entries_json) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let report = AssetIndexReport {
+                    assets: Vec::new(),
+                    errors: vec![format!("asset index input is not valid JSON: {err}")],
+                };
+                return serde_json::to_string(&report).unwrap_or_else(|_| {
+                    r#"{"assets":[],"errors":["asset index report failed to serialize"]}"#
+                        .to_owned()
+                });
+            }
+        };
+        let rebuild =
+            AssetIndex::rebuild(entries.into_iter().map(|entry| (entry.path, entry.meta)));
+        let assets: Vec<AssetIndexRow<'_>> = rebuild
+            .index
+            .iter()
+            .map(|asset| {
+                let import = asset.import.as_ref();
+                AssetIndexRow {
+                    path: &asset.path,
+                    guid: asset.guid.to_string(),
+                    kind: &asset.kind,
+                    filter: import.map(|import| import.filter.as_str()),
+                    atlas: import
+                        .and_then(|import| import.atlas)
+                        .map(|grid| AtlasGridReport {
+                            columns: grid.columns,
+                            rows: grid.rows,
+                        }),
+                }
+            })
+            .collect();
+        let report = AssetIndexReport {
+            assets,
+            errors: rebuild.errors,
+        };
+        serde_json::to_string(&report).unwrap_or_else(|_| {
+            r#"{"assets":[],"errors":["asset index report failed to serialize"]}"#.to_owned()
+        })
+    }
+
     /// Import one PNG into baked bytes (the body of a `.baked` file). `filter`
-    /// is `nearest` or `linear`; a bad image or an unknown filter is an
-    /// English error, never a panic and never a killed host.
-    pub fn import_texture(&self, png: &[u8], filter: &str) -> Result<Vec<u8>, JsValue> {
+    /// is `nearest` or `linear`; `columns`/`rows` slice the image into a
+    /// row-major atlas grid (both absent = the whole image). A bad image, an
+    /// unknown filter or a grid that does not divide the image is an English
+    /// error, never a panic and never a killed host.
+    pub fn import_texture(
+        &self,
+        png: &[u8],
+        filter: &str,
+        columns: Option<u32>,
+        rows: Option<u32>,
+    ) -> Result<Vec<u8>, JsValue> {
         let filter =
             TextureFilterSetting::parse(filter).map_err(|error| JsValue::from_str(&error))?;
         let image = import_png(png).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let regions = match (columns, rows) {
+            (None, None) => Vec::new(),
+            (Some(columns), Some(rows)) => {
+                atlas_regions(image.width, image.height, AtlasGrid { columns, rows })
+                    .map_err(|error| JsValue::from_str(&error.to_string()))?
+            }
+            _ => {
+                return Err(JsValue::from_str(
+                    "atlas slicing needs both columns and rows (or neither)",
+                ))
+            }
+        };
         let texture = BakedTexture {
             width: image.width,
             height: image.height,
             filter,
             rgba: image.rgba,
+            regions,
         };
         encode_baked(&texture).map_err(|error| JsValue::from_str(&error.to_string()))
     }
@@ -536,9 +655,21 @@ impl EngineHost {
             .map_err(|error| JsValue::from_str(&error))
     }
 
+    /// Mark a bound texture for refresh (hot reload). The slot and the
+    /// previous pixels stay until `finish_texture_load` succeeds; a failed
+    /// refresh keeps them and records the reason in the asset report.
+    pub fn reload_texture_load(&mut self, guid: &str) -> Result<(), JsValue> {
+        let guid = parse_guid(guid)?;
+        self.textures
+            .reload(guid)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
     /// Hand over the baked bytes a pending request produced: decode, upload
-    /// into a fresh texture slot, bind the GUID and redraw. A corrupt bake or
-    /// a rejected upload lands in the failed list and throws the reason.
+    /// into its texture slot (an existing slot on a reload, a fresh one on the
+    /// first load), bind the GUID and redraw. A corrupt bake or a rejected
+    /// upload lands in the failed list and throws the reason; on a reload the
+    /// previous pixels stay bound.
     pub fn finish_texture_load(&mut self, guid: &str, baked: &[u8]) -> Result<u32, JsValue> {
         let guid = parse_guid(guid)?;
         let Self { textures, view, .. } = self;
@@ -570,19 +701,21 @@ impl EngineHost {
         Ok(())
     }
 
-    /// Bind a texture asset to one sprite by GUID; null or an empty string
-    /// clears the binding. An unmapped GUID draws the white default.
+    /// Bind a texture asset (GUID + optional atlas region, default 0) to one
+    /// sprite; null or an empty GUID clears the binding. An unmapped GUID
+    /// draws the white default, an unknown region the whole image.
     pub fn set_sprite_texture(
         &mut self,
         local_id: Option<u32>,
         entity_id: Option<u64>,
         guid: Option<String>,
+        region: Option<u32>,
     ) -> Result<(), JsValue> {
         self.require_authoring("set_sprite_texture")?;
         let handle = required_handle(local_id, entity_id)?;
         let binding = match guid.as_deref() {
             None | Some("") => None,
-            Some(text) => Some(parse_guid(text)?),
+            Some(text) => Some((parse_guid(text)?, region.unwrap_or(0))),
         };
         let entity = {
             let engine = self.sim.engine.borrow();
@@ -598,8 +731,8 @@ impl EngineHost {
             let mut engine = self.sim.engine.borrow_mut();
             let mut entity_mut = engine.world_mut().entity_mut(entity);
             match binding {
-                Some(guid) => {
-                    entity_mut.insert(SpriteTexture { guid });
+                Some((guid, region)) => {
+                    entity_mut.insert(SpriteTexture { guid, region });
                 }
                 None => {
                     entity_mut.remove::<SpriteTexture>();
@@ -611,16 +744,18 @@ impl EngineHost {
     }
 
     /// Texture states for host UI and the gates, shaped
-    /// `{textures:[{guid,state,slot,error}]}`; failures are rows, not throws.
+    /// `{textures:[{guid,state,slot,regions,error}]}`; failures are rows, not
+    /// throws.
     pub fn asset_report(&self) -> JsValue {
         let report = TextureReport {
             textures: self
                 .textures
                 .entries()
-                .map(|(guid, state, slot, error)| TextureReportRow {
+                .map(|(guid, state, slot, regions, error)| TextureReportRow {
                     guid: guid.to_string(),
                     state: state.as_str(),
                     slot,
+                    regions: u32::try_from(regions).unwrap_or(u32::MAX),
                     error,
                 })
                 .collect(),
@@ -958,8 +1093,9 @@ impl EngineHost {
 
     /// Bulk column-store snapshot (dual-channel data path): copy whole columns out in one
     /// call — `{gen, count, x: Float64Array, y: Float64Array, team: Uint8Array,
-    /// texture: Uint32Array}` — for the host scene views/charts and the asset gates; on
-    /// demand, not per frame (in-frame render uses the wasm-internal path).
+    /// texture: Uint32Array, uv: Float32Array (4 per row)}` — for the host scene views/charts
+    /// and the asset gates; on demand, not per frame (in-frame render uses the
+    /// wasm-internal path).
     pub fn soa_snapshot(&mut self) -> JsValue {
         let obj = js_sys::Object::new();
         let set = |k: &str, v: JsValue| {
@@ -989,10 +1125,15 @@ impl EngineHost {
                 texture.set(&uv, 0);
                 (x, y, team, texture)
             };
+            let mut uv = vec![0f32; n * 4];
+            for (row, rect) in cols.uv.iter().take(n).enumerate() {
+                uv[row * 4..row * 4 + 4].copy_from_slice(rect);
+            }
             set("x", x.into());
             set("y", y.into());
             set("team", team.into());
             set("texture", texture.into());
+            set("uv", js_sys::Float32Array::from(uv.as_slice()).into());
         });
         obj.into()
     }

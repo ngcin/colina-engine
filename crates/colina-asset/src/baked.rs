@@ -12,10 +12,21 @@ use crate::texture::{MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS};
 
 /// Block tag, `TEX0` little-endian.
 pub const BLOCK_TYPE: u32 = u32::from_le_bytes(*b"TEX0");
-/// Block schema version.
-pub const BLOCK_VERSION: u16 = 1;
+/// Block schema version (v2 added the region table).
+pub const BLOCK_VERSION: u16 = 2;
 /// zstd level for baked textures (same bytes in, same bytes out).
 const ZSTD_LEVEL: i32 = 3;
+/// Region-table cap; a 256x256 grid is already 65,536 regions.
+pub const MAX_REGIONS: usize = 65_536;
+
+/// One slice of a texture in pixels, row-major from the top-left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
 
 #[derive(Serialize, Deserialize)]
 struct BakedBlock {
@@ -24,6 +35,8 @@ struct BakedBlock {
     /// 0 = nearest, 1 = linear.
     filter: u8,
     rgba: Vec<u8>,
+    /// Empty = the whole image is the only region.
+    regions: Vec<TextureRegion>,
 }
 
 /// One decoded baked texture, ready for `upload_texture`.
@@ -34,6 +47,8 @@ pub struct BakedTexture {
     pub filter: TextureFilterSetting,
     /// `width * height * 4` bytes, RGBA8 sRGB.
     pub rgba: Vec<u8>,
+    /// Sliced regions, row-major; empty means the whole image.
+    pub regions: Vec<TextureRegion>,
 }
 
 /// Why a baked texture could not be built or read.
@@ -97,14 +112,43 @@ fn check_shape(width: u32, height: u32, bytes: usize) -> Result<(), BakedError> 
     Ok(())
 }
 
+/// Every region must lie inside the image with a non-zero size.
+fn check_regions(width: u32, height: u32, regions: &[TextureRegion]) -> Result<(), BakedError> {
+    if regions.len() > MAX_REGIONS {
+        return Err(BakedError::BadShape(format!(
+            "{} regions are above the {MAX_REGIONS} limit",
+            regions.len()
+        )));
+    }
+    for (index, region) in regions.iter().enumerate() {
+        if region.width == 0 || region.height == 0 {
+            return Err(BakedError::BadShape(format!(
+                "region {index} is empty ({}x{})",
+                region.width, region.height
+            )));
+        }
+        if u64::from(region.x) + u64::from(region.width) > u64::from(width)
+            || u64::from(region.y) + u64::from(region.height) > u64::from(height)
+        {
+            return Err(BakedError::BadShape(format!(
+                "region {index} at ({}, {}) {}x{} leaves the {width}x{height} image",
+                region.x, region.y, region.width, region.height
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Encode one texture into baked bytes.
 pub fn encode_baked(texture: &BakedTexture) -> Result<Vec<u8>, BakedError> {
     check_shape(texture.width, texture.height, texture.rgba.len())?;
+    check_regions(texture.width, texture.height, &texture.regions)?;
     let body = BakedBlock {
         width: texture.width,
         height: texture.height,
         filter: filter_byte(texture.filter),
         rgba: texture.rgba.clone(),
+        regions: texture.regions.clone(),
     };
     let block = colina_save::block(BLOCK_TYPE, BLOCK_VERSION, &body)
         .map_err(|err| BakedError::Encode(err.to_string()))?;
@@ -126,11 +170,13 @@ pub fn decode_baked(bytes: &[u8]) -> Result<BakedTexture, BakedError> {
     let filter = filter_from_byte(body.filter)
         .ok_or_else(|| BakedError::BadBody(format!("unknown filter {}", body.filter)))?;
     check_shape(body.width, body.height, body.rgba.len())?;
+    check_regions(body.width, body.height, &body.regions)?;
     Ok(BakedTexture {
         width: body.width,
         height: body.height,
         filter,
         rgba: body.rgba,
+        regions: body.regions,
     })
 }
 
@@ -146,6 +192,7 @@ mod tests {
             rgba: vec![
                 54, 138, 221, 255, 226, 75, 74, 255, 255, 211, 61, 255, 0, 0, 0, 0,
             ],
+            regions: Vec::new(),
         }
     }
 
@@ -157,6 +204,65 @@ mod tests {
         // compressed rather than visible on the wire.
         assert_eq!(&bytes[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
         assert_eq!(decode_baked(&bytes), Ok(texture));
+    }
+
+    #[test]
+    fn region_tables_round_trip() {
+        let mut texture = two_by_two();
+        texture.regions = vec![
+            TextureRegion {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            TextureRegion {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            TextureRegion {
+                x: 0,
+                y: 1,
+                width: 1,
+                height: 1,
+            },
+            TextureRegion {
+                x: 1,
+                y: 1,
+                width: 1,
+                height: 1,
+            },
+        ];
+        let bytes = encode_baked(&texture).expect("encode");
+        assert_eq!(decode_baked(&bytes), Ok(texture));
+    }
+
+    #[test]
+    fn regions_outside_the_image_are_refused() {
+        let mut texture = two_by_two();
+        texture.regions = vec![TextureRegion {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 1,
+        }];
+        assert!(matches!(
+            encode_baked(&texture),
+            Err(BakedError::BadShape(_))
+        ));
+
+        texture.regions = vec![TextureRegion {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1,
+        }];
+        assert!(matches!(
+            encode_baked(&texture),
+            Err(BakedError::BadShape(_))
+        ));
     }
 
     #[test]

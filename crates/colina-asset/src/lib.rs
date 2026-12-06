@@ -15,18 +15,20 @@ pub mod meta;
 pub mod project;
 pub mod texture;
 
-pub use baked::{decode_baked, encode_baked, BakedError, BakedTexture};
+pub use baked::{decode_baked, encode_baked, BakedError, BakedTexture, TextureRegion, MAX_REGIONS};
 pub use index::{AssetIndex, IndexRebuild, IndexedAsset};
 pub use loader::{LoadState, TextureLibrary};
 pub use meta::{
-    meta_path, parse_meta, write_meta, AssetMeta, MetaError, TextureFilterSetting,
+    meta_path, parse_meta, write_meta, AssetMeta, AtlasGrid, MetaError, TextureFilterSetting,
     TextureImportSettings, KIND_TEXTURE, META_FORMAT, META_SUFFIX, META_VERSION,
 };
 pub use project::{
     parse_project, write_project, ProjectError, ProjectManifest, PROJECT_FILE, PROJECT_FORMAT,
     PROJECT_VERSION,
 };
-pub use texture::{import_png, ImportError, TextureImage, MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS};
+pub use texture::{
+    atlas_regions, import_png, ImportError, TextureImage, MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS,
+};
 
 /// A fresh asset identity: UUID v7 (millisecond timestamp first, random tail).
 pub fn new_guid() -> AssetGuid {

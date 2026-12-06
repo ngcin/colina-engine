@@ -1,11 +1,15 @@
 //! Non-blocking baked-texture loader.
 //!
 //! The host owns the IO (a promise, a worker thread, a scene switch) and
-//! drives one asset through [`TextureLibrary`]: `begin` marks the request,
+//! drives one asset through [`TextureLibrary`]: `begin` marks the first
+//! request, `reload` marks a refresh of a texture that is already bound,
 //! `finish` hands over the baked bytes that arrived, `fail` reports the read
-//! that never produced any. Nothing here blocks, and every failure lands in
-//! the `Failed` state with English text and a slot-less entry, so a missing or
-//! corrupt texture shows the default white sprite instead of stopping a frame.
+//! that never produced any. Nothing here blocks, and every failure of a first
+//! load lands in the `Failed` state with English text and a slot-less entry, so
+//! a missing or corrupt texture shows the default white sprite instead of
+//! stopping a frame. A failed *reload* keeps the previous pixels and slot and
+//! records the reason, so an editor watching a file does not blink to white
+//! while a half-written bake is on disk.
 
 use std::collections::BTreeMap;
 
@@ -43,6 +47,8 @@ impl LoadState {
 struct Entry {
     state: LoadState,
     slot: Option<u32>,
+    /// Region UV rectangles of the last good bake, row-major; empty = whole.
+    regions: Vec<[f32; 4]>,
     error: Option<String>,
 }
 
@@ -82,14 +88,21 @@ impl TextureLibrary {
             .and_then(|entry| entry.error.as_deref())
     }
 
-    /// Start loading one asset. `Unloaded` and `Failed` may start; a load in
-    /// flight or a ready texture refuses (a reload path is a later batch).
+    pub fn region_count(&self, guid: AssetGuid) -> usize {
+        self.entries
+            .get(&guid)
+            .map_or(0, |entry| entry.regions.len())
+    }
+
+    /// Start the first load of one asset. `Unloaded` and `Failed` may start; a
+    /// load in flight or a ready texture refuses (a bound texture reloads).
     pub fn begin(&mut self, guid: AssetGuid) -> Result<(), String> {
         match self.state(guid) {
             LoadState::Unloaded | LoadState::Failed => {
                 let entry = self.entries.entry(guid).or_default();
                 entry.state = LoadState::Importing;
                 entry.slot = None;
+                entry.regions.clear();
                 entry.error = None;
                 Ok(())
             }
@@ -98,53 +111,90 @@ impl TextureLibrary {
         }
     }
 
+    /// Start refreshing a bound texture. The slot and the previous regions
+    /// stay in place until `finish` succeeds; a failed reload keeps them.
+    pub fn reload(&mut self, guid: AssetGuid) -> Result<(), String> {
+        match self.state(guid) {
+            LoadState::Ready => {
+                let entry = self.entries.entry(guid).or_default();
+                entry.state = LoadState::Importing;
+                entry.error = None;
+                Ok(())
+            }
+            LoadState::Importing => Err(format!("texture {guid} is already loading")),
+            other => Err(format!(
+                "texture {guid} is {}, load it before reloading",
+                other.as_str()
+            )),
+        }
+    }
+
     /// Hand over the baked bytes a pending request produced. Decoding or the
-    /// upload failing moves the asset to `Failed` and returns the reason.
+    /// upload failing moves a first load to `Failed` and returns the reason; a
+    /// reload failure leaves the previous pixels and slot bound and records the
+    /// reason instead.
     pub fn finish<F>(&mut self, guid: AssetGuid, baked: &[u8], upload: F) -> Result<u32, String>
     where
         F: FnOnce(&BakedTexture, u32) -> Result<(), String>,
     {
         if self.state(guid) != LoadState::Importing {
             return Err(format!(
-                "texture {guid} is {}, call begin first",
+                "texture {guid} is {}, call begin or reload first",
                 self.state(guid).as_str()
             ));
         }
+        let previous_slot = self.entries.get(&guid).and_then(|entry| entry.slot);
         let texture = match decode_baked(baked) {
             Ok(texture) => texture,
             Err(err) => {
                 let reason = err.to_string();
-                self.set_failed(guid, reason.clone());
+                self.fail_after(guid, previous_slot, reason.clone());
                 return Err(reason);
             }
         };
-        let slot = match self.alloc_slot() {
-            Ok(slot) => slot,
-            Err(reason) => {
-                self.set_failed(guid, reason.clone());
-                return Err(reason);
-            }
+        let slot = match previous_slot {
+            Some(slot) => slot,
+            None => match self.alloc_slot() {
+                Ok(slot) => slot,
+                Err(reason) => {
+                    self.fail_after(guid, None, reason.clone());
+                    return Err(reason);
+                }
+            },
         };
         if let Err(reason) = upload(&texture, slot) {
-            self.set_failed(guid, reason.clone());
+            self.fail_after(guid, previous_slot, reason.clone());
             return Err(reason);
         }
         let entry = self.entries.entry(guid).or_default();
         entry.state = LoadState::Ready;
         entry.slot = Some(slot);
+        entry.regions = region_uvs(&texture);
         entry.error = None;
         Ok(slot)
     }
 
     /// Report a read that will produce no bytes (missing file, lost access).
     pub fn fail(&mut self, guid: AssetGuid, reason: impl Into<String>) {
-        self.set_failed(guid, reason.into());
+        let previous_slot = self.entries.get(&guid).and_then(|entry| entry.slot);
+        self.fail_after(guid, previous_slot, reason.into());
     }
 
-    fn set_failed(&mut self, guid: AssetGuid, reason: String) {
+    /// A failed refresh keeps the last good bake; a failed first load drops to
+    /// `Failed` without a slot.
+    fn fail_after(&mut self, guid: AssetGuid, previous_slot: Option<u32>, reason: String) {
         let entry = self.entries.entry(guid).or_default();
-        entry.state = LoadState::Failed;
-        entry.slot = None;
+        match previous_slot {
+            Some(slot) => {
+                entry.state = LoadState::Ready;
+                entry.slot = Some(slot);
+            }
+            None => {
+                entry.state = LoadState::Failed;
+                entry.slot = None;
+                entry.regions.clear();
+            }
+        }
         entry.error = Some(reason);
     }
 
@@ -157,20 +207,27 @@ impl TextureLibrary {
         Ok(slot)
     }
 
-    /// Every tracked asset in GUID order: `(guid, state, slot, error)`.
+    /// Every tracked asset in GUID order: `(guid, state, slot, regions, error)`.
     pub fn entries(
         &self,
-    ) -> impl Iterator<Item = (AssetGuid, LoadState, Option<u32>, Option<&str>)> {
-        self.entries
-            .iter()
-            .map(|(guid, entry)| (*guid, entry.state, entry.slot, entry.error.as_deref()))
+    ) -> impl Iterator<Item = (AssetGuid, LoadState, Option<u32>, usize, Option<&str>)> {
+        self.entries.iter().map(|(guid, entry)| {
+            (
+                *guid,
+                entry.state,
+                entry.slot,
+                entry.regions.len(),
+                entry.error.as_deref(),
+            )
+        })
     }
 
-    /// The GUID-to-slot table ready assets contribute to the renderer binding.
-    pub fn slots(&self) -> impl Iterator<Item = (AssetGuid, u32)> + '_ {
+    /// The GUID-to-slot table ready assets contribute to the renderer binding,
+    /// with the region rectangles that came with each bake.
+    pub fn bindings(&self) -> impl Iterator<Item = (AssetGuid, u32, Vec<[f32; 4]>)> + '_ {
         self.entries
             .iter()
-            .filter_map(|(guid, entry)| entry.slot.map(|slot| (*guid, slot)))
+            .filter_map(|(guid, entry)| entry.slot.map(|slot| (*guid, slot, entry.regions.clone())))
     }
 
     pub fn errors(&self) -> Vec<(AssetGuid, String)> {
@@ -181,10 +238,28 @@ impl TextureLibrary {
     }
 }
 
+/// UV rectangle of every region in texture space (0..1, top-left origin).
+fn region_uvs(texture: &BakedTexture) -> Vec<[f32; 4]> {
+    let width = texture.width.max(1) as f32;
+    let height = texture.height.max(1) as f32;
+    texture
+        .regions
+        .iter()
+        .map(|region| {
+            [
+                region.x as f32 / width,
+                region.y as f32 / height,
+                (region.x + region.width) as f32 / width,
+                (region.y + region.height) as f32 / height,
+            ]
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::baked::encode_baked;
+    use crate::baked::{encode_baked, TextureRegion};
     use crate::meta::TextureFilterSetting;
 
     fn guid(n: u128) -> AssetGuid {
@@ -197,6 +272,31 @@ mod tests {
             height: 1,
             filter: TextureFilterSetting::Nearest,
             rgba: vec![1, 2, 3, 255],
+            regions: Vec::new(),
+        })
+        .expect("encode")
+    }
+
+    fn sliced() -> Vec<u8> {
+        encode_baked(&BakedTexture {
+            width: 2,
+            height: 2,
+            filter: TextureFilterSetting::Nearest,
+            rgba: vec![0; 16],
+            regions: vec![
+                TextureRegion {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                TextureRegion {
+                    x: 1,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+            ],
         })
         .expect("encode")
     }
@@ -215,16 +315,84 @@ mod tests {
         assert_eq!(library.finish(a, &baked(), upload), Ok(1));
         assert_eq!(library.state(a), LoadState::Ready);
         assert_eq!(library.slot(a), Some(1));
-        assert_eq!(library.slots().collect::<Vec<_>>(), vec![(a, 1)]);
+        assert_eq!(
+            library.bindings().collect::<Vec<_>>(),
+            vec![(a, 1, Vec::new())]
+        );
         assert!(
             library.begin(a).is_err(),
-            "a ready texture refuses a second load"
+            "a ready texture refuses a second first-load"
         );
+        assert!(library.reload(a).is_ok(), "a ready texture may reload");
         assert!(library.errors().is_empty());
     }
 
     #[test]
-    fn bad_bytes_and_failed_uploads_land_in_failed() {
+    fn multiple_assets_take_distinct_stable_slots() {
+        let mut library = TextureLibrary::new();
+        let (a, b) = (guid(1), guid(2));
+        library.begin(a).expect("begin a");
+        library.begin(b).expect("begin b");
+        let slot_a = library.finish(a, &baked(), upload).expect("finish a");
+        let slot_b = library.finish(b, &baked(), upload).expect("finish b");
+        assert_ne!(slot_a, slot_b);
+        assert_eq!(library.bindings().count(), 2);
+
+        // Reloading one asset keeps its slot and leaves the other alone.
+        library.reload(a).expect("reload a");
+        assert_eq!(library.finish(a, &sliced(), upload), Ok(slot_a));
+        assert_eq!(library.slot(a), Some(slot_a));
+        assert_eq!(library.slot(b), Some(slot_b));
+        assert_eq!(library.region_count(a), 2);
+        assert_eq!(library.region_count(b), 0);
+    }
+
+    #[test]
+    fn reload_uvs_follow_the_new_region_table() {
+        let mut library = TextureLibrary::new();
+        let a = guid(1);
+        library.begin(a).expect("begin");
+        let slot = library.finish(a, &sliced(), upload).expect("finish");
+        let regions = library
+            .bindings()
+            .find(|(guid, _, _)| *guid == a)
+            .map(|(_, _, regions)| regions)
+            .expect("binding");
+        assert_eq!(regions, vec![[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 1.0, 0.5]]);
+        assert_eq!(library.slot(a), Some(slot));
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_last_good_pixels() {
+        let mut library = TextureLibrary::new();
+        let a = guid(1);
+        library.begin(a).expect("begin");
+        let slot = library.finish(a, &sliced(), upload).expect("finish");
+        library.reload(a).expect("reload");
+        let refused = library.finish(a, b"not baked", upload);
+        assert!(refused.is_err());
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(slot));
+        assert_eq!(library.region_count(a), 2, "the old regions stay bound");
+        assert!(library.error(a).is_some(), "the reason is reported");
+
+        // A failing upload during a reload also leaves the old pixels.
+        library.reload(a).expect("reload again");
+        let refused = library.finish(a, &baked(), |_, _| Err("device lost".to_owned()));
+        assert_eq!(refused, Err("device lost".to_owned()));
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(slot));
+
+        // And a read that produced nothing keeps it too.
+        library.reload(a).expect("reload again");
+        library.fail(a, "baked file not found");
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(slot));
+        assert_eq!(library.error(a), Some("baked file not found"));
+    }
+
+    #[test]
+    fn bad_bytes_and_failed_uploads_land_in_failed_on_first_load() {
         let mut library = TextureLibrary::new();
         let a = guid(1);
         library.begin(a).expect("begin");
@@ -256,7 +424,7 @@ mod tests {
         assert_eq!(library.error(a), Some("baked file not found"));
         assert_eq!(
             library.entries().collect::<Vec<_>>(),
-            vec![(a, LoadState::Failed, None, Some("baked file not found"))]
+            vec![(a, LoadState::Failed, None, 0, Some("baked file not found"))]
         );
     }
 
@@ -264,5 +432,9 @@ mod tests {
     fn finish_requires_a_pending_request() {
         let mut library = TextureLibrary::new();
         assert!(library.finish(guid(1), &baked(), upload).is_err());
+        library.begin(guid(1)).expect("begin");
+        assert!(library.finish(guid(1), &baked(), upload).is_ok());
+        library.reload(guid(1)).expect("ready may reload");
+        assert!(library.finish(guid(1), &baked(), upload).is_ok());
     }
 }

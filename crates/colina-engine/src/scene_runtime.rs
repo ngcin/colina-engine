@@ -19,6 +19,7 @@ use bevy_ecs::prelude::*;
 use glam::Vec2;
 use serde_json::{Map, Value};
 
+use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{AssetGuid, OrderSerialAllocator};
@@ -113,6 +114,9 @@ pub fn spawn_resolved_scene(
         if let Some(velocity) = bundle.velocity {
             entity.insert(velocity);
         }
+        if let Some(texture) = bundle.sprite_texture {
+            entity.insert(texture);
+        }
         if bundle.player {
             entity.insert(Player);
         }
@@ -157,6 +161,7 @@ struct NodeBundle {
     team: Option<Team>,
     health: Option<Health>,
     velocity: Option<Velocity>,
+    sprite_texture: Option<SpriteTexture>,
     player: bool,
     monster: bool,
     hitbox: bool,
@@ -194,6 +199,7 @@ const VISIBILITY_LAYER_ID: &str = "VisibilityLayer";
 const TEAM_ID: &str = "Team";
 const HEALTH_ID: &str = "Health";
 const VELOCITY_ID: &str = "Velocity";
+const SPRITE_TEXTURE_ID: &str = "SpriteTexture";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
 const HITBOX_ID: &str = "Hitbox";
@@ -248,6 +254,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_velocity,
         leaves: velocity_leaves,
         write_leaf: write_velocity_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: SPRITE_TEXTURE_ID,
+        apply: apply_sprite_texture,
+        leaves: sprite_texture_leaves,
+        write_leaf: write_sprite_texture_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -410,6 +423,29 @@ fn apply_velocity(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> 
     Ok(())
 }
 
+/// `{ "guid": "<uuid>", "region": <n> }`; the region may be omitted and reads
+/// as 0 (the whole image), unknown fields stay with the file.
+fn apply_sprite_texture(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with a guid, got {value}"))?;
+    let guid_text = map
+        .get("guid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "expected a guid string".to_owned())?;
+    let guid = AssetGuid::parse(guid_text)
+        .map_err(|err| format!("guid {guid_text:?} is not a UUID: {err}"))?;
+    let region = match map.get("region") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .ok_or_else(|| format!("region must be a non-negative integer, got {value}"))?,
+    };
+    bundle.sprite_texture = Some(SpriteTexture { guid, region });
+    Ok(())
+}
+
 fn apply_player(_value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.player = true;
     Ok(())
@@ -478,6 +514,19 @@ fn velocity_leaves(bundle: &NodeBundle) -> ComponentLeaves {
         Some(velocity) => vec![
             ("value.x", FieldValue::F32(velocity.0.x)),
             ("value.y", FieldValue::F32(velocity.0.y)),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn sprite_texture_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.sprite_texture {
+        Some(texture) => vec![
+            ("guid", FieldValue::String(texture.guid.to_string())),
+            (
+                "region",
+                FieldValue::I32(i32::try_from(texture.region).unwrap_or(i32::MAX)),
+            ),
         ],
         None => Vec::new(),
     }
@@ -663,6 +712,24 @@ fn write_velocity_leaf(
     match path {
         "value.x" => write_pair_axis(target, 0, value),
         "value.y" => write_pair_axis(target, 1, value),
+        _ => false,
+    }
+}
+
+fn write_sprite_texture_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if !matches!(path, "guid" | "region") {
+        return false;
+    }
+    match target {
+        Value::Object(map) => {
+            map.insert(path.to_owned(), json_value(value));
+            true
+        }
         _ => false,
     }
 }

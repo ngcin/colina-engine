@@ -19,7 +19,7 @@ use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
 use colina_engine::scene::{PrefabLibrary, SceneError, SceneFile, SceneKind};
 use colina_engine::transform::{GlobalTransform, LocalTransform};
-use colina_engine::{AssetGuid, EngineWorld, SceneNodeMeta};
+use colina_engine::{AssetGuid, EngineWorld, SceneNodeMeta, SpriteTexture};
 
 const PREFAB_GUID: &str = "018f0000-0000-7000-8000-0000000000aa";
 
@@ -232,6 +232,13 @@ fn builtin_defaults_are_stable() {
     assert_eq!(registry.default_value("Team"), Some(json!(1)));
     assert_eq!(registry.default_value("Health"), Some(json!([10.0, 10.0])));
     assert_eq!(registry.default_value("Velocity"), Some(json!([0.0, 0.0])));
+    assert_eq!(
+        registry.default_value("SpriteTexture"),
+        Some(json!({
+            "guid": "00000000-0000-0000-0000-000000000000",
+            "region": 0,
+        }))
+    );
     assert_eq!(registry.default_value("SceneNode"), Some(json!({})));
     for id in ["Player", "Monster", "Hitbox"] {
         assert_eq!(
@@ -245,6 +252,7 @@ fn builtin_defaults_are_stable() {
         "Transform",
         "SpriteSize",
         "RenderOrder",
+        "SpriteTexture",
         "VisibilityLayer",
         "Team",
         "Health",
@@ -355,6 +363,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("transform", "Transform"),
             ("render", "RenderOrder"),
             ("render", "SpriteSize"),
+            ("render", "SpriteTexture"),
             ("render", "VisibilityLayer"),
             ("gameplay", "Health"),
             ("gameplay", "Hitbox"),
@@ -421,8 +430,13 @@ fn builtin_reads_match_their_field_tables() {
         .id();
 
     let registry = ComponentRegistry::with_builtins();
+    // The texture component rides the monster probe: it has no prefab default.
+    world.world_mut().entity_mut(monster).insert(SpriteTexture {
+        guid: AssetGuid::nil(),
+        region: 0,
+    });
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 11, "all builtins take part");
+    assert_eq!(descriptors.len(), 12, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -746,6 +760,16 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
                 ("value.y", FieldValue::F32(0.0)),
             ],
         ),
+        (
+            "SpriteTexture",
+            vec![
+                (
+                    "guid",
+                    FieldValue::String("00000000-0000-0000-0000-000000000000".to_owned()),
+                ),
+                ("region", FieldValue::I32(0)),
+            ],
+        ),
         ("Player", Vec::new()),
         ("Monster", Vec::new()),
         ("Hitbox", Vec::new()),
@@ -802,6 +826,7 @@ fn builtin_descriptors_agree_on_attachable() {
         ("Player", true),
         ("Team", true),
         ("Velocity", true),
+        ("SpriteTexture", true),
         ("SceneNode", false),
     ];
     for (id, attachable) in expected {
@@ -875,6 +900,8 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Health", "max", FieldKind::F32),
         ("Velocity", "value.x", FieldKind::F32),
         ("Velocity", "value.y", FieldKind::F32),
+        ("SpriteTexture", "guid", FieldKind::String),
+        ("SpriteTexture", "region", FieldKind::I32),
     ] {
         assert_eq!(
             registry.leaf_kind(component, field),

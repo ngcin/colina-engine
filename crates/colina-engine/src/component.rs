@@ -14,7 +14,9 @@ use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::assets::SpriteTexture;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
@@ -213,6 +215,7 @@ impl ComponentRegistry {
             team_descriptor(),
             health_descriptor(),
             velocity_descriptor(),
+            sprite_texture_descriptor(),
             tag_descriptor::<Player>("Player"),
             tag_descriptor::<Monster>("Monster"),
             tag_descriptor::<Hitbox>("Hitbox"),
@@ -576,6 +579,45 @@ fn velocity_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// Texture binding: the asset GUID and the sliced-atlas region index. Both
+/// fields are writable (the asset browser journals them through the writing
+/// plane); a fresh component is the nil GUID, which draws the white default.
+fn sprite_texture_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "SpriteTexture",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "guid": "00000000-0000-0000-0000-000000000000",
+                "region": 0,
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "guid",
+                    kind: FieldKind::String,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "region",
+                    kind: FieldKind::I32,
+                    required: true,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Render,
+        read: read_sprite_texture,
+        write: write_sprite_texture,
+        insert: Some(insert_sprite_texture),
+        remove: Some(remove_sprite_texture),
+        migrate: None,
+    }
+}
+
 /// Label components carry presence only: no fields, no authoring payload and no
 /// writable leaf. They are attachable; adding one inserts the marker component.
 fn tag_descriptor<T: Component + Default>(id: &'static str) -> ComponentDescriptor {
@@ -685,6 +727,18 @@ fn read_velocity(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> 
         vec![
             ("value.x", FieldValue::F32(velocity.0.x)),
             ("value.y", FieldValue::F32(velocity.0.y)),
+        ]
+    })
+}
+
+fn read_sprite_texture(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<SpriteTexture>().map(|texture| {
+        vec![
+            ("guid", FieldValue::String(texture.guid.to_string())),
+            (
+                "region",
+                FieldValue::I32(i32::try_from(texture.region).unwrap_or(i32::MAX)),
+            ),
         ]
     })
 }
@@ -922,6 +976,40 @@ fn write_velocity(
     Ok(())
 }
 
+fn write_sprite_texture(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&sprite_texture_descriptor(), field)?;
+    let mut texture = entity
+        .get_mut::<SpriteTexture>()
+        .ok_or_else(|| absent_component("SpriteTexture"))?;
+    match field {
+        "guid" => {
+            let FieldValue::String(text) = value else {
+                return Err(kind_mismatch(
+                    "SpriteTexture",
+                    field,
+                    FieldKind::String,
+                    &value,
+                ));
+            };
+            texture.guid = AssetGuid::parse(&text)
+                .map_err(|err| format!("guid {text:?} is not a UUID: {err}"))?;
+        }
+        "region" => {
+            let region = expect_i32("SpriteTexture", field, value)?;
+            if region < 0 {
+                return Err(format!("region must be non-negative, got {region}"));
+            }
+            texture.region = region as u32;
+        }
+        other => return Err(unknown_leaf("SpriteTexture", other)),
+    }
+    Ok(())
+}
+
 /// Labels carry presence only: no leaf exists to write.
 fn write_label(
     _entity: &mut EntityWorldMut,
@@ -976,6 +1064,11 @@ fn insert_velocity(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_sprite_texture(entity: &mut EntityWorldMut) -> Result<(), String> {
+    entity.insert(SpriteTexture::default());
+    Ok(())
+}
+
 fn insert_tag<T: Component + Default>(entity: &mut EntityWorldMut) -> Result<(), String> {
     entity.insert(T::default());
     Ok(())
@@ -995,6 +1088,10 @@ fn remove_health(entity: &mut EntityWorldMut) {
 
 fn remove_velocity(entity: &mut EntityWorldMut) {
     entity.remove::<Velocity>();
+}
+
+fn remove_sprite_texture(entity: &mut EntityWorldMut) {
+    entity.remove::<SpriteTexture>();
 }
 
 fn remove_tag<T: Component>(entity: &mut EntityWorldMut) {

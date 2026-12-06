@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use colina_engine::AssetGuid;
 
-use crate::meta::parse_meta;
+use crate::meta::{parse_meta, TextureImportSettings};
 
 /// One indexed asset.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub struct IndexedAsset {
     pub path: String,
     pub guid: AssetGuid,
     pub kind: String,
+    /// Texture importer settings as the sidecar declared them (filter, grid).
+    pub import: Option<TextureImportSettings>,
 }
 
 /// Bidirectional asset index. Both maps point at the same entries.
@@ -66,6 +68,7 @@ impl AssetIndex {
                 path: path.clone(),
                 guid: meta.guid,
                 kind: meta.kind,
+                import: meta.import,
             };
             index.by_guid.insert(meta.guid, asset.clone());
             index.by_path.insert(path, asset);
