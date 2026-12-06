@@ -63,20 +63,40 @@ impl std::fmt::Display for ProjectError {
 
 impl std::error::Error for ProjectError {}
 
+/// Parse one manifest. Like the `.meta` reader, the format and version gates
+/// run on the raw JSON so a foreign file is named before any typed decode.
 pub fn parse_project(text: &str) -> Result<ProjectManifest, ProjectError> {
-    let manifest: ProjectManifest =
+    let value: Value =
         serde_json::from_str(text).map_err(|err| ProjectError::Json(err.to_string()))?;
-    if manifest.format != PROJECT_FORMAT {
-        return Err(ProjectError::WrongFormat(manifest.format));
+    match value.get("format").and_then(Value::as_str) {
+        Some(PROJECT_FORMAT) => {}
+        Some(other) => return Err(ProjectError::WrongFormat(other.to_owned())),
+        None => {
+            return Err(ProjectError::Json(
+                "missing required field `format`".to_owned(),
+            ));
+        }
     }
-    if manifest.version != PROJECT_VERSION {
-        return Err(ProjectError::UnsupportedVersion(manifest.version));
+    match value.get("version").and_then(Value::as_u64) {
+        Some(version) if version == u64::from(PROJECT_VERSION) => {}
+        Some(version) => {
+            return Err(ProjectError::UnsupportedVersion(
+                u32::try_from(version).unwrap_or(u32::MAX),
+            ));
+        }
+        None => {
+            return Err(ProjectError::Json(
+                "missing required field `version`".to_owned(),
+            ));
+        }
     }
-    Ok(manifest)
+    serde_json::from_value(value).map_err(|err| ProjectError::Json(err.to_string()))
 }
 
+/// Serialize one manifest; first-party data, so serialization cannot fail and
+/// a silently empty manifest would be worse than a loud one.
 pub fn write_project(manifest: &ProjectManifest) -> String {
-    serde_json::to_string_pretty(manifest).unwrap_or_default()
+    serde_json::to_string_pretty(manifest).expect("serializing a manifest cannot fail")
 }
 
 #[cfg(test)]
@@ -99,6 +119,12 @@ mod tests {
         assert!(matches!(parse_project("[]"), Err(ProjectError::Json(_))));
         assert!(matches!(
             parse_project(r#"{"format":"lemon","version":1,"name":"x"}"#),
+            Err(ProjectError::WrongFormat(_))
+        ));
+        // The format gate reads the raw JSON: a foreign manifest is named even
+        // when fields the typed decode requires are missing.
+        assert!(matches!(
+            parse_project(r#"{"format":"lemon"}"#),
             Err(ProjectError::WrongFormat(_))
         ));
         assert!(matches!(

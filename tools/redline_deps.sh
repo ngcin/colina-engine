@@ -7,7 +7,9 @@
 #   (d) colina-engine-wasm closure bans UI (the wasm host has no UI; chrome lives in the host application).
 #   (g) colina-save closure bans VM/render/UI/wasm boundaries (byte framing only; outside the main-line DAG);
 #   (h) colina-render closure bans VM/UI (the renderer sees no script and no chrome; the wasm boundary is allowed);
-#   (i) colina-asset closure bans VM/render/UI/wasm boundaries (pure data + decode; hosts own IO and the GPU).
+#   (i) colina-asset's native-target closure bans VM/render/UI/wasm boundaries (pure data
+#       + decode; hosts own IO and the GPU). Its wasm32 build intentionally reaches the
+#       uuid `js` crypto backend (wasm-bindgen/js-sys), which the native check never sees.
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."

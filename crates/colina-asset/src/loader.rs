@@ -163,6 +163,11 @@ impl TextureLibrary {
             },
         };
         if let Err(reason) = upload(&texture, slot) {
+            if previous_slot.is_none() {
+                // The freshly allocated number was never bound; hand it back
+                // so a retry loop cannot exhaust the table.
+                self.release_slot(slot);
+            }
             self.fail_after(guid, previous_slot, reason.clone());
             return Err(reason);
         }
@@ -205,6 +210,15 @@ impl TextureLibrary {
         let slot = self.next_slot;
         self.next_slot = self.next_slot.saturating_add(1);
         Ok(slot)
+    }
+
+    /// Return the most recently allocated slot after the upload refused it.
+    /// Allocation is sequential and single-threaded, so only the last number
+    /// can be free again; anything else would reopen a bound slot.
+    fn release_slot(&mut self, slot: u32) {
+        if slot.checked_add(1) == Some(self.next_slot) {
+            self.next_slot = slot;
+        }
     }
 
     /// Every tracked asset in GUID order: `(guid, state, slot, regions, error)`.
@@ -412,6 +426,20 @@ mod tests {
         assert_eq!(library.state(b), LoadState::Failed);
         assert_eq!(library.error(b), Some("device lost"));
         assert_eq!(library.slot(b), None);
+    }
+
+    #[test]
+    fn upload_failures_do_not_burn_slot_numbers() {
+        let mut library = TextureLibrary::new();
+        let a = guid(1);
+        library.begin(a).expect("begin");
+        assert!(library
+            .finish(a, &baked(), |_, _| Err("no device".to_owned()))
+            .is_err());
+        // The refused number is handed back; the next first load reuses it.
+        let b = guid(2);
+        library.begin(b).expect("begin");
+        assert_eq!(library.finish(b, &baked(), upload), Ok(1));
     }
 
     #[test]

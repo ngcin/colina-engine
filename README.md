@@ -16,6 +16,7 @@ Target genres: incremental · survivors · tower defense · RPG. No 3D, no heavy
 | `colina-runtime` | native shipping shell (winit + wgpu) |
 | `colina-engine-wasm` | web engine host: renders to a canvas, no UI |
 | `colina-save` | save-file container: one checksummed zstd frame around length-framed, versioned postcard blocks |
+| `colina-asset` | asset pipeline: UUID v7 identity, `.meta` sidecars, `project.cln`, the generated index, PNG import, baked textures, the non-blocking loader |
 
 Workspace rules and redlines: [AGENTS.md](./AGENTS.md).
 

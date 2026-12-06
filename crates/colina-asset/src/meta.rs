@@ -94,6 +94,10 @@ impl AtlasGrid {
 /// Importer settings for a texture asset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextureImportSettings {
+    /// An absent field and an empty import map both mean the default
+    /// (nearest), the same answer [`AssetMeta::texture_filter`] gives when the
+    /// whole import block is missing.
+    #[serde(default)]
     pub filter: TextureFilterSetting,
     /// Grid slicing; `None` imports the image as one whole-texture region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,22 +180,42 @@ impl std::fmt::Display for MetaError {
 
 impl std::error::Error for MetaError {}
 
-/// Parse one sidecar; the format and version gates run before anything else.
+/// Parse one sidecar. The format and version gates run on the raw JSON before
+/// the typed decode, so a foreign file (say a Lemon `.meta`) is named as such
+/// even when its guid is not a UUID.
 pub fn parse_meta(text: &str) -> Result<AssetMeta, MetaError> {
-    let meta: AssetMeta =
+    let value: Value =
         serde_json::from_str(text).map_err(|err| MetaError::Json(err.to_string()))?;
-    if meta.format != META_FORMAT {
-        return Err(MetaError::WrongFormat(meta.format));
+    match value.get("format").and_then(Value::as_str) {
+        Some(META_FORMAT) => {}
+        Some(other) => return Err(MetaError::WrongFormat(other.to_owned())),
+        None => {
+            return Err(MetaError::Json(
+                "missing required field `format`".to_owned(),
+            ));
+        }
     }
-    if meta.version != META_VERSION {
-        return Err(MetaError::UnsupportedVersion(meta.version));
+    match value.get("version").and_then(Value::as_u64) {
+        Some(version) if version == u64::from(META_VERSION) => {}
+        Some(version) => {
+            return Err(MetaError::UnsupportedVersion(
+                u32::try_from(version).unwrap_or(u32::MAX),
+            ));
+        }
+        None => {
+            return Err(MetaError::Json(
+                "missing required field `version`".to_owned(),
+            ));
+        }
     }
-    Ok(meta)
+    serde_json::from_value(value).map_err(|err| MetaError::Json(err.to_string()))
 }
 
-/// Serialize one sidecar (pretty, deterministic key order).
+/// Serialize one sidecar (pretty, deterministic key order). The fields are
+/// first-party data with string keys and finite numbers, so serialization
+/// cannot fail; a silently empty sidecar would be worse than a loud failure.
 pub fn write_meta(meta: &AssetMeta) -> String {
-    serde_json::to_string_pretty(meta).unwrap_or_default()
+    serde_json::to_string_pretty(meta).expect("serializing a metadata struct cannot fail")
 }
 
 #[cfg(test)]
@@ -286,6 +310,40 @@ mod tests {
             parse_meta(&bad_guid.to_string()),
             Err(MetaError::Json(_))
         ));
+        // The format gate reads the raw JSON: a foreign file whose guid is not
+        // a UUID is still named by its format, not by the guid decode.
+        let foreign_with_bad_guid = json!({
+            "format": "lemon", "version": 1, "guid": "not-a-uuid", "kind": "texture",
+        });
+        assert!(matches!(
+            parse_meta(&foreign_with_bad_guid.to_string()),
+            Err(MetaError::WrongFormat(_))
+        ));
+    }
+
+    #[test]
+    fn empty_or_partial_import_settings_default_the_filter() {
+        let meta = json!({
+            "format": "colina", "version": 1,
+            "guid": "0193c0de-0000-7000-8000-000000000000", "kind": "texture",
+            "import": { "mipmaps": true },
+        });
+        let parsed = parse_meta(&meta.to_string()).expect("partial import settings parse");
+        assert_eq!(parsed.texture_filter(), Some(TextureFilterSetting::Nearest));
+        assert_eq!(
+            parsed
+                .import
+                .as_ref()
+                .and_then(|import| import.extra.get("mipmaps")),
+            Some(&json!(true))
+        );
+        let empty = json!({
+            "format": "colina", "version": 1,
+            "guid": "0193c0de-0000-7000-8000-000000000000", "kind": "texture",
+            "import": {},
+        });
+        let parsed = parse_meta(&empty.to_string()).expect("empty import block parses");
+        assert_eq!(parsed.texture_filter(), Some(TextureFilterSetting::Nearest));
     }
 
     #[test]
