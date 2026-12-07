@@ -4,8 +4,9 @@
 //! be tested without a GPU:
 //!
 //! - [`Faces`]: faces admitted from bytes a host hands in (fonts are project
-//!   data; none are compiled in and no system font directory is scanned), so
-//!   shaping is the same on every machine and on wasm.
+//!   data: apart from the placeholder face below, none is compiled in and no
+//!   system font directory is scanned), so shaping is the same on every
+//!   machine and on wasm.
 //! - [`GlyphAtlas`]: bounded RGBA8 pages, glyphs rasterized on demand at a
 //!   pixel size and packed into integer grids with one pixel of spacing. Each
 //!   page grows by powers of two up to [`MAX_PAGE`]; a full page opens another
@@ -14,6 +15,13 @@
 //! - [`layout_line`]: one string shaped through the text stack into
 //!   [`colina_engine::TextQuad`]s, each carrying its world rectangle, the atlas
 //!   rectangle it samples and the tint.
+//! - [`measure_rich`] / [`layout_rich`]: one paragraph of styled spans — each
+//!   with its own size and tint — wrapped, aligned, measured before it is
+//!   drawn, and with blank squares left on the line for inline icons.
+//!
+//! The only font compiled in is the placeholder face those icon squares are
+//! shaped with: its glyphs are 1 em wide and empty, and no text is ever set
+//! in it.
 //!
 //! Fail-soft: malformed font bytes are an `Err` and leave the font table
 //! unchanged, missing glyphs are skipped and counted, and no data-driven path
@@ -29,9 +37,14 @@
 mod atlas;
 mod faces;
 mod layout;
+mod rich;
 
 pub use atlas::{GlyphAtlas, GlyphDraw, MAX_PAGE, MAX_PAGES};
 pub use faces::{FaceId, Faces};
 pub use layout::{layout_line, LineLayout};
+pub use rich::{
+    layout_rich, measure_rich, Align, IconBox, RichLayout, RichSize, RichSpan, RichStyle,
+    MAX_INLINE_ICONS,
+};
 
 pub use cosmic_text::fontdb;

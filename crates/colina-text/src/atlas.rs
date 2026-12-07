@@ -238,6 +238,13 @@ impl GlyphAtlas {
         self.frame = self.frame.saturating_add(1);
     }
 
+    /// Whether a glyph was placed on any page since the last
+    /// [`Self::begin_frame`]: a renderer that holds no page yet needs one
+    /// only once something draws from it.
+    pub fn touched(&self) -> bool {
+        self.pages.iter().any(|page| page.last_used >= self.frame)
+    }
+
     /// Page 0's size in texels. Kept as the single-page accessor; use
     /// [`Self::page_size`] for any page.
     pub fn size(&self) -> (u32, u32) {

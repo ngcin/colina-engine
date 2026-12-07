@@ -31,6 +31,7 @@ pub mod state_hash;
 pub mod stats;
 pub mod text;
 pub mod transform;
+pub mod ui;
 pub mod world;
 
 pub use assets::{SpriteTexture, TextureBinding, TextureSlots};
@@ -83,4 +84,5 @@ pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
     GlobalTransform, LocalTransform, TransformError,
 };
+pub use ui::{UiCols, UiCommand, UiCommands, UiEdit, UiOp, UiQuad, UiTexture};
 pub use world::{EngineWorld, LocalIdAllocator, SpawnCounter};

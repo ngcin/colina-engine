@@ -9,6 +9,17 @@
 //   engine.log(msg)
 //   engine.rand(domain, key) -> number in [0, 1)
 //   engine.tick() -> number
+//
+// The panel layer (a host draws it over the world; it enters no state hash):
+//
+//   engine.ui.panel(parent, style) -> node id
+//   engine.ui.label(parent, style, content) -> node id
+//   engine.ui.image(parent, style, image) -> node id
+//   engine.ui.patch(node, style)   engine.ui.text(node, content)
+//   engine.ui.setImage(node, image)   engine.ui.remove(node)
+//
+// `parent` 0 is the viewport. The tree belongs to the running script: build it
+// at the top level, since a project script is evaluated without `init`.
 
 let tick = 0;
 

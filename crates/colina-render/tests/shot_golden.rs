@@ -22,11 +22,12 @@ use std::path::{Path, PathBuf};
 
 use glam::{Mat2, Vec2};
 
-use colina_engine::{SpriteCols, TextCols, TextQuad};
+use colina_engine::{SpriteCols, TextCols, TextQuad, UiCols, UiQuad, UiTexture};
 use colina_render::palette::{team_color, unorm8, CLEAR_COLOR};
 use colina_render::reference::{
     upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, PROBES, RING, SPRITES, VIEW,
 };
+use colina_render::{Renderer, Target};
 
 /// The capture container the collector writes and these tests read.
 const SHOT_MAGIC: [u8; 8] = *b"CLNSHOT\0";
@@ -129,20 +130,21 @@ fn native_end_renderer_footprint() {
     let renderer = colina_render::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)
         .expect("create the capture renderer");
     // The steady-state objects a play session reconciles on exit, by kind:
-    // the camera and instance buffers, the camera and default-texture bind
-    // groups, the kept texture layout, the pipeline and the built-in white
-    // texture with its view and sampler. The camera bind-group layout, shader
-    // module and pipeline layout are counted while construction runs and
+    // the camera, sprite-instance, UI-screen and UI-instance buffers, the
+    // camera, default-texture and UI-screen bind groups, the kept texture
+    // layout, the sprite and UI pipelines, and the built-in white texture
+    // with its view and sampler. The camera and UI bind-group layouts, shader
+    // modules and pipeline layouts are counted while construction runs and
     // dropped before the renderer is returned, so they never appear in the
     // enter/exit readings.
     assert_eq!(
         renderer.gpu_counts(),
         colina_engine::GpuCounts {
-            buffers: 2,
-            bind_groups: 2,
+            buffers: 4,
+            bind_groups: 3,
             bind_group_layouts: 1,
             pipeline_layouts: 0,
-            render_pipelines: 1,
+            render_pipelines: 2,
             shader_modules: 0,
             textures: 1,
             texture_views: 1,
@@ -410,6 +412,297 @@ fn native_end_text_draws_above_sprites() {
         "the first page keeps sampling its own texture: {:?}",
         pixel(16, 16)
     );
+}
+
+/// A world drawn into a letterboxed surface, then one UI quad over the whole
+/// surface: the bars the letterbox left behind must take the quad's colour,
+/// because the UI pass restores the full viewport and scissor.
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_ui_paints_over_the_letterbox() {
+    let (device, queue) = native_device();
+    let target_device = device.clone();
+    let mut renderer = Renderer::new(device, queue.clone(), wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    // A 64x32 world drawn into the middle 64x32 of a 64x64 surface: 16
+    // pixels of letterbox above and below.
+    renderer.set_view(0.0, 0.0, 64.0, 32.0, 0.0, 16.0, 64.0, 32.0);
+    let cols = empty_cols();
+
+    let clear = [
+        unorm8(CLEAR_COLOR.0 as f32),
+        unorm8(CLEAR_COLOR.1 as f32),
+        unorm8(CLEAR_COLOR.2 as f32),
+        unorm8(CLEAR_COLOR.3 as f32),
+    ];
+    let without = render_ui_shot(&target_device, &queue, &mut renderer, 64, 64, cols, None);
+    assert!(
+        close(pixel_at(&without, 2, 2), clear),
+        "without UI the letterbox is the clear colour: {:?}",
+        pixel_at(&without, 2, 2)
+    );
+
+    // One quad covers the whole surface, so the bars the letterbox left must
+    // take its colour: the UI pass runs after the world pass with the full
+    // viewport and scissor restored.
+    let quads = [UiQuad {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        clip: [0.0, 0.0, 64.0, 64.0],
+        fill: [0.0, 1.0, 0.0, 1.0],
+        border: [0.0, 0.0, 0.0, 0.0],
+        radius: -1.0,
+        border_width: 0.0,
+        texture: UiTexture::White,
+    }];
+    let with = render_ui_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        cols,
+        Some(UiCols { quads: &quads }),
+    );
+    let green = [0, 255, 0, 255];
+    assert!(
+        close(pixel_at(&with, 2, 2), green),
+        "the top letterbox bar takes the UI colour: {:?}",
+        pixel_at(&with, 2, 2)
+    );
+    assert!(
+        close(pixel_at(&with, 32, 62), green),
+        "the bottom letterbox bar takes the UI colour: {:?}",
+        pixel_at(&with, 32, 62)
+    );
+    assert!(
+        close(pixel_at(&with, 32, 32), green),
+        "the quad covers the letterboxed world too: {:?}",
+        pixel_at(&with, 32, 32)
+    );
+
+    // The rounded branch: the four corner pixels of the box fall outside its
+    // rounded corners and stay clear, the border ring is the border colour,
+    // and the inner box is the fill.
+    let rounded = [UiQuad {
+        rect: [16.0, 16.0, 48.0, 48.0],
+        clip: [0.0, 0.0, 64.0, 64.0],
+        fill: [0.0, 1.0, 0.0, 1.0],
+        border: [1.0, 0.0, 0.0, 1.0],
+        radius: 8.0,
+        border_width: 4.0,
+        texture: UiTexture::White,
+    }];
+    let rounded_shot = render_ui_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        cols,
+        Some(UiCols { quads: &rounded }),
+    );
+    assert!(
+        close(pixel_at(&rounded_shot, 16, 16), clear),
+        "a rounded corner stays clear: {:?}",
+        pixel_at(&rounded_shot, 16, 16)
+    );
+    assert!(
+        close(pixel_at(&rounded_shot, 18, 32), [255, 0, 0, 255]),
+        "the border ring takes the border colour: {:?}",
+        pixel_at(&rounded_shot, 18, 32)
+    );
+    assert!(
+        close(pixel_at(&rounded_shot, 32, 32), green),
+        "the inner box takes the fill colour: {:?}",
+        pixel_at(&rounded_shot, 32, 32)
+    );
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_ui_instances_grow_within_one_buffer() {
+    let (device, queue) = native_device();
+    let target_device = device.clone();
+    let mut renderer = Renderer::new(device, queue.clone(), wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    let baseline = renderer.gpu_counts();
+    assert_eq!(
+        baseline.buffers, 4,
+        "camera, sprite instances, ui screen and ui instances"
+    );
+
+    // More instances than the initial 1024: the buffer grows to 2048 and the
+    // old one drops with the assignment, so the ledger still reads one
+    // instance buffer.
+    let quads: Vec<UiQuad> = (0..1500)
+        .map(|index| {
+            let x = (index % 64) as f32;
+            let y = (index / 64) as f32;
+            UiQuad {
+                rect: [x, y, x + 1.0, y + 1.0],
+                clip: [0.0, 0.0, 64.0, 64.0],
+                fill: [1.0, 1.0, 1.0, 1.0],
+                border: [0.0, 0.0, 0.0, 0.0],
+                radius: -1.0,
+                border_width: 0.0,
+                texture: UiTexture::White,
+            }
+        })
+        .collect();
+    let shot = render_ui_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        empty_cols(),
+        Some(UiCols { quads: &quads }),
+    );
+    assert_eq!(
+        renderer.gpu_counts(),
+        baseline,
+        "growing the ui instance buffer must not add a second live buffer"
+    );
+    assert!(
+        close(pixel_at(&shot, 0, 0), [255, 255, 255, 255]),
+        "the packed quads draw: {:?}",
+        pixel_at(&shot, 0, 0)
+    );
+}
+
+/// Empty sprite columns: UI quads need no sprites to draw.
+fn empty_cols() -> SpriteCols<'static> {
+    SpriteCols {
+        x: &[],
+        y: &[],
+        prev_x: &[],
+        prev_y: &[],
+        linear: &[],
+        size: &[],
+        team: &[],
+        texture: &[],
+        uv: &[],
+        tint: &[],
+        render_index: &[],
+        generation: 0,
+    }
+}
+
+fn pixel_at(shot: &Shot, x: u32, y: u32) -> [u8; 4] {
+    let offset = (y as usize * shot.width as usize + x as usize) * 4;
+    shot.rgba[offset..offset + 4]
+        .try_into()
+        .expect("four channels")
+}
+
+fn close(captured: [u8; 4], expected: [u8; 4]) -> bool {
+    captured
+        .iter()
+        .zip(expected)
+        .all(|(left, right)| left.abs_diff(right) <= 2)
+}
+
+/// Render one frame into an offscreen target and read it back. The capture
+/// helper has no UI argument, so this drives `render` directly with a target
+/// on the renderer's own device.
+fn render_ui_shot(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    width: u32,
+    height: u32,
+    cols: SpriteCols<'_>,
+    ui: Option<UiCols<'_>>,
+) -> Shot {
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ui test target"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    renderer
+        .render(
+            Target {
+                view: &view,
+                width,
+                height,
+            },
+            cols,
+            None,
+            None,
+            ui,
+        )
+        .expect("render the ui frame");
+
+    let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ui test readback"),
+        size: u64::from(padded_row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("ui test copy"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        extent,
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = readback.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll the test device");
+    receiver
+        .recv()
+        .expect("the map callback fired")
+        .expect("map the test readback");
+    let data = slice
+        .get_mapped_range()
+        .expect("read the mapped test buffer");
+    let row_bytes = width as usize * 4;
+    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height as usize {
+        let start = row * padded_row as usize;
+        rgba.extend_from_slice(&data[start..start + row_bytes]);
+    }
+    drop(data);
+    readback.unmap();
+    Shot {
+        end: format!("native-{}", renderer.backend_name()),
+        width,
+        height,
+        rgba,
+    }
 }
 
 /// A device and queue on this machine's Metal backend, with no surface.

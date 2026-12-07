@@ -1,0 +1,1296 @@
+//! Behavior of the retained tree and its style rules, with a fake text stack.
+
+use colina_ui::{
+    IconBox, PaintQuad, PaintTexture, UiColor, UiContent, UiEdges, UiImage, UiImageRef, UiInset,
+    UiNode, UiNodeAdd, UiSpan, UiStylePatch, UiText, UiTextOut, UiTextSize, UiTextSpec, UiTree,
+    UiVal, MAX_ICONS, MAX_LABELS, MAX_NODES, MAX_QUADS, MAX_SPANS,
+};
+
+/// Kept in step with the tree's `MAX_ERRORS`, which the crate does not
+/// re-export.
+const ERROR_CAP: usize = 8;
+
+/// A text stack with one 10 px quad per character at the label's own size and
+/// a line height of `px * lineHeight`. It wraps greedily when given a width.
+struct FakeText {
+    measures: usize,
+    paints: usize,
+    seen: Vec<Vec<UiSpan>>,
+    fail_measure: bool,
+    fail_paint: bool,
+}
+
+impl FakeText {
+    fn new() -> Self {
+        Self {
+            measures: 0,
+            paints: 0,
+            seen: Vec::new(),
+            fail_measure: false,
+            fail_paint: false,
+        }
+    }
+}
+
+impl UiText for FakeText {
+    fn measure(
+        &mut self,
+        spec: &UiTextSpec<'_>,
+        max_width: Option<f32>,
+    ) -> Result<UiTextSize, String> {
+        self.measures += 1;
+        self.seen.push(spec.spans.to_vec());
+        if self.fail_measure {
+            return Err("measure refused".to_owned());
+        }
+        let mut width = 0.0;
+        for span in spec.spans {
+            match span {
+                UiSpan::Text { text, px, .. } => {
+                    width += text.chars().count() as f32 * px.unwrap_or(spec.px);
+                }
+                UiSpan::Icon { size, .. } => width += *size,
+            }
+        }
+        let line = spec.px * spec.line_height;
+        let (width, height) = match max_width {
+            Some(max) if max > 0.0 && width > max => {
+                let lines = (width / max).ceil();
+                (max, lines * line)
+            }
+            _ => (width, line),
+        };
+        Ok(UiTextSize { width, height })
+    }
+
+    fn paint(
+        &mut self,
+        spec: &UiTextSpec<'_>,
+        max_width: Option<f32>,
+        origin: (f32, f32),
+        scale: f32,
+        out: UiTextOut<'_>,
+    ) -> Result<(), String> {
+        self.paints += 1;
+        self.seen.push(spec.spans.to_vec());
+        if self.fail_paint {
+            return Err("paint refused".to_owned());
+        }
+        let line = spec.px * spec.line_height * scale;
+        let left = origin.0;
+        let mut x = origin.0;
+        let mut y = origin.1;
+        for (index, span) in spec.spans.iter().enumerate() {
+            match span {
+                UiSpan::Text { text, px, color } => {
+                    let advance = px.unwrap_or(spec.px) * scale;
+                    let fill = color.map(|color| color.0).unwrap_or(spec.color);
+                    for _ in text.chars() {
+                        if let Some(max) = max_width {
+                            if max > 0.0 && x + advance > left + max * scale {
+                                x = left;
+                                y += line;
+                            }
+                        }
+                        out.glyphs.push(PaintQuad {
+                            rect: [x, y, x + advance, y + line],
+                            clip: [0.0; 4],
+                            fill,
+                            border: [0.0; 4],
+                            radius: -1.0,
+                            border_width: 0.0,
+                            texture: PaintTexture::Glyph {
+                                page: 0,
+                                texels: [0.0, 0.0, 1.0, 1.0],
+                            },
+                        });
+                        x += advance;
+                    }
+                }
+                UiSpan::Icon { size, .. } => {
+                    out.icons.push(IconBox {
+                        rect: [x, y, x + size * scale, y + size * scale],
+                        span: index,
+                    });
+                    x += size * scale;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn patch(value: serde_json::Value) -> UiStylePatch {
+    serde_json::from_value(value).expect("style patch")
+}
+
+fn add_panel(tree: &mut UiTree, id: u32, parent: u32, style: serde_json::Value) {
+    tree.add(
+        UiNode(id),
+        UiNode(parent),
+        UiNodeAdd {
+            style: patch(style),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("panel added");
+}
+
+fn add_label(tree: &mut UiTree, id: u32, parent: u32, style: serde_json::Value, text: &str) {
+    tree.add(
+        UiNode(id),
+        UiNode(parent),
+        UiNodeAdd {
+            style: patch(style),
+            text: Some(UiContent::Plain(text.to_owned())),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("label added");
+}
+
+fn label_style() -> serde_json::Value {
+    serde_json::json!({ "px": 10, "lineHeight": 1 })
+}
+
+fn paint(tree: &mut UiTree, text: &mut FakeText) -> Vec<PaintQuad> {
+    let mut out = Vec::new();
+    let mut images = |_image: &UiImage| {
+        Some(UiImageRef {
+            slot: 1,
+            uv: [0.1; 4],
+        })
+    };
+    tree.paint(1.0, text, &mut images, &mut out);
+    out
+}
+
+#[test]
+fn flex_row_gap_and_justify() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 200, "height": 20, "gap": 10, "justify": "spaceBetween" }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(tree.rect(UiNode(3)), Some([190.0, 0.0, 10.0, 10.0]));
+
+    tree.set_style(UiNode(1), patch(serde_json::json!({ "justify": "center" })))
+        .expect("centered");
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), Some([85.0, 0.0, 10.0, 10.0]));
+    assert_eq!(tree.rect(UiNode(3)), Some([105.0, 0.0, 10.0, 10.0]));
+}
+
+#[test]
+fn root_is_a_column_and_a_panel_defaults_to_a_row() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        0,
+        serde_json::json!({ "width": 100, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        4,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 100.0, 10.0]));
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, 10.0, 100.0, 10.0]));
+    assert_eq!(tree.rect(UiNode(3)), Some([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(tree.rect(UiNode(4)), Some([10.0, 0.0, 10.0, 10.0]));
+    assert_eq!(tree.counts().depth, 2);
+}
+
+#[test]
+fn a_column_panel_stacks_children_vertically() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 40, "direction": "column", "gap": 4 }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(
+        tree.rect(UiNode(3)),
+        Some([0.0, 14.0, 10.0, 10.0]),
+        "the second child sits below the first, a gap apart"
+    );
+}
+
+#[test]
+fn grow_takes_the_free_space() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 20, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "grow": 1, "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, 0.0, 20.0, 10.0]));
+    assert_eq!(tree.rect(UiNode(3)), Some([20.0, 0.0, 80.0, 10.0]));
+}
+
+#[test]
+fn percentage_sizes_resolve_against_the_parent_content_box() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": "50%", "height": "25%" }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        0,
+        serde_json::json!({ "width": "1000%", "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 100.0, 25.0]));
+    assert_eq!(tree.rect(UiNode(2)).map(|rect| rect[2]), Some(2000.0));
+}
+
+#[test]
+fn border_box_holds_padding_and_border() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "width": 100, "height": 50, "padding": 10, "borderWidth": 4
+        }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": "100%", "height": "100%" }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 100.0, 50.0]));
+    assert_eq!(tree.rect(UiNode(2)), Some([14.0, 14.0, 72.0, 22.0]));
+}
+
+#[test]
+fn absolute_insets_place_a_node() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 100 }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({
+            "position": "absolute",
+            "inset": [10, "auto", "auto", 20],
+            "width": 30,
+            "height": 15
+        }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), Some([20.0, 10.0, 30.0, 15.0]));
+}
+
+#[test]
+fn display_none_lays_out_and_paints_nothing() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 50, "bg": "#FF0000" }),
+    );
+    add_label(&mut tree, 2, 1, label_style(), "abc");
+    tree.set_style(UiNode(1), patch(serde_json::json!({ "display": "none" })))
+        .expect("hidden");
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), None);
+    assert_eq!(tree.rect(UiNode(2)), None);
+    assert!(paint(&mut tree, &mut text).is_empty());
+
+    tree.set_style(UiNode(1), patch(serde_json::json!({ "display": "flex" })))
+        .expect("shown");
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 100.0, 50.0]));
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, 0.0, 30.0, 50.0]));
+    assert!(!paint(&mut tree, &mut text).is_empty());
+}
+
+#[test]
+fn labels_are_measured_and_wrap_in_the_width_they_are_given() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_label(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 40, "px": 10, "lineHeight": 1 }),
+        "abcdefgh",
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 40.0, 10.0]));
+    let measured = text.measures;
+
+    tree.set_style(UiNode(1), patch(serde_json::json!({ "wrap": true })))
+        .expect("wrapped");
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 40.0, 20.0]));
+    assert!(text.measures > measured);
+}
+
+#[test]
+fn a_dirty_tree_is_measured_once_per_layout_at_most() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_label(&mut tree, 1, 0, label_style(), "abc");
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    let measured = text.measures;
+    tree.layout(&mut text);
+    assert_eq!(text.measures, measured);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 200.0, 10.0]));
+}
+
+#[test]
+fn nested_overflow_hidden_intersects_the_clips() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 100, "overflow": "hidden" }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({
+            "position": "absolute",
+            "inset": [40, "auto", "auto", 40],
+            "width": 100,
+            "height": 100,
+            "overflow": "hidden"
+        }),
+    );
+    add_panel(
+        &mut tree,
+        3,
+        2,
+        serde_json::json!({ "width": "100%", "height": "100%", "bg": "#FF0000" }),
+    );
+    let mut text = FakeText::new();
+    let quads = paint(&mut tree, &mut text);
+    assert_eq!(quads.len(), 1);
+    assert_eq!(quads[0].clip, [40.0, 40.0, 100.0, 100.0]);
+    assert_eq!(quads[0].rect, [40.0, 40.0, 140.0, 140.0]);
+}
+
+#[test]
+fn creation_order_is_draw_order_and_a_border_follows_the_children() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "width": 100, "height": 50, "bg": "#101010",
+            "border": "#FFFFFF", "borderWidth": 2
+        }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 10, "height": 10, "bg": "#FF0000" }),
+    );
+    add_panel(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "width": 10, "height": 10, "bg": "#00FF00" }),
+    );
+    let mut text = FakeText::new();
+    let quads = paint(&mut tree, &mut text);
+    assert_eq!(quads.len(), 4);
+    assert_eq!(quads[0].fill, UiColor::srgb_hex("#101010").unwrap().0);
+    assert_eq!((quads[0].border_width, quads[0].fill[3]), (0.0, 1.0));
+    assert_eq!(quads[1].fill, UiColor::srgb_hex("#FF0000").unwrap().0);
+    assert_eq!(quads[2].fill, UiColor::srgb_hex("#00FF00").unwrap().0);
+    assert_eq!(quads[3].border_width, 2.0);
+    assert_eq!(quads[3].fill, UiColor::CLEAR.0);
+    assert_eq!(quads[3].border, UiColor::WHITE.0);
+}
+
+#[test]
+fn removing_a_subtree_frees_its_ids_and_never_reuses_them() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 50 }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.counts().nodes, 3);
+
+    assert!(tree.remove(UiNode(1)));
+    assert_eq!(tree.rect(UiNode(1)), None);
+    assert_eq!(tree.rect(UiNode(2)), None);
+    assert_eq!(tree.rect(UiNode(3)), None);
+    assert!(!tree.remove(UiNode(1)));
+    assert!(!tree.remove(UiNode(0)));
+    assert_eq!(tree.counts().nodes, 0);
+
+    assert!(tree
+        .add(
+            UiNode(1),
+            UiNode(0),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 10, "height": 10 })),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    assert!(tree
+        .add(
+            UiNode(4),
+            UiNode(2),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 10, "height": 10 })),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn node_and_depth_limits_refuse_the_node_that_crossed_them() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    for id in 1..=MAX_NODES as u32 {
+        add_panel(
+            &mut tree,
+            id,
+            0,
+            serde_json::json!({ "width": 1, "height": 1 }),
+        );
+    }
+    assert_eq!(tree.counts().nodes, MAX_NODES);
+    let error = tree
+        .add(
+            UiNode(MAX_NODES as u32 + 1),
+            UiNode(0),
+            UiNodeAdd::default(),
+        )
+        .unwrap_err();
+    assert!(error.contains("nodes"));
+    assert_eq!(tree.counts().nodes, MAX_NODES);
+
+    let mut deep = UiTree::new();
+    deep.set_viewport(200.0, 100.0);
+    for id in 1..=32 {
+        let parent = id - 1;
+        add_panel(
+            &mut deep,
+            id,
+            parent,
+            serde_json::json!({ "width": 1, "height": 1 }),
+        );
+    }
+    assert!(deep
+        .add(
+            UiNode(33),
+            UiNode(32),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 1, "height": 1 })),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn label_and_span_limits_refuse_the_payload() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    for id in 1..=MAX_LABELS as u32 {
+        add_label(&mut tree, id, 0, label_style(), "x");
+    }
+    assert_eq!(tree.counts().labels, MAX_LABELS);
+    assert!(tree
+        .add(
+            UiNode(MAX_LABELS as u32 + 1),
+            UiNode(0),
+            UiNodeAdd {
+                text: Some(UiContent::Plain("x".to_owned())),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+
+    let span = UiSpan::Text {
+        text: "x".to_owned(),
+        px: None,
+        color: None,
+    };
+    let mut too_many = UiTree::new();
+    too_many.set_viewport(200.0, 100.0);
+    assert!(too_many
+        .add(
+            UiNode(1),
+            UiNode(0),
+            UiNodeAdd {
+                text: Some(UiContent::Spans(vec![span.clone(); MAX_SPANS + 1])),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    add_label(&mut too_many, 2, 0, label_style(), "ok");
+    assert!(too_many
+        .set_text(
+            UiNode(2),
+            UiContent::Spans(vec![span.clone(); MAX_SPANS + 1]),
+        )
+        .is_err());
+
+    let icon = UiSpan::Icon {
+        image: UiImage {
+            asset: "icon".to_owned(),
+            region: 0,
+            uv: None,
+            tint: UiColor::WHITE,
+        },
+        size: 10.0,
+    };
+    let mut icons = UiTree::new();
+    icons.set_viewport(200.0, 100.0);
+    assert!(icons
+        .add(
+            UiNode(1),
+            UiNode(0),
+            UiNodeAdd {
+                text: Some(UiContent::Spans(vec![icon.clone(); MAX_ICONS + 1])),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    icons
+        .add(
+            UiNode(2),
+            UiNode(0),
+            UiNodeAdd {
+                text: Some(UiContent::Spans(vec![icon; MAX_ICONS])),
+                ..UiNodeAdd::default()
+            },
+        )
+        .expect("icon limit exactly");
+}
+
+#[test]
+fn paint_stops_at_the_quad_limit() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    let long_text = "x".repeat(1000);
+    for id in 1..=17 {
+        add_label(&mut tree, id, 0, label_style(), &long_text);
+    }
+    let mut text = FakeText::new();
+    let quads = paint(&mut tree, &mut text);
+    assert_eq!(quads.len(), MAX_QUADS);
+    assert_eq!(tree.counts().quads, MAX_QUADS);
+    assert_eq!(tree.errors().len(), 1);
+    assert!(tree.errors()[0].contains("quads"));
+}
+
+#[test]
+fn errors_keep_the_newest_and_stop_at_the_cap() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    for _ in 0..ERROR_CAP + 4 {
+        assert!(tree
+            .set_style(UiNode(1), patch(serde_json::json!({ "gap": -1 })))
+            .is_err());
+    }
+    assert_eq!(tree.errors().len(), ERROR_CAP);
+    assert!(tree.errors().iter().all(|error| error.contains("gap")));
+    tree.clear_errors();
+    assert!(tree.errors().is_empty());
+}
+
+#[test]
+fn a_bad_patch_changes_nothing() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 10, "height": 10, "bg": "#FF0000" }),
+    );
+    let before = {
+        let mut text = FakeText::new();
+        tree.layout(&mut text);
+        tree.rect(UiNode(1))
+    };
+    assert_eq!(before, Some([0.0, 0.0, 10.0, 10.0]));
+    assert!(tree
+        .set_style(
+            UiNode(1),
+            patch(serde_json::json!({ "bg": "#00FF00", "gap": -1 })),
+        )
+        .is_err());
+    assert_eq!(tree.errors().len(), 1);
+    assert!(tree
+        .set_style(UiNode(1), patch(serde_json::json!({ "px": 12 })))
+        .is_err());
+    let mut text = FakeText::new();
+    let quads = paint(&mut tree, &mut text);
+    assert_eq!(quads.len(), 1);
+    assert_eq!(quads[0].fill, UiColor::srgb_hex("#FF0000").unwrap().0);
+    assert_eq!(tree.rect(UiNode(1)), before);
+}
+
+#[test]
+fn style_values_are_checked_for_range_and_kind() {
+    fn check(value: serde_json::Value, kind: colina_ui::UiKind) -> bool {
+        patch(value).check(kind).is_ok()
+    }
+    use colina_ui::UiKind;
+
+    assert!(check(
+        serde_json::json!({ "width": "1000%" }),
+        UiKind::Panel
+    ));
+    assert!(!check(
+        serde_json::json!({ "width": "1001%" }),
+        UiKind::Panel
+    ));
+    assert!(!check(serde_json::json!({ "width": -1 }), UiKind::Panel));
+    assert!(!check(serde_json::json!({ "radius": 257 }), UiKind::Panel));
+    assert!(check(serde_json::json!({ "radius": 256 }), UiKind::Panel));
+    assert!(!check(
+        serde_json::json!({ "borderWidth": 65 }),
+        UiKind::Panel
+    ));
+    assert!(!check(serde_json::json!({ "grow": -1 }), UiKind::Panel));
+    assert!(!check(
+        serde_json::json!({ "lineHeight": 0.4 }),
+        UiKind::Label
+    ));
+    assert!(!check(serde_json::json!({ "px": 0 }), UiKind::Label));
+    assert!(!check(serde_json::json!({ "px": 513 }), UiKind::Label));
+    assert!(check(serde_json::json!({ "px": 512 }), UiKind::Label));
+    assert!(!check(serde_json::json!({ "px": 12 }), UiKind::Panel));
+    assert!(!check(serde_json::json!({ "gap": 2 }), UiKind::Label));
+    assert!(!check(serde_json::json!({ "wrap": true }), UiKind::Image));
+    assert!(check(serde_json::json!({ "wrap": true }), UiKind::Panel));
+    assert!(check(serde_json::json!({ "wrap": true }), UiKind::Label));
+    let bad = UiStylePatch {
+        bg: Some(UiColor([f32::NAN, 0.0, 0.0, 1.0])),
+        ..UiStylePatch::default()
+    };
+    assert!(bad.check(UiKind::Panel).is_err());
+}
+
+#[test]
+fn images_are_checked_and_painted_with_their_tint_and_uv() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    let image = UiImage {
+        asset: "icon".to_owned(),
+        region: 2,
+        uv: Some([0.25, 0.25, 0.5, 0.5]),
+        tint: UiColor::srgb_hex("#808080").unwrap(),
+    };
+    tree.add(
+        UiNode(1),
+        UiNode(0),
+        UiNodeAdd {
+            style: patch(serde_json::json!({ "width": 20, "height": 20, "radius": 4 })),
+            image: Some(image.clone()),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("image added");
+    let mut text = FakeText::new();
+    let mut seen = None;
+    let mut images = |image: &UiImage| {
+        seen = Some(image.clone());
+        Some(UiImageRef {
+            slot: 7,
+            uv: [0.25, 0.25, 0.5, 0.5],
+        })
+    };
+    let mut quads = Vec::new();
+    tree.paint(1.0, &mut text, &mut images, &mut quads);
+    assert_eq!(seen.as_ref(), Some(&image));
+    assert_eq!(quads.len(), 1);
+    assert_eq!(quads[0].rect, [0.0, 0.0, 20.0, 20.0]);
+    assert_eq!(quads[0].radius, 4.0);
+    assert_eq!(quads[0].fill, image.tint.0);
+    assert_eq!(
+        quads[0].texture,
+        PaintTexture::Image {
+            slot: 7,
+            uv: [0.25, 0.25, 0.5, 0.5]
+        }
+    );
+
+    assert!(tree
+        .set_image(
+            UiNode(1),
+            UiImage {
+                asset: String::new(),
+                region: 0,
+                uv: None,
+                tint: UiColor::WHITE,
+            },
+        )
+        .is_err());
+    assert!(tree
+        .set_image(
+            UiNode(1),
+            UiImage {
+                asset: "icon".to_owned(),
+                region: 0,
+                uv: Some([0.0, 0.0, 1.5, 1.0]),
+                tint: UiColor::WHITE,
+            },
+        )
+        .is_err());
+    assert!(tree
+        .set_image(
+            UiNode(1),
+            UiImage {
+                asset: "a".repeat(257),
+                region: 0,
+                uv: None,
+                tint: UiColor::WHITE,
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn glyphs_are_clipped_to_the_label_content_box() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "width": 100, "height": 20, "padding": 5, "borderWidth": 2
+        }),
+    );
+    add_label(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": "100%", "height": 10, "px": 10, "lineHeight": 1 }),
+        "ab",
+    );
+    let mut text = FakeText::new();
+    let quads = paint(&mut tree, &mut text);
+    let glyphs: Vec<_> = quads
+        .iter()
+        .filter(|quad| matches!(quad.texture, PaintTexture::Glyph { .. }))
+        .collect();
+    assert_eq!(glyphs.len(), 2);
+    assert!(glyphs
+        .iter()
+        .all(|quad| quad.clip == [7.0, 7.0, 93.0, 17.0]));
+    assert_eq!(glyphs[0].rect, [7.0, 7.0, 17.0, 17.0]);
+    assert_eq!(glyphs[1].rect, [17.0, 7.0, 27.0, 17.0]);
+}
+
+#[test]
+fn icons_paint_an_image_quad_where_the_text_left_a_box() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    let icon_image = UiImage {
+        asset: "star".to_owned(),
+        region: 0,
+        uv: None,
+        tint: UiColor::srgb_hex("#E8C15A").unwrap(),
+    };
+    tree.add(
+        UiNode(1),
+        UiNode(0),
+        UiNodeAdd {
+            style: patch(serde_json::json!({ "px": 10, "lineHeight": 1 })),
+            text: Some(UiContent::Spans(vec![
+                UiSpan::Text {
+                    text: "ab".to_owned(),
+                    px: None,
+                    color: None,
+                },
+                UiSpan::Icon {
+                    image: icon_image.clone(),
+                    size: 6.0,
+                },
+            ])),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("label added");
+    let mut text = FakeText::new();
+    let mut images = |_image: &UiImage| {
+        Some(UiImageRef {
+            slot: 9,
+            uv: [0.0, 0.0, 0.5, 0.5],
+        })
+    };
+    let mut quads = Vec::new();
+    tree.paint(2.0, &mut text, &mut images, &mut quads);
+    let icon = quads
+        .iter()
+        .find(|quad| matches!(quad.texture, PaintTexture::Image { .. }))
+        .expect("icon quad");
+    assert_eq!(icon.rect, [40.0, 0.0, 52.0, 12.0]);
+    assert_eq!(icon.radius, -1.0);
+    assert_eq!(icon.fill, icon_image.tint.0);
+    assert_eq!(
+        icon.texture,
+        PaintTexture::Image {
+            slot: 9,
+            uv: [0.0, 0.0, 0.5, 0.5]
+        }
+    );
+}
+
+#[test]
+fn paint_scales_and_rounds_logical_pixels() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(100.0, 50.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "width": 50, "height": 30, "bg": "#FFFFFF", "radius": 4
+        }),
+    );
+    let mut text = FakeText::new();
+    let mut quads = Vec::new();
+    let mut images = |_image: &UiImage| None;
+    tree.paint(2.0, &mut text, &mut images, &mut quads);
+    assert_eq!(quads.len(), 1);
+    assert_eq!(quads[0].rect, [0.0, 0.0, 100.0, 60.0]);
+    assert_eq!(quads[0].radius, 8.0);
+    assert_eq!(quads[0].clip, [0.0, 0.0, 200.0, 100.0]);
+}
+
+#[test]
+fn text_is_normalized_on_the_way_in() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_label(&mut tree, 1, 0, label_style(), "a\nb\tc\u{2028}d");
+    tree.add(
+        UiNode(2),
+        UiNode(0),
+        UiNodeAdd {
+            style: patch(label_style()),
+            text: Some(UiContent::Spans(vec![UiSpan::Text {
+                text: "e\rf".to_owned(),
+                px: None,
+                color: None,
+            }])),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("label added");
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    let plain = text
+        .seen
+        .iter()
+        .find_map(|spans| match spans.as_slice() {
+            [UiSpan::Text { text, .. }] if text.len() > 1 => Some(text.clone()),
+            _ => None,
+        })
+        .expect("plain span seen");
+    assert_eq!(plain, "a b c d");
+    let span = text
+        .seen
+        .iter()
+        .find_map(|spans| match spans.as_slice() {
+            [UiSpan::Text { text, .. }] if text.starts_with('e') => Some(text.clone()),
+            _ => None,
+        })
+        .expect("span seen");
+    assert_eq!(span, "e f");
+}
+
+#[test]
+fn text_stack_failures_are_reported_and_skipped() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_label(&mut tree, 1, 0, label_style(), "abc");
+    let mut text = FakeText::new();
+    text.fail_measure = true;
+    tree.layout(&mut text);
+    assert!(!tree.errors().is_empty());
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 200.0, 0.0]));
+    assert!(paint(&mut tree, &mut text).is_empty());
+
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_label(&mut tree, 1, 0, label_style(), "abc");
+    let mut text = FakeText::new();
+    text.fail_paint = true;
+    let quads = paint(&mut tree, &mut text);
+    assert!(quads.is_empty());
+    assert!(!tree.errors().is_empty());
+}
+
+#[test]
+fn counts_track_kinds_depth_and_quads() {
+    let mut tree = UiTree::new();
+    let mut text = FakeText::new();
+    assert_eq!(tree.counts().nodes, 0);
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 50 }),
+    );
+    add_label(&mut tree, 2, 1, label_style(), "ab");
+    tree.add(
+        UiNode(3),
+        UiNode(1),
+        UiNodeAdd {
+            style: patch(serde_json::json!({ "width": 10, "height": 10 })),
+            image: Some(UiImage {
+                asset: "a".to_owned(),
+                region: 0,
+                uv: None,
+                tint: UiColor::WHITE,
+            }),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("image added");
+    tree.layout(&mut text);
+    let counts = tree.counts();
+    assert_eq!(
+        (counts.nodes, counts.panels, counts.labels, counts.images),
+        (3, 1, 1, 1)
+    );
+    assert_eq!(counts.depth, 2);
+    let quads = paint(&mut tree, &mut text);
+    assert_eq!(tree.counts().quads, quads.len());
+    assert_eq!(tree.counts().glyphs, 2);
+    assert_eq!(quads.len(), 3);
+}
+
+#[test]
+fn an_invalid_viewport_is_ignored() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(f32::NAN, 100.0);
+    tree.set_viewport(-10.0, 100.0);
+    tree.set_viewport(0.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), None);
+    assert!(paint(&mut tree, &mut text).is_empty());
+
+    tree.set_viewport(100.0, 100.0);
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 10.0, 10.0]));
+}
+
+#[test]
+fn clear_removes_every_node_but_keeps_the_viewport() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    tree.clear();
+    assert_eq!(tree.counts().nodes, 0);
+    assert_eq!(tree.rect(UiNode(1)), None);
+    tree.add(
+        UiNode(3),
+        UiNode(0),
+        UiNodeAdd {
+            style: patch(serde_json::json!({ "width": 10, "height": 10 })),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("added after clear");
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(3)), Some([0.0, 0.0, 10.0, 10.0]));
+}
+
+#[test]
+fn duplicate_and_zero_ids_are_refused() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    assert!(tree
+        .add(UiNode(0), UiNode(0), UiNodeAdd::default())
+        .is_err());
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 10, "height": 10 }),
+    );
+    assert!(tree
+        .add(
+            UiNode(1),
+            UiNode(0),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 10, "height": 10 })),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    assert!(tree
+        .add(
+            UiNode(2),
+            UiNode(1),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 10, "height": 10 })),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_ok());
+}
+
+#[test]
+fn json_values_parse_into_the_style_types() {
+    assert_eq!(
+        serde_json::from_str::<UiVal>("12").unwrap(),
+        UiVal::Px(12.0)
+    );
+    assert_eq!(
+        serde_json::from_str::<UiVal>("\"auto\"").unwrap(),
+        UiVal::Auto
+    );
+    assert_eq!(
+        serde_json::from_str::<UiVal>("\"50%\"").unwrap(),
+        UiVal::Percent(50.0)
+    );
+    assert!(serde_json::from_str::<UiVal>("\"half\"").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<UiEdges>("8").unwrap(),
+        UiEdges([8.0; 4])
+    );
+    assert_eq!(
+        serde_json::from_str::<UiEdges>("[1, 2, 3, 4]").unwrap(),
+        UiEdges([1.0, 2.0, 3.0, 4.0])
+    );
+    assert!(serde_json::from_str::<UiEdges>("[1, 2, 3]").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<UiInset>("\"auto\"").unwrap(),
+        UiInset([UiVal::Auto; 4])
+    );
+    assert_eq!(
+        serde_json::from_str::<UiInset>("[1, \"50%\", \"auto\", 4]").unwrap(),
+        UiInset([
+            UiVal::Px(1.0),
+            UiVal::Percent(50.0),
+            UiVal::Auto,
+            UiVal::Px(4.0)
+        ])
+    );
+
+    let patch: UiStylePatch = serde_json::from_str("{\"gapRow\": 4, \"bg\": \"#FFFFFF\"}").unwrap();
+    assert_eq!(patch.gapRow, Some(4.0));
+    assert!(serde_json::from_str::<UiStylePatch>("{\"nope\": 1}").is_err());
+    assert!(serde_json::from_str::<UiStylePatch>("{\"bg\": \"#FFF\"}").is_err());
+
+    let add: UiNodeAdd = serde_json::from_str("{}").unwrap();
+    assert_eq!(add.kind().unwrap(), colina_ui::UiKind::Panel);
+    let add: UiNodeAdd = serde_json::from_str("{\"text\": \"hi\"}").unwrap();
+    assert_eq!(add.kind().unwrap(), colina_ui::UiKind::Label);
+    let add: UiNodeAdd =
+        serde_json::from_str("{\"image\": {\"asset\": \"a\", \"uv\": [0, 0, 1, 1]}}").unwrap();
+    assert_eq!(add.kind().unwrap(), colina_ui::UiKind::Image);
+    assert!(serde_json::from_str::<UiNodeAdd>("{\"unknown\": 1}").is_err());
+    let both: UiNodeAdd =
+        serde_json::from_str("{\"text\": \"hi\", \"image\": {\"asset\": \"a\"}}").unwrap();
+    assert!(both.kind().is_err());
+}
+
+#[test]
+fn json_spans_are_told_apart() {
+    let text: UiSpan =
+        serde_json::from_str("{\"t\": \"hi\", \"px\": 12, \"color\": \"#FFFFFF\"}").unwrap();
+    assert!(matches!(text, UiSpan::Text { px: Some(12.0), .. }));
+    let icon: UiSpan =
+        serde_json::from_str("{\"icon\": \"star\", \"size\": 16, \"uv\": [0, 0, 1, 1]}").unwrap();
+    assert!(matches!(icon, UiSpan::Icon { size: 16.0, .. }));
+    assert!(serde_json::from_str::<UiSpan>("{}").is_err());
+    assert!(serde_json::from_str::<UiSpan>("{\"t\": \"a\", \"icon\": \"b\"}").is_err());
+    assert!(serde_json::from_str::<UiSpan>("{\"t\": \"a\", \"size\": 4}").is_err());
+    assert!(serde_json::from_str::<UiSpan>("{\"icon\": \"a\"}").is_err());
+    assert!(serde_json::from_str::<UiSpan>("{\"icon\": \"a\", \"px\": 4}").is_err());
+    assert!(serde_json::from_str::<UiSpan>("{\"t\": \"a\", \"bogus\": 1}").is_err());
+}
+
+#[test]
+fn srgb_hex_is_converted_to_linear_once() {
+    let gray = UiColor::srgb_hex("#808080").unwrap();
+    for channel in &gray.0[..3] {
+        assert!((channel - 0.215_86).abs() < 1.0e-3, "{channel}");
+    }
+    assert_eq!(gray.0[3], 1.0);
+    let alpha = UiColor::srgb_hex("#FF000080").unwrap();
+    assert_eq!(alpha.0[0], 1.0);
+    assert!((alpha.0[3] - 128.0 / 255.0).abs() < 1.0e-6);
+    assert!(UiColor::srgb_hex("#GGGGGG").is_none());
+    assert!(UiColor::srgb_hex("808080").is_none());
+    assert!(UiColor::srgb_hex("#8080").is_none());
+    assert!(UiColor::srgb_hex("#a\u{e9}\u{e9}b").is_none());
+    assert!(serde_json::from_str::<UiColor>("\"#a\u{e9}\u{e9}b\"").is_err());
+}
+
+#[test]
+fn text_align_and_span_defaults_reach_the_text_stack() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    tree.add(
+        UiNode(1),
+        UiNode(0),
+        UiNodeAdd {
+            style: patch(
+                serde_json::json!({ "px": 20, "lineHeight": 2, "textAlign": "center", "color": "#FFFFFF" }),
+            ),
+            text: Some(UiContent::Spans(vec![UiSpan::Text {
+                text: "x".to_owned(),
+                px: None,
+                color: None,
+            }])),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("label added");
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 200.0, 40.0]));
+    assert_eq!(text.seen.last().unwrap().len(), 1);
+}

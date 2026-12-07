@@ -28,6 +28,8 @@
 | fontdb | 0.23.0（`default-features = false`，只开 `std`；经 cosmic-text 的 `std` 特性连带启用 `memmap`（含 `fs`），本仓不调文件加载路径，字体只以字节进入；传递 tinyvec 1.13.3） | MIT | 字体面数据库：从宿主字节解析 face、族名与 PostScript 名 |
 | swash | 0.2.10（经 cosmic-text 的 `swash` 特性启用；`render` + `scale`，传递 zeno / yazi / ttf-parser 0.25.1） | Apache-2.0 OR MIT | 字形轮廓光栅化成 alpha 位图（glyph 图集的像素来源） |
 | ttf-parser | 0.25.1（`colina-text` 的直接依赖；默认特性全开，与 swash / fontdb 闭包里的是同一份） | MIT OR Apache-2.0 | 字体准入校验：在 fontdb 只读表目录之外，解析 face 与逐字形包围盒，拦下会 panic 文本栈的损坏 |
+| taffy | 0.16.1（`default-features = false`，只开 `std` + `taffy_tree` + `flexbox`；不开 grid 与 block；传递 slotmap 1.1.1（Zlib）与闭包内已有的 rustc-hash） | MIT | 面板层节点树的 flexbox 布局（`colina-ui` 叶子 crate 的唯一布局实现） |
+| colina-placeholder.ttf（`assets/fonts/`，本仓生成） | 由 `tools/make-placeholder-font.py` 生成并入库，1172 B | 无第三方内容（字形矩形由脚本写出） | 富文本行内图标的占位字形：`U+E000+i`，1 em 宽的空字形，只整形不光栅化 |
 | schemars | 1.2.3（默认特性 derive + std） | MIT | 宿主载荷类型的 JSON Schema 派生（生成物入库） |
 | ts-rs | 12.0.1（`default-features = false`，仅 `serde-compat`） | MIT | 宿主载荷类型的 TypeScript 声明生成（生成物入库） |
 | uuid | 1.28.0（workspace 声明 features = serde；`colina-asset` 另开 v7，wasm32 目标再加 js（uuid 的 wasm-bindgen / js-sys 依赖是目标门控）。native 闭包经 v7 传递引入 `getrandom 0.4.3`（此前经 bevy_asset / bevy_reflect / bevy_scene 已在闭包内，可用 `cargo tree -p colina-engine -i getrandom@0.4.3` 查到）。红线只禁 `colina-engine` 直接依赖随机源） | Apache-2.0 OR MIT | `AssetGuid` 资产 GUID 类型（parse / display / serde）与资产管线里的 UUID v7 生成 |

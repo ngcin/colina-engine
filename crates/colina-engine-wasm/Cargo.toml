@@ -2,7 +2,7 @@
 name = "colina-engine-wasm"
 version = "0.1.0"
 edition = "2021"
-description = "colina wasm host: AppSim + canvas viewport, exposed to JS via wasm-bindgen (no UI)"
+description = "colina wasm host: AppSim + canvas viewport + runtime panel layer, exposed to JS via wasm-bindgen"
 license.workspace = true
 publish.workspace = true
 
@@ -16,14 +16,15 @@ colina-binding = { path = "../colina-binding" }
 colina-render = { path = "../colina-render" }
 colina-asset = { path = "../colina-asset" }
 colina-text = { path = "../colina-text" }
+colina-ui = { path = "../colina-ui" }
 bevy_ecs = { workspace = true }
 glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 wgpu = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
 serde-wasm-bindgen = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }

@@ -6,7 +6,7 @@
 //! `colina_render::Renderer`, so the canvas viewport and the native shell
 //! cannot drift apart.
 
-use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols};
+use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols, UiCols};
 use colina_render::{Renderer, Target, TextureFilter};
 use web_sys::HtmlCanvasElement;
 
@@ -251,11 +251,19 @@ impl CanvasRenderer {
         self.renderer.upload_text_atlas(page, width, height, rgba)
     }
 
+    /// The surface size in pixels: what a frame draws into, and what the
+    /// panel layer computes its logical viewport from.
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Draw one frame and present it (see [`Renderer::render`]).
     pub fn render(
         &mut self,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
         text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
     ) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -275,6 +283,7 @@ impl CanvasRenderer {
                 cols,
                 overlay,
                 text,
+                ui,
             )?;
         }
         self.queue.present(frame);

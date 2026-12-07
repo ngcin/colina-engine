@@ -14,7 +14,9 @@ pub mod ledger;
 pub mod palette;
 pub mod reference;
 pub mod renderer;
+pub mod ui;
 
 pub use capture::{backend_label, Captured};
 pub use ledger::{GpuKind, GpuLedger, Tracked};
 pub use renderer::{Renderer, Target, TextureFilter};
+pub use ui::{pack_ui_quads, UiRun, UiTextureKey, UI_INSTANCE_FLOATS};

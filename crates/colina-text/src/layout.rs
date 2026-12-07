@@ -22,8 +22,9 @@ const TAB_WIDTH: u16 = 8;
 
 /// Whether `c` separates paragraphs (Unicode Bidi class B). The text stack
 /// asserts a single paragraph direction per shaped line, so each one is
-/// shaped on its own line.
-fn is_paragraph_break(c: char) -> bool {
+/// shaped on its own line. Rich labels share the predicate and turn each
+/// separator into a space instead.
+pub(crate) fn is_paragraph_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}')
 }
 
