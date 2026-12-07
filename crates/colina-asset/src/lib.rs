@@ -1,5 +1,6 @@
 //! colina asset pipeline: file identity, sidecar metadata, the generated
-//! index, the PNG importer and the baked-texture loader.
+//! index, the PNG importer, multi-image atlas packing and the baked-texture
+//! loader.
 //!
 //! The crate is IO-free by design: a host scans directories, reads and writes
 //! files and feeds bytes in. Every entry point is a pure transform, and
@@ -12,16 +13,22 @@ pub mod baked;
 pub mod index;
 pub mod loader;
 pub mod meta;
+pub mod pack;
 pub mod project;
 pub mod texture;
 
-pub use baked::{decode_baked, encode_baked, BakedError, BakedTexture, TextureRegion, MAX_REGIONS};
+pub use baked::{
+    decode_baked, encode_baked, BakedError, BakedTexture, TexturePart, TextureRegion,
+    BLOCK_VERSION, MAX_PACK_PARTS, MAX_REGIONS, SINGLE_VERSION,
+};
 pub use index::{AssetIndex, IndexRebuild, IndexedAsset};
 pub use loader::{LoadState, TextureLibrary};
 pub use meta::{
-    meta_path, parse_meta, write_meta, AssetMeta, AtlasGrid, MetaError, TextureFilterSetting,
-    TextureImportSettings, KIND_TEXTURE, META_FORMAT, META_SUFFIX, META_VERSION,
+    meta_path, parse_meta, validate_pack_name, write_meta, AssetMeta, AtlasGrid, MetaError,
+    TextureFilterSetting, TextureImportSettings, KIND_TEXTURE, MAX_PACK_NAME, META_FORMAT,
+    META_SUFFIX, META_VERSION,
 };
+pub use pack::{pack_textures, PackError, PackSource, MAX_PACK_SOURCES, MAX_SOURCE_DIM, PADDING};
 pub use project::{
     parse_project, write_project, ProjectError, ProjectManifest, PROJECT_FILE, PROJECT_FORMAT,
     PROJECT_VERSION,

@@ -759,6 +759,7 @@ impl EngineHost {
             filter,
             rgba: image.rgba,
             regions,
+            parts: Vec::new(),
         };
         encode_baked(&texture).map_err(|error| JsValue::from_str(&error.to_string()))
     }

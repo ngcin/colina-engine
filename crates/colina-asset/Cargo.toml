@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 colina-engine = { path = "../colina-engine" }
 colina-save = { path = "../colina-save" }
+guillotiere = { workspace = true }
 png = "0.18"
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -90,6 +90,40 @@ impl AtlasGrid {
     }
 }
 
+/// Longest accepted pack group name, in bytes.
+pub const MAX_PACK_NAME: usize = 64;
+
+/// Validate one pack group name: a file stem beside the sources, never a path.
+/// The importer builds `<directory>/<pack>.baked` from it, so separators and a
+/// leading dot (hidden file, `..`) are refused here, before any host joins it.
+pub fn validate_pack_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_PACK_NAME {
+        return Err(format!(
+            "pack name must be 1..={MAX_PACK_NAME} bytes, got {}",
+            name.len()
+        ));
+    }
+    if name.starts_with('.') {
+        return Err(format!("pack name {name:?} must not start with a dot"));
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(format!(
+            "pack name {name:?} must not contain a path separator"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "pack name {name:?} must not contain control characters"
+        ));
+    }
+    if name.trim() != name {
+        return Err(format!(
+            "pack name {name:?} must not start or end with whitespace"
+        ));
+    }
+    Ok(())
+}
+
 /// Importer settings for a texture asset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextureImportSettings {
@@ -101,6 +135,10 @@ pub struct TextureImportSettings {
     /// Grid slicing; `None` imports the image as one whole-texture region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atlas: Option<AtlasGrid>,
+    /// Pack group: sources in the same directory naming the same group are
+    /// baked into one `<pack>.baked` atlas. `None` keeps a whole-file bake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -110,6 +148,7 @@ impl Default for TextureImportSettings {
         Self {
             filter: TextureFilterSetting::Nearest,
             atlas: None,
+            pack: None,
             extra: Map::new(),
         }
     }
@@ -162,6 +201,8 @@ pub enum MetaError {
     UnsupportedVersion(u32),
     /// The import block declares an atlas grid outside the axis range.
     Atlas(String),
+    /// The import block declares an unusable pack group name.
+    Pack(String),
 }
 
 impl std::fmt::Display for MetaError {
@@ -176,6 +217,7 @@ impl std::fmt::Display for MetaError {
                 ".meta version {version} is not supported (expected {META_VERSION})"
             ),
             Self::Atlas(err) => write!(f, ".meta atlas settings are invalid: {err}"),
+            Self::Pack(err) => write!(f, ".meta pack settings are invalid: {err}"),
         }
     }
 }
@@ -213,8 +255,13 @@ pub fn parse_meta(text: &str) -> Result<AssetMeta, MetaError> {
     serde_json::from_value(value)
         .map_err(|err| MetaError::Json(err.to_string()))
         .and_then(|meta: AssetMeta| {
-            if let Some(grid) = meta.import.as_ref().and_then(|import| import.atlas) {
-                AtlasGrid::check_axes(grid.columns, grid.rows).map_err(MetaError::Atlas)?;
+            if let Some(import) = meta.import.as_ref() {
+                if let Some(grid) = import.atlas {
+                    AtlasGrid::check_axes(grid.columns, grid.rows).map_err(MetaError::Atlas)?;
+                }
+                if let Some(pack) = import.pack.as_deref() {
+                    validate_pack_name(pack).map_err(MetaError::Pack)?;
+                }
             }
             Ok(meta)
         })
@@ -291,6 +338,31 @@ mod tests {
         }
         .validate(4096, 1)
         .is_err());
+    }
+
+    #[test]
+    fn pack_group_round_trips_and_validates() {
+        let mut meta = AssetMeta::texture(guid(10), TextureFilterSetting::Nearest);
+        meta.import.as_mut().expect("import settings").pack = Some("hud".to_owned());
+        let parsed = parse_meta(&write_meta(&meta)).expect("round trip parses");
+        assert_eq!(
+            parsed
+                .import
+                .as_ref()
+                .and_then(|import| import.pack.as_deref()),
+            Some("hud")
+        );
+
+        for bad in ["", ".hidden", "a/b", "a\\b", "tab\tname", " hud "] {
+            let mut meta = AssetMeta::texture(guid(11), TextureFilterSetting::Nearest);
+            meta.import.as_mut().expect("import settings").pack = Some(bad.to_owned());
+            assert!(
+                matches!(parse_meta(&write_meta(&meta)), Err(MetaError::Pack(_))),
+                "{bad:?} must be refused"
+            );
+        }
+        assert!(validate_pack_name(&"a".repeat(MAX_PACK_NAME)).is_ok());
+        assert!(validate_pack_name(&"a".repeat(MAX_PACK_NAME + 1)).is_err());
     }
 
     #[test]

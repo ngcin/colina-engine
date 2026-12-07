@@ -48,6 +48,7 @@ fn the_largest_legal_texture_still_round_trips() {
             },
         )
         .expect("the grid divides the image"),
+        parts: Vec::new(),
     };
     assert_eq!(texture.regions.len(), MAX_REGIONS);
     let bytes = encode_baked(&texture).expect("encode");

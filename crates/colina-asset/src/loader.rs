@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use colina_engine::AssetGuid;
 
-use crate::baked::{decode_baked, BakedTexture};
+use crate::baked::{decode_baked, BakedTexture, TextureRegion, MAX_PACK_PARTS};
 
 /// Renderer texture-slot table size (`colina-render` rejects slot numbers at
 /// or above this bound); the loader hands out slots from 1 because slot 0 is
@@ -94,17 +94,20 @@ impl TextureLibrary {
             .map_or(0, |entry| entry.regions.len())
     }
 
-    /// Assets that currently hold a renderer slot: a successful first upload
+    /// Renderer slots currently holding a texture: a successful first upload
     /// binds one, and only a failed first load or read gives it back. A pending
-    /// load holds none; a reload keeps its slot throughout.
+    /// load holds none; a reload keeps its slot throughout. Only distinct
+    /// slots count: every GUID of a packed atlas shares one upload, so the
+    /// number matches the GPU's texture count, which is what the host's play
+    /// accounting shifts by.
     pub fn bound_count(&self) -> u32 {
-        let count = self
+        let slots: std::collections::BTreeSet<u32> = self
             .entries
             .values()
-            .filter(|entry| entry.slot.is_some())
-            .count();
+            .filter_map(|entry| entry.slot)
+            .collect();
         // Slots are capped by MAX_SLOTS, so the count fits a u32.
-        u32::try_from(count).unwrap_or(u32::MAX)
+        u32::try_from(slots.len()).unwrap_or(u32::MAX)
     }
 
     /// Start the first load of one asset. `Unloaded` and `Failed` may start; a
@@ -165,6 +168,12 @@ impl TextureLibrary {
                 return Err(reason);
             }
         };
+        if !texture.parts.is_empty() {
+            let reason =
+                format!("texture {guid} is a packed atlas; load it with the pack entry points");
+            self.fail_after(guid, previous_slot, reason.clone());
+            return Err(reason);
+        }
         let slot = match previous_slot {
             Some(slot) => slot,
             None => match self.alloc_slot() {
@@ -190,6 +199,180 @@ impl TextureLibrary {
         entry.regions = region_uvs(&texture);
         entry.error = None;
         Ok(slot)
+    }
+
+    /// Start the first load of a packed atlas. One request covers every GUID
+    /// the pack carries; all members must be unloaded or failed, and none may
+    /// already hold a slot of its own.
+    pub fn begin_pack(&mut self, guids: &[AssetGuid]) -> Result<(), String> {
+        check_pack(guids)?;
+        for guid in guids {
+            match self.state(*guid) {
+                LoadState::Unloaded | LoadState::Failed => {}
+                LoadState::Importing => return Err(format!("texture {guid} is already loading")),
+                LoadState::Ready => return Err(format!("texture {guid} is already loaded")),
+            }
+        }
+        for guid in guids {
+            let entry = self.entries.entry(*guid).or_default();
+            entry.state = LoadState::Importing;
+            entry.slot = None;
+            entry.regions.clear();
+            entry.error = None;
+        }
+        Ok(())
+    }
+
+    /// Refresh a bound packed atlas. Every member must be ready on one shared
+    /// slot; the slot and the previous regions stay until `finish_pack`
+    /// succeeds.
+    pub fn reload_pack(&mut self, guids: &[AssetGuid]) -> Result<(), String> {
+        check_pack(guids)?;
+        let mut slot = None;
+        for guid in guids {
+            if self.state(*guid) != LoadState::Ready {
+                return Err(format!(
+                    "texture {guid} is {}, load it before reloading",
+                    self.state(*guid).as_str()
+                ));
+            }
+            let member = self.entries.get(guid).and_then(|entry| entry.slot);
+            match (slot, member) {
+                (None, Some(member)) => slot = Some(member),
+                (Some(shared), Some(member)) if shared == member => {}
+                _ => {
+                    return Err(format!(
+                        "pack members are not bound to one texture slot ({guid})"
+                    ))
+                }
+            }
+        }
+        for guid in guids {
+            let entry = self.entries.entry(*guid).or_default();
+            entry.state = LoadState::Importing;
+            entry.error = None;
+        }
+        Ok(())
+    }
+
+    /// Hand over the baked atlas a pending pack request produced. Decoding,
+    /// the part check or the upload failing moves a first load to `Failed` and
+    /// returns the reason; a reload failure keeps the previous pixels, slot
+    /// and regions bound. The upload runs once for the whole pack.
+    pub fn finish_pack<F>(
+        &mut self,
+        guids: &[AssetGuid],
+        baked: &[u8],
+        upload: F,
+    ) -> Result<u32, String>
+    where
+        F: FnOnce(&BakedTexture, u32) -> Result<(), String>,
+    {
+        check_pack(guids)?;
+        for guid in guids {
+            if self.state(*guid) != LoadState::Importing {
+                return Err(format!(
+                    "texture {guid} is {}, call begin_pack or reload_pack first",
+                    self.state(*guid).as_str()
+                ));
+            }
+        }
+        let previous_slot = self.entries.get(&guids[0]).and_then(|entry| entry.slot);
+        if let Some(shared) = previous_slot {
+            for guid in guids {
+                if self.entries.get(guid).and_then(|entry| entry.slot) != Some(shared) {
+                    let reason = format!(
+                        "pack members are not bound to one texture slot before loading ({guid})"
+                    );
+                    self.fail_pack(guids, reason.clone());
+                    return Err(reason);
+                }
+            }
+        }
+
+        let texture = match decode_baked(baked) {
+            Ok(texture) => texture,
+            Err(err) => {
+                let reason = err.to_string();
+                self.fail_pack(guids, reason.clone());
+                return Err(reason);
+            }
+        };
+        if texture.parts.is_empty() {
+            let reason = "this bake carries no pack parts; load it as a single texture".to_owned();
+            self.fail_pack(guids, reason.clone());
+            return Err(reason);
+        }
+        let mut missing = None;
+        for guid in guids {
+            match texture.part(*guid) {
+                Some(part) if texture.part_regions(part).is_some() => {}
+                _ => {
+                    missing = Some(*guid);
+                    break;
+                }
+            }
+        }
+        if let Some(guid) = missing {
+            let reason = format!("the bake carries no usable part for GUID {guid}");
+            self.fail_pack(guids, reason.clone());
+            return Err(reason);
+        }
+        if let Some(extra) = texture
+            .parts
+            .iter()
+            .find(|part| !guids.contains(&part.guid))
+        {
+            let reason = format!(
+                "the bake carries a part for GUID {} that the request did not name",
+                extra.guid
+            );
+            self.fail_pack(guids, reason.clone());
+            return Err(reason);
+        }
+
+        let slot = match previous_slot {
+            Some(slot) => slot,
+            None => match self.alloc_slot() {
+                Ok(slot) => slot,
+                Err(reason) => {
+                    self.fail_pack(guids, reason.clone());
+                    return Err(reason);
+                }
+            },
+        };
+        if let Err(reason) = upload(&texture, slot) {
+            if previous_slot.is_none() {
+                self.release_slot(slot);
+            }
+            self.fail_pack(guids, reason.clone());
+            return Err(reason);
+        }
+        for guid in guids {
+            // The part and its slice were checked above and by decode.
+            let regions = texture
+                .part(*guid)
+                .and_then(|part| texture.part_regions(part))
+                .map(|rects| region_uvs_of(&texture, rects))
+                .unwrap_or_default();
+            let entry = self.entries.entry(*guid).or_default();
+            entry.state = LoadState::Ready;
+            entry.slot = Some(slot);
+            entry.regions = regions;
+            entry.error = None;
+        }
+        Ok(slot)
+    }
+
+    /// Report a read that will produce no bytes for a packed atlas. A failed
+    /// first load drops every member to `Failed`; a failed refresh keeps the
+    /// last good bake for every member.
+    pub fn fail_pack(&mut self, guids: &[AssetGuid], reason: impl Into<String>) {
+        let reason = reason.into();
+        for guid in guids {
+            let previous_slot = self.entries.get(guid).and_then(|entry| entry.slot);
+            self.fail_after(*guid, previous_slot, reason.clone());
+        }
     }
 
     /// Report a read that will produce no bytes (missing file, lost access).
@@ -265,12 +448,36 @@ impl TextureLibrary {
     }
 }
 
+/// A pack request is a non-empty list of distinct GUIDs, one per source.
+fn check_pack(guids: &[AssetGuid]) -> Result<(), String> {
+    if guids.is_empty() {
+        return Err("a pack needs at least one GUID".to_owned());
+    }
+    if guids.len() > MAX_PACK_PARTS {
+        return Err(format!(
+            "{} GUIDs are above the {MAX_PACK_PARTS}-part limit",
+            guids.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for guid in guids {
+        if !seen.insert(*guid) {
+            return Err(format!("GUID {guid} appears twice in one pack"));
+        }
+    }
+    Ok(())
+}
+
 /// UV rectangle of every region in texture space (0..1, top-left origin).
 fn region_uvs(texture: &BakedTexture) -> Vec<[f32; 4]> {
+    region_uvs_of(texture, &texture.regions)
+}
+
+/// UV rectangles of one part's regions in the atlas.
+fn region_uvs_of(texture: &BakedTexture, regions: &[TextureRegion]) -> Vec<[f32; 4]> {
     let width = texture.width.max(1) as f32;
     let height = texture.height.max(1) as f32;
-    texture
-        .regions
+    regions
         .iter()
         .map(|region| {
             [
@@ -300,6 +507,7 @@ mod tests {
             filter: TextureFilterSetting::Nearest,
             rgba: vec![1, 2, 3, 255],
             regions: Vec::new(),
+            parts: Vec::new(),
         })
         .expect("encode")
     }
@@ -324,6 +532,7 @@ mod tests {
                     height: 1,
                 },
             ],
+            parts: Vec::new(),
         })
         .expect("encode")
     }
@@ -508,6 +717,171 @@ mod tests {
             1,
             "a failed reload keeps the last good slot"
         );
+    }
+
+    fn pack_bake(a: AssetGuid, b: AssetGuid) -> Vec<u8> {
+        use crate::pack::{pack_textures, PackSource};
+        use crate::texture::TextureImage;
+        let image = |seed: u8| TextureImage {
+            width: 2,
+            height: 2,
+            rgba: vec![seed; 16],
+        };
+        let sources = [
+            PackSource {
+                guid: a,
+                filter: TextureFilterSetting::Nearest,
+                image: image(1),
+                grid: None,
+            },
+            PackSource {
+                guid: b,
+                filter: TextureFilterSetting::Nearest,
+                image: image(2),
+                grid: None,
+            },
+        ];
+        encode_baked(&pack_textures(&sources).expect("pack")).expect("encode")
+    }
+
+    #[test]
+    fn a_pack_binds_every_part_to_one_slot() {
+        let mut library = TextureLibrary::new();
+        let (a, b) = (guid(1), guid(2));
+        let baked = pack_bake(a, b);
+        library.begin_pack(&[a, b]).expect("begin");
+        assert_eq!(library.state(a), LoadState::Importing);
+        assert_eq!(library.finish_pack(&[a, b], &baked, upload), Ok(1));
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.state(b), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(1));
+        assert_eq!(library.slot(b), Some(1));
+        assert_eq!(library.bound_count(), 1, "one upload for the whole pack");
+        assert_eq!(library.region_count(a), 1);
+        assert_eq!(library.region_count(b), 1);
+        let bindings: Vec<_> = library.bindings().collect();
+        assert_eq!(bindings.len(), 2);
+        assert!(bindings.iter().all(|(_, slot, regions)| *slot == 1
+            && regions.len() == 1
+            && regions[0] != [0.0, 0.0, 1.0, 1.0]));
+        assert_ne!(
+            bindings[0].2, bindings[1].2,
+            "each part keeps its own UV rectangle"
+        );
+    }
+
+    #[test]
+    fn a_pack_reload_keeps_its_slot_and_last_good_pixels() {
+        let mut library = TextureLibrary::new();
+        let (a, b) = (guid(1), guid(2));
+        library.begin_pack(&[a, b]).expect("begin");
+        library
+            .finish_pack(&[a, b], &pack_bake(a, b), upload)
+            .expect("finish");
+        let before = library.bindings().collect::<Vec<_>>();
+
+        library.reload_pack(&[a, b]).expect("reload");
+        assert_eq!(library.state(a), LoadState::Importing);
+        library.fail_pack(&[a, b], "baked file not found");
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(1));
+        assert_eq!(library.bindings().collect::<Vec<_>>(), before);
+
+        library.reload_pack(&[a, b]).expect("reload again");
+        assert!(library.finish_pack(&[a, b], b"not baked", upload).is_err());
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.state(b), LoadState::Ready);
+        assert_eq!(library.bindings().collect::<Vec<_>>(), before);
+        assert!(library.error(a).is_some());
+    }
+
+    #[test]
+    fn a_failed_pack_first_load_returns_the_slot() {
+        let mut library = TextureLibrary::new();
+        let (a, b) = (guid(1), guid(2));
+        library.begin_pack(&[a, b]).expect("begin");
+        assert!(library
+            .finish_pack(
+                &[a, b],
+                &pack_bake(a, b),
+                |_, _| Err("no device".to_owned())
+            )
+            .is_err());
+        assert_eq!(library.state(a), LoadState::Failed);
+        assert_eq!(library.state(b), LoadState::Failed);
+        assert_eq!(library.slot(a), None);
+        assert_eq!(library.bound_count(), 0);
+
+        // The refused number is handed back; the next first load reuses it.
+        library.begin(a).expect("retry as a single texture");
+        assert_eq!(library.finish(a, &baked(), upload), Ok(1));
+    }
+
+    #[test]
+    fn finish_refuses_a_packed_atlas() {
+        let mut library = TextureLibrary::new();
+        let a = guid(1);
+        let baked = pack_bake(a, guid(2));
+        library.begin(a).expect("begin");
+        let refused = library.finish(a, &baked, upload);
+        assert!(
+            matches!(&refused, Err(reason) if reason.contains("packed atlas")),
+            "{refused:?}"
+        );
+        assert_eq!(library.state(a), LoadState::Failed);
+    }
+
+    #[test]
+    fn a_pack_request_must_match_the_bake() {
+        let (a, b, c) = (guid(1), guid(2), guid(3));
+
+        // The bake carries a part the request did not name.
+        let mut library = TextureLibrary::new();
+        library.begin_pack(&[a]).expect("begin");
+        let refused = library.finish_pack(&[a], &pack_bake(a, b), upload);
+        assert!(
+            matches!(&refused, Err(reason) if reason.contains(&b.to_string())),
+            "{refused:?}"
+        );
+        assert_eq!(library.state(a), LoadState::Failed);
+
+        // The bake misses a requested part.
+        let mut library = TextureLibrary::new();
+        library.begin_pack(&[a, c]).expect("begin");
+        assert!(library
+            .finish_pack(&[a, c], &pack_bake(a, b), upload)
+            .is_err());
+        assert_eq!(library.state(a), LoadState::Failed);
+        assert_eq!(library.state(c), LoadState::Failed);
+
+        // A single-image bake cannot serve a pack request.
+        let mut library = TextureLibrary::new();
+        library.begin_pack(&[a, b]).expect("begin");
+        assert!(library.finish_pack(&[a, b], &baked(), upload).is_err());
+        assert_eq!(library.state(a), LoadState::Failed);
+    }
+
+    #[test]
+    fn begin_and_reload_packs_require_consistent_members() {
+        let (a, b) = (guid(1), guid(2));
+        let mut library = TextureLibrary::new();
+        library.begin(a).expect("begin a");
+        assert!(
+            library.begin_pack(&[a, b]).is_err(),
+            "a pending member cannot join a pack"
+        );
+
+        library.finish(a, &baked(), upload).expect("finish a");
+        assert!(
+            library.begin_pack(&[a, b]).is_err(),
+            "a bound member cannot join a pack"
+        );
+        assert!(
+            library.reload_pack(&[a, b]).is_err(),
+            "a pack reload needs every member ready"
+        );
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.state(b), LoadState::Unloaded);
     }
 
     #[test]

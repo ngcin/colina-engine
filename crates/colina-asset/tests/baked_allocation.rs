@@ -6,7 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use colina_asset::baked::{BLOCK_TYPE, BLOCK_VERSION};
+use colina_asset::baked::{BLOCK_TYPE, SINGLE_VERSION};
 use colina_asset::{decode_baked, BakedError, TextureRegion, MAX_REGIONS};
 use serde::Serialize;
 
@@ -80,7 +80,7 @@ fn a_region_table_over_the_cap_is_refused_with_a_bounded_heap() {
             rgba: vec![0, 0, 0, 255],
             regions,
         };
-        let block = colina_save::block(BLOCK_TYPE, BLOCK_VERSION, &body).expect("block");
+        let block = colina_save::block(BLOCK_TYPE, SINGLE_VERSION, &body).expect("block");
         drop(body);
         colina_save::encode(&[block], 3).expect("encode")
     };
