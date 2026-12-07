@@ -14,8 +14,16 @@
 //!   [`colina_engine::TextQuad`]s, each carrying its world rectangle, the atlas
 //!   rectangle it samples and the tint.
 //!
-//! Fail-soft (B4): malformed font bytes are an `Err`, missing glyphs are
-//! skipped and counted, and no data-driven path panics.
+//! Fail-soft: malformed font bytes are an `Err` and leave the font table
+//! unchanged, missing glyphs are skipped and counted, and no data-driven path
+//! panics. Admission parses the face with an OpenType parser and refuses the
+//! damage that would panic the stack later: a table directory out of tag
+//! order (the metric reader finds tables by binary search), a face without
+//! horizontal metrics, a glyph record shaped like one that trips the outline
+//! reader, and a glyph outline beyond 8 ems (the rasterizer works in fixed
+//! point and would overflow). This is not immunity to every kind of damage:
+//! the two parsers can disagree about a corrupt glyph, and the checks cover
+//! the shapes seen, not a proof.
 
 mod atlas;
 mod faces;

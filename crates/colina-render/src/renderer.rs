@@ -569,25 +569,8 @@ impl Renderer {
                 let page_w = atlas.width.max(1) as f32;
                 let page_h = atlas.height.max(1) as f32;
                 for quad in text_quads {
-                    // First-party display data; a degenerate or non-finite
-                    // quad is dropped instead of poisoning the buffer.
                     let width = quad.x1 - quad.x0;
                     let height = quad.y1 - quad.y0;
-                    let finite = [
-                        quad.x0,
-                        quad.y0,
-                        quad.x1,
-                        quad.y1,
-                        quad.atlas[0],
-                        quad.atlas[1],
-                        quad.atlas[2],
-                        quad.atlas[3],
-                    ]
-                    .iter()
-                    .all(|value| value.is_finite());
-                    if !finite || width <= 0.0 || height <= 0.0 {
-                        continue;
-                    }
                     push_instance(
                         &mut self.pack,
                         quad.x0 + width / 2.0,

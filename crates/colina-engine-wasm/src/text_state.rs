@@ -33,9 +33,11 @@ pub struct TextState {
     /// Whether the renderer holds a page. Once true it stays true: a grown
     /// page replaces the textures in place.
     uploaded: bool,
-    /// Last layout errors, newest last, bounded so a broken label cannot grow
-    /// the list without bound.
+    /// Last frame's layout errors, newest last, bounded so a broken label
+    /// cannot grow the list without bound.
     errors: Vec<String>,
+    /// Glyphs the page has skipped since the process started (a cache key it
+    /// was asked for and could not place); a running count, not this frame's.
     skipped: u32,
 }
 
@@ -140,36 +142,45 @@ impl TextState {
 
     /// Lay every label out and upload the page if a glyph was added. The
     /// upload closure is the host's renderer call; labels that fail to lay out
-    /// are reported and skipped, the rest still draw.
+    /// are reported and skipped, the rest still draw. `errors` describes this
+    /// frame's failures only; `skipped` stays the page's running count.
     pub fn prepare(
         &mut self,
         upload: impl FnOnce(u32, u32, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         self.quads.clear();
         self.skipped = 0;
+        self.errors.clear();
         // Nothing to draw and no page yet: a host that never shows text never
         // pays for a glyph page (and play accounting never sees one appear).
         if self.labels.is_empty() && !self.uploaded {
             return Ok(());
         }
-        // Take the labels out while laying out: the faces and the page are
-        // borrowed mutably in the same loop.
-        let labels = std::mem::take(&mut self.labels);
-        for (&id, label) in &labels {
+        // Disjoint fields: the page and the shaping state are borrowed mutably
+        // while the labels are read, and a panic during layout leaves the
+        // labels where they are.
+        let Self {
+            faces,
+            atlas,
+            labels,
+            quads,
+            errors,
+            ..
+        } = self;
+        for (&id, label) in labels.iter() {
             match layout_line(
-                &mut self.faces,
-                &mut self.atlas,
+                faces,
+                atlas,
                 label.face,
                 &label.text,
                 label.px,
                 label.tint,
                 (label.x, label.y),
             ) {
-                Ok(layout) => self.quads.extend_from_slice(&layout.quads),
-                Err(error) => self.record_error(format!("label {id}: {error}")),
+                Ok(layout) => quads.extend_from_slice(&layout.quads),
+                Err(error) => record_error(errors, format!("label {id}: {error}")),
             }
         }
-        self.labels = labels;
         self.skipped = u32::try_from(self.atlas.skipped()).unwrap_or(u32::MAX);
         if self.atlas.dirty() || !self.uploaded {
             let (width, height) = self.atlas.size();
@@ -217,13 +228,14 @@ impl TextState {
             .get_mut(&id)
             .ok_or_else(|| format!("no text label {id}"))
     }
+}
 
-    fn record_error(&mut self, message: String) {
-        if self.errors.len() >= MAX_ERRORS {
-            self.errors.remove(0);
-        }
-        self.errors.push(message);
+/// Keep the newest [`MAX_ERRORS`] messages; older ones drop.
+fn record_error(errors: &mut Vec<String>, message: String) {
+    if errors.len() >= MAX_ERRORS {
+        errors.remove(0);
     }
+    errors.push(message);
 }
 
 fn check_point(x: f32, y: f32) -> Result<(), String> {
@@ -243,7 +255,8 @@ fn check_px(px: f32) -> Result<(), String> {
 }
 
 /// What the host reports about text: counts are JS numbers, `atlas` the
-/// uploaded page size once the renderer holds one.
+/// uploaded page size once the renderer holds one, `errors` this frame's
+/// layout failures, `skipped` the page's running skip count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextCounts {
     pub faces: u32,
@@ -253,4 +266,128 @@ pub struct TextCounts {
     pub skipped: u32,
     pub atlas: Option<(u32, u32)>,
     pub errors: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FONT: &[u8] = include_bytes!("../../colina-text/tests/fonts/Latin-subset.ttf");
+
+    fn state_with_font() -> (TextState, u32) {
+        let mut state = TextState::new();
+        let face = state.load_font(FONT).expect("the fixture font loads");
+        (state, face)
+    }
+
+    #[test]
+    fn a_font_alone_creates_no_page() {
+        let (mut state, _face) = state_with_font();
+        let mut uploads = 0;
+        state
+            .prepare(|_, _, _| {
+                uploads += 1;
+                Ok(())
+            })
+            .expect("an idle frame is not an error");
+        assert_eq!(uploads, 0, "no labels and no page: nothing to upload");
+        assert!(!state.has_page());
+    }
+
+    #[test]
+    fn a_label_uploads_the_page_once_and_a_clean_frame_repeats_nothing() {
+        let (mut state, face) = state_with_font();
+        state
+            .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        let mut uploads = 0;
+        state
+            .prepare(|width, height, rgba| {
+                uploads += 1;
+                assert_eq!(rgba.len(), (width * height * 4) as usize);
+                Ok(())
+            })
+            .expect("the page uploads");
+        assert_eq!(uploads, 1);
+        assert!(state.has_page());
+        assert_eq!(state.counts().quads, 2, "both letters lay out");
+        state
+            .prepare(|_, _, _| {
+                uploads += 1;
+                Ok(())
+            })
+            .expect("an unchanged page needs no upload");
+        assert_eq!(uploads, 1, "a clean page is not uploaded again");
+    }
+
+    #[test]
+    fn a_failed_upload_keeps_the_labels_and_retries() {
+        let (mut state, face) = state_with_font();
+        state
+            .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        let error = state
+            .prepare(|_, _, _| Err("no device".to_owned()))
+            .expect_err("the upload failure reaches the host");
+        assert_eq!(error, "no device");
+        assert_eq!(state.counts().labels, 1, "the label survives");
+        assert!(!state.has_page());
+        let mut uploads = 0;
+        state
+            .prepare(|_, _, _| {
+                uploads += 1;
+                Ok(())
+            })
+            .expect("the retry uploads");
+        assert_eq!(uploads, 1, "the page is uploaded on the next frame");
+        assert!(state.has_page());
+    }
+
+    #[test]
+    fn label_edits_validate_their_arguments() {
+        let (mut state, face) = state_with_font();
+        let id = state
+            .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        assert!(state.set_label_text(id, "Ho".to_owned()).is_ok());
+        assert!(state.set_label_position(id, f32::NAN, 0.0).is_err());
+        assert!(state.set_label_size(id, 0.0).is_err());
+        assert!(state.set_label_size(id, 1024.0).is_err());
+        assert!(state
+            .set_label_tint(id, [1.0, f32::INFINITY, 0.0, 1.0])
+            .is_err());
+        assert_eq!(state.counts().labels, 1, "a rejected edit keeps the label");
+        assert!(!state.remove_label(999), "an unknown id removes nothing");
+        assert!(state.remove_label(id));
+        assert_eq!(state.counts().labels, 0);
+    }
+
+    #[test]
+    fn a_bad_face_or_point_is_refused_at_add() {
+        let (mut state, _face) = state_with_font();
+        assert!(state.add_label(9, "Hi".to_owned(), 0.0, 0.0, 16.0).is_err());
+        assert!(state
+            .add_label(0, "Hi".to_owned(), 0.0, f32::NAN, 16.0)
+            .is_err());
+        assert!(state.add_label(0, "Hi".to_owned(), 0.0, 0.0, 0.0).is_err());
+        assert_eq!(state.counts().labels, 0);
+    }
+
+    #[test]
+    fn errors_keep_the_newest_eight_and_clear_each_frame() {
+        let mut state = TextState::new();
+        let mut errors = Vec::new();
+        for index in 0..10 {
+            record_error(&mut errors, format!("error {index}"));
+        }
+        assert_eq!(errors.len(), MAX_ERRORS);
+        assert_eq!(errors.first().map(String::as_str), Some("error 2"));
+        assert_eq!(errors.last().map(String::as_str), Some("error 9"));
+        state.errors = errors;
+        state.prepare(|_, _, _| Ok(())).expect("an idle frame");
+        assert!(
+            state.counts().errors.is_empty(),
+            "a new frame clears the previous frame's errors"
+        );
+    }
 }

@@ -4,6 +4,42 @@ use colina_text::{layout_line, FaceId, Faces, GlyphAtlas, MAX_PAGE};
 
 const FONT: &[u8] = include_bytes!("fonts/Latin-subset.ttf");
 
+/// File offset of a table's data, read from the fixture's table directory.
+fn table_offset(font: &[u8], tag: &[u8; 4]) -> usize {
+    let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    for index in 0..count {
+        let entry = 12 + index * 16;
+        if &font[entry..entry + 4] == tag {
+            let offset = u32::from_be_bytes(font[entry + 8..entry + 12].try_into().unwrap());
+            return offset as usize;
+        }
+    }
+    panic!("the fixture has no {} table", String::from_utf8_lossy(tag));
+}
+
+/// A copy of the fixture that shapes exactly twice as wide: the glyphs are
+/// designed on a 2048 em, so halving `head.unitsPerEm` doubles every advance;
+/// the weight moves from the fixture's 500 to 700 so the two faces differ in
+/// the selection attributes as well.
+fn taller_and_bolder() -> Vec<u8> {
+    let mut font = FONT.to_vec();
+    let head = table_offset(&font, b"head");
+    font[head + 18..head + 20].copy_from_slice(&1024u16.to_be_bytes());
+    let os2 = table_offset(&font, b"OS/2");
+    font[os2 + 4..os2 + 6].copy_from_slice(&700u16.to_be_bytes());
+    font
+}
+
+/// Horizontal extent of "text": from the first quad's left edge to the last
+/// quad's right edge.
+fn width_of(faces: &mut Faces, atlas: &mut GlyphAtlas, face: FaceId, text: &str) -> f32 {
+    let layout =
+        layout_line(faces, atlas, face, text, 16.0, [1.0; 4], (0.0, 0.0)).expect("shaping works");
+    let first = layout.quads.first().expect("the text draws");
+    let last = layout.quads.last().expect("the text draws");
+    last.x1 - first.x0
+}
+
 fn loaded() -> (Faces, FaceId) {
     let mut faces = Faces::new();
     let face = faces.add_face(FONT).expect("the fixture font loads");
@@ -249,5 +285,191 @@ fn explicit_line_breaks_stack_lines() {
     assert!(
         (0.0..3.0).contains(&h.x0) && (0.0..3.0).contains(&i.x0),
         "both lines start at the origin: {h:?} {i:?}"
+    );
+}
+
+#[test]
+fn corrupt_table_records_are_refused_and_leave_the_table_empty() {
+    let mut faces = Faces::new();
+    // The table directory is valid, so fontdb admits the face; its `maxp`
+    // tag is broken, which the OpenType parser must reject.
+    let mut broken = FONT.to_vec();
+    broken[12 + 16 * 13 + 2] = b'$'; // maxp's tag
+    assert!(
+        faces.add_face(&broken).is_err(),
+        "a face without a parseable maxp table is refused"
+    );
+    assert!(faces.is_empty(), "a refused face is not admitted");
+
+    // The `loca` table offset points into unrelated bytes: the glyph records
+    // it yields start like a glyph that declares no contours and carry data,
+    // which the rasterizer reads out of bounds.
+    let mut broken = FONT.to_vec();
+    broken[12 + 16 * 12 + 10] = 0x6a; // loca's table offset
+    assert!(
+        faces.add_face(&broken).is_err(),
+        "a face whose glyph offsets are corrupt is refused"
+    );
+    assert!(faces.is_empty(), "a refused face is not admitted");
+}
+
+#[test]
+fn a_directory_out_of_tag_order_is_refused() {
+    // The metric reader finds its tables by binary search over the directory,
+    // so one byte in the tag of an unrelated table hides `hhea` and `hmtx`
+    // from it while a linear scan still finds them.
+    let mut broken = FONT.to_vec();
+    let count = usize::from(u16::from_be_bytes([broken[4], broken[5]]));
+    let entry = (0..count)
+        .find(|index| &broken[12 + 16 * index..16 + 16 * index] == b"hdmx")
+        .expect("the fixture has an hdmx table");
+    broken[12 + 16 * entry] = b'i'; // 'hdmx' -> 'idmx'
+    let mut faces = Faces::new();
+    assert!(
+        faces.add_face(&broken).is_err(),
+        "a directory out of tag order is refused"
+    );
+    assert!(faces.is_empty(), "a refused face is not admitted");
+}
+
+#[test]
+fn a_glyph_beyond_the_extent_limit_is_refused() {
+    // The rasterizer works in fixed point, so a glyph whose outline reaches
+    // absurd coordinates overflows it instead of drawing nothing. Shrinking
+    // the em from 2048 to the smallest legal 16 puts every glyph of the
+    // fixture past the limit without touching its outlines.
+    let mut broken = FONT.to_vec();
+    let head = table_offset(&broken, b"head");
+    broken[head + 18..head + 20].copy_from_slice(&16u16.to_be_bytes());
+    let mut faces = Faces::new();
+    let error = faces
+        .add_face(&broken)
+        .expect_err("a face with glyphs beyond the limit is refused");
+    assert!(
+        error.contains("ems"),
+        "the error names the extent rule: {error}"
+    );
+    assert!(faces.is_empty(), "a refused face is not admitted");
+}
+
+#[test]
+fn paragraph_separators_start_new_lines() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::new();
+    // The Hebrew letter is outside the subset (it shapes as .notdef, counted
+    // as a skip, not drawn); it is here because its right-to-left paragraph
+    // is what used to trip the text stack's one-direction-per-line assertion.
+    for text in ["A\u{2029}י", "A\rי", "A\u{85}י"] {
+        let layout = layout_line(
+            &mut faces,
+            &mut atlas,
+            face,
+            text,
+            16.0,
+            [1.0; 4],
+            (0.0, 0.0),
+        )
+        .unwrap_or_else(|error| panic!("{text:?} shapes: {error}"));
+        assert_eq!(layout.quads.len(), 1, "{text:?} keeps the Latin line");
+        assert_eq!(layout.skipped, 1, "{text:?} drops the uncovered glyph");
+    }
+    // With a covered second line each separator really starts a new line: the
+    // second quad sits below the first instead of sharing its baseline.
+    for text in ["A\u{2029}B", "A\rB", "A\u{85}B"] {
+        let layout = layout_line(
+            &mut faces,
+            &mut atlas,
+            face,
+            text,
+            16.0,
+            [1.0; 4],
+            (0.0, 0.0),
+        )
+        .unwrap_or_else(|error| panic!("{text:?} shapes: {error}"));
+        assert_eq!(layout.quads.len(), 2, "{text:?} draws two lines");
+        assert!(
+            layout.quads[1].y0 > layout.quads[0].y0,
+            "{text:?} stacks the second line below the first"
+        );
+    }
+    // A CRLF pair is one break, not two.
+    let layout = layout_line(
+        &mut faces,
+        &mut atlas,
+        face,
+        "A\r\nB",
+        16.0,
+        [1.0; 4],
+        (0.0, 0.0),
+    )
+    .expect("CRLF shapes");
+    assert_eq!(layout.quads.len(), 2, "CRLF is a single line break");
+    assert!(layout.quads[1].y0 > layout.quads[0].y0);
+}
+
+#[test]
+fn tabs_advance_the_pen_in_monospace_steps() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::new();
+    let layout = layout_line(
+        &mut faces,
+        &mut atlas,
+        face,
+        "AB\tCD",
+        16.0,
+        [1.0; 4],
+        (0.0, 0.0),
+    )
+    .expect("tabs shape");
+    assert_eq!(layout.quads.len(), 4, "the tab itself has no ink");
+    let xs = layout.quads.iter().map(|quad| quad.x0).collect::<Vec<_>>();
+    assert!(
+        xs.windows(2).all(|pair| pair[1] > pair[0]),
+        "the pen advances left to right across the tab: {xs:?}"
+    );
+}
+
+#[test]
+fn faces_in_one_family_keep_their_own_metrics() {
+    let variant = taller_and_bolder();
+    let mut faces = Faces::new();
+    let regular = faces.add_face(FONT).expect("the fixture loads");
+    let bigger = faces
+        .add_face(&variant)
+        .expect("the variant loads beside it");
+    assert_eq!(faces.len(), 2);
+
+    let mut atlas = GlyphAtlas::new();
+    let regular_width = width_of(&mut faces, &mut atlas, regular, "III");
+    let bigger_width = width_of(&mut faces, &mut atlas, bigger, "III");
+    let ratio = bigger_width / regular_width;
+    assert!(
+        (1.8..=2.2).contains(&ratio),
+        "the 1024 em face draws about twice as wide: {ratio}"
+    );
+
+    // Loading the variant alone fits the same face, so its width is the same.
+    let mut alone_faces = Faces::new();
+    let alone = alone_faces.add_face(&variant).expect("the variant loads");
+    let alone_width = width_of(&mut alone_faces, &mut GlyphAtlas::new(), alone, "III");
+    assert!(
+        (bigger_width - alone_width).abs() < 0.01,
+        "selection by weight reaches the same face in either table: {bigger_width} vs {alone_width}"
+    );
+
+    assert!(
+        faces.add_face(&variant).is_err(),
+        "the same face twice is refused"
+    );
+    assert_eq!(faces.len(), 2, "the refused duplicate is not admitted");
+}
+
+#[test]
+fn a_page_cap_rounds_down_to_a_power_of_two() {
+    let atlas = GlyphAtlas::with_page(20);
+    let (width, height) = atlas.size();
+    assert!(
+        width <= 16 && height <= 16,
+        "a cap of 20 never yields a 32x32 page: {width}x{height}"
     );
 }

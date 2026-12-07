@@ -2,8 +2,8 @@
 //!
 //! Shaping goes through the text stack with `Shaping::Basic`: the face the
 //! host loaded and no cross-face fallback beyond what that face covers, which
-//! is what "this label uses this font" means for a game UI. Explicit line
-//! breaks (`\n`) start a new line at a fixed line step; there is no wrapping,
+//! is what "this label uses this font" means for a game UI. Every paragraph
+//! separator starts a new line at a fixed line step; there is no wrapping,
 //! alignment or bidi paragraphs in this path.
 
 use colina_engine::TextQuad;
@@ -15,6 +15,42 @@ use crate::faces::{FaceId, Faces};
 /// Line step as a multiple of the pixel size: ascender to descender plus air,
 /// fixed so a line's position never depends on which glyphs it holds.
 const LINE_STEP: f32 = 1.2;
+
+/// Tab stop width in spaces. The text stack divides by it, so zero would turn
+/// every pen position after a tab into NaN.
+const TAB_WIDTH: u16 = 8;
+
+/// Whether `c` separates paragraphs (Unicode Bidi class B). The text stack
+/// asserts a single paragraph direction per shaped line, so each one is
+/// shaped on its own line.
+fn is_paragraph_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}')
+}
+
+/// Split at every paragraph separator without allocating; `\r\n` is one break.
+fn split_lines(text: &str) -> impl Iterator<Item = &str> + '_ {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let line = rest?;
+        let mut end = line.len();
+        let mut next_start = None;
+        for (at, c) in line.char_indices() {
+            if is_paragraph_break(c) {
+                end = at;
+                let mut after = at + c.len_utf8();
+                if c == '\r' && line[after..].starts_with('\n') {
+                    after += 1;
+                }
+                next_start = Some(after);
+                break;
+            }
+        }
+        rest = next_start
+            .filter(|&after| after < line.len())
+            .map(|after| &line[after..]);
+        Some(&line[..end])
+    })
+}
 
 /// The quads one string produced, plus what did not make it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -31,7 +67,7 @@ pub struct LineLayout {
 ///
 /// Errors are the caller's arguments (an unknown face, a size outside
 /// 1..=512, a non-finite origin); a well-formed request with missing glyphs
-/// still returns quads and counts the skips (B4).
+/// still returns quads and counts the skips.
 pub fn layout_line(
     faces: &mut Faces,
     atlas: &mut GlyphAtlas,
@@ -44,10 +80,10 @@ pub fn layout_line(
     if faces.is_empty() {
         return Err("no font face is loaded".to_owned());
     }
-    let family = faces
-        .family(face)
-        .ok_or_else(|| format!("no font face {}", face.index()))?
-        .to_owned();
+    let face = faces
+        .face(face)
+        .ok_or_else(|| format!("no font face {}", face.index()))?;
+    let family = face.family.to_owned();
     if !(px.is_finite() && (1.0..=512.0).contains(&px)) {
         return Err(format!(
             "text size must be 1..=512 pixels per unit, got {px}"
@@ -57,12 +93,18 @@ pub fn layout_line(
         return Err("text origin must be finite".to_owned());
     }
 
-    let attrs = Attrs::new().family(Family::Name(&family));
+    // The selection attributes carry the face's own weight, style and
+    // stretch, so several faces of one family shape with the right one.
+    let attrs = Attrs::new()
+        .family(Family::Name(&family))
+        .weight(face.weight)
+        .style(face.style)
+        .stretch(face.stretch);
     let attrs_list = AttrsList::new(&attrs);
     let line_step = px * LINE_STEP;
     let mut layout = LineLayout::default();
 
-    for (line_index, line_text) in text.split('\n').enumerate() {
+    for (line_index, line_text) in split_lines(text).enumerate() {
         if line_text.is_empty() {
             continue;
         }
@@ -71,7 +113,7 @@ pub fn layout_line(
             line_text,
             &attrs_list,
             Shaping::Basic,
-            0,
+            TAB_WIDTH,
         );
         let lines = shaped.layout(
             px,

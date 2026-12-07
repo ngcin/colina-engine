@@ -96,10 +96,12 @@ impl GlyphAtlas {
         Self::with_page(MAX_PAGE)
     }
 
-    /// A blank page that never grows past `max_page` (clamped to 16..=2048):
-    /// a host with a memory budget, and tests that fill a page on purpose.
+    /// A blank page that never grows past `max_page` (clamped to 16..=2048,
+    /// rounded down to a power of two so growth never steps over it): a host
+    /// with a memory budget, and tests that fill a page on purpose.
     pub fn with_page(max_page: u32) -> Self {
         let max_page = max_page.clamp(16, MAX_PAGE);
+        let max_page = 1 << max_page.ilog2();
         let edge = START_PAGE.min(max_page);
         Self {
             width: edge,
@@ -184,7 +186,7 @@ impl GlyphAtlas {
         };
         let expected = (width as usize) * (height as usize);
         if image.data.len() < expected {
-            // B4: a truncated raster is skipped, never indexed out of range.
+            // Fail-soft: a truncated raster is skipped, never indexed out of range.
             return GlyphDraw::Skipped;
         }
         for row in 0..height {
