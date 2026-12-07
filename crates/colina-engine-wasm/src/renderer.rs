@@ -235,14 +235,15 @@ impl CanvasRenderer {
         );
     }
 
-    /// Upload the host's glyph page (see [`Renderer::upload_text_atlas`]).
+    /// Upload one host glyph page (see [`Renderer::upload_text_atlas`]).
     pub fn upload_text_atlas(
         &mut self,
+        page: u32,
         width: u32,
         height: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
-        self.renderer.upload_text_atlas(width, height, rgba)
+        self.renderer.upload_text_atlas(page, width, height, rgba)
     }
 
     pub fn render(

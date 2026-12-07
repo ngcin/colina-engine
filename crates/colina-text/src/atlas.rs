@@ -1,16 +1,18 @@
-//! One RGBA8 glyph page.
+//! Bounded multipage RGBA8 glyph atlas.
 //!
 //! Glyphs are rasterized on demand at the size shaping asked for, quantized
 //! to the same subpixel bins the text stack uses (the cache key includes
-//! them), and packed into an integer grid: left to right, one pixel of
-//! spacing, new shelf when the row is full. The page grows by powers of two up
-//! to [`MAX_PAGE`]; a glyph that still does not fit is skipped and counted, so
-//! a hostile or enormous text never stops a frame.
+//! them), and packed into integer grids: left to right, one pixel of spacing,
+//! new shelf when a row is full. Every page grows by powers of two up to
+//! [`MAX_PAGE`]. When a page is full a new one opens, up to [`MAX_PAGES`]; past
+//! that the page used least recently is cleared and reused (page-level LRU).
+//! A page used in the current frame is never cleared, so quads already laid
+//! out this frame keep pointing at live texels.
 //!
 //! Pixels are white with the rasterized alpha in the fourth channel, so the
 //! renderer's tint multiplies into a glyph's coverage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cosmic_text::{CacheKey, SwashCache, SwashContent};
 
@@ -18,17 +20,22 @@ use crate::faces::Faces;
 
 /// Largest page edge. WebGL2 guarantees 2048 for a 2D texture.
 pub const MAX_PAGE: u32 = 2048;
-/// The page a new atlas starts with.
+/// Most pages one atlas may hold. At 2048x2048 RGBA8 this bounds the page
+/// pixels at 64 MiB.
+pub const MAX_PAGES: usize = 4;
+/// The edge a new (or recycled) page starts with.
 const START_PAGE: u32 = 256;
 /// Empty pixels kept between glyphs on both axes.
 const PADDING: u32 = 1;
 
-/// Where one glyph sits: its rectangle in the page, in pixels, and the offset
-/// of its bitmap from the pen position (`left`) and from the baseline (`top`),
-/// in pixels. The bitmap's top-left corner is at `pen + left`,
-/// `baseline - top`.
+/// Where one glyph sits: the page it belongs to, its rectangle in that page
+/// in pixels, and the offset of its bitmap from the pen position (`left`) and
+/// from the baseline (`top`), in pixels. The bitmap's top-left corner is at
+/// `pen + left`, `baseline - top`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtlasSlot {
+    /// Index into the atlas pages; the renderer samples that page.
+    pub page: u32,
     pub x: u32,
     pub y: u32,
     pub width: u32,
@@ -54,167 +61,65 @@ impl AtlasSlot {
 /// What one shaped glyph became.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlyphDraw {
-    /// The glyph has ink: its bitmap is in the page.
+    /// The glyph has ink: its bitmap is in a page.
     Bitmap(AtlasSlot),
     /// The glyph is legitimately blank (a space, a combining mark with no
     /// ink): nothing to draw, and not a skip.
     Blank,
-    /// The glyph has ink the page cannot hold (missing face, color bitmap,
-    /// truncated raster, full page).
+    /// The glyph has no usable bitmap (missing face, color bitmap, truncated
+    /// raster) or no page could hold it this frame.
     Skipped,
 }
 
-/// The glyph page and its cache.
-pub struct GlyphAtlas {
+/// What rasterizing one cache key produced. `Full` is transient (retry when
+/// the capacity changes); the other outcomes are cached forever.
+enum Rasterized {
+    Bitmap(AtlasSlot),
+    Blank,
+    Permanent,
+    Full,
+}
+
+/// What placing one bitmap produced. `TooLarge` can never fit any page.
+enum Placement {
+    Slot(AtlasSlot),
+    Full,
+    TooLarge,
+}
+
+/// One packed page: its pixels, the shelf cursor and the frame it last served.
+struct Page {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
-    /// Every glyph ever asked for. Cached so a bad glyph is not re-rasterized
-    /// every frame.
-    slots: BTreeMap<CacheKey, GlyphDraw>,
-    rasterizer: SwashCache,
+    dirty: bool,
     shelf_y: u32,
     shelf_height: u32,
     cursor_x: u32,
-    /// Largest edge growth may reach: [`MAX_PAGE`] unless a host capped it.
-    max_page: u32,
-    dirty: bool,
-    rasterized: u64,
-    skipped: u64,
+    /// Frame number of the last glyph placed here or read from its cache;
+    /// the eviction order is `(last_used, page index)`.
+    last_used: u64,
 }
 
-impl Default for GlyphAtlas {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GlyphAtlas {
-    /// A blank page. It is dirty from the start, so the first upload hands the
-    /// renderer a page even before any glyph is drawn.
-    pub fn new() -> Self {
-        Self::with_page(MAX_PAGE)
-    }
-
-    /// A blank page that never grows past `max_page` (clamped to 16..=2048,
-    /// rounded down to a power of two so growth never steps over it): a host
-    /// with a memory budget, and tests that fill a page on purpose.
-    pub fn with_page(max_page: u32) -> Self {
-        let max_page = max_page.clamp(16, MAX_PAGE);
-        let max_page = 1 << max_page.ilog2();
-        let edge = START_PAGE.min(max_page);
+impl Page {
+    fn new(edge: u32) -> Self {
         Self {
             width: edge,
             height: edge,
             pixels: vec![0; (edge * edge * 4) as usize],
-            slots: BTreeMap::new(),
-            rasterizer: SwashCache::new(),
+            dirty: true,
             shelf_y: 0,
             shelf_height: 0,
             cursor_x: 0,
-            max_page,
-            dirty: true,
-            rasterized: 0,
-            skipped: 0,
+            last_used: 0,
         }
-    }
-
-    /// Page size in texels.
-    pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    /// The whole page as tightly packed RGBA8 (`width * height * 4` bytes).
-    pub fn pixels(&self) -> &[u8] {
-        &self.pixels
-    }
-
-    /// Whether the pixels changed since the last [`Self::clear_dirty`].
-    pub fn dirty(&self) -> bool {
-        self.dirty
-    }
-
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
-    }
-
-    /// Glyphs that made it into the page.
-    pub fn rasterized(&self) -> u64 {
-        self.rasterized
-    }
-
-    /// Glyphs asked for that no bitmap was placed for.
-    pub fn skipped(&self) -> u64 {
-        self.skipped
-    }
-
-    /// Rasterize one shaped glyph on first use.
-    ///
-    /// The key comes from the text stack's own `PhysicalGlyph`, so it carries
-    /// the font, glyph, size and subpixel position the bitmap is rendered at.
-    pub fn glyph(&mut self, faces: &mut Faces, key: CacheKey) -> GlyphDraw {
-        if let Some(cached) = self.slots.get(&key) {
-            return *cached;
-        }
-        let draw = self.rasterize(faces, key);
-        match draw {
-            GlyphDraw::Bitmap(_) => self.rasterized += 1,
-            GlyphDraw::Blank => {}
-            GlyphDraw::Skipped => self.skipped += 1,
-        }
-        self.slots.insert(key, draw);
-        draw
-    }
-
-    fn rasterize(&mut self, faces: &mut Faces, key: CacheKey) -> GlyphDraw {
-        let size = f32::from_bits(key.font_size_bits);
-        if !(size.is_finite() && size > 0.0) {
-            return GlyphDraw::Skipped;
-        }
-        let Some(image) = self.rasterizer.get_image_uncached(faces.system_mut(), key) else {
-            return GlyphDraw::Skipped;
-        };
-        let (width, height) = (image.placement.width, image.placement.height);
-        if width == 0 || height == 0 {
-            return GlyphDraw::Blank;
-        }
-        if image.content != SwashContent::Mask {
-            return GlyphDraw::Skipped;
-        }
-        let Some((x, y)) = self.place(width, height) else {
-            return GlyphDraw::Skipped;
-        };
-        let expected = (width as usize) * (height as usize);
-        if image.data.len() < expected {
-            // Fail-soft: a truncated raster is skipped, never indexed out of range.
-            return GlyphDraw::Skipped;
-        }
-        for row in 0..height {
-            for col in 0..width {
-                let alpha = image.data[(row * width + col) as usize];
-                let offset = (((y + row) * self.width + x + col) * 4) as usize;
-                self.pixels[offset] = 255;
-                self.pixels[offset + 1] = 255;
-                self.pixels[offset + 2] = 255;
-                self.pixels[offset + 3] = alpha;
-            }
-        }
-        self.dirty = true;
-        GlyphDraw::Bitmap(AtlasSlot {
-            x,
-            y,
-            width,
-            height,
-            left: image.placement.left,
-            top: image.placement.top,
-        })
     }
 
     /// Place a `width` x `height` bitmap in the grid, growing the page when the
-    /// remaining space is too small. `None` when even the largest page cannot
+    /// remaining space is too small. `None` when even the capped page cannot
     /// hold it.
-    fn place(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
-        if width > self.max_page || height > self.max_page {
+    fn place(&mut self, width: u32, height: u32, max_page: u32) -> Option<(u32, u32)> {
+        if width > max_page || height > max_page {
             return None;
         }
         loop {
@@ -232,20 +137,20 @@ impl GlyphAtlas {
                 self.cursor_x = width + PADDING;
                 return Some((0, next_shelf));
             }
-            if !self.grow() {
+            if !self.grow(max_page) {
                 return None;
             }
         }
     }
 
-    /// Double the width until the page is [`MAX_PAGE`] wide, then the height.
+    /// Double the width until the page is `max_page` wide, then the height.
     /// Existing pixels keep their coordinates; their UVs change with the page
     /// size and are recomputed from the stored rectangles.
-    fn grow(&mut self) -> bool {
+    fn grow(&mut self, max_page: u32) -> bool {
         let (width, height) = (self.width, self.height);
-        let (new_width, new_height) = if width < self.max_page {
+        let (new_width, new_height) = if width < max_page {
             (width * 2, height)
-        } else if height < self.max_page {
+        } else if height < max_page {
             (width, height * 2)
         } else {
             return false;
@@ -263,5 +168,304 @@ impl GlyphAtlas {
         self.pixels = pixels;
         self.dirty = true;
         true
+    }
+}
+
+/// The pages and the glyph cache, bounded in both dimensions.
+pub struct GlyphAtlas {
+    pages: Vec<Page>,
+    /// Placed glyphs and permanent outcomes, keyed by the rasterization
+    /// inputs. Bitmap entries are dropped when their page is recycled.
+    slots: BTreeMap<CacheKey, GlyphDraw>,
+    /// Glyphs that did not fit at the current capacity. Cleared whenever the
+    /// capacity changes, so a transient skip is retried after growth, a new
+    /// page or an eviction.
+    space_skips: BTreeSet<CacheKey>,
+    rasterizer: SwashCache,
+    max_page: u32,
+    max_pages: usize,
+    frame: u64,
+    rasterized: u64,
+    skipped: u64,
+}
+
+impl Default for GlyphAtlas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlyphAtlas {
+    /// A blank atlas: [`MAX_PAGES`] pages, each growing to [`MAX_PAGE`]. The
+    /// first page is dirty from the start, so the first upload hands the
+    /// renderer a page even before any glyph is drawn.
+    pub fn new() -> Self {
+        Self::with_pages(MAX_PAGES, MAX_PAGE)
+    }
+
+    /// A single-page atlas whose page never grows past `max_page` (clamped to
+    /// 16..=2048, rounded down to a power of two so growth never steps over
+    /// it): the old single-page budget, kept for tests that fill a page on
+    /// purpose.
+    pub fn with_page(max_page: u32) -> Self {
+        Self::with_pages(1, max_page)
+    }
+
+    /// An atlas with at most `max_pages` pages (clamped to 1..=[`MAX_PAGES`]),
+    /// each capped at `max_page`. The first page always exists.
+    pub fn with_pages(max_pages: usize, max_page: u32) -> Self {
+        let max_page = max_page.clamp(16, MAX_PAGE);
+        let max_page = 1 << max_page.ilog2();
+        let max_pages = max_pages.clamp(1, MAX_PAGES);
+        let edge = START_PAGE.min(max_page);
+        Self {
+            pages: vec![Page::new(edge)],
+            slots: BTreeMap::new(),
+            space_skips: BTreeSet::new(),
+            rasterizer: SwashCache::new(),
+            max_page,
+            max_pages,
+            frame: 0,
+            rasterized: 0,
+            skipped: 0,
+        }
+    }
+
+    /// Advance the frame counter. A host calls this once before laying out a
+    /// frame; pages touched after the call are safe from eviction until the
+    /// next call.
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+    }
+
+    /// Page 0's size in texels. Kept as the single-page accessor; use
+    /// [`Self::page_size`] for any page.
+    pub fn size(&self) -> (u32, u32) {
+        (self.pages[0].width, self.pages[0].height)
+    }
+
+    /// Page 0's pixels as tightly packed RGBA8. Use [`Self::page_pixels`] for
+    /// any page.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pages[0].pixels
+    }
+
+    /// Whether page 0's pixels changed since the last [`Self::clear_dirty`].
+    pub fn dirty(&self) -> bool {
+        self.pages[0].dirty
+    }
+
+    /// Clear page 0's dirty bit.
+    pub fn clear_dirty(&mut self) {
+        self.pages[0].dirty = false;
+    }
+
+    /// How many pages the atlas holds now; a host uploads each one.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// One page's size in texels, `None` past [`Self::page_count`].
+    pub fn page_size(&self, page: usize) -> Option<(u32, u32)> {
+        self.pages.get(page).map(|page| (page.width, page.height))
+    }
+
+    /// One page's tightly packed RGBA8 pixels, `None` past the page count.
+    pub fn page_pixels(&self, page: usize) -> Option<&[u8]> {
+        self.pages.get(page).map(|page| page.pixels.as_slice())
+    }
+
+    /// Whether one page changed since its last [`Self::clear_page_dirty`].
+    pub fn page_dirty(&self, page: usize) -> bool {
+        self.pages.get(page).is_some_and(|page| page.dirty)
+    }
+
+    /// Clear one page's dirty bit; an out-of-range page is a no-op.
+    pub fn clear_page_dirty(&mut self, page: usize) {
+        if let Some(page) = self.pages.get_mut(page) {
+            page.dirty = false;
+        }
+    }
+
+    /// Glyph bitmaps placed so far. A glyph re-rasterized after its page was
+    /// recycled counts again.
+    pub fn rasterized(&self) -> u64 {
+        self.rasterized
+    }
+
+    /// Glyphs asked for that no bitmap was placed for, including transient
+    /// capacity skips (counted once per glyph per capacity).
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Rasterize one shaped glyph on first use.
+    ///
+    /// The key comes from the text stack's own `PhysicalGlyph`, so it carries
+    /// the font, glyph, size and subpixel position the bitmap is rendered at.
+    pub fn glyph(&mut self, faces: &mut Faces, key: CacheKey) -> GlyphDraw {
+        if let Some(cached) = self.slots.get(&key).copied() {
+            if let GlyphDraw::Bitmap(slot) = cached {
+                self.touch(slot.page);
+            }
+            return cached;
+        }
+        // A glyph that failed at this capacity is retried only after the
+        // capacity changes; until then it stays skipped without re-rasterizing.
+        if self.space_skips.contains(&key) {
+            return GlyphDraw::Skipped;
+        }
+        match self.rasterize(faces, key) {
+            Rasterized::Bitmap(slot) => {
+                self.rasterized += 1;
+                self.slots.insert(key, GlyphDraw::Bitmap(slot));
+                GlyphDraw::Bitmap(slot)
+            }
+            Rasterized::Blank => {
+                self.slots.insert(key, GlyphDraw::Blank);
+                GlyphDraw::Blank
+            }
+            Rasterized::Permanent => {
+                self.skipped += 1;
+                self.slots.insert(key, GlyphDraw::Skipped);
+                GlyphDraw::Skipped
+            }
+            Rasterized::Full => {
+                self.skipped += 1;
+                self.space_skips.insert(key);
+                GlyphDraw::Skipped
+            }
+        }
+    }
+
+    fn touch(&mut self, page: u32) {
+        if let Some(page) = self.pages.get_mut(page as usize) {
+            page.last_used = self.frame;
+        }
+    }
+
+    fn rasterize(&mut self, faces: &mut Faces, key: CacheKey) -> Rasterized {
+        let size = f32::from_bits(key.font_size_bits);
+        if !(size.is_finite() && size > 0.0) {
+            return Rasterized::Permanent;
+        }
+        let Some(image) = self.rasterizer.get_image_uncached(faces.system_mut(), key) else {
+            return Rasterized::Permanent;
+        };
+        let (width, height) = (image.placement.width, image.placement.height);
+        if width == 0 || height == 0 {
+            return Rasterized::Blank;
+        }
+        if image.content != SwashContent::Mask {
+            return Rasterized::Permanent;
+        }
+        let expected = (width as usize) * (height as usize);
+        if image.data.len() < expected {
+            // Fail-soft: a truncated raster is skipped, never indexed out of range.
+            return Rasterized::Permanent;
+        }
+        let mut slot = match self.place(width, height) {
+            Placement::Slot(slot) => slot,
+            Placement::Full => return Rasterized::Full,
+            Placement::TooLarge => return Rasterized::Permanent,
+        };
+        slot.left = image.placement.left;
+        slot.top = image.placement.top;
+        let page = &mut self.pages[slot.page as usize];
+        for row in 0..height {
+            for col in 0..width {
+                let alpha = image.data[(row * width + col) as usize];
+                let offset = (((slot.y + row) * page.width + slot.x + col) * 4) as usize;
+                page.pixels[offset] = 255;
+                page.pixels[offset + 1] = 255;
+                page.pixels[offset + 2] = 255;
+                page.pixels[offset + 3] = alpha;
+            }
+        }
+        page.dirty = true;
+        Rasterized::Bitmap(slot)
+    }
+
+    /// Find a page for a bitmap: the first page that can hold it (growing as
+    /// needed), then a new page, then the least recently used page that was
+    /// not touched this frame.
+    fn place(&mut self, width: u32, height: u32) -> Placement {
+        if width > self.max_page || height > self.max_page {
+            return Placement::TooLarge;
+        }
+        for index in 0..self.pages.len() {
+            let before = (self.pages[index].width, self.pages[index].height);
+            if let Some((x, y)) = self.pages[index].place(width, height, self.max_page) {
+                if (self.pages[index].width, self.pages[index].height) != before {
+                    // A taller page has room the last skip did not see.
+                    self.space_skips.clear();
+                }
+                self.pages[index].last_used = self.frame;
+                return Placement::Slot(AtlasSlot {
+                    page: index as u32,
+                    x,
+                    y,
+                    width,
+                    height,
+                    left: 0,
+                    top: 0,
+                });
+            }
+        }
+        if self.pages.len() < self.max_pages {
+            let edge = START_PAGE.min(self.max_page);
+            self.pages.push(Page::new(edge));
+            let index = self.pages.len() - 1;
+            // A blank page at the capped edge always holds a bitmap no larger
+            // than the cap, so this cannot fail.
+            let Some((x, y)) = self.pages[index].place(width, height, self.max_page) else {
+                return Placement::Full;
+            };
+            self.space_skips.clear();
+            self.pages[index].last_used = self.frame;
+            return Placement::Slot(AtlasSlot {
+                page: index as u32,
+                x,
+                y,
+                width,
+                height,
+                left: 0,
+                top: 0,
+            });
+        }
+        let Some(victim) = self.evict_candidate() else {
+            return Placement::Full;
+        };
+        // Recycling a page frees room for every glyph that was skipped while
+        // the atlas was full.
+        self.pages[victim] = Page::new(START_PAGE.min(self.max_page));
+        self.slots.retain(
+            |_, draw| !matches!(draw, GlyphDraw::Bitmap(slot) if slot.page as usize == victim),
+        );
+        self.space_skips.clear();
+        let Some((x, y)) = self.pages[victim].place(width, height, self.max_page) else {
+            return Placement::Full;
+        };
+        self.pages[victim].last_used = self.frame;
+        Placement::Slot(AtlasSlot {
+            page: victim as u32,
+            x,
+            y,
+            width,
+            height,
+            left: 0,
+            top: 0,
+        })
+    }
+
+    /// The page used least recently, skipping every page touched this frame:
+    /// clearing one of those would invalidate quads already emitted.
+    fn evict_candidate(&self) -> Option<usize> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.last_used < self.frame)
+            .min_by_key(|(index, page)| (page.last_used, *index))
+            .map(|(index, _)| index)
     }
 }

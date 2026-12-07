@@ -277,17 +277,21 @@ fn native_end_text_draws_above_sprites() {
         page.extend_from_slice(&clear);
     }
     renderer
-        .upload_text_atlas(2, 2, &page)
+        .upload_text_atlas(0, 2, 2, &page)
         .expect("upload the glyph page");
     let with_page = renderer.gpu_counts();
     assert_eq!(with_page.textures, before.textures + 1);
     assert_eq!(with_page.texture_views, before.texture_views + 1);
     assert_eq!(with_page.samplers, before.samplers + 1);
     assert_eq!(with_page.bind_groups, before.bind_groups + 1);
-    assert_eq!(renderer.text_atlas_size(), Some((2, 2)));
+    assert_eq!(renderer.text_atlas_size(0), Some((2, 2)));
     assert!(
-        renderer.upload_text_atlas(2, 2, &[0; 3]).is_err(),
+        renderer.upload_text_atlas(0, 2, 2, &[0; 3]).is_err(),
         "a short page is rejected"
+    );
+    assert!(
+        renderer.upload_text_atlas(64, 2, 2, &page).is_err(),
+        "a page past the table is rejected"
     );
 
     // One blue sprite covers the frame; one text quad covers its middle and
@@ -312,6 +316,7 @@ fn native_end_text_draws_above_sprites() {
         y0: 8.0,
         x1: 24.0,
         y1: 24.0,
+        page: 0,
         atlas: [0.0, 0.0, 1.0, 1.0],
         color: [1.0, 1.0, 1.0, 1.0],
     }];
@@ -348,7 +353,7 @@ fn native_end_text_draws_above_sprites() {
     }
     grown[..4].copy_from_slice(&red);
     renderer
-        .upload_text_atlas(4, 4, &grown)
+        .upload_text_atlas(0, 4, 4, &grown)
         .expect("upload the grown page");
     let shot = renderer
         .capture(32, 32, cols, None, Some(TextCols { quads: &quads }))
@@ -358,6 +363,52 @@ fn native_end_text_draws_above_sprites() {
         close(&shot.rgba[offset..offset + 4], red),
         "a grown page keeps the glyph where the quad says: {:?}",
         &shot.rgba[offset..offset + 4]
+    );
+
+    // A second page: its quads sample that page, which costs one more
+    // texture/view/sampler/bind group than the single-page upload.
+    let green = [0, 255, 0, 255];
+    let mut green_page = Vec::with_capacity(16);
+    for _ in 0..4 {
+        green_page.extend_from_slice(&green);
+    }
+    renderer
+        .upload_text_atlas(1, 2, 2, &green_page)
+        .expect("upload the second page");
+    let with_two = renderer.gpu_counts();
+    assert_eq!(with_two.textures, with_page.textures + 1);
+    assert_eq!(with_two.texture_views, with_page.texture_views + 1);
+    assert_eq!(with_two.samplers, with_page.samplers + 1);
+    assert_eq!(with_two.bind_groups, with_page.bind_groups + 1);
+    assert_eq!(renderer.text_atlas_size(1), Some((2, 2)));
+    let two_pages = [
+        quads[0],
+        TextQuad {
+            x0: 2.0,
+            y0: 2.0,
+            x1: 6.0,
+            y1: 6.0,
+            page: 1,
+            atlas: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        },
+    ];
+    let shot = renderer
+        .capture(32, 32, cols, None, Some(TextCols { quads: &two_pages }))
+        .expect("capture the two-page frame");
+    let pixel = |x: u32, y: u32| {
+        let offset = ((y * shot.width + x) * 4) as usize;
+        &shot.rgba[offset..offset + 4]
+    };
+    assert!(
+        close(pixel(3, 3), green),
+        "the second page's quad samples its own texture: {:?}",
+        pixel(3, 3)
+    );
+    assert!(
+        close(pixel(16, 16), red),
+        "the first page keeps sampling its own texture: {:?}",
+        pixel(16, 16)
     );
 }
 

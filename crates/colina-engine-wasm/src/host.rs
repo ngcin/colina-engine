@@ -234,6 +234,7 @@ struct TextReport {
     quads: u32,
     glyphs: u32,
     skipped: u32,
+    pages: u32,
     atlas: Option<TextAtlasReport>,
     errors: Vec<String>,
 }
@@ -350,8 +351,10 @@ impl EngineHost {
         // the quads with the frame.
         let text_error = {
             let Self { view, text, .. } = self;
-            text.prepare(|width, height, rgba| view.upload_text_atlas(width, height, rgba))
-                .err()
+            text.prepare(|page, width, height, rgba| {
+                view.upload_text_atlas(page, width, height, rgba)
+            })
+            .err()
         };
         let Self {
             sim,
@@ -875,7 +878,7 @@ impl EngineHost {
     }
 
     /// Text display state for host UI and the gates, shaped
-    /// `{faces,labels,quads,glyphs,skipped,atlas:{width,height}|null,errors}`.
+    /// `{faces,labels,quads,glyphs,skipped,pages,atlas:{width,height}|null,errors}`.
     pub fn text_report(&self) -> JsValue {
         let counts = self.text.counts();
         let report = TextReport {
@@ -884,6 +887,7 @@ impl EngineHost {
             quads: counts.quads,
             glyphs: counts.glyphs,
             skipped: counts.skipped,
+            pages: counts.pages,
             atlas: counts
                 .atlas
                 .map(|(width, height)| TextAtlasReport { width, height }),

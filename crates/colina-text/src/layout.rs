@@ -150,6 +150,7 @@ pub fn layout_line(
                     y0,
                     x1: x0 + slot.width as f32,
                     y1: y0 + slot.height as f32,
+                    page: slot.page,
                     atlas: slot.rect(),
                     color,
                 });

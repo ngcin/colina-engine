@@ -6,10 +6,11 @@
 //! - [`Faces`]: faces admitted from bytes a host hands in (fonts are project
 //!   data; none are compiled in and no system font directory is scanned), so
 //!   shaping is the same on every machine and on wasm.
-//! - [`GlyphAtlas`]: one RGBA8 page, glyphs rasterized on demand at a pixel
-//!   size and packed into an integer grid with one pixel of spacing. The page
-//!   grows by powers of two up to [`MAX_PAGE`]; a glyph that no longer fits is
-//!   skipped and counted.
+//! - [`GlyphAtlas`]: bounded RGBA8 pages, glyphs rasterized on demand at a
+//!   pixel size and packed into integer grids with one pixel of spacing. Each
+//!   page grows by powers of two up to [`MAX_PAGE`]; a full page opens another
+//!   one, up to [`MAX_PAGES`], and past that the least recently used page is
+//!   recycled. A glyph that still does not fit is skipped and counted.
 //! - [`layout_line`]: one string shaped through the text stack into
 //!   [`colina_engine::TextQuad`]s, each carrying its world rectangle, the atlas
 //!   rectangle it samples and the tint.
@@ -29,7 +30,7 @@ mod atlas;
 mod faces;
 mod layout;
 
-pub use atlas::{GlyphAtlas, GlyphDraw, MAX_PAGE};
+pub use atlas::{GlyphAtlas, GlyphDraw, MAX_PAGE, MAX_PAGES};
 pub use faces::{FaceId, Faces};
 pub use layout::{layout_line, LineLayout};
 

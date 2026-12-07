@@ -178,6 +178,99 @@ fn a_page_that_is_full_skips_instead_of_growing_past_its_budget() {
 }
 
 #[test]
+fn a_full_page_opens_the_next_one_and_quads_name_their_page() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::with_pages(2, 16);
+    // Far more distinct glyphs than one 16x16 page can hold.
+    let layout = layout_line(
+        &mut faces,
+        &mut atlas,
+        face,
+        "Hi42ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        16.0,
+        [1.0; 4],
+        (0.0, 0.0),
+    )
+    .expect("shaping still succeeds");
+    assert_eq!(atlas.page_count(), 2, "the second page opened");
+    assert!(!layout.quads.is_empty());
+    for quad in &layout.quads {
+        assert!(
+            quad.page < atlas.page_count() as u32,
+            "quad page {} is outside {} pages",
+            quad.page,
+            atlas.page_count()
+        );
+    }
+}
+
+#[test]
+fn pages_evict_the_least_recently_used_one() {
+    let (mut faces, face) = loaded();
+    // One 28px glyph fills a 32x32 page, so each frame below uses a whole
+    // page and the LRU order is observable.
+    let mut atlas = GlyphAtlas::with_pages(2, 32);
+    let draw = |faces: &mut Faces, atlas: &mut GlyphAtlas, text: &str| {
+        atlas.begin_frame();
+        layout_line(faces, atlas, face, text, 28.0, [1.0; 4], (0.0, 0.0))
+            .expect("shaping still succeeds")
+    };
+    let first = draw(&mut faces, &mut atlas, "H");
+    assert_eq!(first.quads.len(), 1);
+    assert_eq!(atlas.rasterized(), 1);
+    let second = draw(&mut faces, &mut atlas, "W");
+    assert_eq!(second.quads.len(), 1);
+    assert_eq!(atlas.page_count(), 2, "the second glyph opened a page");
+    assert_eq!(atlas.rasterized(), 2);
+    let third = draw(&mut faces, &mut atlas, "M");
+    assert_eq!(third.quads.len(), 1);
+    assert_eq!(atlas.rasterized(), 3, "the LRU page was recycled");
+    // H's page was the oldest, so its cached bitmap is gone: laying H out
+    // again must rasterize it again.
+    let again = draw(&mut faces, &mut atlas, "H");
+    assert_eq!(again.quads.len(), 1);
+    assert_eq!(atlas.rasterized(), 4);
+    assert_eq!(atlas.page_count(), 2);
+}
+
+#[test]
+fn a_page_used_this_frame_is_never_evicted() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::with_pages(2, 32);
+    for text in ["H", "W"] {
+        atlas.begin_frame();
+        let layout = layout_line(
+            &mut faces,
+            &mut atlas,
+            face,
+            text,
+            28.0,
+            [1.0; 4],
+            (0.0, 0.0),
+        )
+        .expect("shaping still succeeds");
+        assert_eq!(layout.quads.len(), 1, "{text} is placed");
+        assert_eq!(layout.skipped, 0);
+    }
+    atlas.begin_frame();
+    let layout = layout_line(
+        &mut faces,
+        &mut atlas,
+        face,
+        "MWH",
+        28.0,
+        [1.0; 4],
+        (0.0, 0.0),
+    )
+    .expect("shaping still succeeds");
+    assert_eq!(atlas.page_count(), 2);
+    assert_eq!(
+        layout.skipped, 1,
+        "the third glyph cannot evict a page used this frame"
+    );
+}
+
+#[test]
 fn larger_sizes_grow_the_page_and_keep_old_slots_addressable() {
     let (mut faces, face) = loaded();
     let mut atlas = GlyphAtlas::new();

@@ -31,6 +31,9 @@ const STRIDE: u64 = INSTANCE_FLOATS as u64 * 4;
 /// Slot 0 is the built-in white texture every solid sprite samples.
 const DEFAULT_TEXTURE_SLOT: u32 = 0;
 const MAX_TEXTURE_SLOTS: u32 = 1 << 12;
+/// Most glyph pages the renderer accepts; the host atlas is bounded well
+/// below this, and an out-of-range page is an error, not a large allocation.
+const MAX_TEXT_PAGES: u32 = 64;
 const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
@@ -106,9 +109,9 @@ pub struct Renderer {
     /// Kept so uploaded textures can create their bind groups after `new`.
     texture_layout: Tracked<wgpu::BindGroupLayout>,
     textures: Vec<Option<TextureEntry>>,
-    /// The glyph page text quads sample. It belongs to the renderer, not to
+    /// The glyph pages text quads sample. They belong to the renderer, not to
     /// the asset slot table: text is display data, not an asset identity.
-    text_atlas: Option<TextureEntry>,
+    text_atlases: Vec<Option<TextureEntry>>,
     instance_buffer: Tracked<wgpu::Buffer>,
     capacity: u64,
     /// Column-store -> GPU interleaved packing buffer (persistent reuse: no per-frame alloc).
@@ -116,6 +119,9 @@ pub struct Renderer {
     /// Draw runs `(texture slot, first instance)` of the last frame (persistent
     /// reuse: no per-frame alloc).
     runs: Vec<(u32, u32)>,
+    /// Text draw runs `(page, first instance)` of the last frame (persistent
+    /// reuse: no per-frame alloc).
+    text_runs: Vec<(u32, u32)>,
     view: Option<ViewSpec>,
 }
 
@@ -301,11 +307,12 @@ impl Renderer {
             camera_bind_group,
             texture_layout,
             textures,
-            text_atlas: None,
+            text_atlases: Vec::new(),
             instance_buffer,
             capacity: MAX_INSTANCES,
             pack: Vec::new(),
             runs: Vec::new(),
+            text_runs: Vec::new(),
             view: None,
         })
     }
@@ -371,15 +378,21 @@ impl Renderer {
         }
     }
 
-    /// Upload the glyph page text quads sample (RGBA8, nearest sampling). The
-    /// previous page is replaced in place, so a growing atlas never leaks GPU
-    /// objects; a bad size or buffer is an error that keeps the old page.
+    /// Upload one glyph page (RGBA8, nearest sampling). The previous page is
+    /// replaced in place, so a growing atlas never leaks GPU objects; a bad
+    /// page index, size or buffer is an error that keeps the old page.
     pub fn upload_text_atlas(
         &mut self,
+        page: u32,
         width: u32,
         height: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
+        if page >= MAX_TEXT_PAGES {
+            return Err(format!(
+                "text page {page} is outside the {MAX_TEXT_PAGES}-page table"
+            ));
+        }
         let entry = make_texture(
             &self.device,
             &self.queue,
@@ -392,14 +405,19 @@ impl Renderer {
                 filter: TextureFilter::Nearest,
             },
         )?;
-        self.text_atlas = Some(entry);
+        let index = page as usize;
+        if self.text_atlases.len() <= index {
+            self.text_atlases.resize_with(index + 1, || None);
+        }
+        self.text_atlases[index] = Some(entry);
         Ok(())
     }
 
-    /// Size of the glyph page text quads sample, if one is uploaded.
-    pub fn text_atlas_size(&self) -> Option<(u32, u32)> {
-        self.text_atlas
-            .as_ref()
+    /// Size of one glyph page, if that page is uploaded.
+    pub fn text_atlas_size(&self, page: u32) -> Option<(u32, u32)> {
+        self.text_atlases
+            .get(page as usize)
+            .and_then(Option::as_ref)
             .map(|atlas| (atlas.width, atlas.height))
     }
 
@@ -469,9 +487,9 @@ impl Renderer {
     ///
     /// Sprites with different textures are not re-sorted: the draw list is split
     /// into contiguous runs at each texture change, so overlapping sprites keep
-    /// the order `render_index` gave them. Text quads follow every sprite run
-    /// (one extra run sampling the glyph page), so text draws on top; without
-    /// an uploaded page they are skipped.
+    /// the order `render_index` gave them. Text quads follow every sprite run,
+    /// split into contiguous runs at each glyph page change, so text draws on
+    /// top in quad order; quads whose page is not uploaded are skipped.
     pub fn render(
         &mut self,
         target: Target<'_>,
@@ -511,10 +529,10 @@ impl Renderer {
 
         let mut count = 0u32;
         let mut sprite_count = 0u32;
-        let mut text_range = 0..0;
         if upper > 0 {
             self.pack.clear();
             self.runs.clear();
+            self.text_runs.clear();
             self.pack.reserve(upper as usize * INSTANCE_FLOATS);
             if let Some(o) = overlay {
                 let (r, g, b) = palette::team_color_linear(o.team);
@@ -564,29 +582,39 @@ impl Renderer {
                 );
             }
             sprite_count = (self.pack.len() / INSTANCE_FLOATS) as u32;
-            if let Some(atlas) = &self.text_atlas {
-                let start = sprite_count;
+            for quad in text_quads {
+                // A quad whose page is not uploaded is skipped; it must not
+                // leave an empty run or make the next run start in the gap.
+                let Some(atlas) = self
+                    .text_atlases
+                    .get(quad.page as usize)
+                    .and_then(Option::as_ref)
+                else {
+                    continue;
+                };
                 let page_w = atlas.width.max(1) as f32;
                 let page_h = atlas.height.max(1) as f32;
-                for quad in text_quads {
-                    let width = quad.x1 - quad.x0;
-                    let height = quad.y1 - quad.y0;
-                    push_instance(
-                        &mut self.pack,
-                        quad.x0 + width / 2.0,
-                        quad.y0 + height / 2.0,
-                        Mat2::from_cols(glam::Vec2::new(width, 0.0), glam::Vec2::new(0.0, height)),
-                        1.0,
-                        quad.color,
-                        [
-                            quad.atlas[0] / page_w,
-                            quad.atlas[1] / page_h,
-                            quad.atlas[2] / page_w,
-                            quad.atlas[3] / page_h,
-                        ],
-                    );
+                let width = quad.x1 - quad.x0;
+                let height = quad.y1 - quad.y0;
+                let start = self.pack.len() as u32 / INSTANCE_FLOATS as u32;
+                match self.text_runs.last() {
+                    Some((last, _)) if *last == quad.page => {}
+                    _ => self.text_runs.push((quad.page, start)),
                 }
-                text_range = start..(self.pack.len() / INSTANCE_FLOATS) as u32;
+                push_instance(
+                    &mut self.pack,
+                    quad.x0 + width / 2.0,
+                    quad.y0 + height / 2.0,
+                    Mat2::from_cols(glam::Vec2::new(width, 0.0), glam::Vec2::new(0.0, height)),
+                    1.0,
+                    quad.color,
+                    [
+                        quad.atlas[0] / page_w,
+                        quad.atlas[1] / page_h,
+                        quad.atlas[2] / page_w,
+                        quad.atlas[3] / page_h,
+                    ],
+                );
             }
             count = (self.pack.len() / INSTANCE_FLOATS) as u32;
             if count > 0 {
@@ -672,10 +700,23 @@ impl Renderer {
                         pass.draw(0..6, start..end);
                     }
                 }
-                if text_range.end > text_range.start {
-                    if let Some(atlas) = &self.text_atlas {
+                for (index, &(page, start)) in self.text_runs.iter().enumerate() {
+                    // Text runs sit after every sprite and are contiguous, so
+                    // the last run ends at the instance count.
+                    let end = self
+                        .text_runs
+                        .get(index + 1)
+                        .map_or(count, |(_, next_start)| *next_start);
+                    if end <= start {
+                        continue;
+                    }
+                    if let Some(atlas) = self
+                        .text_atlases
+                        .get(page as usize)
+                        .and_then(Option::as_ref)
+                    {
                         pass.set_bind_group(1, &*atlas.bind_group, &[]);
-                        pass.draw(0..6, text_range.start..text_range.end);
+                        pass.draw(0..6, start..end);
                     }
                 }
             }

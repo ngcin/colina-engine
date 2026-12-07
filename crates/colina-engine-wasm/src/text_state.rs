@@ -30,9 +30,9 @@ pub struct TextState {
     next_label: u32,
     /// Flattened quads of the last [`Self::prepare`], reused every frame.
     quads: Vec<TextQuad>,
-    /// Whether the renderer holds a page. Once true it stays true: a grown
-    /// page replaces the textures in place.
-    uploaded: bool,
+    /// Which pages the renderer holds. A page that grows or is recycled keeps
+    /// its index and is replaced in place.
+    uploaded: Vec<bool>,
     /// Last frame's layout errors, newest last, bounded so a broken label
     /// cannot grow the list without bound.
     errors: Vec<String>,
@@ -58,7 +58,7 @@ impl TextState {
             labels: BTreeMap::new(),
             next_label: 1,
             quads: Vec::new(),
-            uploaded: false,
+            uploaded: Vec::new(),
             errors: Vec::new(),
             skipped: 0,
         }
@@ -140,20 +140,24 @@ impl TextState {
         self.labels.clear();
     }
 
-    /// Lay every label out and upload the page if a glyph was added. The
-    /// upload closure is the host's renderer call; labels that fail to lay out
-    /// are reported and skipped, the rest still draw. `errors` describes this
-    /// frame's failures only; `skipped` stays the page's running count.
+    /// Lay every label out and upload every page that changed. The upload
+    /// closure is the host's renderer call, one page at a time; labels that
+    /// fail to lay out are reported and skipped, the rest still draw. `errors`
+    /// describes this frame's failures only; `skipped` stays the atlas's
+    /// running count.
     pub fn prepare(
         &mut self,
-        upload: impl FnOnce(u32, u32, &[u8]) -> Result<(), String>,
+        mut upload: impl FnMut(u32, u32, u32, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         self.quads.clear();
         self.skipped = 0;
         self.errors.clear();
+        // Page usage is per frame: a page touched below is safe from eviction
+        // until the next prepare.
+        self.atlas.begin_frame();
         // Nothing to draw and no page yet: a host that never shows text never
         // pays for a glyph page (and play accounting never sees one appear).
-        if self.labels.is_empty() && !self.uploaded {
+        if self.labels.is_empty() && !self.has_page() {
             return Ok(());
         }
         // Disjoint fields: the page and the shaping state are borrowed mutably
@@ -182,11 +186,23 @@ impl TextState {
             }
         }
         self.skipped = u32::try_from(self.atlas.skipped()).unwrap_or(u32::MAX);
-        if self.atlas.dirty() || !self.uploaded {
-            let (width, height) = self.atlas.size();
-            upload(width, height, self.atlas.pixels())?;
-            self.atlas.clear_dirty();
-            self.uploaded = true;
+        let pages = self.atlas.page_count();
+        if self.uploaded.len() < pages {
+            self.uploaded.resize(pages, false);
+        }
+        for page in 0..pages {
+            if self.uploaded[page] && !self.atlas.page_dirty(page) {
+                continue;
+            }
+            let Some((width, height)) = self.atlas.page_size(page) else {
+                continue;
+            };
+            let Some(rgba) = self.atlas.page_pixels(page) else {
+                continue;
+            };
+            upload(page as u32, width, height, rgba)?;
+            self.atlas.clear_page_dirty(page);
+            self.uploaded[page] = true;
         }
         Ok(())
     }
@@ -199,7 +215,7 @@ impl TextState {
     /// Whether the renderer holds a page (play exit reconciles GPU counts
     /// against when this turned true).
     pub fn has_page(&self) -> bool {
-        self.uploaded
+        self.uploaded.iter().any(|uploaded| *uploaded)
     }
 
     /// Counts for host UI and the gates; the report shape is the host's.
@@ -210,7 +226,13 @@ impl TextState {
             quads: self.quads.len() as u32,
             glyphs: u32::try_from(self.atlas.rasterized()).unwrap_or(u32::MAX),
             skipped: self.skipped,
-            atlas: self.uploaded.then(|| self.atlas.size()),
+            pages: self.uploaded.iter().filter(|uploaded| **uploaded).count() as u32,
+            atlas: self
+                .uploaded
+                .first()
+                .copied()
+                .unwrap_or(false)
+                .then(|| self.atlas.size()),
             errors: self.errors.clone(),
         }
     }
@@ -254,9 +276,10 @@ fn check_px(px: f32) -> Result<(), String> {
     Ok(())
 }
 
-/// What the host reports about text: counts are JS numbers, `atlas` the
-/// uploaded page size once the renderer holds one, `errors` this frame's
-/// layout failures, `skipped` the page's running skip count.
+/// What the host reports about text: counts are JS numbers, `pages` how many
+/// glyph pages the renderer holds, `atlas` page 0's size once it is uploaded,
+/// `errors` this frame's layout failures, `skipped` the atlas's running skip
+/// count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextCounts {
     pub faces: u32,
@@ -264,6 +287,7 @@ pub struct TextCounts {
     pub quads: u32,
     pub glyphs: u32,
     pub skipped: u32,
+    pub pages: u32,
     pub atlas: Option<(u32, u32)>,
     pub errors: Vec<String>,
 }
@@ -285,7 +309,7 @@ mod tests {
         let (mut state, _face) = state_with_font();
         let mut uploads = 0;
         state
-            .prepare(|_, _, _| {
+            .prepare(|_, _, _, _| {
                 uploads += 1;
                 Ok(())
             })
@@ -302,8 +326,9 @@ mod tests {
             .expect("the label is valid");
         let mut uploads = 0;
         state
-            .prepare(|width, height, rgba| {
+            .prepare(|page, width, height, rgba| {
                 uploads += 1;
+                assert_eq!(page, 0, "the first page is uploaded first");
                 assert_eq!(rgba.len(), (width * height * 4) as usize);
                 Ok(())
             })
@@ -312,12 +337,38 @@ mod tests {
         assert!(state.has_page());
         assert_eq!(state.counts().quads, 2, "both letters lay out");
         state
-            .prepare(|_, _, _| {
+            .prepare(|_, _, _, _| {
                 uploads += 1;
                 Ok(())
             })
             .expect("an unchanged page needs no upload");
         assert_eq!(uploads, 1, "a clean page is not uploaded again");
+    }
+
+    #[test]
+    fn a_full_page_opens_another_and_both_upload() {
+        let (mut state, face) = state_with_font();
+        // A 16-pixel page cannot hold the four distinct glyphs: the second
+        // page opens and each page is uploaded once.
+        state.atlas = GlyphAtlas::with_pages(2, 16);
+        state
+            .add_label(face, "Hi42".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        let mut uploads = Vec::new();
+        state
+            .prepare(|page, width, height, rgba| {
+                uploads.push((page, width, height, rgba.len()));
+                Ok(())
+            })
+            .expect("both pages upload");
+        assert_eq!(state.counts().pages, 2, "the full page opened a second one");
+        assert_eq!(uploads.len(), 2, "one upload per page");
+        assert_eq!(uploads[0].0, 0);
+        assert_eq!(uploads[1].0, 1);
+        for (page, width, height, len) in uploads {
+            assert!(page < 2);
+            assert_eq!(len, (width * height * 4) as usize);
+        }
     }
 
     #[test]
@@ -327,14 +378,14 @@ mod tests {
             .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
             .expect("the label is valid");
         let error = state
-            .prepare(|_, _, _| Err("no device".to_owned()))
+            .prepare(|_, _, _, _| Err("no device".to_owned()))
             .expect_err("the upload failure reaches the host");
         assert_eq!(error, "no device");
         assert_eq!(state.counts().labels, 1, "the label survives");
         assert!(!state.has_page());
         let mut uploads = 0;
         state
-            .prepare(|_, _, _| {
+            .prepare(|_, _, _, _| {
                 uploads += 1;
                 Ok(())
             })
@@ -384,7 +435,7 @@ mod tests {
         assert_eq!(errors.first().map(String::as_str), Some("error 2"));
         assert_eq!(errors.last().map(String::as_str), Some("error 9"));
         state.errors = errors;
-        state.prepare(|_, _, _| Ok(())).expect("an idle frame");
+        state.prepare(|_, _, _, _| Ok(())).expect("an idle frame");
         assert!(
             state.counts().errors.is_empty(),
             "a new frame clears the previous frame's errors"
