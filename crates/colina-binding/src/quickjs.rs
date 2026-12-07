@@ -96,6 +96,18 @@ pub const STRUCTURAL_CALL_STEPS: u64 = 10;
 /// already too slow for sixty frames a second.
 pub const DEFAULT_STEP_BUDGET: u64 = 1_000_000;
 
+/// Hard cap on the QuickJS heap, in bytes. A fixed budget and not a probe of
+/// host memory on purpose: scripts run inside the deterministic simulation, so
+/// the same script must hit the cap at the same allocation on every run and on
+/// every host. 64 MiB covers boot.js, a scene of tens of thousands of entities
+/// driven through `engine.spawn` (the entities themselves live in the ECS, not
+/// on the JS heap), and ordinary game logic, while a runaway allocator fails
+/// fast instead of taking the host down. Exceeding it surfaces as QuickJS's
+/// out-of-memory exception, which the existing fail-soft path turns into red
+/// text and a fuse strike; it is not a watchdog cut, because the step budget
+/// did not run out.
+const SCRIPT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
 /// Why an entry into script code failed.
 pub struct ScriptError {
     pub message: String,
@@ -118,6 +130,9 @@ impl QuickJsVm {
         // stack wraps against the wasm 1MB stack and silently loses overflow
         // detection (deep recursion becomes a hard trap instead of RangeError).
         rt.set_max_stack_size(256 * 1024);
+        // Applied before the context exists so the cap covers the whole VM
+        // (runtime, context and every script allocation), not a warmed-up one.
+        rt.set_memory_limit(SCRIPT_MEMORY_LIMIT);
         let ctx = Context::full(&rt)?;
         let steps_used = Rc::new(Cell::new(0u64));
         let step_budget = Rc::new(Cell::new(DEFAULT_STEP_BUDGET));
