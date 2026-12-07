@@ -15,6 +15,7 @@ colina-engine = { path = "../colina-engine" }
 colina-binding = { path = "../colina-binding" }
 colina-render = { path = "../colina-render" }
 colina-asset = { path = "../colina-asset" }
+colina-text = { path = "../colina-text" }
 bevy_ecs = { workspace = true }
 wgpu = { workspace = true }
 log = { workspace = true }

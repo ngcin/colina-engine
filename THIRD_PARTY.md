@@ -23,6 +23,9 @@
 | zstd | 0.13.6（经 `zstd-safe 7.4.2` 到 `zstd-sys 2.2.0+zstd.1.6.0`，内嵌 libzstd 的 C 源；wasm32 档走 `tools/zig-wasm-cc.sh`） | BSD-3-Clause（三者同）；zstd-sys 另含 BSD-2-Clause | 存档容器整层压缩：单帧、带 content checksum |
 | criterion | 0.7.0（`colina-save` 的 dev-dependency，仅非 wasm 目标；关默认特性，只开 `cargo_bench_support`；bench 专用，不进任何发布闭包） | Apache-2.0 OR MIT | 存档往返 microbench 的统计框架（`tools/bench-save.sh` 的判据来源） |
 | png | 0.18.1（`colina-asset` 的运行时依赖（纹理导入解码）+ `colina-render` 的 dev-dependency（基准截图编解码）；传递 `flate2` / `miniz_oxide` / `fdeflate` / `crc32fast` 均为宽松许可，无需放宽白名单） | MIT OR Apache-2.0 | PNG 导入解码与截图 golden 的基线读写（`tools/shot-check.sh`） |
+| cosmic-text | 0.19.0（`default-features = false`，只开 `std` + `swash`；不启 fontconfig、不扫系统字体目录；传递闭包 harfrust 0.5.2（MIT，整形）、skrifa 0.40.0 / 0.44.0、read-fonts 0.37.0 / 0.41.0、font-types 0.11.3 / 0.12.7、zeno 0.3.3、yazi 0.2.2、self_cell 1.3.0、rangemap 1.9.0、smol_str 0.3.7、rustc-hash 2.1.3、linebender_resource_handle 0.1.1、core_maths 0.1.1，均在同一白名单内） | MIT OR Apache-2.0 | 文本整形与光栅化的单一实现（`colina-text`），纯 Rust、native 与 wasm32 同源 |
+| fontdb | 0.23.0（`default-features = false`，只开 `std`，不含 `fs` / `memmap`：字体只以字节进入） | MIT | 字体面数据库：从宿主字节解析 face、族名与 PostScript 名 |
+| swash | 0.2.10（经 cosmic-text 的 `swash` 特性启用；`render` + `scale`，传递 zeno / yazi / ttf-parser 0.25.1） | Apache-2.0 OR MIT | 字形轮廓光栅化成 alpha 位图（glyph 图集的像素来源） |
 | schemars | 1.2.3（默认特性 derive + std） | MIT | 宿主载荷类型的 JSON Schema 派生（生成物入库） |
 | ts-rs | 12.0.1（`default-features = false`，仅 `serde-compat`） | MIT | 宿主载荷类型的 TypeScript 声明生成（生成物入库） |
 | uuid | 1.28.0（workspace 声明 features = serde；`colina-asset` 另开 v7，wasm32 目标再加 js（uuid 的 wasm-bindgen / js-sys 依赖是目标门控）。native 闭包经 v7 传递引入 `getrandom 0.4.3`（此前经 bevy_asset / bevy_reflect / bevy_scene 已在闭包内，可用 `cargo tree -p colina-engine -i getrandom@0.4.3` 查到）。红线只禁 `colina-engine` 直接依赖随机源） | Apache-2.0 OR MIT | `AssetGuid` 资产 GUID 类型（parse / display / serde）与资产管线里的 UUID v7 生成 |
@@ -33,3 +36,4 @@
 | js-sys | 0.3.106 | MIT OR Apache-2.0 | JS 内建类型绑定（wasm 档 QuickJS 时钟的宿主导入） |
 | console_error_panic_hook | 0.1.7 | MIT OR Apache-2.0 | wasm panic → console 红字 |
 | wasm-bindgen-test | 0.3.79 | MIT OR Apache-2.0 | wasm 测试通道：`colina-engine` 的 `det_golden` 与 `colina-binding` 的 `watchdog` 在 wasm32 上经 Node 实跑，仅 wasm32 target 的 dev-dependency，由 `tools/det-check.sh` / `tools/watchdog-check.sh` 调用；配套 wasm-bindgen-cli |
+| Roboto Medium（`Latin-subset.ttf`，测试夹具） | 32,480 B 子集，随 `crates/colina-text/tests/fonts/LICENSE-Apache-2.0.txt` 入库 | Apache-2.0 | `colina-text` 测试里的整形与光栅化夹具；生产字体一律作为项目数据运行时加载 |

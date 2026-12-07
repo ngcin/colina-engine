@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use glam::{Mat2, Vec2};
 
-use colina_engine::SpriteCols;
+use colina_engine::{SpriteCols, TextCols, TextQuad};
 use colina_render::palette::{team_color, unorm8, CLEAR_COLOR};
 use colina_render::reference::{
     upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, PROBES, RING, SPRITES, VIEW,
@@ -106,7 +106,13 @@ fn render_native_shot() -> Shot {
     );
     let frame = RefFrame::build();
     let captured = renderer
-        .capture(FRAME_WIDTH, FRAME_HEIGHT, frame.cols(), Some(frame.overlay))
+        .capture(
+            FRAME_WIDTH,
+            FRAME_HEIGHT,
+            frame.cols(),
+            Some(frame.overlay),
+            None,
+        )
         .expect("capture the reference frame");
     Shot {
         end: format!("native-{}", captured.backend),
@@ -230,7 +236,7 @@ fn native_end_texture_slots() {
         generation: 0,
     };
     let shot = renderer
-        .capture(32, 32, cols, None)
+        .capture(32, 32, cols, None, None)
         .expect("capture the fallback frame");
     let offset = (16 * 32 + 16) * 4;
     let pixel = &shot.rgba[offset..offset + 4];
@@ -242,6 +248,117 @@ fn native_end_texture_slots() {
             "released texture slot did not fall back to the team colour: {pixel:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_text_draws_above_sprites() {
+    let (device, queue) = native_device();
+    let mut renderer = colina_render::Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    // One world unit is one pixel, no letterbox: a captured pixel maps to a
+    // world point by the identity.
+    renderer.set_view(0.0, 0.0, 32.0, 32.0, 0.0, 0.0, 32.0, 32.0);
+
+    let (blue_r, blue_g, blue_b) = team_color(0);
+    let blue = [unorm8(blue_r), unorm8(blue_g), unorm8(blue_b), 255];
+    let (red_r, red_g, red_b) = team_color(1);
+    let red = [unorm8(red_r), unorm8(red_g), unorm8(red_b), 255];
+    let clear = [0, 0, 0, 0];
+    renderer
+        .upload_texture(1, 1, 1, &blue, colina_render::TextureFilter::Nearest)
+        .expect("upload the sprite texture");
+
+    let before = renderer.gpu_counts();
+    // Two rows of two texels: the red glyph texel and a transparent one.
+    let mut page = Vec::with_capacity(16);
+    for _ in 0..2 {
+        page.extend_from_slice(&red);
+        page.extend_from_slice(&clear);
+    }
+    renderer
+        .upload_text_atlas(2, 2, &page)
+        .expect("upload the glyph page");
+    let with_page = renderer.gpu_counts();
+    assert_eq!(with_page.textures, before.textures + 1);
+    assert_eq!(with_page.texture_views, before.texture_views + 1);
+    assert_eq!(with_page.samplers, before.samplers + 1);
+    assert_eq!(with_page.bind_groups, before.bind_groups + 1);
+    assert_eq!(renderer.text_atlas_size(), Some((2, 2)));
+    assert!(
+        renderer.upload_text_atlas(2, 2, &[0; 3]).is_err(),
+        "a short page is rejected"
+    );
+
+    // One blue sprite covers the frame; one text quad covers its middle and
+    // samples the red texel of the page. Text is packed after the sprites, so
+    // the overlap must show the glyph, and the sprite must show outside it.
+    let cols = SpriteCols {
+        x: &[16.0],
+        y: &[16.0],
+        prev_x: &[],
+        prev_y: &[],
+        linear: &[Mat2::IDENTITY],
+        size: &[32.0],
+        team: &[0],
+        texture: &[1],
+        uv: &[[0.0, 0.0, 1.0, 1.0]],
+        tint: &[[1.0, 1.0, 1.0, 1.0]],
+        render_index: &[0],
+        generation: 0,
+    };
+    let quads = [TextQuad {
+        x0: 8.0,
+        y0: 8.0,
+        x1: 24.0,
+        y1: 24.0,
+        atlas: [0.0, 0.0, 1.0, 1.0],
+        color: [1.0, 1.0, 1.0, 1.0],
+    }];
+    let shot = renderer
+        .capture(32, 32, cols, None, Some(TextCols { quads: &quads }))
+        .expect("capture the text frame");
+
+    let pixel = |x: u32, y: u32| {
+        let offset = ((y * shot.width + x) * 4) as usize;
+        &shot.rgba[offset..offset + 4]
+    };
+    let close = |captured: &[u8], expected: [u8; 4]| {
+        captured[..4]
+            .iter()
+            .zip(expected)
+            .all(|(left, right)| left.abs_diff(right) <= 2)
+    };
+    assert!(
+        close(pixel(16, 16), red),
+        "the text quad covers the sprite: {:?}",
+        pixel(16, 16)
+    );
+    assert!(
+        close(pixel(2, 16), blue),
+        "the sprite shows outside the text: {:?}",
+        pixel(2, 16)
+    );
+
+    // A grown page: the same texel rectangle must still sample the same
+    // glyph, because the renderer normalizes against the page it holds.
+    let mut grown = Vec::with_capacity(64);
+    for _ in 0..16 {
+        grown.extend_from_slice(&clear);
+    }
+    grown[..4].copy_from_slice(&red);
+    renderer
+        .upload_text_atlas(4, 4, &grown)
+        .expect("upload the grown page");
+    let shot = renderer
+        .capture(32, 32, cols, None, Some(TextCols { quads: &quads }))
+        .expect("capture the grown-page frame");
+    let offset = ((16 * shot.width + 16) * 4) as usize;
+    assert!(
+        close(&shot.rgba[offset..offset + 4], red),
+        "a grown page keeps the glyph where the quad says: {:?}",
+        &shot.rgba[offset..offset + 4]
+    );
 }
 
 /// A device and queue on this machine's Metal backend, with no surface.

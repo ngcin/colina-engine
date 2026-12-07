@@ -6,7 +6,7 @@
 //! `colina_render::Renderer`, so the canvas viewport and the native shell
 //! cannot drift apart.
 
-use colina_engine::{GpuCounts, OverlayQuad, SpriteCols};
+use colina_engine::{GpuCounts, OverlayQuad, SpriteCols, TextCols};
 use colina_render::{Renderer, Target, TextureFilter};
 use web_sys::HtmlCanvasElement;
 
@@ -235,10 +235,21 @@ impl CanvasRenderer {
         );
     }
 
+    /// Upload the host's glyph page (see [`Renderer::upload_text_atlas`]).
+    pub fn upload_text_atlas(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        self.renderer.upload_text_atlas(width, height, rgba)
+    }
+
     pub fn render(
         &mut self,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        text: Option<TextCols<'_>>,
     ) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -257,6 +268,7 @@ impl CanvasRenderer {
                 },
                 cols,
                 overlay,
+                text,
             )?;
         }
         self.queue.present(frame);

@@ -10,6 +10,8 @@
 #   (i) colina-asset's native-target closure bans VM/render/UI/wasm boundaries (pure data
 #       + decode; hosts own IO and the GPU). Its wasm32 build intentionally reaches the
 #       uuid `js` crypto backend (wasm-bindgen/js-sys), which the native check never sees.
+#   (j) colina-text's closure bans VM/render/UI/wasm boundaries (fonts and shaping are
+#       pure data and pure Rust; hosts own IO and the GPU).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -83,6 +85,7 @@ check_closure colina-engine-wasm "$UI_DENY"             d
 check_closure colina-save        "$VM_DENY|$UPPER_DENY" g
 check_closure colina-render      "$VM_DENY|$UI_DENY"    h
 check_closure colina-asset       "$VM_DENY|$UPPER_DENY" i
+check_closure colina-text        "$VM_DENY|$UPPER_DENY" j
 
 # (e) colina-engine must not depend on RNG / entropy crates directly. The full
 #     closure cannot be checked: bevy pulls fastrand (bevy_tasks) and getrandom

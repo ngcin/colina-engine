@@ -7,7 +7,7 @@
 //! native the readback blocks on the device poll; on the web the map callback
 //! runs from the page's event loop, so the call is a future.
 
-use colina_engine::{OverlayQuad, SpriteCols};
+use colina_engine::{OverlayQuad, SpriteCols, TextCols};
 
 use crate::renderer::{Renderer, Target};
 
@@ -44,8 +44,9 @@ impl Renderer {
         height: u32,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        text: Option<TextCols<'_>>,
     ) -> Result<Captured, String> {
-        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay)?;
+        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay, text)?;
         let (sender, receiver) = std::sync::mpsc::channel();
         readback
             .slice(..)
@@ -71,6 +72,7 @@ impl Renderer {
         height: u32,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        text: Option<TextCols<'_>>,
     ) -> Result<Captured, String> {
         use std::future::poll_fn;
         use std::sync::{Arc, Mutex};
@@ -83,7 +85,7 @@ impl Renderer {
             waker: Option<Waker>,
         }
 
-        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay)?;
+        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay, text)?;
         let slice = readback.slice(..);
         let state = Arc::new(Mutex::new(MapState::default()));
         {
@@ -124,6 +126,7 @@ impl Renderer {
         height: u32,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        text: Option<TextCols<'_>>,
     ) -> Result<(wgpu::Buffer, u32), String> {
         if self.format != wgpu::TextureFormat::Rgba8Unorm {
             return Err(format!(
@@ -159,6 +162,7 @@ impl Renderer {
             },
             cols,
             overlay,
+            text,
         )?;
 
         let unpadded_row = width * 4;

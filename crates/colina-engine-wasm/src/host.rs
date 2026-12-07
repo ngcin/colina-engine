@@ -42,6 +42,7 @@ use colina_render::TextureFilter;
 use crate::field_value::{to_field_value, LeafInput};
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
+use crate::text_state::TextState;
 
 const ARENA_W: f32 = 1280.0;
 const ARENA_H: f32 = 720.0;
@@ -93,6 +94,8 @@ struct Parked {
     gpu: GpuCounts,
     /// Texture assets that held a renderer slot as the session started.
     textures: u32,
+    /// Whether the renderer already held a glyph page as the session started.
+    text_atlas: bool,
 }
 
 #[wasm_bindgen(start)]
@@ -113,6 +116,9 @@ pub struct EngineHost {
     /// Baked-texture states and the GUID-to-slot table the active world binds
     /// against; host-owned, so it survives play sessions and world swaps.
     textures: TextureLibrary,
+    /// Fonts, labels and the glyph page: display data, host-owned like the
+    /// selection, never part of a world.
+    text: TextState,
     paused: bool,
     frames: u64,
     last_error: Option<String>,
@@ -163,6 +169,7 @@ async fn create_host_on(
         registry: ComponentRegistry::with_builtins(),
         view,
         textures: TextureLibrary::new(),
+        text: TextState::new(),
         paused: false,
         frames: 0,
         last_error: None,
@@ -210,6 +217,25 @@ struct TextureReportRow<'a> {
 #[derive(Serialize)]
 struct TextureReport<'a> {
     textures: Vec<TextureReportRow<'a>>,
+}
+
+/// The glyph page size in a [`TextReport`].
+#[derive(Serialize)]
+struct TextAtlasReport {
+    width: u32,
+    height: u32,
+}
+
+/// Text display state for host UI and the gates.
+#[derive(Serialize)]
+struct TextReport {
+    faces: u32,
+    labels: u32,
+    quads: u32,
+    glyphs: u32,
+    skipped: u32,
+    atlas: Option<TextAtlasReport>,
+    errors: Vec<String>,
 }
 
 /// One `rebuild_asset_index` input row: a project-relative path and the
@@ -319,14 +345,29 @@ impl EngineHost {
             self.selected = None;
         }
 
+        // Text is display data: lay the labels out first (this may add glyphs
+        // to the page), hand the page to the renderer if it changed, then draw
+        // the quads with the frame.
+        let text_error = {
+            let Self { view, text, .. } = self;
+            text.prepare(|width, height, rgba| view.upload_text_atlas(width, height, rgba))
+                .err()
+        };
         let Self {
             sim,
             view,
+            text,
             last_frame_ms,
             ..
         } = self;
-        let rendered = sim.with_sprite_columns(|cols| view.render(cols, overlay));
+        let text_cols = text.cols();
+        let rendered = sim.with_sprite_columns(|cols| view.render(cols, overlay, text_cols));
         *last_frame_ms = js_sys::Date::now() - t0;
+        let rendered = match (rendered, text_error) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Some(error)) => Err(error),
+            (Ok(()), None) => Ok(()),
+        };
         match rendered {
             Ok(()) => {
                 self.last_error = None;
@@ -766,6 +807,91 @@ impl EngineHost {
         to_js(&report).unwrap_or(JsValue::NULL)
     }
 
+    /// Admit one font file's bytes and return the face number labels name.
+    /// Fonts are project data: bytes arrive from the host and are never
+    /// compiled in. Unreadable bytes are an English error and leave the face
+    /// table as it was.
+    pub fn load_font(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
+        self.text
+            .load_font(bytes)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Add one text label (`px` = pixels per world unit) and return its id.
+    /// A label is host display data: it survives scene switches and play
+    /// sessions, and no world, snapshot or journal ever sees it.
+    pub fn add_label(
+        &mut self,
+        face: u32,
+        text: String,
+        x: f32,
+        y: f32,
+        px: f32,
+    ) -> Result<u32, JsValue> {
+        self.text
+            .add_label(face, text, x, y, px)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    pub fn set_label_text(&mut self, id: u32, text: String) -> Result<(), JsValue> {
+        self.text
+            .set_label_text(id, text)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    pub fn set_label_position(&mut self, id: u32, x: f32, y: f32) -> Result<(), JsValue> {
+        self.text
+            .set_label_position(id, x, y)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    pub fn set_label_size(&mut self, id: u32, px: f32) -> Result<(), JsValue> {
+        self.text
+            .set_label_size(id, px)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Linear RGBA tint multiplied into the glyph coverage.
+    pub fn set_label_tint(
+        &mut self,
+        id: u32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    ) -> Result<(), JsValue> {
+        self.text
+            .set_label_tint(id, [r, g, b, a])
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Remove one label; `false` when the id names none.
+    pub fn remove_label(&mut self, id: u32) -> bool {
+        self.text.remove_label(id)
+    }
+
+    pub fn clear_labels(&mut self) {
+        self.text.clear_labels();
+    }
+
+    /// Text display state for host UI and the gates, shaped
+    /// `{faces,labels,quads,glyphs,skipped,atlas:{width,height}|null,errors}`.
+    pub fn text_report(&self) -> JsValue {
+        let counts = self.text.counts();
+        let report = TextReport {
+            faces: counts.faces,
+            labels: counts.labels,
+            quads: counts.quads,
+            glyphs: counts.glyphs,
+            skipped: counts.skipped,
+            atlas: counts
+                .atlas
+                .map(|(width, height)| TextAtlasReport { width, height }),
+            errors: counts.errors,
+        };
+        to_js(&report).unwrap_or(JsValue::NULL)
+    }
+
     /// Component registry export for host property panels: every component
     /// with its category, version and display field table, as JSON text.
     pub fn component_info(&self) -> String {
@@ -881,12 +1007,14 @@ impl EngineHost {
         let warnings = enter_warnings(entities);
         let gpu = self.view.gpu_counts();
         let textures = self.textures.bound_count();
+        let text_atlas = self.text.has_page();
         let session = AppSim::resume(world, self.script.src());
         self.parked = Some(Parked {
             sim: std::mem::replace(&mut self.sim, session),
             entry,
             gpu,
             textures,
+            text_atlas,
         });
         self.selected = None;
         self.apply_texture_slots();
@@ -926,7 +1054,12 @@ impl EngineHost {
         let exit_gpu = self.view.gpu_counts();
         // No release path exists yet, so the net can only grow today; the
         // signed difference keeps a future release path from underflowing.
-        let net_uploads = i64::from(self.textures.bound_count()) - i64::from(parked.textures);
+        // A glyph page created inside the session is one more texture-class
+        // upload: its texture, view, sampler and bind group are the same
+        // objects a finished texture upload creates.
+        let atlas_created = i64::from(self.text.has_page() && !parked.text_atlas);
+        let net_uploads =
+            i64::from(self.textures.bound_count()) - i64::from(parked.textures) + atlas_created;
         let expected_enter = shift_for_uploads(parked.gpu, net_uploads);
         let reconciled = entity_hashes(self.sim.engine.borrow().world())
             .map_err(|error| PlayFailure {

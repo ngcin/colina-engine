@@ -19,6 +19,10 @@ mod field_value;
 /// tests can pin the shifting rule. Only the wasm host calls it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod play_shift;
+/// Host-side text display state has no target dependency either, so a native
+/// lint still sees it even though only the wasm host drives it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod text_state;
 
 #[cfg(target_arch = "wasm32")]
 mod capture;

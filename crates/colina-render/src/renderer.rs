@@ -6,11 +6,16 @@
 //! a texture rectangle and multiplies it by a linear tint; solid sprites use a
 //! built-in 1x1 white texture, so the same pipeline paints both.
 //!
+//! Text is the same pipeline one step further: a host lays out glyph quads
+//! (`TextCols`) against its own glyph atlas, and the renderer packs them after
+//! the sprites, so text draws on top of every sprite without a second shader,
+//! pipeline or buffer.
+//!
 //! The renderer creates no surface and requests no adapter. A host acquires a
 //! device, a queue and a target, then hands them in: the surface frame of a
 //! window or canvas, or an offscreen texture for a capture.
 
-use colina_engine::{GpuCounts, OverlayQuad, SpriteCols};
+use colina_engine::{GpuCounts, OverlayQuad, SpriteCols, TextCols};
 use glam::Mat2;
 
 use crate::ledger::{GpuKind, GpuLedger, Tracked};
@@ -83,6 +88,8 @@ struct TextureEntry {
     _texture: Tracked<wgpu::Texture>,
     _view: Tracked<wgpu::TextureView>,
     _sampler: Tracked<wgpu::Sampler>,
+    width: u32,
+    height: u32,
 }
 
 /// The sprite pipeline and its per-frame state.
@@ -99,6 +106,9 @@ pub struct Renderer {
     /// Kept so uploaded textures can create their bind groups after `new`.
     texture_layout: Tracked<wgpu::BindGroupLayout>,
     textures: Vec<Option<TextureEntry>>,
+    /// The glyph page text quads sample. It belongs to the renderer, not to
+    /// the asset slot table: text is display data, not an asset identity.
+    text_atlas: Option<TextureEntry>,
     instance_buffer: Tracked<wgpu::Buffer>,
     capacity: u64,
     /// Column-store -> GPU interleaved packing buffer (persistent reuse: no per-frame alloc).
@@ -291,6 +301,7 @@ impl Renderer {
             camera_bind_group,
             texture_layout,
             textures,
+            text_atlas: None,
             instance_buffer,
             capacity: MAX_INSTANCES,
             pack: Vec::new(),
@@ -360,6 +371,38 @@ impl Renderer {
         }
     }
 
+    /// Upload the glyph page text quads sample (RGBA8, nearest sampling). The
+    /// previous page is replaced in place, so a growing atlas never leaks GPU
+    /// objects; a bad size or buffer is an error that keeps the old page.
+    pub fn upload_text_atlas(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        let entry = make_texture(
+            &self.device,
+            &self.queue,
+            &self.ledger,
+            &self.texture_layout,
+            TextureUpload {
+                width,
+                height,
+                rgba,
+                filter: TextureFilter::Nearest,
+            },
+        )?;
+        self.text_atlas = Some(entry);
+        Ok(())
+    }
+
+    /// Size of the glyph page text quads sample, if one is uploaded.
+    pub fn text_atlas_size(&self) -> Option<(u32, u32)> {
+        self.text_atlas
+            .as_ref()
+            .map(|atlas| (atlas.width, atlas.height))
+    }
+
     fn texture_entry(&self, slot: u32) -> Option<&TextureEntry> {
         self.textures
             .get(slot as usize)
@@ -426,12 +469,15 @@ impl Renderer {
     ///
     /// Sprites with different textures are not re-sorted: the draw list is split
     /// into contiguous runs at each texture change, so overlapping sprites keep
-    /// the order `render_index` gave them.
+    /// the order `render_index` gave them. Text quads follow every sprite run
+    /// (one extra run sampling the glyph page), so text draws on top; without
+    /// an uploaded page they are skipped.
     pub fn render(
         &mut self,
         target: Target<'_>,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        text: Option<TextCols<'_>>,
     ) -> Result<(), String> {
         if target.width == 0 || target.height == 0 {
             return Err("frame target has a zero dimension".to_owned());
@@ -444,7 +490,8 @@ impl Renderer {
             .min(cols.y.len())
             .min(cols.linear.len())
             .min(cols.team.len());
-        let upper = (n + usize::from(overlay.is_some())) as u64;
+        let text_quads = text.map_or(&[][..], |text| text.quads);
+        let upper = (n + usize::from(overlay.is_some())) as u64 + text_quads.len() as u64;
         if upper > self.capacity {
             let capacity = upper.next_power_of_two();
             // the larger buffer replaces the old one, which drops with the
@@ -463,6 +510,8 @@ impl Renderer {
         }
 
         let mut count = 0u32;
+        let mut sprite_count = 0u32;
+        let mut text_range = 0..0;
         if upper > 0 {
             self.pack.clear();
             self.runs.clear();
@@ -513,6 +562,48 @@ impl Renderer {
                     color,
                     uv,
                 );
+            }
+            sprite_count = (self.pack.len() / INSTANCE_FLOATS) as u32;
+            if let Some(atlas) = &self.text_atlas {
+                let start = sprite_count;
+                let page_w = atlas.width.max(1) as f32;
+                let page_h = atlas.height.max(1) as f32;
+                for quad in text_quads {
+                    // First-party display data; a degenerate or non-finite
+                    // quad is dropped instead of poisoning the buffer.
+                    let width = quad.x1 - quad.x0;
+                    let height = quad.y1 - quad.y0;
+                    let finite = [
+                        quad.x0,
+                        quad.y0,
+                        quad.x1,
+                        quad.y1,
+                        quad.atlas[0],
+                        quad.atlas[1],
+                        quad.atlas[2],
+                        quad.atlas[3],
+                    ]
+                    .iter()
+                    .all(|value| value.is_finite());
+                    if !finite || width <= 0.0 || height <= 0.0 {
+                        continue;
+                    }
+                    push_instance(
+                        &mut self.pack,
+                        quad.x0 + width / 2.0,
+                        quad.y0 + height / 2.0,
+                        Mat2::from_cols(glam::Vec2::new(width, 0.0), glam::Vec2::new(0.0, height)),
+                        1.0,
+                        quad.color,
+                        [
+                            quad.atlas[0] / page_w,
+                            quad.atlas[1] / page_h,
+                            quad.atlas[2] / page_w,
+                            quad.atlas[3] / page_h,
+                        ],
+                    );
+                }
+                text_range = start..(self.pack.len() / INSTANCE_FLOATS) as u32;
             }
             count = (self.pack.len() / INSTANCE_FLOATS) as u32;
             if count > 0 {
@@ -585,16 +676,23 @@ impl Renderer {
             if count > 0 && (self.view.is_none() || letterbox.is_some()) {
                 pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
                 for (index, &(texture, start)) in self.runs.iter().enumerate() {
+                    // The last sprite run ends where the text instances start.
                     let end = self
                         .runs
                         .get(index + 1)
-                        .map_or(count, |(_, next_start)| *next_start);
+                        .map_or(sprite_count, |(_, next_start)| *next_start);
                     if end <= start {
                         continue;
                     }
                     if let Some(entry) = self.texture_entry(texture) {
                         pass.set_bind_group(1, &*entry.bind_group, &[]);
                         pass.draw(0..6, start..end);
+                    }
+                }
+                if text_range.end > text_range.start {
+                    if let Some(atlas) = &self.text_atlas {
+                        pass.set_bind_group(1, &*atlas.bind_group, &[]);
+                        pass.draw(0..6, text_range.start..text_range.end);
                     }
                 }
             }
@@ -717,6 +815,8 @@ fn make_texture(
         _texture: texture,
         _view: view,
         _sampler: sampler,
+        width,
+        height,
     })
 }
 

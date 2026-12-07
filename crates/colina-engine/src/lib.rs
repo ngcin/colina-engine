@@ -28,6 +28,7 @@ pub mod snapshot;
 pub mod soa;
 pub mod state_hash;
 pub mod stats;
+pub mod text;
 pub mod transform;
 pub mod world;
 
@@ -75,6 +76,7 @@ pub use state_hash::{
     STATE_HASH_FORMAT,
 };
 pub use stats::{GpuCounts, StatsPayload};
+pub use text::{TextCols, TextQuad};
 pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
     GlobalTransform, LocalTransform, TransformError,

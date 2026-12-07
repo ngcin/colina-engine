@@ -8,6 +8,7 @@ members = [
     "crates/colina-render",
     "crates/colina-save",
     "crates/colina-asset",
+    "crates/colina-text",
 ]
 
 [workspace.package]
@@ -52,7 +53,12 @@ bevy_ecs = "0.20"
 bevy_scene = "0.20"
 bytemuck = "1.25"
 console_error_panic_hook = "0.1"
+# Text stack: shaping and outline rasterization. Both are pure Rust on every
+# target (no fontconfig, no system font discovery), so the wasm hand-off needs
+# no C toolchain for text.
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
 env_logger = "0.11"
+fontdb = { version = "0.23", default-features = false, features = ["std"] }
 glam = "0.34"
 js-sys = "0.3"
 libm = "0.2.16"

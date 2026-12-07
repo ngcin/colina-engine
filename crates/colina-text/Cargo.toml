@@ -1,0 +1,19 @@
+[package]
+name = "colina-text"
+version = "0.1.0"
+edition = "2021"
+description = "colina text: font bytes to shaped glyph quads and a rasterized glyph atlas"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_text"
+path = "src/lib.rs"
+
+[dependencies]
+colina-engine = { path = "../colina-engine" }
+cosmic-text = { workspace = true }
+fontdb = { workspace = true }
+
+[lints]
+workspace = true
