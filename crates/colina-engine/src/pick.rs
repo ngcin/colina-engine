@@ -41,6 +41,8 @@ pub struct EntitySnapshot {
 /// the mask keeps visible: the same mask that filters `render_index` applies
 /// here, so a click on a hidden slot passes through to whatever is visible
 /// below it. An entity without `VisibilityLayer` belongs to the default slot.
+/// A node whose [`SceneNodeMeta`] says `hidden` or `locked` is skipped too:
+/// the eye removes it from the picture and the lock keeps it from being picked.
 /// Anything else is not drawn and cannot be clicked. A sprite contains the
 /// point when the point, taken into its local space through the inverse global
 /// transform, lies in its `size` x `size` quad centered on the node origin, so
@@ -59,10 +61,14 @@ pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
         &RenderOrder,
         &OrderSerial,
         Option<&VisibilityLayer>,
+        Option<&SceneNodeMeta>,
     )>();
     let mut best: Option<(RenderKey, Entity)> = None;
 
-    for (entity, global, size, order, serial, visibility) in query.iter(world) {
+    for (entity, global, size, order, serial, visibility, meta) in query.iter(world) {
+        if meta.is_some_and(|meta| meta.hidden || meta.locked) {
+            continue;
+        }
         if !layer_visible(visibility.copied().unwrap_or_default().0, mask) {
             continue;
         }

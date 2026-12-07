@@ -113,7 +113,7 @@ impl EngineWorld {
             copy_children(source, target_world, &map);
             copy_resources(source, target_world);
         }
-        target.set_scene_source(self.scene_source().cloned());
+        target.set_scene_source(self.scene_source().cloned(), self.scene_asset());
         target.refresh_sprites();
         Ok(target)
     }

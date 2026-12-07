@@ -315,6 +315,10 @@
           "description": "Entity kind (`player` / `monster` / `hitbox` / `other`).",
           "type": "string"
         },
+        "locked": {
+          "description": "The node's own lock state; a generated entity is unlocked.",
+          "type": "boolean"
+        },
         "name": {
           "description": "Scene-file node name; a generated entity reports `null`.",
           "type": [
@@ -334,12 +338,18 @@
             "string",
             "null"
           ]
+        },
+        "visible": {
+          "description": "The node's own eye state; a generated entity is visible.",
+          "type": "boolean"
         }
       },
       "required": [
         "handle",
         "kind",
         "order",
+        "visible",
+        "locked",
         "children"
       ],
       "type": "object"

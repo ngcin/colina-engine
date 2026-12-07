@@ -27,6 +27,14 @@ kind: string,
  */
 order: number, 
 /**
+ * The node's own eye state; a generated entity is visible.
+ */
+visible: boolean, 
+/**
+ * The node's own lock state; a generated entity is unlocked.
+ */
+locked: boolean, 
+/**
  * Direct child nodes of this row.
  */
 children: number, };

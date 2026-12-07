@@ -37,9 +37,23 @@ pub fn export_scene_file(
     registry: &ComponentRegistry,
     source: Option<&SceneFile>,
 ) -> Result<SceneFile, SceneError> {
+    export_scene_file_with_deleted(world, registry, source, &BTreeSet::new())
+}
+
+/// [`export_scene_file`] for a world that deleted authoring nodes: rows whose
+/// id is tombstoned are dropped, so the exported document no longer names them.
+pub fn export_scene_file_with_deleted(
+    world: &World,
+    registry: &ComponentRegistry,
+    source: Option<&SceneFile>,
+    deleted: &BTreeSet<u32>,
+) -> Result<SceneFile, SceneError> {
     let mut file = source
         .cloned()
         .unwrap_or_else(|| SceneFile::new(SceneKind::Scene));
+    if !deleted.is_empty() {
+        file.nodes.retain(|node| !deleted.contains(&node.id));
+    }
     let source_ids: BTreeSet<u32> = file.nodes.iter().map(|node| node.id).collect();
 
     for node in &mut file.nodes {
@@ -51,6 +65,13 @@ pub fn export_scene_file(
         let Ok(entity_ref) = world.get_entity(entity) else {
             continue;
         };
+        if let Some(meta) = entity_ref.get::<SceneNodeMeta>() {
+            // Name and the two authoring flags have a live write plane, so the
+            // row follows them the same way component leaves do.
+            node.name.clone_from(&meta.name);
+            node.visible = meta.visible;
+            node.locked = meta.locked;
+        }
         let loaded = scene_runtime::load_node_state(&node.components, node.id);
         export_components(registry, &entity_ref, &loaded, &mut node.components);
     }
@@ -81,6 +102,8 @@ pub fn export_scene_file(
             parent,
             order: meta.order,
             name: meta.name.clone(),
+            visible: meta.visible,
+            locked: meta.locked,
             components: canonical_components(registry, &entity_ref),
             prefab: None,
             extra: Map::new(),
@@ -262,7 +285,10 @@ fn canonical_component(
 }
 
 /// Every known component on the live entity, in canonical shape.
-fn canonical_components(registry: &ComponentRegistry, entity: &EntityRef) -> Map<String, Value> {
+pub(crate) fn canonical_components(
+    registry: &ComponentRegistry,
+    entity: &EntityRef,
+) -> Map<String, Value> {
     let mut components = Map::new();
     for spec in scene_runtime::component_specs() {
         let Some(descriptor) = registry.get(spec.id) else {

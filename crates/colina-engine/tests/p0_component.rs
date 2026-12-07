@@ -426,6 +426,9 @@ fn builtin_reads_match_their_field_tables() {
             local_id: 3,
             name: "Turret B".to_owned(),
             order: 1,
+            visible: true,
+            locked: false,
+            hidden: false,
         })
         .id();
 
@@ -491,7 +494,7 @@ fn builtin_reads_match_their_field_tables() {
     let transform_read = (transform.read)(&hitbox_ref);
     assert_eq!(transform_read, None, "no transform, no Transform section");
 
-    // Scene node metadata reads its display name.
+    // Scene node metadata reads the display name and the two authoring flags.
     let scene_row = registry.get("SceneNode").expect("SceneNode is registered");
     let node_ref = world
         .world()
@@ -499,7 +502,11 @@ fn builtin_reads_match_their_field_tables() {
         .expect("scene node entity is alive");
     assert_eq!(
         (scene_row.read)(&node_ref),
-        Some(vec![("name", FieldValue::String("Turret B".to_owned()))])
+        Some(vec![
+            ("name", FieldValue::String("Turret B".to_owned())),
+            ("visible", FieldValue::Bool(true)),
+            ("locked", FieldValue::Bool(false)),
+        ])
     );
 }
 
@@ -860,6 +867,9 @@ fn adding_a_sprite_size_supplies_the_default_team() {
                 local_id: 1,
                 name: "Node".to_owned(),
                 order: 0,
+                visible: true,
+                locked: false,
+                hidden: false,
             })
             .id();
         if let Some(team) = initial_team {
@@ -902,6 +912,9 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Velocity", "value.y", FieldKind::F32),
         ("SpriteTexture", "guid", FieldKind::String),
         ("SpriteTexture", "region", FieldKind::I32),
+        ("SceneNode", "name", FieldKind::String),
+        ("SceneNode", "visible", FieldKind::Bool),
+        ("SceneNode", "locked", FieldKind::Bool),
     ] {
         assert_eq!(
             registry.leaf_kind(component, field),
@@ -917,7 +930,6 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Transform", "world_rotation"),
         ("Transform", "world_scale.x"),
         ("Transform", "world_scale.y"),
-        ("SceneNode", "name"),
     ] {
         match registry.leaf_kind(component, field) {
             Err(ComponentError::ReadOnlyField {
@@ -1037,6 +1049,9 @@ fn write_rejects_a_read_only_or_unknown_leaf_without_touching_the_world() {
                 local_id: 1,
                 name: "Node".to_owned(),
                 order: 0,
+                visible: true,
+                locked: false,
+                hidden: false,
             },
         ))
         .id();
@@ -1045,11 +1060,6 @@ fn write_rejects_a_read_only_or_unknown_leaf_without_touching_the_world() {
     for (id, field, value) in [
         ("Transform", "world_translation.x", FieldValue::F32(9.0)),
         ("Transform", "translation", FieldValue::F32(9.0)),
-        (
-            "SceneNode",
-            "name",
-            FieldValue::String("Renamed".to_owned()),
-        ),
         ("Player", "value", FieldValue::U8(1)),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;

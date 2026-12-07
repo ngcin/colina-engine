@@ -549,6 +549,44 @@ impl EngineHost {
         self.after_edit(outcome)
     }
 
+    /// Duplicate one live node subtree under the same parent. `root_id` is the
+    /// first `local:` id of the copy; the editor takes it from `next_node_id`
+    /// once and records it in the journal, so undo/redo reproduces the ids.
+    pub fn duplicate_node(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        root_id: u32,
+    ) -> Result<(), JsValue> {
+        self.require_authoring("duplicate_node")?;
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = self
+            .sim
+            .engine
+            .borrow_mut()
+            .duplicate_node(&self.registry, handle, root_id)
+            .map(|_| ());
+        self.after_edit(outcome)
+    }
+
+    /// Re-spawn one authoring node the document deleted, from the export base.
+    /// The id must still exist in the source document.
+    pub fn restore_node(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+    ) -> Result<(), JsValue> {
+        self.require_authoring("restore_node")?;
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = self
+            .sim
+            .engine
+            .borrow_mut()
+            .restore_node(handle)
+            .map(|_| ());
+        self.after_edit(outcome)
+    }
+
     /// Next generated node id; a spawn's `local:` handle comes from here.
     pub fn next_node_id(&self) -> u32 {
         self.sim.engine.borrow().next_node_id()
@@ -1080,14 +1118,29 @@ impl EngineHost {
     /// The current world as scene-file text (pretty JSON plus a trailing
     /// newline): the document it was loaded from with every authoring edit
     /// written back, or an empty document for a world that never loaded one.
-    /// A failure is its English text; document content never throws. Refused
-    /// while a play session runs (the play copy is not the document).
+    /// The export is pure; the editor commits it through `commit_scene_save`
+    /// only after the file write succeeds. A failure is its English text;
+    /// document content never throws. Refused while a play session runs (the
+    /// play copy is not the document).
     pub fn save_scene(&self) -> Result<String, JsValue> {
         self.require_authoring("save_scene")?;
         self.sim
             .engine
             .borrow()
             .export_scene_text(&self.registry)
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Commit one exported document as the new export base. The editor calls
+    /// this after the file write succeeds, so a failed write leaves the undo
+    /// history intact. A malformed text is its English error; content never
+    /// throws.
+    pub fn commit_scene_save(&mut self, text: &str) -> Result<(), JsValue> {
+        self.require_authoring("commit_scene_save")?;
+        self.sim
+            .engine
+            .borrow_mut()
+            .commit_scene_text(text)
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 

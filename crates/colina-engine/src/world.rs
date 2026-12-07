@@ -4,6 +4,8 @@
 //! spawning (`world.spawn_scene`) has the asset stack it expects. No renderer,
 //! no windower: this crate compiles for wasm / CI / host builds alike.
 
+use std::collections::BTreeSet;
+
 use bevy_app::prelude::*;
 use bevy_asset::AssetPlugin;
 use bevy_ecs::prelude::*;
@@ -17,10 +19,11 @@ use crate::edit::{EditError, NewNode};
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::layers::{layer_mask_of, layer_visible, LayerMask, VisibilityLayer};
 use crate::ordering::RenderOrder;
+use crate::pick::resolve_handle;
 use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
-use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile};
-use crate::scene_runtime::SceneLoadReport;
+use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile, SceneKind};
+use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
 use crate::script::ScriptLog;
 use crate::sim::*;
 use crate::sim_order::{
@@ -130,6 +133,13 @@ pub struct EngineWorld {
     sim_order: Result<SimOrderReport, SimOrderViolation>,
     /// Document the world was last loaded from; `None` until a file loads.
     scene_source: Option<SceneFile>,
+    /// Asset that declares the rows of `scene_source`. A prefab-expanded child
+    /// carries its prefab's guid instead, so a tombstone matches on both the id
+    /// and this asset.
+    scene_asset: AssetGuid,
+    /// Source-node ids despawned by an authoring edit: exported documents drop
+    /// their rows until `restore_node` clears them.
+    deleted: BTreeSet<u32>,
 }
 
 impl Default for EngineWorld {
@@ -177,6 +187,8 @@ impl EngineWorld {
             sprites: SpriteSoa::default(),
             sim_order,
             scene_source: None,
+            scene_asset: AssetGuid::nil(),
+            deleted: BTreeSet::new(),
         }
     }
 
@@ -258,6 +270,8 @@ impl EngineWorld {
         // The parsed document is the export base, edits and generated nodes
         // included; a failed load never replaces the previous source.
         self.scene_source = Some(file);
+        self.scene_asset = scene_guid;
+        self.deleted.clear();
         Ok(SceneLoadReport {
             nodes: spawned.by_local_id.len(),
             warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
@@ -267,15 +281,105 @@ impl EngineWorld {
     /// Authoring text of the current world: the document it was loaded from
     /// (an empty scene when it never loaded one) with live edits applied.
     /// Pretty JSON plus one trailing newline.
+    ///
+    /// The export is pure: the source document and its tombstones move only
+    /// when the host commits the written text through [`Self::commit_scene_text`].
+    /// A failed write therefore leaves the previous base and undo intact.
     pub fn export_scene_text(&self, registry: &ComponentRegistry) -> Result<String, SceneError> {
-        let file = crate::scene_export::export_scene_file(
+        let file = crate::scene_export::export_scene_file_with_deleted(
             self.world(),
             registry,
             self.scene_source.as_ref(),
+            &self.deleted,
         )?;
         let mut text = file.to_json_string_pretty()?;
         text.push('\n');
         Ok(text)
+    }
+
+    /// Make one exported document the new export base: the file the user just
+    /// wrote is what later edits and deletes apply to, and the tombstones go
+    /// with the rows they removed. A malformed or invalid text is an error
+    /// that keeps the previous source and tombstones untouched.
+    pub fn commit_scene_text(&mut self, text: &str) -> Result<(), SceneError> {
+        let file = SceneFile::from_json_str(text)?;
+        self.scene_source = Some(file);
+        self.deleted.clear();
+        Ok(())
+    }
+
+    /// Re-spawn one deleted authoring subtree from the export base, keeping its
+    /// node ids, component values, prefab reference and sibling order. The id
+    /// must exist in the source document and be free in the live world.
+    pub fn restore_node(&mut self, handle: EntityHandle) -> Result<SceneLoadReport, EditError> {
+        let EntityHandle::Local(root_id) = handle else {
+            return Err(EditError::NoLiveEntity(handle));
+        };
+        if resolve_handle(self.world(), handle).is_some() {
+            return Err(EditError::NodeIdInUse(root_id));
+        }
+        let source = self.scene_source.as_ref().ok_or_else(|| {
+            EditError::Scene(SceneError::Json(
+                "no scene source is loaded; the node cannot be restored".to_owned(),
+            ))
+        })?;
+        if source.node(root_id).is_none() {
+            return Err(EditError::Scene(SceneError::Json(format!(
+                "node {root_id} is not in the scene source"
+            ))));
+        }
+
+        // The restored subtree keeps the source rows as they were; the root
+        // becomes a root row in the temporary file and is reattached to its
+        // live parent after spawning.
+        let ids = source_subtree_ids(source, root_id);
+        for id in &ids {
+            if resolve_handle(self.world(), EntityHandle::Local(*id)).is_some() {
+                return Err(EditError::NodeIdInUse(*id));
+            }
+        }
+        let parent_id = source.node(root_id).and_then(|node| node.parent);
+        let mut file = SceneFile::new(SceneKind::Scene);
+        let max_id = ids.iter().copied().max().unwrap_or(root_id);
+        file.next_local_id = self.next_node_id().max(max_id.saturating_add(1));
+        for id in &ids {
+            let mut row = source
+                .node(*id)
+                .cloned()
+                .ok_or_else(|| EditError::Scene(SceneError::Json(format!("node {id} vanished"))))?;
+            if *id == root_id {
+                row.parent = None;
+            }
+            file.nodes.push(row);
+        }
+        file.validate()
+            .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+
+        let resolved = file
+            .resolve(self.scene_asset, &PrefabLibrary::new())
+            .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+        let spawned = self.spawn_resolved_scene(&resolved);
+        self.observe_local_id(max_id.saturating_add(1));
+
+        if let Some(parent_id) = parent_id {
+            let parent = resolve_handle(self.world(), EntityHandle::Local(parent_id));
+            let root = resolve_handle(self.world(), EntityHandle::Local(root_id));
+            if let (Some(parent), Some(root)) = (parent, root) {
+                self.world_mut().entity_mut(root).insert(ChildOf(parent));
+                crate::edit::refresh_node_visibility(self.world_mut(), root);
+            }
+        }
+        // The subtree spawned as a root; reattaching it to the live parent
+        // must recompute every descendant's global transform.
+        propagate_transforms(self.world_mut());
+        for id in &ids {
+            self.deleted.remove(id);
+        }
+
+        Ok(SceneLoadReport {
+            nodes: spawned.by_local_id.len(),
+            warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
+        })
     }
 
     /// Raise the generated-node high-water mark to at least `used`.
@@ -290,10 +394,16 @@ impl EngineWorld {
         self.scene_source.as_ref()
     }
 
-    /// Replace the export-base document; a world snapshot carries the source
-    /// document over so both worlds export the same edits.
-    pub(crate) fn set_scene_source(&mut self, source: Option<SceneFile>) {
+    /// Asset that declares the rows of [`Self::scene_source`].
+    pub(crate) fn scene_asset(&self) -> AssetGuid {
+        self.scene_asset
+    }
+
+    /// Replace the export-base document and its declaring asset; a world
+    /// snapshot carries both over so the copy exports and tombstones the same.
+    pub(crate) fn set_scene_source(&mut self, source: Option<SceneFile>, asset: AssetGuid) {
         self.scene_source = source;
+        self.scene_asset = asset;
     }
 
     /// Next generated node id; the host uses it for one spawn's `local:` handle.
@@ -343,12 +453,62 @@ impl EngineWorld {
         node: NewNode,
         prefabs: &PrefabLibrary,
     ) -> Result<SceneLoadReport, EditError> {
-        crate::edit::spawn_node(self.world_mut(), node, prefabs)
+        let id = node.id;
+        let outcome = crate::edit::spawn_node(self.world_mut(), node, prefabs);
+        if outcome.is_ok() {
+            self.deleted.remove(&id);
+        }
+        outcome
     }
 
-    /// Despawn one live node and its descendants.
+    /// Despawn one live node and its descendants; source rows are tombstoned so
+    /// the next export drops them.
     pub fn despawn_node(&mut self, handle: EntityHandle) -> Result<(), EditError> {
-        crate::edit::despawn_node(self.world_mut(), handle)
+        let ids = self.subtree_source_ids(handle);
+        let outcome = crate::edit::despawn_node(self.world_mut(), handle);
+        if outcome.is_ok() {
+            self.deleted.extend(ids);
+        }
+        outcome
+    }
+
+    /// Duplicate one live node subtree under the same parent; the copy occupies
+    /// `root_id..root_id + nodes` in depth-first order.
+    pub fn duplicate_node(
+        &mut self,
+        registry: &ComponentRegistry,
+        handle: EntityHandle,
+        root_id: u32,
+    ) -> Result<SceneLoadReport, EditError> {
+        let outcome = crate::edit::duplicate_node(self.world_mut(), registry, handle, root_id);
+        if let Ok(report) = &outcome {
+            for offset in 0..report.nodes as u32 {
+                self.deleted.remove(&root_id.saturating_add(offset));
+            }
+        }
+        outcome
+    }
+
+    /// Source ids of one live node subtree: only ids the export base declares
+    /// are tombstone material (a prefab-expanded child has no row of its own).
+    fn subtree_source_ids(&self, handle: EntityHandle) -> Vec<u32> {
+        let Some(root) = resolve_handle(self.world(), handle) else {
+            return Vec::new();
+        };
+        crate::edit::node_subtree(self.world(), root)
+            .into_iter()
+            .filter_map(|entity| self.world().get::<SceneNodeMeta>(entity))
+            // A prefab-expanded child carries the prefab file's id and guid;
+            // only a row the scene itself declares owns a row here, so a
+            // colliding id must not tombstone the unrelated scene row.
+            .filter(|meta| meta.source_asset == self.scene_asset)
+            .map(|meta| meta.source_id)
+            .filter(|id| {
+                self.scene_source
+                    .as_ref()
+                    .is_some_and(|source| source.node(*id).is_some())
+            })
+            .collect()
     }
 
     pub fn clear_monsters(&mut self) {
@@ -539,4 +699,27 @@ impl EngineWorld {
             }
         }
     }
+}
+
+/// Ids of `root_id` and its declared descendants in a scene document.
+fn source_subtree_ids(source: &SceneFile, root_id: u32) -> Vec<u32> {
+    let mut ids = vec![root_id];
+    let mut index = 0;
+    while index < ids.len() {
+        let parent = ids[index];
+        for node in &source.nodes {
+            if node.parent == Some(parent) {
+                ids.push(node.id);
+            }
+        }
+        index += 1;
+    }
+    ids
+}
+
+/// First reported export/expansion error, mirroring the loader's single-error report.
+fn first_scene_error(errors: Vec<SceneError>) -> SceneError {
+    errors.into_iter().next().unwrap_or_else(|| {
+        SceneError::Json("scene expansion failed without a reported error".to_owned())
+    })
 }

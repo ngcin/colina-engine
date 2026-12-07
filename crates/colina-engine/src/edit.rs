@@ -7,6 +7,7 @@
 //! nothing here panics on data-driven input. Column stores stay with the
 //! presentation layer, which refreshes after an edit.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use bevy_ecs::prelude::*;
@@ -104,6 +105,14 @@ pub fn set_field(
             .get_entity_mut(entity)
             .map_err(|_| EditError::NoLiveEntity(handle))?;
         (descriptor.write)(&mut entity_mut, field, value).map_err(EditError::Write)?;
+    }
+    if component == "SceneNode" {
+        // The hierarchy reads the node table on a structure bump and the eye
+        // state cascades through the subtree; neither is a component-set change.
+        if field == "visible" {
+            refresh_node_visibility(world, entity);
+        }
+        bump_structure(world);
     }
     propagate_transforms(world);
     Ok(())
@@ -249,6 +258,8 @@ fn single_root_scene(node: &NewNode, order: u32) -> SceneFile {
         parent: None,
         order,
         name: node.name.clone(),
+        visible: true,
+        locked: false,
         components: Map::new(),
         prefab: node.prefab.map(|guid| PrefabRef {
             guid,
@@ -276,4 +287,173 @@ fn observe_local_id(world: &mut World, used: u32) {
         .next
         .max(used);
     world.insert_resource(LocalIdAllocator { next });
+}
+
+/// Recompute the effective eye flag for `root` and every descendant: a node is
+/// hidden when it is not visible itself or when its parent is hidden.
+pub(crate) fn refresh_node_visibility(world: &mut World, root: Entity) {
+    refresh_node_visibility_at(world, root);
+}
+
+fn refresh_node_visibility_at(world: &mut World, entity: Entity) {
+    let Some(visible) = world.get::<SceneNodeMeta>(entity).map(|meta| meta.visible) else {
+        return;
+    };
+    let parent_hidden = world
+        .get::<ChildOf>(entity)
+        .and_then(|parent| world.get::<SceneNodeMeta>(parent.parent()))
+        .is_some_and(|parent| parent.hidden);
+    let hidden = parent_hidden || !visible;
+    if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(entity) {
+        meta.hidden = hidden;
+    }
+    let children: Vec<Entity> = world
+        .get::<Children>(entity)
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+    for child in children {
+        refresh_node_visibility_at(world, child);
+    }
+}
+
+/// The authoring subtree of `root` in depth-first order (root first, siblings
+/// in `Children` order).
+pub(crate) fn node_subtree(world: &World, root: Entity) -> Vec<Entity> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(entity) = stack.pop() {
+        out.push(entity);
+        if let Some(children) = world.get::<Children>(entity) {
+            for child in children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
+/// Duplicate one live node and its descendants under the same parent, mapping
+/// the subtree to `root_id..root_id + len` in depth-first order.
+///
+/// The copy carries the known authoring components, name and eye/lock flags;
+/// prefab references are not re-expanded (the resolved values are copied).
+/// Every target id must be free: a collision refuses the whole call and leaves
+/// the world untouched.
+pub fn duplicate_node(
+    world: &mut World,
+    registry: &ComponentRegistry,
+    handle: EntityHandle,
+    root_id: u32,
+) -> Result<SceneLoadReport, EditError> {
+    let source = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+    let entities = node_subtree(world, source);
+    let count = u32::try_from(entities.len())
+        .map_err(|_| EditError::Write("duplicate subtree is too large".to_owned()))?;
+    if count == 0 || root_id == 0 {
+        return Err(EditError::Write(format!(
+            "duplicate needs a non-zero node id, got {root_id}"
+        )));
+    }
+    let last = root_id
+        .checked_add(count - 1)
+        .ok_or_else(|| EditError::Write("node id range overflows".to_owned()))?;
+    for id in root_id..=last {
+        if resolve_handle(world, EntityHandle::Local(id)).is_some() {
+            return Err(EditError::NodeIdInUse(id));
+        }
+    }
+
+    let parent = world.get::<ChildOf>(source).map(ChildOf::parent);
+    let root_order = next_child_order(world, parent);
+    let mut ids: BTreeMap<Entity, u32> = BTreeMap::new();
+    for (index, entity) in entities.iter().enumerate() {
+        ids.insert(*entity, root_id + index as u32);
+    }
+
+    let mut file = SceneFile::new(SceneKind::Scene);
+    file.next_local_id = last.saturating_add(1);
+    for (index, entity) in entities.iter().enumerate() {
+        let entity_ref = world
+            .get_entity(*entity)
+            .map_err(|_| EditError::Write("duplicate subtree changed under the edit".to_owned()))?;
+        let meta = entity_ref
+            .get::<SceneNodeMeta>()
+            .ok_or_else(|| EditError::Write("duplicate needs scene nodes".to_owned()))?;
+        let id = root_id + index as u32;
+        let parent = if index == 0 {
+            // The live parent is not part of the copied file; the spawn below
+            // reattaches the new root to the same entity.
+            None
+        } else {
+            entity_ref
+                .get::<ChildOf>()
+                .and_then(|parent| ids.get(&parent.parent()).copied())
+        };
+        file.nodes.push(SceneNode {
+            id,
+            parent,
+            order: if index == 0 { root_order } else { meta.order },
+            name: meta.name.clone(),
+            visible: meta.visible,
+            locked: meta.locked,
+            components: crate::scene_export::canonical_components(registry, &entity_ref),
+            prefab: None,
+            extra: Map::new(),
+        });
+    }
+    file.validate()
+        .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+
+    // Same borrow pattern as `spawn_node`: the allocator is taken out so scene
+    // spawning can borrow the world mutably.
+    let resolved = file
+        .resolve(AssetGuid::nil(), &PrefabLibrary::new())
+        .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+    let mut serials = world
+        .get_resource_mut::<OrderSerialAllocator>()
+        .map(|mut allocator| std::mem::take(&mut *allocator))
+        .unwrap_or_default();
+    let spawned = scene_runtime::spawn_resolved_scene(world, &resolved, &mut serials);
+    world.insert_resource(serials);
+    observe_local_id(world, last.saturating_add(1));
+
+    if let Some(parent) = parent {
+        if world.get_entity(parent).is_ok() {
+            if let Some(root) = resolve_handle(world, EntityHandle::Local(root_id)) {
+                world.entity_mut(root).insert(ChildOf(parent));
+                refresh_node_visibility(world, root);
+            }
+        }
+    }
+    // The copy was spawned as a root, so its globals still hold local values
+    // until the new parent chain is propagated.
+    propagate_transforms(world);
+
+    Ok(SceneLoadReport {
+        nodes: spawned.by_local_id.len(),
+        warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
+    })
+}
+
+/// Next sibling order under `parent` (or among roots when `parent` is `None`).
+fn next_child_order(world: &World, parent: Option<Entity>) -> u32 {
+    let max = if let Some(parent) = parent {
+        let children: Vec<Entity> = world
+            .get::<Children>(parent)
+            .map(|children| children.to_vec())
+            .unwrap_or_default();
+        children
+            .into_iter()
+            .filter_map(|child| world.get::<SceneNodeMeta>(child).map(|meta| meta.order))
+            .max()
+    } else {
+        world
+            .iter_entities()
+            .filter_map(|entity| {
+                let meta = entity.get::<SceneNodeMeta>()?;
+                (entity.get::<ChildOf>().is_none()).then_some(meta.order)
+            })
+            .max()
+    };
+    max.map_or(0, |order| order.saturating_add(1))
 }

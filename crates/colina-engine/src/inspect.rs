@@ -36,6 +36,10 @@ pub struct NodeRow {
     /// Authoring order; a generated node reports the maximum value and sorts
     /// last.
     pub order: u32,
+    /// The node's own eye state; a generated entity is visible.
+    pub visible: bool,
+    /// The node's own lock state; a generated entity is unlocked.
+    pub locked: bool,
     /// Direct child nodes of this row.
     pub children: u32,
 }
@@ -264,6 +268,8 @@ fn node_row(
         name: meta.map(|meta| meta.name.clone()),
         kind: pick::entity_kind(world, entity),
         order: meta.map(|meta| meta.order).unwrap_or(u32::MAX),
+        visible: meta.is_none_or(|meta| meta.visible),
+        locked: meta.is_some_and(|meta| meta.locked),
         children: children_of
             .get(&entity)
             .map(|children| u32::try_from(children.len()).unwrap_or(u32::MAX))

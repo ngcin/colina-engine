@@ -59,12 +59,30 @@ pub struct SceneNode {
     pub parent: Option<u32>,
     pub order: u32,
     pub name: String,
+    /// Per-node eye state; an older file omits it and loads visible.
+    #[serde(default = "default_visible", skip_serializing_if = "is_visible")]
+    pub visible: bool,
+    /// Per-node lock: the viewport does not pick a locked node.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     #[serde(default)]
     pub components: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab: Option<PrefabRef>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn default_visible() -> bool {
+    true
+}
+
+fn is_visible(visible: &bool) -> bool {
+    *visible
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Root of a `.scene` or `.prefab` file.
@@ -108,6 +126,8 @@ impl SceneFile {
             parent: None,
             order,
             name: name.into(),
+            visible: true,
+            locked: false,
             components: Map::new(),
             prefab: None,
             extra: Map::new(),
@@ -128,6 +148,8 @@ impl SceneFile {
             parent: Some(parent),
             order,
             name: name.into(),
+            visible: true,
+            locked: false,
             components: Map::new(),
             prefab: None,
             extra: Map::new(),
@@ -360,6 +382,9 @@ pub struct ResolvedNode {
     pub parent: Option<u32>,
     pub order: u32,
     pub name: String,
+    /// Authoring eye / lock state; `hidden` is derived at spawn time.
+    pub visible: bool,
+    pub locked: bool,
     pub components: Map<String, Value>,
     /// Prefab instance chain from the scene down to this node (empty = scene-owned).
     pub prefab_path: Vec<AssetGuid>,
@@ -739,6 +764,8 @@ impl Resolver<'_> {
             parent,
             order: node.order,
             name: node.name.clone(),
+            visible: node.visible,
+            locked: node.locked,
             components: node.components.clone(),
             prefab_path: chain.to_vec(),
         });
@@ -778,6 +805,8 @@ impl Resolver<'_> {
             parent,
             order: node.order,
             name: node.name.clone(),
+            visible: node.visible,
+            locked: node.locked,
             components: node.components.clone(),
             prefab_path: chain.to_vec(),
         });
@@ -884,6 +913,8 @@ impl Resolver<'_> {
             root.source_asset = file_guid;
             root.source_id = node.id;
             root.name = node.name.clone();
+            root.visible = node.visible;
+            root.locked = node.locked;
             root.parent = parent;
             root.order = node.order;
             root.prefab_path = nested_chain;

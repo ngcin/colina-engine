@@ -36,6 +36,7 @@ use crate::components::{SpriteSize, Team};
 use crate::identity::OrderSerial;
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
+use crate::scene_runtime::SceneNodeMeta;
 use crate::transform::{GlobalTransform, LocalTransform};
 
 /// Structure version (observer counter): any add/remove of a sprite transform.
@@ -244,11 +245,13 @@ impl SpriteSoa {
             &OrderSerial,
             Option<&VisibilityLayer>,
             Option<&SpriteTexture>,
+            Option<&SceneNodeMeta>,
         )>();
         query
             .iter(world)
+            .filter(|(_, _, _, _, _, _, _, _, meta)| !meta.is_some_and(|meta| meta.hidden))
             .map(
-                |(entity, global, size, team, order, serial, visibility, texture)| {
+                |(entity, global, size, team, order, serial, visibility, texture, _)| {
                     let translation = global.translation();
                     let (texture, uv, tint) = resolve_texture(slots, texture);
                     RowEntry {

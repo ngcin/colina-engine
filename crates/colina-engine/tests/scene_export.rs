@@ -594,6 +594,8 @@ fn export_never_panics_and_returns_a_valid_document() {
         parent: None,
         order: 0,
         name: "Twice".to_owned(),
+        visible: true,
+        locked: false,
         components: Map::new(),
         prefab: None,
         extra: Map::new(),

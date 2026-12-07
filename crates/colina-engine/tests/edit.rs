@@ -14,7 +14,7 @@ use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind};
 use colina_engine::{
     inspect, state_hash, AssetGuid, ComponentValues, EditError, EngineWorld, EntityHandle,
-    EntityId, NewNode, NodeRow, StateDigest,
+    EntityId, GlobalTransform, NewNode, NodeRow, StateDigest,
 };
 
 const SAMPLE: &str = include_str!("fixtures/nodes.scene");
@@ -188,6 +188,16 @@ fn assert_close(actual: f32, expected: f32, what: &str) {
         (actual - expected).abs() < 1e-3,
         "{what}: {actual} != {expected}"
     );
+}
+
+fn global_position(world: &EngineWorld, handle: EntityHandle) -> (f32, f32) {
+    let entity = resolve_handle(world.world(), handle).expect("the handle is live");
+    let global = world
+        .world()
+        .get::<GlobalTransform>(entity)
+        .expect("the node has a global transform");
+    let translation = global.translation();
+    (translation.x, translation.y)
 }
 
 /// Everything a failed edit must leave untouched: node table, component reads
@@ -937,4 +947,476 @@ fn edited_worlds_still_hash() {
         .despawn_node(EntityHandle::Local(8))
         .expect("the node despawns");
     state_hash(world.world()).expect("a despawned node stays hashable");
+}
+
+#[test]
+fn scene_node_name_and_flags_write_through_the_registry() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let turret = EntityHandle::Local(5);
+
+    world
+        .set_field(
+            &registry,
+            turret,
+            "SceneNode",
+            "name",
+            FieldValue::String("Turret Renamed".to_owned()),
+        )
+        .expect("the name is writable");
+    assert_eq!(
+        leaf(&world, &registry, turret, "SceneNode", "name"),
+        FieldValue::String("Turret Renamed".to_owned())
+    );
+    assert!(
+        inspect::node_rows(world.world())
+            .iter()
+            .any(|row| row.handle == turret.to_text()
+                && row.name.as_deref() == Some("Turret Renamed"))
+    );
+
+    world
+        .set_field(
+            &registry,
+            turret,
+            "SceneNode",
+            "locked",
+            FieldValue::Bool(true),
+        )
+        .expect("the lock is writable");
+    assert_eq!(
+        leaf(&world, &registry, turret, "SceneNode", "locked"),
+        FieldValue::Bool(true)
+    );
+    assert!(world.pick(840.0, 360.0) != Some(resolve_handle(world.world(), turret).unwrap()));
+}
+
+#[test]
+fn hiding_a_node_hides_its_subtree_from_draw_and_pick() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    world.refresh_sprites();
+    let arena = EntityHandle::Local(2);
+    let sprites = world.sprites().len();
+    assert_eq!(sprites, 3, "the fixture draws three sprites");
+    assert!(world.pick(840.0, 360.0).is_some());
+
+    world
+        .set_field(
+            &registry,
+            arena,
+            "SceneNode",
+            "visible",
+            FieldValue::Bool(false),
+        )
+        .expect("the eye is writable");
+    world.refresh_sprites();
+    assert_eq!(
+        leaf(&world, &registry, arena, "SceneNode", "visible"),
+        FieldValue::Bool(false)
+    );
+    // Arena plus its three children carry every fixture sprite; a hidden root
+    // hides the whole subtree, so the draw list is empty.
+    assert_eq!(
+        world.sprites().len(),
+        0,
+        "the hidden subtree leaves the columns"
+    );
+    assert!(world.render_index().is_empty());
+    assert_eq!(world.pick(840.0, 360.0), None);
+
+    world
+        .set_field(
+            &registry,
+            arena,
+            "SceneNode",
+            "visible",
+            FieldValue::Bool(true),
+        )
+        .expect("the eye writes back");
+    world.refresh_sprites();
+    assert_eq!(world.sprites().len(), 3);
+    assert!(world.pick(840.0, 360.0).is_some());
+}
+
+#[test]
+fn export_rewrites_node_name_and_flags() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let arena = EntityHandle::Local(2);
+    world
+        .set_field(
+            &registry,
+            arena,
+            "SceneNode",
+            "name",
+            FieldValue::String("Arena Renamed".to_owned()),
+        )
+        .expect("rename");
+    world
+        .set_field(
+            &registry,
+            arena,
+            "SceneNode",
+            "visible",
+            FieldValue::Bool(false),
+        )
+        .expect("hide");
+    world
+        .set_field(
+            &registry,
+            arena,
+            "SceneNode",
+            "locked",
+            FieldValue::Bool(true),
+        )
+        .expect("lock");
+
+    let text = world.export_scene_text(&registry).expect("export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    let row = file.node(2).expect("node 2 stays exported");
+    assert_eq!(row.name, "Arena Renamed");
+    assert!(!row.visible);
+    assert!(row.locked);
+}
+
+#[test]
+fn despawn_tombstones_source_rows_and_restore_brings_the_subtree_back() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let arena = EntityHandle::Local(2);
+    world
+        .despawn_node(arena)
+        .expect("the arena subtree despawns");
+    assert!(resolve_handle(world.world(), arena).is_none());
+    assert!(resolve_handle(world.world(), EntityHandle::Local(5)).is_none());
+
+    // Undo before any save: the source document still declares the subtree.
+    world.restore_node(arena).expect("the subtree restores");
+    assert!(resolve_handle(world.world(), arena).is_some());
+    assert_eq!(
+        f32_leaf(&world, &registry, arena, "Transform", "scale.x"),
+        2.0,
+        "the restored root keeps its authored scale"
+    );
+    assert_eq!(
+        leaf(
+            &world,
+            &registry,
+            EntityHandle::Local(5),
+            "SceneNode",
+            "name"
+        ),
+        FieldValue::String("Turret B".to_owned())
+    );
+
+    // Delete again and export: the document drops the tombstoned rows. The
+    // export itself is pure; only a successful write plus commit moves the
+    // source, so this call does not change the restore base.
+    world
+        .despawn_node(arena)
+        .expect("the arena subtree despawns again");
+    let text = world.export_scene_text(&registry).expect("export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    for id in [2, 3, 5, 8] {
+        assert!(file.node(id).is_none(), "node {id} is tombstoned");
+    }
+    assert!(file.node(6).is_some() && file.node(7).is_some());
+}
+
+#[test]
+fn duplicate_copies_a_subtree_under_the_same_parent() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let arena = EntityHandle::Local(2);
+    let report = world
+        .duplicate_node(&registry, arena, 20)
+        .expect("the arena subtree duplicates");
+    assert_eq!(report.nodes, 4, "root plus three children");
+
+    for id in [20, 21, 22, 23] {
+        assert!(
+            resolve_handle(world.world(), EntityHandle::Local(id)).is_some(),
+            "node {id} exists"
+        );
+    }
+    let rows = inspect::node_rows(world.world());
+    let duplicated = ["local:20", "local:21", "local:22", "local:23"]
+        .iter()
+        .filter(|handle| rows.iter().any(|row| row.handle == **handle))
+        .count();
+    assert_eq!(duplicated, 4);
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.handle == "local:20")
+            .and_then(|row| row.name.as_deref()),
+        Some("Arena")
+    );
+    assert_eq!(
+        f32_leaf(
+            &world,
+            &registry,
+            EntityHandle::Local(20),
+            "Transform",
+            "scale.x"
+        ),
+        2.0
+    );
+    assert_eq!(
+        leaf(
+            &world,
+            &registry,
+            EntityHandle::Local(23),
+            "SceneNode",
+            "name"
+        ),
+        FieldValue::String("Turret B".to_owned())
+    );
+
+    // The copy shares the authored values but is a separate entity.
+    let picked = world.pick(840.0, 360.0).expect("the copy is pickable");
+    let picked = colina_engine::pick::handle_of(world.world(), picked);
+    assert!(
+        matches!(picked, EntityHandle::Local(id) if (20..=23).contains(&id)),
+        "the newer serial draws the copy on top, got {picked:?}"
+    );
+
+    // Undo of a duplicate is a plain despawn of the copied root.
+    world
+        .despawn_node(EntityHandle::Local(20))
+        .expect("the copy despawns");
+    for id in 20..=23 {
+        assert!(
+            resolve_handle(world.world(), EntityHandle::Local(id)).is_none(),
+            "node {id} went with the copied root"
+        );
+    }
+
+    let before = view(&world, &registry);
+    let err = world
+        .duplicate_node(&registry, arena, 5)
+        .expect_err("an occupied id refuses the whole copy");
+    assert_eq!(err, EditError::NodeIdInUse(5));
+    assert_eq!(
+        view(&world, &registry),
+        before,
+        "a refused copy changes nothing"
+    );
+}
+
+#[test]
+fn scene_file_flags_load_hide_the_subtree_and_export_round_trip() {
+    let registry = ComponentRegistry::with_builtins();
+    let scene = r#"{
+        "format":"colina","version":1,"kind":"scene","next_local_id":3,
+        "nodes":[
+            {"id":1,"parent":null,"order":0,"name":"Hidden","visible":false,"locked":true,
+             "components":{"Transform":{"translation":[0,0]},"SpriteSize":32}},
+            {"id":2,"parent":1,"order":0,"name":"Child",
+             "components":{"Transform":{"translation":[0,0]},"SpriteSize":16}}
+        ]
+    }"#;
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(scene, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the flagged scene loads");
+    world.refresh_sprites();
+    let rows = inspect::node_rows(world.world());
+    let hidden = rows
+        .iter()
+        .find(|row| row.handle == "local:1")
+        .expect("node 1");
+    assert!(!hidden.visible && hidden.locked);
+    let child = rows
+        .iter()
+        .find(|row| row.handle == "local:2")
+        .expect("node 2");
+    assert!(
+        child.visible && !child.locked,
+        "an old file defaults to visible/unlocked"
+    );
+    assert_eq!(world.sprites().len(), 0, "a hidden parent hides its child");
+    assert_eq!(world.pick(0.0, 0.0), None);
+
+    let text = world.export_scene_text(&registry).expect("export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    let root = file.node(1).expect("node 1");
+    assert!(!root.visible && root.locked);
+    let child = file.node(2).expect("node 2");
+    assert!(child.visible && !child.locked);
+}
+
+#[test]
+fn duplicate_recomputes_the_copys_global_transform() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let source = EntityHandle::Local(5);
+    let copy = EntityHandle::Local(20);
+    let before = global_position(&world, source);
+    world
+        .duplicate_node(&registry, source, 20)
+        .expect("the child duplicates");
+    let after = global_position(&world, copy);
+    assert!(
+        (after.0 - before.0).abs() < 1e-3 && (after.1 - before.1).abs() < 1e-3,
+        "the copy sits where the source does: {after:?} vs {before:?}"
+    );
+}
+
+#[test]
+fn restore_recomputes_the_restored_subtrees_globals() {
+    let mut world = sample_world();
+    let turret = EntityHandle::Local(5);
+    let before = global_position(&world, turret);
+    world
+        .despawn_node(EntityHandle::Local(2))
+        .expect("the arena subtree despawns");
+    world
+        .restore_node(EntityHandle::Local(2))
+        .expect("the arena subtree restores");
+    let after = global_position(&world, turret);
+    assert!(
+        (after.0 - before.0).abs() < 1e-3 && (after.1 - before.1).abs() < 1e-3,
+        "the restored child sits where it did: {after:?} vs {before:?}"
+    );
+}
+
+#[test]
+fn a_blank_scene_node_name_is_refused() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let arena = EntityHandle::Local(2);
+    for name in ["", "   ", "\t\n"] {
+        let err = world
+            .set_field(
+                &registry,
+                arena,
+                "SceneNode",
+                "name",
+                FieldValue::String(name.to_owned()),
+            )
+            .expect_err("a blank name is refused");
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "the error names the rule: {err:?}"
+        );
+    }
+    assert_eq!(
+        leaf(&world, &registry, arena, "SceneNode", "name"),
+        FieldValue::String("Arena".to_owned()),
+        "a refused write leaves the name alone"
+    );
+}
+
+#[test]
+fn a_prefab_child_id_collision_does_not_tombstone_the_scene_row() {
+    let registry = ComponentRegistry::with_builtins();
+    let scene = r#"{
+        "format":"colina","version":1,"kind":"scene","next_local_id":4,
+        "nodes":[{"id":2,"parent":null,"order":0,"name":"Keep","components":{}}]
+    }"#;
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(scene, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the scene loads");
+    let (library, prefab_guid) = prefab_library();
+    let report = world
+        .spawn_node(
+            NewNode {
+                id: 3,
+                name: "Instance".to_owned(),
+                prefab: Some(prefab_guid),
+            },
+            &library,
+        )
+        .expect("the prefab instance spawns");
+    assert_eq!(report.nodes, 2);
+    // The prefab child declares id 2 in the prefab file (its source_id) but
+    // occupies local:4 here; the scene row 2 is unrelated and must survive.
+    world
+        .despawn_node(EntityHandle::Local(3))
+        .expect("the instance despawns");
+    let text = world.export_scene_text(&registry).expect("export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    assert!(
+        file.node(2).is_some(),
+        "the scene row 2 survives the prefab child id collision"
+    );
+    assert!(file.node(3).is_none(), "the deleted instance row is gone");
+}
+
+#[test]
+fn a_non_nil_scene_asset_still_tombstones_its_own_rows() {
+    let registry = ComponentRegistry::with_builtins();
+    let scene_guid = guid("018f0000-0000-7000-8000-0000000000ab");
+    let scene = r#"{
+        "format":"colina","version":1,"kind":"scene","next_local_id":4,
+        "nodes":[{"id":2,"parent":null,"order":0,"name":"Keep","components":{}}]
+    }"#;
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(scene, scene_guid, &PrefabLibrary::new())
+        .expect("the scene loads under a real asset guid");
+    let (library, prefab_guid) = prefab_library();
+    world
+        .spawn_node(
+            NewNode {
+                id: 3,
+                name: "Instance".to_owned(),
+                prefab: Some(prefab_guid),
+            },
+            &library,
+        )
+        .expect("the prefab instance spawns");
+    world
+        .despawn_node(EntityHandle::Local(3))
+        .expect("the instance despawns");
+    let text = world.export_scene_text(&registry).expect("export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    assert!(
+        file.node(2).is_some(),
+        "a prefab child id must not tombstone the scene row"
+    );
+    assert!(
+        file.node(3).is_none(),
+        "the scene-owned instance row is still tombstoned"
+    );
+}
+
+#[test]
+fn export_is_pure_until_commit() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let arena = EntityHandle::Local(2);
+    world.despawn_node(arena).expect("the arena despawns");
+    let text = world.export_scene_text(&registry).expect("export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    assert!(file.node(2).is_none(), "the export drops the tombstone");
+    // The export alone did not move the base, so undo still restores.
+    world
+        .restore_node(arena)
+        .expect("the old base still declares the row");
+    world.despawn_node(arena).expect("the arena despawns again");
+    let text = world
+        .export_scene_text(&registry)
+        .expect("export succeeds again");
+    world
+        .commit_scene_text(&text)
+        .expect("the written text commits");
+    assert!(
+        world.restore_node(arena).is_err(),
+        "the committed base dropped the row"
+    );
+}
+
+#[test]
+fn a_bad_commit_keeps_the_old_export_base() {
+    let mut world = sample_world();
+    world
+        .despawn_node(EntityHandle::Local(2))
+        .expect("the arena despawns");
+    assert!(world.commit_scene_text("{").is_err());
+    world
+        .restore_node(EntityHandle::Local(2))
+        .expect("the old base still declares the row");
 }

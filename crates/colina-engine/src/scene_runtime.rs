@@ -40,6 +40,13 @@ pub struct SceneNodeMeta {
     pub local_id: u32,
     pub name: String,
     pub order: u32,
+    /// The node's own eye state (what the hierarchy row shows).
+    pub visible: bool,
+    /// The node's own lock state; the viewport does not pick a locked node.
+    pub locked: bool,
+    /// Effective eye state: the node is hidden itself or an ancestor is.
+    /// Rendering and picking read this; the simulation never does.
+    pub hidden: bool,
 }
 
 /// Result of spawning one resolved scene.
@@ -84,6 +91,14 @@ pub fn spawn_resolved_scene(
         let loaded = load_node_state(&node.components, node.source_id);
         report.warnings.extend(loaded.warnings().iter().cloned());
         let bundle = *loaded.bundle();
+        // A hidden ancestor hides the whole subtree; the node's own eye state
+        // is what the hierarchy shows, the derived flag is what drawing reads.
+        let parent_hidden = node
+            .parent
+            .and_then(|parent_local| report.by_local_id.get(&parent_local).copied())
+            .and_then(|parent| world.get::<SceneNodeMeta>(parent))
+            .is_some_and(|parent| parent.hidden);
+        let hidden = parent_hidden || !node.visible;
 
         let mut entity = world.spawn_empty();
         // Every node carries the full transform/order metadata so renderers and
@@ -99,6 +114,9 @@ pub fn spawn_resolved_scene(
             local_id: node.local_id,
             name: node.name.clone(),
             order: node.order,
+            visible: node.visible,
+            locked: node.locked,
+            hidden,
         });
         if let Some(size) = bundle.sprite_size {
             entity.insert(size);

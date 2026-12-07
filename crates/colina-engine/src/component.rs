@@ -638,20 +638,34 @@ fn tag_descriptor<T: Component + Default>(id: &'static str) -> ComponentDescript
 
 /// Scene-node metadata: editor-facing rows over [`SceneNodeMeta`].
 ///
-/// The name comes from the file and this read surface cannot write it, so its
-/// only field is read-only.
+/// The name and the two authoring flags are written through the same plane as
+/// every component leaf; `hidden` stays derived and read from the entity.
 fn scene_node_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         id: "SceneNode",
         version: 1,
         default: || serde_json::json!({}),
         schema: || {
-            static FIELDS: &[FieldSchema] = &[FieldSchema {
-                name: "name",
-                kind: FieldKind::String,
-                required: true,
-                read_only: true,
-            }];
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "name",
+                    kind: FieldKind::String,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "visible",
+                    kind: FieldKind::Bool,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "locked",
+                    kind: FieldKind::Bool,
+                    required: true,
+                    read_only: false,
+                },
+            ];
             FIELDS
         },
         category: ComponentCategory::EditorMeta,
@@ -750,9 +764,13 @@ fn read_tag<T: Component>(entity: &EntityRef) -> Option<Vec<(&'static str, Field
 
 /// Scene-node rows read their display name; a generated entity reads `None`.
 fn read_scene_node(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
-    entity
-        .get::<SceneNodeMeta>()
-        .map(|meta| vec![("name", FieldValue::String(meta.name.clone()))])
+    entity.get::<SceneNodeMeta>().map(|meta| {
+        vec![
+            ("name", FieldValue::String(meta.name.clone())),
+            ("visible", FieldValue::Bool(meta.visible)),
+            ("locked", FieldValue::Bool(meta.locked)),
+        ]
+    })
 }
 
 /// Kind of a leaf value as it travels through the write plane. A vector field
@@ -858,6 +876,13 @@ fn expect_bool(id: &'static str, field: &str, value: FieldValue) -> Result<bool,
     match value {
         FieldValue::Bool(value) => Ok(value),
         other => Err(kind_mismatch(id, field, FieldKind::Bool, &other)),
+    }
+}
+
+fn expect_string(id: &'static str, field: &str, value: FieldValue) -> Result<String, String> {
+    match value {
+        FieldValue::String(value) => Ok(value),
+        other => Err(kind_mismatch(id, field, FieldKind::String, &other)),
     }
 }
 
@@ -1021,16 +1046,30 @@ fn write_label(
     ))
 }
 
-/// The display name comes from the file and has no write path.
+/// The display name and the two authoring flags; the effective `hidden` flag is
+/// derived by the edit plane after a `visible` write.
 fn write_scene_node(
-    _entity: &mut EntityWorldMut,
+    entity: &mut EntityWorldMut,
     field: &str,
-    _value: FieldValue,
+    value: FieldValue,
 ) -> Result<(), String> {
-    match leaf_kind_of(&scene_node_descriptor(), field) {
-        Ok(_) => Err(unknown_leaf("SceneNode", field)),
-        Err(error) => Err(error.to_string()),
+    accept_writable_leaf(&scene_node_descriptor(), field)?;
+    let mut meta = entity
+        .get_mut::<SceneNodeMeta>()
+        .ok_or_else(|| absent_component("SceneNode"))?;
+    match field {
+        "name" => {
+            let name = expect_string("SceneNode", field, value)?;
+            if name.trim().is_empty() {
+                return Err("\"SceneNode.name\" must not be empty".to_owned());
+            }
+            meta.name = name;
+        }
+        "visible" => meta.visible = expect_bool("SceneNode", field, value)?,
+        "locked" => meta.locked = expect_bool("SceneNode", field, value)?,
+        other => return Err(unknown_leaf("SceneNode", other)),
     }
+    Ok(())
 }
 
 /// Inserts the default through the loader's parser, so the registry stays the
