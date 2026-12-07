@@ -9,6 +9,16 @@ use cosmic_text::FontSystem;
 
 use cosmic_text::fontdb;
 
+/// Family of the face compiled into the crate. Rich labels set their inline
+/// icons in it, so it is loaded with every [`Faces`] but never named by a
+/// [`FaceId`].
+pub(crate) const PLACEHOLDER_FAMILY: &str = "colina-placeholder";
+
+/// The sixteen blank glyphs (U+E000..U+E00F) inline icons are shaped with:
+/// every glyph is 1 em wide, empty, and 0.8 em above the baseline with 0.2 em
+/// below it.
+const PLACEHOLDER_FONT: &[u8] = include_bytes!("../../../assets/fonts/colina-placeholder.ttf");
+
 /// Largest glyph extent admission accepts, in ems: a corrupted outline beyond
 /// this overflows the rasterizer's fixed-point arithmetic.
 const MAX_EXTENT_EM: i32 = 8;
@@ -78,10 +88,15 @@ impl Default for Faces {
 
 impl Faces {
     /// An empty font system: no system scan, a fixed locale, so shaping
-    /// depends only on what `add_face` admitted.
+    /// depends only on what `add_face` admitted. The compiled-in placeholder
+    /// face is loaded as well: it is the only face in the database that no
+    /// `FaceId` names, so a host cannot select it as label text.
     pub fn new() -> Self {
+        let mut system =
+            FontSystem::new_with_locale_and_db("en-US".to_owned(), fontdb::Database::new());
+        system.db_mut().load_font_data(PLACEHOLDER_FONT.to_vec());
         Self {
-            system: FontSystem::new_with_locale_and_db("en-US".to_owned(), fontdb::Database::new()),
+            system,
             faces: Vec::new(),
         }
     }
@@ -159,6 +174,17 @@ impl Faces {
     /// PostScript name of a face: a stable label for reports and tests.
     pub fn post_script_name(&self, face: FaceId) -> Option<&str> {
         self.face(face).map(|face| face.post_script_name)
+    }
+
+    /// Whether the compiled-in placeholder face is in the font database. A
+    /// rich label with icon spans needs it; without it the shaper would turn
+    /// every icon into a missing glyph.
+    pub(crate) fn has_placeholder(&self) -> bool {
+        self.system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family == PLACEHOLDER_FAMILY)
+        })
     }
 
     pub(crate) fn system_mut(&mut self) -> &mut FontSystem {

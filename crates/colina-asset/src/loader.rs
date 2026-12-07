@@ -82,6 +82,14 @@ impl TextureLibrary {
         self.entries.get(&guid).and_then(|entry| entry.slot)
     }
 
+    /// Where a ready asset draws from — its slot and the region rectangles
+    /// its bake declared — for a caller that resolves an image every frame.
+    pub fn binding(&self, guid: AssetGuid) -> Option<(u32, &[[f32; 4]])> {
+        self.entries
+            .get(&guid)
+            .and_then(|entry| entry.slot.map(|slot| (slot, entry.regions.as_slice())))
+    }
+
     pub fn error(&self, guid: AssetGuid) -> Option<&str> {
         self.entries
             .get(&guid)

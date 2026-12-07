@@ -31,6 +31,8 @@ use crate::sim_order::{
 };
 use crate::soa::{bump_structure_on_add, bump_structure_on_remove, SpriteSoa, StructureRev};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
+use crate::ui::{UiCommand, UiCommands};
+
 /// Live entity counters maintained by lifecycle observers (no query needed).
 #[derive(Resource, Default, Clone, Copy)]
 pub struct SpawnCounter {
@@ -167,6 +169,7 @@ impl EngineWorld {
         app.init_resource::<StructureRev>();
         app.init_resource::<ScriptLog>();
         app.init_resource::<ScriptEvents>();
+        app.init_resource::<UiCommands>();
         app.init_resource::<LayerMask>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
@@ -700,6 +703,16 @@ impl EngineWorld {
         self.world_mut()
             .get_resource_mut::<ScriptEvents>()
             .map(|mut events| events.drain())
+            .unwrap_or_default()
+    }
+
+    /// Take the `engine.ui.*` commands queued since the last drain, oldest
+    /// first, plus the number dropped since then. Host display data, like the
+    /// events: never part of the simulation digest or a snapshot.
+    pub fn drain_ui_commands(&mut self) -> (Vec<UiCommand>, u64) {
+        self.world_mut()
+            .get_resource_mut::<UiCommands>()
+            .map(|mut ui| ui.drain())
             .unwrap_or_default()
     }
 

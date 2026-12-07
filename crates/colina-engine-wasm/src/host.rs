@@ -41,12 +41,14 @@ use wasm_bindgen::prelude::*;
 
 use colina_binding::{script_boot, AppSim, BOOT_JS};
 use colina_render::TextureFilter;
+use colina_ui::{UiImage, UiImageRef};
 
 use crate::camera_state::{fit_from_code, CameraState};
 use crate::field_value::{to_field_value, LeafInput};
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
 use crate::text_state::TextState;
+use crate::ui_state::UiState;
 
 const ARENA_W: f32 = 1280.0;
 const ARENA_H: f32 = 720.0;
@@ -61,6 +63,9 @@ const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 /// Host-side ring of events drained from the engine after each frame. The UI
 /// batch will consume them here; today they are a tooling/report witness.
 const SCRIPT_EVENT_RING: usize = 64;
+/// A panel-layer image whose asset is not ready yet draws the white texture:
+/// the node shows where the image will be, and the image replaces it.
+const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// How payload structs become JS objects: the JSON-compatible shape (an
 /// absent optional reads `null`, as the generated declarations say) with
@@ -109,6 +114,9 @@ struct Parked {
     textures: u32,
     /// Whether the renderer already held a glyph page as the session started.
     text_atlas: bool,
+    /// The authoring script's panel layer, node handles included: the
+    /// session builds its own, and this one comes back whole on exit.
+    ui: UiState,
 }
 
 #[wasm_bindgen(start)]
@@ -135,6 +143,10 @@ pub struct EngineHost {
     /// Fonts, labels and the glyph page: display data, host-owned like the
     /// selection, never part of a world.
     text: TextState,
+    /// The panel layer the running script drives through `engine.ui.*`: the
+    /// same kind of host display data, and it belongs to one script context —
+    /// a new context starts an empty tree.
+    ui: UiState,
     paused: bool,
     frames: u64,
     last_error: Option<String>,
@@ -149,6 +161,28 @@ pub struct EngineHost {
     script_applies: u64,
     /// Last failed `set_script` text; a host call, not a game throw.
     script_error: Option<String>,
+    /// Last frame's panel-layer layout and paint time (ms, Date clock — for
+    /// host UI and smoke assertions).
+    ui_frame_ms: f64,
+}
+
+/// Where a panel-layer image draws from: its asset's slot and the rectangle
+/// it names. An asset that holds no slot yet (not loaded, or a failed bake)
+/// draws the white texture until it does; an asset name that is not a GUID
+/// draws nothing.
+fn resolve_ui_image(textures: &TextureLibrary, image: &UiImage) -> Option<UiImageRef> {
+    let guid = AssetGuid::parse(&image.asset).ok()?;
+    let Some((slot, regions)) = textures.binding(guid) else {
+        return Some(UiImageRef {
+            slot: 0,
+            uv: FULL_UV,
+        });
+    };
+    let uv = image
+        .uv
+        .or_else(|| regions.get(image.region as usize).copied())
+        .unwrap_or(FULL_UV);
+    Some(UiImageRef { slot, uv })
 }
 
 /// Build the host + viewport. Async because wgpu's adapter/device request is.
@@ -195,6 +229,7 @@ async fn create_host_on(
         camera: CameraState::new(),
         textures: TextureLibrary::new(),
         text: TextState::new(),
+        ui: UiState::new(),
         paused: false,
         frames: 0,
         last_error: None,
@@ -204,6 +239,7 @@ async fn create_host_on(
         script_events_dropped: 0,
         script_applies: 0,
         script_error: None,
+        ui_frame_ms: 0.0,
     })
 }
 
@@ -332,7 +368,9 @@ fn leaf_input(value: &JsValue) -> LeafInput {
 
 #[wasm_bindgen]
 impl EngineHost {
-    /// Advance the sim (unless paused) and draw one frame.
+    /// Advance the sim (unless paused) and draw one frame. The panel layer
+    /// goes with it whether or not the sim advances: what the script queued
+    /// is applied, laid out and drawn after the world text.
     pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
         let t0 = js_sys::Date::now();
         if !self.paused {
@@ -378,12 +416,36 @@ impl EngineHost {
             self.selected = None;
         }
 
-        // Text is display data: lay the labels out first (this may add glyphs
-        // to the page), hand the page to the renderer if it changed, then draw
-        // the quads with the frame.
+        // Text and the panel layer are display data, and the frame's text
+        // runs in three steps so the layer can sit inside it. Every glyph
+        // page starts the frame unused; the world labels are laid out; then
+        // — before the upload — the panel layer applies what the script
+        // queued and paints its labels against the same pages, which is what
+        // keeps a page a UI label uses from being recycled. The upload
+        // follows, then the draw: world, world text, panel layer.
         let text_error = {
-            let Self { view, text, .. } = self;
-            text.prepare(|page, width, height, rgba| {
+            let Self {
+                sim,
+                view,
+                text,
+                ui,
+                textures,
+                ..
+            } = self;
+            text.begin_frame();
+            text.layout_world();
+            let (commands, dropped) = sim.drain_ui_commands();
+            let (width, height) = view.size();
+            let scale = ui.scale();
+            ui.apply(
+                commands,
+                dropped,
+                (width as f32 / scale, height as f32 / scale),
+            );
+            let started = js_sys::Date::now();
+            ui.frame(text, &mut |image| resolve_ui_image(textures, image));
+            self.ui_frame_ms = js_sys::Date::now() - started;
+            text.finish(|page, width, height, rgba| {
                 view.upload_text_atlas(page, width, height, rgba)
             })
             .err()
@@ -392,11 +454,14 @@ impl EngineHost {
             sim,
             view,
             text,
+            ui,
             last_frame_ms,
             ..
         } = self;
         let text_cols = text.cols();
-        let rendered = sim.with_sprite_columns(|cols| view.render(cols, overlay, text_cols));
+        let ui_cols = ui.cols();
+        let rendered =
+            sim.with_sprite_columns(|cols| view.render(cols, overlay, text_cols, ui_cols));
         *last_frame_ms = js_sys::Date::now() - t0;
         let rendered = match (rendered, text_error) {
             (Err(error), _) => Err(error),
@@ -966,6 +1031,49 @@ impl EngineHost {
         to_js(&report).unwrap_or(JsValue::NULL)
     }
 
+    /// Physical pixels per logical pixel for the panel layer (0.25..=4). A
+    /// host pushes its device pixel ratio with every resize; a value outside
+    /// the range is ignored and the last valid one stays.
+    pub fn set_ui_scale(&mut self, scale: f64) {
+        self.ui.set_scale(scale);
+    }
+
+    /// The panel layer's state for host UI and the gates, as JSON text:
+    /// `{"nodes":n,"panels":n,"labels":n,"images":n,"depth":n,"quads":n,
+    /// "glyphs":n,"commands":n,"refused":n,"scale":s,"frameMs":f,"errors":[…]}`.
+    /// The counts describe the last frame; `commands` and `refused` count
+    /// since the running script context started; `errors` keeps the newest
+    /// reasons a command or a frame failed.
+    pub fn ui_report(&self) -> String {
+        let counts = self.ui.counts();
+        let (commands, refused) = self.ui.commands();
+        serde_json::json!({
+            "nodes": counts.nodes,
+            "panels": counts.panels,
+            "labels": counts.labels,
+            "images": counts.images,
+            "depth": counts.depth,
+            "quads": counts.quads,
+            "glyphs": counts.glyphs,
+            "commands": commands,
+            "refused": refused,
+            "scale": self.ui.scale(),
+            "frameMs": self.ui_frame_ms,
+            "errors": self.ui.errors(),
+        })
+        .to_string()
+    }
+
+    /// Where the panel layer's last layout put a node: `[x, y, width, height]`
+    /// in logical pixels from the viewport's top-left, or `null` for the
+    /// root, a hidden node or an id nothing answers for.
+    pub fn ui_rect(&self, id: u32) -> JsValue {
+        self.ui
+            .rect(id)
+            .and_then(|rect| to_js(&rect))
+            .unwrap_or(JsValue::NULL)
+    }
+
     /// Component registry export for host property panels: every component
     /// with its category, version and display field table, as JSON text.
     pub fn component_info(&self) -> String {
@@ -1041,6 +1149,7 @@ impl EngineHost {
                     self.script = ScriptSource::None;
                 }
                 self.sim = sim;
+                self.ui.reset();
                 self.selected = None;
                 self.apply_texture_slots();
                 inspect::load_report_json(&report)
@@ -1057,6 +1166,7 @@ impl EngineHost {
         self.sim = AppSim::new();
         self.script = ScriptSource::Boot;
         self.script_error = None;
+        self.ui.reset();
         self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
         self.apply_texture_slots();
@@ -1083,6 +1193,7 @@ impl EngineHost {
                 self.script = ScriptSource::Project(src.to_owned());
                 self.script_applies += 1;
                 self.script_error = None;
+                self.ui.reset();
                 Ok(())
             }
             Err(error) => {
@@ -1181,12 +1292,19 @@ impl EngineHost {
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();
         let session = AppSim::resume(world, self.script.src());
+        // The session's script evaluates from the top, so it builds its own
+        // panel layer: the authoring one is parked with its simulation, and
+        // the session starts from an empty tree at the same scale.
+        let scale = f64::from(self.ui.scale());
+        let ui = std::mem::take(&mut self.ui);
+        self.ui.set_scale(scale);
         self.parked = Some(Parked {
             sim: std::mem::replace(&mut self.sim, session),
             entry,
             gpu,
             textures,
             text_atlas,
+            ui,
         });
         self.selected = None;
         self.apply_texture_slots();
@@ -1219,7 +1337,12 @@ impl EngineHost {
                 error: "no play session is running".to_owned(),
             });
         };
+        // The surface may have moved to a display of another density while
+        // the session ran; the ratio the host last set stays authoritative.
+        let scale = f64::from(self.ui.scale());
         self.sim = parked.sim;
+        self.ui = parked.ui;
+        self.ui.set_scale(scale);
         self.selected = None;
         self.apply_texture_slots();
         // The exit reading is taken once the play simulation is gone.

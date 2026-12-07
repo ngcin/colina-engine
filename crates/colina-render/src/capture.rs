@@ -163,6 +163,7 @@ impl Renderer {
             cols,
             overlay,
             text,
+            None,
         )?;
 
         let unpadded_row = width * 4;

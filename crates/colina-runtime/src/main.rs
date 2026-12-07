@@ -110,8 +110,8 @@ impl Viewport {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            // The native shell has no view and no overlay: the whole arena in
-            // the fixed 1280x720 orthographic projection.
+            // The native shell has no view, no overlay and no panel layer: the
+            // whole arena in the fixed 1280x720 orthographic projection.
             self.renderer.render(
                 Target {
                     view: &view,
@@ -119,6 +119,7 @@ impl Viewport {
                     height: self.config.height,
                 },
                 cols,
+                None,
                 None,
                 None,
             )?;
@@ -218,6 +219,9 @@ impl ApplicationHandler for WindowApp {
                 self.last_frame = now;
 
                 self.sim.advance(dt);
+                // No panel layer in this shell: a script's UI commands are
+                // taken and dropped, so the queue never fills up.
+                let _ = self.sim.drain_ui_commands();
 
                 self.frame += 1;
                 if self.frame.is_multiple_of(120) {

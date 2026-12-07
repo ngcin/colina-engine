@@ -16,7 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use colina_engine::{EngineWorld, ScriptApi, ScriptEvents};
+use colina_engine::{EngineWorld, ScriptApi, ScriptEvents, UiEdit};
 use rquickjs::{
     Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, Object, Runtime, Type,
     Value,
@@ -60,6 +60,20 @@ fn safe_integer_key(ctx: &Ctx<'_>, key: Value<'_>) -> Result<i64, JsError> {
     ))
 }
 
+/// A `engine.ui` id argument as the `u32` the queue takes. The shim already
+/// checks the shape; this keeps a value that reaches the native another way
+/// from wrapping onto another node.
+fn node_id(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<u32, JsError> {
+    if (0.0..=f64::from(u32::MAX)).contains(&value) {
+        Ok(value as u32)
+    } else {
+        Err(Exception::throw_message(
+            ctx,
+            &format!("engine.ui: {name} must be an integer node id"),
+        ))
+    }
+}
+
 /// Installed before any user script. `Math.random` is the runtime entry point
 /// for persistent RNG state and a time-based seed; the grep gate can only see
 /// scripts checked into the repository, never scripts a game loads at runtime.
@@ -94,6 +108,49 @@ const EMIT_SHIM: &str = r#"{
         }
         return nativeEmit(String(name), json);
     };
+}
+"#;
+
+/// `engine.ui.*`: the public table over two natives that take JSON. The shim
+/// checks the shape of every argument — a wrong one is a script error, caught
+/// and counted like any other — and an add that the queue refused throws,
+/// because a script needs its handle the moment it asks.
+const UI_SHIM: &str = r#"{
+    const ui = engine.ui;
+    const add = ui._add, edit = ui._set;
+    delete ui._add;
+    delete ui._set;
+    const STYLE = 0, TEXT = 1, IMAGE = 2, REMOVE = 3;
+    const id = (value, call, name) => {
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4294967295) {
+            throw new Error("engine.ui." + call + ": " + name + " must be an integer node id");
+        }
+        return value;
+    };
+    const object = (value, call, name) => {
+        if (typeof value !== "object" || value === null || Array.isArray(value)) {
+            throw new Error("engine.ui." + call + ": " + name + " must be an object");
+        }
+        return value;
+    };
+    const text = (value, call) => {
+        if (typeof value === "string" || Array.isArray(value)) return value;
+        throw new Error("engine.ui." + call + ": content must be a string or an array of spans");
+    };
+    const queued = (call, result) => {
+        if (result === 0) throw new Error("engine.ui." + call + ": the command was refused (the queue is full, or the payload is over 4096 bytes)");
+        return result;
+    };
+    ui.panel = (parent, style) =>
+        queued("panel", add(id(parent, "panel", "parent"), JSON.stringify({ style: object(style, "panel", "style") })));
+    ui.label = (parent, style, content) =>
+        queued("label", add(id(parent, "label", "parent"), JSON.stringify({ style: object(style, "label", "style"), text: text(content, "label") })));
+    ui.image = (parent, style, image) =>
+        queued("image", add(id(parent, "image", "parent"), JSON.stringify({ style: object(style, "image", "style"), image: object(image, "image", "image") })));
+    ui.patch = (node, style) => edit(STYLE, id(node, "patch", "id"), JSON.stringify(object(style, "patch", "style")));
+    ui.text = (node, content) => edit(TEXT, id(node, "text", "id"), JSON.stringify(text(content, "text")));
+    ui.setImage = (node, image) => edit(IMAGE, id(node, "setImage", "id"), JSON.stringify(object(image, "setImage", "image")));
+    ui.remove = (node) => edit(REMOVE, id(node, "remove", "id"), null);
 }
 "#;
 
@@ -314,9 +371,58 @@ impl QuickJsVm {
                 table.set("emit", f)?;
             }
 
+            // `engine.ui.*`: two natives that take a parent or node id and
+            // JSON; the shim installed below gives them their script-facing
+            // shapes and checks every argument.
+            let ui = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, parent: f64, payload: String| -> Result<f64, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let parent = node_id(&ctx, parent, "parent")?;
+                        Ok(f64::from(api.borrow_mut().api_ui_add(parent, &payload)))
+                    },
+                )?;
+                ui.set("_add", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          edit: u8,
+                          id: f64,
+                          payload: Option<String>|
+                          -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let edit = match edit {
+                            0 => UiEdit::Style,
+                            1 => UiEdit::Text,
+                            2 => UiEdit::Image,
+                            3 => UiEdit::Remove,
+                            _ => {
+                                return Err(Exception::throw_message(
+                                    &ctx,
+                                    "engine.ui: unknown edit",
+                                ));
+                            }
+                        };
+                        let id = node_id(&ctx, id, "id")?;
+                        Ok(api.borrow_mut().api_ui_edit(edit, id, payload.as_deref()))
+                    },
+                )?;
+                ui.set("_set", f)?;
+            }
+            table.set("ui", ui)?;
+
             ctx.globals().set("engine", table)?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
+            ctx.eval::<(), _>(UI_SHIM)?;
             Ok(())
         })
     }

@@ -1,0 +1,22 @@
+[package]
+name = "colina-ui"
+version = "0.1.0"
+edition = "2021"
+description = "colina runtime panel layer: a retained node tree laid out with flexbox and painted as quads"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_ui"
+path = "src/lib.rs"
+
+[dependencies]
+libm = { workspace = true }
+serde = { workspace = true }
+taffy = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

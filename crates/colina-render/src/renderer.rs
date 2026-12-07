@@ -15,11 +15,12 @@
 //! device, a queue and a target, then hands them in: the surface frame of a
 //! window or canvas, or an offscreen texture for a capture.
 
-use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols};
+use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols, UiCols};
 use glam::{Mat2, Mat4, Vec2};
 
 use crate::ledger::{GpuKind, GpuLedger, Tracked};
 use crate::palette;
+use crate::ui::{UiRenderer, UiTextureKey};
 
 const CAMERA_BINDING: u32 = 0;
 const TEXTURE_BINDING: u32 = 0;
@@ -130,6 +131,10 @@ pub struct Renderer {
     /// Text draw runs `(page, first instance)` of the last frame (persistent
     /// reuse: no per-frame alloc).
     text_runs: Vec<(u32, u32)>,
+    /// The UI pipeline, its screen uniform and its own instance buffer. UI
+    /// quads are placed in surface pixels, not through the camera, so they
+    /// cannot share the sprite instance buffer.
+    ui: UiRenderer,
     view: Option<View>,
 }
 
@@ -291,6 +296,8 @@ impl Renderer {
             }),
         );
 
+        let ui = UiRenderer::new(&device, format, ledger.clone(), &texture_layout)?;
+
         let default_texture = make_texture(
             &device,
             &queue,
@@ -321,6 +328,7 @@ impl Renderer {
             pack: Vec::new(),
             runs: Vec::new(),
             text_runs: Vec::new(),
+            ui,
             view: None,
         })
     }
@@ -449,6 +457,20 @@ impl Renderer {
         }
     }
 
+    /// The texture entry a UI run samples. A glyph page belongs to the text
+    /// atlas table (no asset fallback); an image slot falls back to the
+    /// built-in white texture exactly like a sprite.
+    fn ui_texture_entry(&self, key: UiTextureKey) -> Option<&TextureEntry> {
+        match key {
+            UiTextureKey::White => self.texture_entry(DEFAULT_TEXTURE_SLOT),
+            UiTextureKey::Image(slot) => self.texture_entry(slot),
+            UiTextureKey::Glyph(page) => self
+                .text_atlases
+                .get(page as usize)
+                .and_then(Option::as_ref),
+        }
+    }
+
     /// Set the world rectangle the viewport shows and the surface-pixel rectangle
     /// it draws into (letterbox). Non-finite or non-positive rectangles are
     /// ignored: the last valid view stays (a bad host value must not blank or
@@ -509,12 +531,18 @@ impl Renderer {
     /// the order `render_index` gave them. Text quads follow every sprite run,
     /// split into contiguous runs at each glyph page change, so text draws on
     /// top in quad order; quads whose page is not uploaded are skipped.
+    ///
+    /// UI quads come last, over the whole surface: the viewport and scissor
+    /// go back to the full target, so the letterbox stops at the world and a
+    /// UI scrim covers its bars. An empty list draws nothing and touches no
+    /// viewport.
     pub fn render(
         &mut self,
         target: Target<'_>,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
         text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
     ) -> Result<(), String> {
         if target.width == 0 || target.height == 0 {
             return Err("frame target has a zero dimension".to_owned());
@@ -528,6 +556,7 @@ impl Renderer {
             .min(cols.linear.len())
             .min(cols.team.len());
         let text_quads = text.map_or(&[][..], |text| text.quads);
+        let ui_quads = ui.map_or(&[][..], |ui| ui.quads);
         let upper = (n + usize::from(overlay.is_some())) as u64 + text_quads.len() as u64;
         if upper > self.capacity {
             let capacity = upper.next_power_of_two();
@@ -642,6 +671,27 @@ impl Renderer {
             }
         }
 
+        // UI quads are packed into their own instance buffer: their rects are
+        // surface pixels and need no camera, and a glyph page that is not
+        // uploaded is skipped here before any run is recorded.
+        let mut ui_count = 0u32;
+        if !ui_quads.is_empty() {
+            let atlases = &self.text_atlases;
+            let mut atlas_size = |page: u32| {
+                atlases
+                    .get(page as usize)
+                    .and_then(Option::as_ref)
+                    .map(|atlas| (atlas.width, atlas.height))
+            };
+            ui_count = self
+                .ui
+                .prepare(&self.device, &self.queue, ui_quads, &mut atlas_size)?;
+            if ui_count > 0 {
+                self.ui
+                    .write_screen(&self.queue, target.width, target.height);
+            }
+        }
+
         // top-left origin, y down; no view set keeps the fixed whole-arena ortho
         let (proj, letterbox) = match self.view {
             Some(View::Rect(view)) => (
@@ -736,6 +786,32 @@ impl Renderer {
                     {
                         pass.set_bind_group(1, &*atlas.bind_group, &[]);
                         pass.draw(0..6, start..end);
+                    }
+                }
+            }
+            if ui_count > 0 {
+                // UI quads cover the whole surface: take the viewport and the
+                // scissor back from the letterbox before switching pipelines,
+                // so a UI scrim paints over the bars too.
+                pass.set_viewport(
+                    0.0,
+                    0.0,
+                    target.width as f32,
+                    target.height as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(0, 0, target.width, target.height);
+                pass.set_pipeline(self.ui.pipeline());
+                pass.set_bind_group(0, self.ui.screen_bind_group(), &[]);
+                pass.set_vertex_buffer(0, self.ui.instance_buffer().slice(..));
+                for run in self.ui.runs() {
+                    if run.end <= run.start {
+                        continue;
+                    }
+                    if let Some(entry) = self.ui_texture_entry(run.texture) {
+                        pass.set_bind_group(1, &*entry.bind_group, &[]);
+                        pass.draw(0..6, run.start..run.end);
                     }
                 }
             }

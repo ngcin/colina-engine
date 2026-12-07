@@ -1,12 +1,15 @@
 //! colina-engine-wasm — the **engine host** a UI application talks to.
 //!
-//! This crate deliberately contains **no UI**: every widget and panel lives in
-//! the host application. Here we only expose:
+//! The crate simulates and draws; the application owns every pixel of chrome
+//! around the canvas. What a game draws over its own world is the runtime
+//! panel layer — a node tree its script drives through `engine.ui.*` — and
+//! that lives here, as host display data:
 //!
 //! * the headless simulation (`colina_binding::AppSim`: bevy ECS + QuickJS),
-//! * a wgpu sprite viewport bound to a `<canvas>`, drawn by `colina-render`,
+//! * a wgpu viewport bound to a `<canvas>`, drawn by `colina-render`: sprites,
+//!   world text, then the panel layer,
 //! * a small JS-facing command surface (spawn / clear / tick / eval / stats /
-//!   authoring edits).
+//!   authoring edits / panel-layer scale and reports).
 //!
 //! The wasm-facing modules are `#[cfg(target_arch = "wasm32")]`: the desktop
 //! runtime binary (`crates/runtime`) stays the native, shipping path.
@@ -25,6 +28,9 @@ mod play_shift;
 /// lint still sees it even though only the wasm host drives it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod text_state;
+/// The same goes for the panel-layer state the text state feeds.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod ui_state;
 
 #[cfg(target_arch = "wasm32")]
 mod capture;

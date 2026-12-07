@@ -2,9 +2,9 @@
 # Dependency-DAG redline (AGENTS.md "architecture redlines"), extended to the
 # merged workspace:
 #   (a) colina-game dependency closure bans editor/egui (N/A until the crate lands);
-#   (b) colina-engine closure bans VM/render/UI/wasm boundaries (engine core knows nothing above it);
-#   (c) colina-binding closure bans render/UI/wasm boundaries (the VM facade sees only engine);
-#   (d) colina-engine-wasm closure bans UI (the wasm host has no UI; chrome lives in the host application).
+#   (b) colina-engine closure bans VM/render/runtime-UI/wasm boundaries (engine core knows nothing above it);
+#   (c) colina-binding closure bans render/runtime-UI/wasm boundaries (the VM facade sees only engine);
+#   (d) colina-engine-wasm closure bans editor UI/chrome; runtime UI (`colina-ui`) is host display glue and is allowed.
 #   (g) colina-save closure bans VM/render/UI/wasm boundaries (byte framing only; outside the main-line DAG);
 #   (h) colina-render closure bans VM/UI (the renderer sees no script and no chrome; the wasm boundary is allowed);
 #   (i) colina-asset's native-target closure bans VM/render/UI/wasm boundaries (pure data
@@ -12,6 +12,8 @@
 #       uuid `js` crypto backend (wasm-bindgen/js-sys), which the native check never sees.
 #   (j) colina-text's closure bans VM/render/UI/wasm boundaries (fonts and shaping are
 #       pure data and pure Rust; hosts own IO and the GPU).
+#   (k) colina-ui's closure bans engine/render/VM/wasm/editor crates (the panel layer
+#       is a leaf; it knows taffy and its own paint commands, nothing else).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -47,7 +49,7 @@ elif [ "$CARGO_FAILED" -eq 0 ]; then
   echo "PASS redline-1(a) (N/A): workspace has no colina-game crate yet"
 fi
 
-# (b)(c)(d) main-line DAG: crate:deny regex
+# (b)(c)(d)(k) main-line DAG: crate:deny regex
 check_closure() {
   local crate="$1" deny="$2" label="$3"
   if ! has_crate "$crate"; then
@@ -78,14 +80,19 @@ check_closure() {
 VM_DENY='^(rquickjs|rquickjs-sys)$'
 UPPER_DENY='^(wgpu|winit|egui|eframe|web-sys|wasm-bindgen|js-sys|colina-editor|colina-engine-wasm|colina-runtime|colina-render)$'
 UI_DENY='^(egui|eframe|colina-editor)$'
+# The runtime panel layer is a leaf above the renderer; only a host may own it.
+PANEL_DENY='^colina-ui$'
+# (k) pins the other direction: the panel crate reaches no engine or GPU crate.
+PANEL_ISOLATION_DENY="$UPPER_DENY|$VM_DENY|^(colina-engine|colina-binding|colina-save|colina-asset|colina-text)$"
 
-check_closure colina-engine      "$VM_DENY|$UPPER_DENY" b
-check_closure colina-binding     "$UPPER_DENY"          c
-check_closure colina-engine-wasm "$UI_DENY"             d
-check_closure colina-save        "$VM_DENY|$UPPER_DENY" g
-check_closure colina-render      "$VM_DENY|$UI_DENY"    h
-check_closure colina-asset       "$VM_DENY|$UPPER_DENY" i
-check_closure colina-text        "$VM_DENY|$UPPER_DENY" j
+check_closure colina-engine      "$VM_DENY|$UPPER_DENY|$PANEL_DENY" b
+check_closure colina-binding     "$UPPER_DENY|$PANEL_DENY"          c
+check_closure colina-engine-wasm "$UI_DENY"                         d
+check_closure colina-save        "$VM_DENY|$UPPER_DENY|$PANEL_DENY" g
+check_closure colina-render      "$VM_DENY|$UI_DENY|$PANEL_DENY"    h
+check_closure colina-asset       "$VM_DENY|$UPPER_DENY|$PANEL_DENY" i
+check_closure colina-text        "$VM_DENY|$UPPER_DENY|$PANEL_DENY" j
+check_closure colina-ui          "$PANEL_ISOLATION_DENY"            k
 
 # (e) colina-engine must not depend on RNG / entropy crates directly. The full
 #     closure cannot be checked: bevy pulls fastrand (bevy_tasks) and getrandom

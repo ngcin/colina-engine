@@ -5,7 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use colina_engine::{
-    state_hash, EngineWorld, Refresh, SpriteCols, StateDigest, StateHashError, DEFAULT_SEED,
+    state_hash, EngineWorld, Refresh, SpriteCols, StateDigest, StateHashError, UiCommand,
+    DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptError};
@@ -244,6 +245,12 @@ impl AppSim {
     /// first, plus the number dropped since then.
     pub fn drain_script_events(&mut self) -> (Vec<colina_engine::ScriptEvent>, u64) {
         self.engine.borrow_mut().drain_script_events()
+    }
+
+    /// Take the `engine.ui.*` commands queued since the last call, oldest
+    /// first, plus the number dropped since then.
+    pub fn drain_ui_commands(&mut self) -> (Vec<UiCommand>, u64) {
+        self.engine.borrow_mut().drain_ui_commands()
     }
 
     /// Evaluate an expression to f64 (test/diagnostic use; does not count toward the fuse).

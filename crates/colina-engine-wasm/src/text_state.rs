@@ -1,15 +1,29 @@
-//! Host-side text display state: the glyph page, the labels and their quads.
+//! Host-side text display state: the glyph pages, the labels and their quads.
 //!
 //! Labels are host display data, not world data: they live beside the
 //! simulation (like the selection), survive world swaps and play sessions, and
-//! never enter the ECS, the scene file or a state hash. Every frame lays the
-//! labels out against the glyph page and hands the quads to the renderer; the
-//! page uploads only when a glyph was added.
+//! never enter the ECS, the scene file or a state hash.
+//!
+//! A frame runs in three steps, so the panel layer can sit inside it: every
+//! frame marks the pages unused ([`TextState::begin_frame`]), the world labels
+//! are laid out ([`TextState::layout_world`]), and — between that and
+//! [`TextState::finish`] — the panel layer paints its own labels through
+//! [`UiText`] against the same faces and pages. `finish` then uploads every
+//! page that changed, so a page is uploaded only when a glyph was added.
+//!
+//! The first face a host loads is the default: the one a panel-layer label
+//! uses when nothing names a font.
 
 use std::collections::BTreeMap;
 
 use colina_engine::{TextCols, TextQuad};
-use colina_text::{layout_line, FaceId, Faces, GlyphAtlas};
+use colina_text::{
+    layout_line, layout_rich, measure_rich, Align, FaceId, Faces, GlyphAtlas, RichLayout, RichSpan,
+    RichStyle,
+};
+use colina_ui::{
+    IconBox, PaintQuad, PaintTexture, UiText, UiTextAlign, UiTextOut, UiTextSize, UiTextSpec,
+};
 
 /// One label: its face, text, world origin, pixel size and linear tint.
 #[derive(Clone, Debug)]
@@ -26,9 +40,11 @@ struct Label {
 pub struct TextState {
     faces: Faces,
     atlas: GlyphAtlas,
+    /// The first face admitted: what a panel-layer label uses by default.
+    default_face: Option<FaceId>,
     labels: BTreeMap<u32, Label>,
     next_label: u32,
-    /// Flattened quads of the last [`Self::prepare`], reused every frame.
+    /// Flattened quads of the last [`Self::layout_world`], reused every frame.
     quads: Vec<TextQuad>,
     /// Which pages the renderer holds. A page that grows or is recycled keeps
     /// its index and is replaced in place.
@@ -39,6 +55,8 @@ pub struct TextState {
     /// Glyphs the page has skipped since the process started (a cache key it
     /// was asked for and could not place); a running count, not this frame's.
     skipped: u32,
+    /// The last panel-layer label the text stack laid out, reused every call.
+    rich: RichLayout,
 }
 
 /// Most errors kept for the report; older ones are dropped.
@@ -55,21 +73,29 @@ impl TextState {
         Self {
             faces: Faces::new(),
             atlas: GlyphAtlas::new(),
+            default_face: None,
             labels: BTreeMap::new(),
             next_label: 1,
             quads: Vec::new(),
             uploaded: Vec::new(),
             errors: Vec::new(),
             skipped: 0,
+            rich: RichLayout::default(),
         }
     }
 
-    /// Admit one font's bytes; returns the face number labels name.
+    /// Admit one font's bytes; returns the face number labels name. The first
+    /// face admitted is the panel layer's default.
     pub fn load_font(&mut self, bytes: &[u8]) -> Result<u32, String> {
-        self.faces
+        let face = self
+            .faces
             .add_face(bytes)
             .map(|face| face.index())
-            .map_err(|error| format!("font rejected: {error}"))
+            .map_err(|error| format!("font rejected: {error}"))?;
+        if self.default_face.is_none() {
+            self.default_face = Some(FaceId::from_index(face));
+        }
+        Ok(face)
     }
 
     /// Add one label; `px` is pixels per world unit.
@@ -140,25 +166,21 @@ impl TextState {
         self.labels.clear();
     }
 
-    /// Lay every label out and upload every page that changed. The upload
-    /// closure is the host's renderer call, one page at a time; labels that
-    /// fail to lay out are reported and skipped, the rest still draw. `errors`
-    /// describes this frame's failures only; `skipped` stays the atlas's
-    /// running count.
-    pub fn prepare(
-        &mut self,
-        mut upload: impl FnMut(u32, u32, u32, &[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+    /// Start a frame: drop last frame's world quads and errors, and mark
+    /// every glyph page unused — one touched again before the next frame is
+    /// safe from recycling.
+    pub fn begin_frame(&mut self) {
         self.quads.clear();
-        self.skipped = 0;
         self.errors.clear();
-        // Page usage is per frame: a page touched below is safe from eviction
-        // until the next prepare.
         self.atlas.begin_frame();
-        // Nothing to draw and no page yet: a host that never shows text never
-        // pays for a glyph page (and play accounting never sees one appear).
-        if self.labels.is_empty() && !self.has_page() {
-            return Ok(());
+    }
+
+    /// Lay every world label out against the glyph pages. A label that fails
+    /// to lay out is reported and skipped; the rest still draw.
+    pub fn layout_world(&mut self) {
+        self.skipped = 0;
+        if self.labels.is_empty() {
+            return;
         }
         // Disjoint fields: the page and the shaping state are borrowed mutably
         // while the labels are read, and a panic during layout leaves the
@@ -186,6 +208,21 @@ impl TextState {
             }
         }
         self.skipped = u32::try_from(self.atlas.skipped()).unwrap_or(u32::MAX);
+    }
+
+    /// Upload every page that changed since the last call. The upload closure
+    /// is the host's renderer call, one page at a time; a failed upload is its
+    /// error, and the page is retried on the next frame.
+    pub fn finish(
+        &mut self,
+        mut upload: impl FnMut(u32, u32, u32, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Nothing drew a glyph this frame and no page yet: a host that never
+        // shows text never pays for a glyph page (and play accounting never
+        // sees one appear).
+        if !self.has_page() && !self.atlas.touched() {
+            return Ok(());
+        }
         let pages = self.atlas.page_count();
         if self.uploaded.len() < pages {
             self.uploaded.resize(pages, false);
@@ -207,7 +244,7 @@ impl TextState {
         Ok(())
     }
 
-    /// The quads [`Self::prepare`] laid out, for the frame's text run.
+    /// The quads [`Self::layout_world`] laid out, for the frame's text run.
     pub fn cols(&self) -> Option<TextCols<'_>> {
         (!self.quads.is_empty()).then_some(TextCols { quads: &self.quads })
     }
@@ -249,6 +286,97 @@ impl TextState {
         self.labels
             .get_mut(&id)
             .ok_or_else(|| format!("no text label {id}"))
+    }
+}
+
+impl UiText for TextState {
+    fn measure(
+        &mut self,
+        text: &UiTextSpec<'_>,
+        max_width: Option<f32>,
+    ) -> Result<UiTextSize, String> {
+        let spans = rich_spans(text);
+        let style = rich_style(text);
+        let face = self.default_face.ok_or_else(no_font)?;
+        let size = measure_rich(&mut self.faces, face, &spans, &style, max_width)?;
+        Ok(UiTextSize {
+            width: size.width,
+            height: size.height,
+        })
+    }
+
+    fn paint(
+        &mut self,
+        text: &UiTextSpec<'_>,
+        max_width: Option<f32>,
+        origin: (f32, f32),
+        scale: f32,
+        out: UiTextOut<'_>,
+    ) -> Result<(), String> {
+        let spans = rich_spans(text);
+        let style = rich_style(text);
+        let face = self.default_face.ok_or_else(no_font)?;
+        // Disjoint fields: the shaping state and the page are borrowed while
+        // the scratch is filled.
+        let Self {
+            faces, atlas, rich, ..
+        } = self;
+        layout_rich(
+            faces, atlas, face, &spans, &style, max_width, origin, scale, rich,
+        )?;
+        out.glyphs
+            .extend(rich.glyphs.drain(..).map(|glyph| PaintQuad {
+                rect: [glyph.x0, glyph.y0, glyph.x1, glyph.y1],
+                clip: [0.0; 4],
+                fill: glyph.color,
+                border: [0.0; 4],
+                radius: -1.0,
+                border_width: 0.0,
+                texture: PaintTexture::Glyph {
+                    page: glyph.page,
+                    texels: glyph.atlas,
+                },
+            }));
+        out.icons.extend(rich.icons.drain(..).map(|icon| IconBox {
+            rect: icon.rect,
+            span: icon.span,
+        }));
+        Ok(())
+    }
+}
+
+fn no_font() -> String {
+    "no font face is loaded; load a font first".to_owned()
+}
+
+/// The label as the text stack names it: every span with its own size and
+/// tint, or the label's.
+fn rich_spans<'a>(text: &UiTextSpec<'a>) -> Vec<RichSpan<'a>> {
+    text.spans
+        .iter()
+        .map(|span| match span {
+            colina_ui::UiSpan::Text {
+                text: run,
+                px,
+                color,
+            } => RichSpan::Text {
+                text: run,
+                px: px.unwrap_or(text.px),
+                color: color.map(|color| color.0).unwrap_or(text.color),
+            },
+            colina_ui::UiSpan::Icon { size, .. } => RichSpan::Icon { size: *size },
+        })
+        .collect()
+}
+
+fn rich_style(text: &UiTextSpec<'_>) -> RichStyle {
+    RichStyle {
+        line_height: text.line_height,
+        align: match text.align {
+            UiTextAlign::Start => Align::Start,
+            UiTextAlign::Center => Align::Center,
+            UiTextAlign::End => Align::End,
+        },
     }
 }
 
@@ -295,6 +423,7 @@ pub struct TextCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use colina_ui::{UiColor, UiImage, UiSpan};
 
     const FONT: &[u8] = include_bytes!("../../colina-text/tests/fonts/Latin-subset.ttf");
 
@@ -304,16 +433,25 @@ mod tests {
         (state, face)
     }
 
+    /// One frame of world text: the three steps in order, nothing between.
+    fn frame(
+        state: &mut TextState,
+        upload: impl FnMut(u32, u32, u32, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        state.begin_frame();
+        state.layout_world();
+        state.finish(upload)
+    }
+
     #[test]
     fn a_font_alone_creates_no_page() {
         let (mut state, _face) = state_with_font();
         let mut uploads = 0;
-        state
-            .prepare(|_, _, _, _| {
-                uploads += 1;
-                Ok(())
-            })
-            .expect("an idle frame is not an error");
+        frame(&mut state, |_, _, _, _| {
+            uploads += 1;
+            Ok(())
+        })
+        .expect("an idle frame is not an error");
         assert_eq!(uploads, 0, "no labels and no page: nothing to upload");
         assert!(!state.has_page());
     }
@@ -325,23 +463,21 @@ mod tests {
             .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
             .expect("the label is valid");
         let mut uploads = 0;
-        state
-            .prepare(|page, width, height, rgba| {
-                uploads += 1;
-                assert_eq!(page, 0, "the first page is uploaded first");
-                assert_eq!(rgba.len(), (width * height * 4) as usize);
-                Ok(())
-            })
-            .expect("the page uploads");
+        frame(&mut state, |page, width, height, rgba| {
+            uploads += 1;
+            assert_eq!(page, 0, "the first page is uploaded first");
+            assert_eq!(rgba.len(), (width * height * 4) as usize);
+            Ok(())
+        })
+        .expect("the page uploads");
         assert_eq!(uploads, 1);
         assert!(state.has_page());
         assert_eq!(state.counts().quads, 2, "both letters lay out");
-        state
-            .prepare(|_, _, _, _| {
-                uploads += 1;
-                Ok(())
-            })
-            .expect("an unchanged page needs no upload");
+        frame(&mut state, |_, _, _, _| {
+            uploads += 1;
+            Ok(())
+        })
+        .expect("an unchanged page needs no upload");
         assert_eq!(uploads, 1, "a clean page is not uploaded again");
     }
 
@@ -355,12 +491,11 @@ mod tests {
             .add_label(face, "Hi42".to_owned(), 0.0, 0.0, 16.0)
             .expect("the label is valid");
         let mut uploads = Vec::new();
-        state
-            .prepare(|page, width, height, rgba| {
-                uploads.push((page, width, height, rgba.len()));
-                Ok(())
-            })
-            .expect("both pages upload");
+        frame(&mut state, |page, width, height, rgba| {
+            uploads.push((page, width, height, rgba.len()));
+            Ok(())
+        })
+        .expect("both pages upload");
         assert_eq!(state.counts().pages, 2, "the full page opened a second one");
         assert_eq!(uploads.len(), 2, "one upload per page");
         assert_eq!(uploads[0].0, 0);
@@ -377,19 +512,17 @@ mod tests {
         state
             .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
             .expect("the label is valid");
-        let error = state
-            .prepare(|_, _, _, _| Err("no device".to_owned()))
+        let error = frame(&mut state, |_, _, _, _| Err("no device".to_owned()))
             .expect_err("the upload failure reaches the host");
         assert_eq!(error, "no device");
         assert_eq!(state.counts().labels, 1, "the label survives");
         assert!(!state.has_page());
         let mut uploads = 0;
-        state
-            .prepare(|_, _, _, _| {
-                uploads += 1;
-                Ok(())
-            })
-            .expect("the retry uploads");
+        frame(&mut state, |_, _, _, _| {
+            uploads += 1;
+            Ok(())
+        })
+        .expect("the retry uploads");
         assert_eq!(uploads, 1, "the page is uploaded on the next frame");
         assert!(state.has_page());
     }
@@ -435,10 +568,137 @@ mod tests {
         assert_eq!(errors.first().map(String::as_str), Some("error 2"));
         assert_eq!(errors.last().map(String::as_str), Some("error 9"));
         state.errors = errors;
-        state.prepare(|_, _, _, _| Ok(())).expect("an idle frame");
+        frame(&mut state, |_, _, _, _| Ok(())).expect("an idle frame");
         assert!(
             state.counts().errors.is_empty(),
             "a new frame clears the previous frame's errors"
+        );
+    }
+
+    fn spec<'a>(spans: &'a [UiSpan], px: f32) -> UiTextSpec<'a> {
+        UiTextSpec {
+            spans,
+            px,
+            color: [1.0; 4],
+            line_height: 1.2,
+            align: UiTextAlign::Start,
+        }
+    }
+
+    #[test]
+    fn a_panel_label_needs_a_font_and_takes_the_first_one_loaded() {
+        let mut state = TextState::new();
+        let plain = [UiSpan::Text {
+            text: "Hi".to_owned(),
+            px: None,
+            color: None,
+        }];
+        let error = state
+            .measure(&spec(&plain, 14.0), None)
+            .expect_err("nothing can shape without a face");
+        assert!(error.contains("font"), "{error}");
+        assert!(state
+            .paint(
+                &spec(&plain, 14.0),
+                None,
+                (0.0, 0.0),
+                1.0,
+                UiTextOut {
+                    glyphs: &mut Vec::new(),
+                    icons: &mut Vec::new(),
+                }
+            )
+            .is_err());
+
+        state.load_font(FONT).expect("the fixture font loads");
+        let size = state
+            .measure(&spec(&plain, 14.0), None)
+            .expect("the default face shapes the label");
+        assert!(size.width > 0.0 && size.height > 0.0, "{size:?}");
+    }
+
+    #[test]
+    fn a_panel_label_paints_glyph_quads_and_reports_its_icons() {
+        let mut state = TextState::new();
+        state.load_font(FONT).expect("the fixture font loads");
+        let icon = UiImage {
+            asset: "icon".to_owned(),
+            region: 0,
+            uv: None,
+            tint: UiColor::WHITE,
+        };
+        let spans = [
+            UiSpan::Text {
+                text: "Hi ".to_owned(),
+                px: Some(14.0),
+                color: Some(UiColor([1.0, 0.0, 0.0, 1.0])),
+            },
+            UiSpan::Icon {
+                image: icon,
+                size: 14.0,
+            },
+            UiSpan::Text {
+                text: "42".to_owned(),
+                px: Some(28.0),
+                color: None,
+            },
+        ];
+        let with_icon = state
+            .measure(&spec(&spans, 14.0), None)
+            .expect("the spans measure");
+        let text_only = [spans[0].clone(), spans[2].clone()];
+        let without = state
+            .measure(&spec(&text_only, 14.0), None)
+            .expect("the text measures");
+        assert!(
+            with_icon.width > without.width,
+            "the icon reserves room on the line: {} vs {}",
+            with_icon.width,
+            without.width
+        );
+
+        let mut glyphs = Vec::new();
+        let mut icons = Vec::new();
+        state
+            .paint(
+                &spec(&spans, 14.0),
+                None,
+                (10.0, 20.0),
+                2.0,
+                UiTextOut {
+                    glyphs: &mut glyphs,
+                    icons: &mut icons,
+                },
+            )
+            .expect("the spans paint");
+        assert_eq!(glyphs.len(), 4, "H, i, 4 and 2 are inked");
+        assert!(glyphs.iter().all(|quad| {
+            quad.radius < 0.0
+                && quad.clip == [0.0; 4]
+                && matches!(quad.texture, PaintTexture::Glyph { .. })
+                && quad.rect[0] >= 10.0
+                && quad.rect[1] >= 20.0
+        }));
+        assert_eq!(
+            glyphs[0].fill,
+            [1.0, 0.0, 0.0, 1.0],
+            "a span keeps its tint"
+        );
+        assert_eq!(
+            glyphs[2].fill, [1.0; 4],
+            "a span without one takes the label's"
+        );
+        assert!(
+            glyphs[3].rect[3] - glyphs[3].rect[1] > glyphs[0].rect[3] - glyphs[0].rect[1],
+            "the 28 px span rasterizes larger at the same scale"
+        );
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].span, 1, "the box names the icon span");
+        let [x0, y0, x1, y1] = icons[0].rect;
+        assert!(
+            (x1 - x0 - 28.0).abs() < 1.0 && (y1 - y0 - 28.0).abs() < 1.0,
+            "the box is 14 logical px, scaled by two: {:?}",
+            icons[0].rect
         );
     }
 }

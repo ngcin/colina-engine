@@ -10,6 +10,7 @@ use bevy_ecs::prelude::Resource;
 use serde::Serialize;
 
 use crate::rng::RngDomain;
+use crate::ui::{UiCommands, UiEdit};
 use crate::world::EngineWorld;
 
 /// Bounded sink for `engine.log(msg)`. Hosts without a stdout (the wasm build) <!-- libm-exempt: script API doc line, not a math call -->
@@ -154,6 +155,14 @@ pub trait ScriptApi {
     fn api_soa_generation(&self) -> Option<u64>;
     /// Take x/y column ownership (-> zero-copy JS ArrayBuffer handoff; the store enters lent state).
     fn api_soa_take_xy(&mut self) -> Option<(Vec<f64>, Vec<f64>)>;
+    /// `engine.ui.<add>(parent, payloadJson) -> id`: queue one node to add
+    /// under `parent` (0 is the root). The id is assigned here, so a script
+    /// can use it before the host applies the command; 0 when the command was
+    /// refused (see [`UiCommands::add`]).
+    fn api_ui_add(&mut self, parent: u32, payload: &str) -> u32;
+    /// `engine.ui.<edit>(id, payloadJson) -> bool`: queue one edit of a node
+    /// the script added; `false` when the command was refused.
+    fn api_ui_edit(&mut self, edit: UiEdit, id: u32, payload: Option<&str>) -> bool;
 }
 
 impl ScriptApi for EngineWorld {
@@ -208,6 +217,18 @@ impl ScriptApi for EngineWorld {
             return None;
         }
         Some(self.sprites_mut().take_xy())
+    }
+
+    fn api_ui_add(&mut self, parent: u32, payload: &str) -> u32 {
+        self.world_mut()
+            .get_resource_mut::<UiCommands>()
+            .map_or(0, |mut ui| ui.add(parent, payload))
+    }
+
+    fn api_ui_edit(&mut self, edit: UiEdit, id: u32, payload: Option<&str>) -> bool {
+        self.world_mut()
+            .get_resource_mut::<UiCommands>()
+            .is_some_and(|mut ui| ui.edit(edit, id, payload))
     }
 }
 
