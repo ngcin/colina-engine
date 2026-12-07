@@ -16,7 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use colina_engine::{EngineWorld, ScriptApi};
+use colina_engine::{EngineWorld, ScriptApi, ScriptEvents};
 use rquickjs::{
     Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, Object, Runtime, Type,
     Value,
@@ -71,6 +71,30 @@ const DISABLE_MATH_RANDOM: &str = r#"Object.defineProperty(Math, "random", {
     },
     writable: false, enumerable: false, configurable: false
 });
+"#;
+
+/// `engine.emit(name, payload)`: the native half receives JSON text, so the JS
+/// wrapper stringifies the value here (undefined -> `null`). A value JSON
+/// cannot encode (BigInt, a throwing `toJSON`, a cycle) raises a readable
+/// script error; the native half checks the byte caps and returns false when
+/// the host queue is full.
+const EMIT_SHIM: &str = r#"{
+    const nativeEmit = engine.emit;
+    engine.emit = (name, payload) => {
+        let json;
+        if (payload === undefined) {
+            json = "null";
+        } else {
+            try {
+                json = JSON.stringify(payload);
+            } catch (e) {
+                throw new Error("engine.emit: payload is not JSON-serializable: " + (e && e.message !== undefined ? e.message : String(e)));
+            }
+            if (json === undefined) json = "null";
+        }
+        return nativeEmit(String(name), json);
+    };
+}
 "#;
 
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
@@ -251,9 +275,48 @@ impl QuickJsVm {
                 let f = Function::new(ctx.clone(), move || -> u32 { api.borrow().api_tick() })?;
                 table.set("tick", f)?;
             }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, name: String, payload: String| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        if name.is_empty() {
+                            return Err(Exception::throw_message(
+                                &ctx,
+                                "engine.emit: name must not be empty",
+                            ));
+                        }
+                        if name.len() > ScriptEvents::MAX_NAME_BYTES {
+                            return Err(Exception::throw_message(
+                                &ctx,
+                                &format!(
+                                    "engine.emit: name is {} bytes (limit {})",
+                                    name.len(),
+                                    ScriptEvents::MAX_NAME_BYTES
+                                ),
+                            ));
+                        }
+                        if payload.len() > ScriptEvents::MAX_PAYLOAD_BYTES {
+                            return Err(Exception::throw_message(
+                                &ctx,
+                                &format!(
+                                    "engine.emit: payload is {} bytes (limit {})",
+                                    payload.len(),
+                                    ScriptEvents::MAX_PAYLOAD_BYTES
+                                ),
+                            ));
+                        }
+                        Ok(api.borrow_mut().api_emit(&name, &payload))
+                    },
+                )?;
+                table.set("emit", f)?;
+            }
 
             ctx.globals().set("engine", table)?;
             crate::soa::install_shim(&ctx)?;
+            ctx.eval::<(), _>(EMIT_SHIM)?;
             Ok(())
         })
     }

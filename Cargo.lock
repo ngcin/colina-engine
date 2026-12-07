@@ -910,6 +910,7 @@ dependencies = [
  "colina-engine",
  "log",
  "rquickjs",
+ "serde_json",
  "wasm-bindgen-test",
 ]
 

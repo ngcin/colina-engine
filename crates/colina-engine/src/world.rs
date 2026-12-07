@@ -24,7 +24,7 @@ use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
 use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile, SceneKind};
 use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
-use crate::script::ScriptLog;
+use crate::script::{ScriptEvent, ScriptEvents, ScriptLog};
 use crate::sim::*;
 use crate::sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
@@ -166,6 +166,7 @@ impl EngineWorld {
         app.init_resource::<SpawnCounter>();
         app.init_resource::<StructureRev>();
         app.init_resource::<ScriptLog>();
+        app.init_resource::<ScriptEvents>();
         app.init_resource::<LayerMask>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
@@ -689,6 +690,16 @@ impl EngineWorld {
         self.world_mut()
             .get_resource_mut::<ScriptLog>()
             .map(|mut log| log.drain())
+            .unwrap_or_default()
+    }
+
+    /// Take the host events `engine.emit` queued since the last drain, oldest
+    /// first, plus the number dropped since then. Display/host data: never
+    /// part of the simulation digest or a snapshot.
+    pub fn drain_script_events(&mut self) -> (Vec<ScriptEvent>, u64) {
+        self.world_mut()
+            .get_resource_mut::<ScriptEvents>()
+            .map(|mut events| events.drain())
             .unwrap_or_default()
     }
 

@@ -15,6 +15,8 @@
 //! generated type declarations. Reports that pair a success and a failure
 //! shape cross as JSON text, like the scene load report.
 
+use std::collections::VecDeque;
+
 use bevy_ecs::entity::Entity;
 use colina_asset::{
     atlas_regions, encode_baked, import_png, new_guid, write_meta, AssetIndex, AssetMeta,
@@ -30,8 +32,8 @@ use colina_engine::play::{
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, entity_hashes, AssetGuid, Camera2d, EditError, EntityHash, EntitySnapshot,
-    GpuCounts, NewNode, OverlayQuad, SnapshotPayload, SpriteTexture, StatsPayload, TextureBinding,
-    TextureSlots, DEFAULT_SEED,
+    GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload, SpriteTexture, StatsPayload,
+    TextureBinding, TextureSlots, DEFAULT_SEED,
 };
 use glam::Vec2;
 use serde::Serialize;
@@ -53,6 +55,12 @@ const SELECTION_TEAM: u8 = 2;
 /// The probe runs synchronously on the page's main thread, so the caller-supplied
 /// tick count must be bounded.
 const MAX_PROBE_TICKS: u32 = 4_096;
+/// Project script source cap (the built JS text). Well above a single-file
+/// script and the UI library's first cut, well below a runaway paste.
+const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+/// Host-side ring of events drained from the engine after each frame. The UI
+/// batch will consume them here; today they are a tooling/report witness.
+const SCRIPT_EVENT_RING: usize = 64;
 
 /// How payload structs become JS objects: the JSON-compatible shape (an
 /// absent optional reads `null`, as the generated declarations say) with
@@ -69,19 +77,22 @@ fn to_js<T: Serialize>(value: &T) -> Option<JsValue> {
 
 /// Script source of the running simulation. A play session evaluates the same
 /// source in its fresh context, so a world keeps the script it was built with.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ScriptSource {
     /// The built-in boot script (the start world and the scene presets).
     Boot,
     /// No script: a world loaded from a scene file.
     None,
+    /// A project script the editor loaded; the source is the built JS text.
+    Project(String),
 }
 
 impl ScriptSource {
-    fn src(self) -> &'static str {
+    fn src(&self) -> &str {
         match self {
             Self::Boot => BOOT_JS,
             Self::None => "",
+            Self::Project(source) => source,
         }
     }
 }
@@ -130,6 +141,14 @@ pub struct EngineHost {
     selected: Option<Entity>,
     /// Last frame's sim+render time (ms, Date clock — for host UI and smoke assertions).
     last_frame_ms: f64,
+    /// `engine.emit` events drained from the engine after each frame, last 64.
+    script_events: VecDeque<ScriptEvent>,
+    /// Events the engine queue or this ring dropped since the last report/drain.
+    script_events_dropped: u64,
+    /// Successful `set_script` calls (the first load included).
+    script_applies: u64,
+    /// Last failed `set_script` text; a host call, not a game throw.
+    script_error: Option<String>,
 }
 
 /// Build the host + viewport. Async because wgpu's adapter/device request is.
@@ -181,6 +200,10 @@ async fn create_host_on(
         last_error: None,
         selected: None,
         last_frame_ms: 0.0,
+        script_events: VecDeque::new(),
+        script_events_dropped: 0,
+        script_applies: 0,
+        script_error: None,
     })
 }
 
@@ -321,6 +344,9 @@ impl EngineHost {
         // script callback that spawns after its tick's refresh); bring the
         // columns up to date so this frame draws the world as it is now.
         self.sim.refresh_columns();
+        // Host events are display data: take them after the sim step, before
+        // the draw, so a future UI consumer sees one batch per frame.
+        self.absorb_script_events();
 
         let sel = self.selected;
         let (overlay, selection_gone) = match sel {
@@ -984,15 +1010,36 @@ impl EngineHost {
             });
         }
         let mask = self.sim.engine.borrow().layer_mask();
-        let sim = AppSim::boot_with_seed("", DEFAULT_SEED);
+        let project = match &self.script {
+            ScriptSource::Project(source) => Some(source.clone()),
+            _ => None,
+        };
+        let mut sim = AppSim::boot_with_seed("", DEFAULT_SEED);
         let loaded =
             sim.engine
                 .borrow_mut()
                 .spawn_scene_file(json, AssetGuid::nil(), &PrefabLibrary::new());
         match loaded {
-            Ok(report) => {
+            Ok(mut report) => {
                 sim.engine.borrow_mut().set_layer_mask(mask);
-                self.script = ScriptSource::None;
+                if let Some(source) = project {
+                    // A scene file carries no script, but an open project does:
+                    // evaluate it on the new world without `init` (the scene
+                    // already composed the world). A broken script leaves the
+                    // scene loaded and reports a soft warning.
+                    match sim.reload_script(&source) {
+                        Ok(()) => self.script_error = None,
+                        Err(error) => {
+                            report
+                                .warnings
+                                .push(format!("project script not loaded: {error}"));
+                            self.script_error = Some(error);
+                        }
+                    }
+                    self.script = ScriptSource::Project(source);
+                } else {
+                    self.script = ScriptSource::None;
+                }
                 self.sim = sim;
                 self.selected = None;
                 self.apply_texture_slots();
@@ -1009,10 +1056,87 @@ impl EngineHost {
         let mask = self.sim.engine.borrow().layer_mask();
         self.sim = AppSim::new();
         self.script = ScriptSource::Boot;
+        self.script_error = None;
         self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
         self.apply_texture_slots();
         Ok(())
+    }
+
+    /// Replace the running project script on the current world (the editor's
+    /// save/hot-reload path). The new source is evaluated without `init`; a
+    /// failure keeps the old VM and the old script, records the English text
+    /// and does not count toward the game fuse. Refused while a play session
+    /// runs — the editor re-applies after Stop Play.
+    pub fn set_script(&mut self, src: &str) -> Result<(), JsValue> {
+        self.require_authoring("set_script")?;
+        if src.len() > MAX_SCRIPT_BYTES {
+            let error = format!(
+                "script source is {} bytes (limit {MAX_SCRIPT_BYTES})",
+                src.len()
+            );
+            self.script_error = Some(error.clone());
+            return Err(JsValue::from_str(&error));
+        }
+        match self.sim.reload_script(src) {
+            Ok(()) => {
+                self.script = ScriptSource::Project(src.to_owned());
+                self.script_applies += 1;
+                self.script_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.script_error = Some(error.clone());
+                Err(JsValue::from_str(&error))
+            }
+        }
+    }
+
+    /// Script state for the shell and the smoke gate, as JSON text:
+    /// `{"source":"boot|none|project","bytes":n,"applies":n,"playing":bool,
+    /// "events":n,"dropped":n,"reload_error":string|null}`.
+    pub fn script_report(&self) -> String {
+        let source = match &self.script {
+            ScriptSource::Boot => "boot",
+            ScriptSource::None => "none",
+            ScriptSource::Project(_) => "project",
+        };
+        serde_json::json!({
+            "source": source,
+            "bytes": self.script.src().len(),
+            "applies": self.script_applies,
+            "playing": self.parked.is_some(),
+            "events": self.script_events.len(),
+            "dropped": self.script_events_dropped,
+            "reload_error": self.script_error,
+        })
+        .to_string()
+    }
+
+    /// Take the host events `engine.emit` queued, oldest first, plus the drops
+    /// since the last call, as JSON text:
+    /// `{"events":[{"name":…,"payload":…}],"dropped":n}`. Payloads are JSON
+    /// text (the VM wrapper stringifies them); the host owns their schema.
+    pub fn drain_script_events(&mut self) -> String {
+        self.absorb_script_events();
+        let dropped = self.script_events_dropped;
+        let events: Vec<ScriptEvent> = self.script_events.drain(..).collect();
+        self.script_events_dropped = 0;
+        serde_json::json!({ "events": events, "dropped": dropped }).to_string()
+    }
+
+    /// Move events from the engine queue into the bounded host ring. The UI
+    /// batch consumes this ring; until then it is the report/drain witness.
+    fn absorb_script_events(&mut self) {
+        let (events, dropped) = self.sim.drain_script_events();
+        self.script_events_dropped += dropped;
+        for event in events {
+            if self.script_events.len() == SCRIPT_EVENT_RING {
+                self.script_events.pop_front();
+                self.script_events_dropped += 1;
+            }
+            self.script_events.push_back(event);
+        }
     }
 
     /// Start a play session. The authoring simulation is parked whole; the

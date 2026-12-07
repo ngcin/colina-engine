@@ -177,6 +177,75 @@ impl AppSim {
         }
     }
 
+    /// Replace the running script on the same engine world (authoring hot
+    /// reload). The new VM is built and evaluated first; a failure keeps the
+    /// old VM and the old script and does **not** count toward the fuse. On
+    /// success the old VM's lent columns (if any) are detached, the column
+    /// store is rebuilt from the ECS, and the new VM takes over with a cleared
+    /// fuse. `init` is not called: the world already exists, the same rule as
+    /// [`resume`](Self::resume).
+    pub fn reload_script(&mut self, src: &str) -> Result<(), String> {
+        let was_lent = self.engine.borrow().sprites().lent();
+        let new_vm = Self::build_script_vm(&self.engine, src, was_lent)?;
+        if was_lent {
+            self.detach_lent_columns();
+        }
+        self.vm = Some(new_vm);
+        self.fuse.reset();
+        Ok(())
+    }
+
+    /// Build a fresh VM on `engine` and evaluate `src`; the old VM is not
+    /// touched. A new script that lends the columns and then throws is cleaned
+    /// up here (detach + rebuild) so the engine never keeps a lend owned by a
+    /// dropped VM.
+    fn build_script_vm(
+        engine: &Rc<RefCell<EngineWorld>>,
+        src: &str,
+        was_lent: bool,
+    ) -> Result<QuickJsVm, String> {
+        let vm = QuickJsVm::new()
+            .map_err(|err| format!("[colina] QuickJS runtime creation failed: {err:?}"))?;
+        vm.bind_api(Rc::clone(engine))
+            .map_err(|err| format!("[colina] engine.* bind failed: {err:?}"))?;
+        vm.bind_positions(engine)
+            .map_err(|err| format!("[colina] engine.positions bind failed: {err:?}"))?;
+        match vm.eval(src) {
+            Ok(()) => Ok(vm),
+            Err(err) => {
+                // Top-level code may have lent the columns before throwing.
+                // The old VM could not lend while it still owned them, so this
+                // is only the new VM's lend.
+                if !was_lent && engine.borrow().sprites().lent() {
+                    let generation = engine.borrow().sprites().generation();
+                    if let Err(msg) = vm.with_ctx(|js| crate::soa::detach_lent(js, generation)) {
+                        log::error!("[colina] SoA detach after a failed reload failed: {msg}");
+                    }
+                    let _ = engine.borrow_mut().sprites_rebuild();
+                }
+                Err(err.message)
+            }
+        }
+    }
+
+    /// Detach the old VM's lent columns and rebuild the store from the ECS
+    /// before the old VM is dropped.
+    fn detach_lent_columns(&mut self) {
+        let generation = self.engine.borrow().sprites().generation();
+        if let Some(vm) = &self.vm {
+            if let Err(msg) = vm.with_ctx(|js| crate::soa::detach_lent(js, generation)) {
+                log::error!("[colina] SoA detach on script reload failed: {msg}");
+            }
+        }
+        let _ = self.engine.borrow_mut().sprites_rebuild();
+    }
+
+    /// Take the host events `engine.emit` queued since the last call, oldest
+    /// first, plus the number dropped since then.
+    pub fn drain_script_events(&mut self) -> (Vec<colina_engine::ScriptEvent>, u64) {
+        self.engine.borrow_mut().drain_script_events()
+    }
+
     /// Evaluate an expression to f64 (test/diagnostic use; does not count toward the fuse).
     pub fn eval_script_f64(&mut self, src: &str) -> Result<f64, String> {
         let Some(vm) = &self.vm else {

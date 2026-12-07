@@ -17,8 +17,10 @@ SELF=tools/redline_public_surface.sh
 ID='(B[0-9]+|B-merge-[0-9]+|G[0-9]+[A-Z]?-[0-9A-Z]+|P[0-9]-[A-Z](-[0-9]+)?|ADR-[0-9]+|W-[0-9]+|M[0-9](\.[0-9])?-[A-Za-z]+|moreal)'
 PRIVATE_PATHS='(/Users/|/home/[a-z]|ngcin|apps/|editor-ui|zengine|docs/)'
 
+# `-I` skips binary assets (fonts, golden fixtures): they cannot carry prose,
+# and git's "binary file matches" report names no readable identifier.
 echo "== private identifiers, previous name, machine and private-application paths"
-if HITS=$(git grep -inE "(^|[^A-Za-z0-9_])${ID}([^A-Za-z0-9_]|$)|${PRIVATE_PATHS}" -- . ":!$SELF"); then
+if HITS=$(git grep -IinE "(^|[^A-Za-z0-9_])${ID}([^A-Za-z0-9_]|$)|${PRIVATE_PATHS}" -- . ":!$SELF"); then
   echo "$HITS" >&2
   echo "FAIL public-surface: private identifiers or paths in tracked files (lines above)" >&2
   STATUS=1
@@ -27,7 +29,7 @@ else
 fi
 
 echo "== references that climb above the repository root"
-if HITS=$(git grep -nE '\.\./\.\./\.\./\.\./' -- crates assets tools ':!tools/redline_public_surface.sh'); then
+if HITS=$(git grep -InE '\.\./\.\./\.\./\.\./' -- crates assets tools ':!tools/redline_public_surface.sh'); then
   echo "$HITS" >&2
   echo "FAIL public-surface: a path escapes the repository root (lines above)" >&2
   STATUS=1
@@ -40,7 +42,7 @@ fi
 # consumer. A host is any UI application; the engine stays neutral.
 echo "== private consumer coupling"
 COUPLING='(Electron|create_editor|(^|[^A-Za-z0-9_])Editor([^A-Za-z0-9_]|$))'
-if HITS=$(git grep -nE "$COUPLING" -- . ":!$SELF"); then
+if HITS=$(git grep -InE "$COUPLING" -- . ":!$SELF"); then
   echo "$HITS" >&2
   echo "FAIL public-surface: private consumer coupling in tracked files (lines above)" >&2
   STATUS=1

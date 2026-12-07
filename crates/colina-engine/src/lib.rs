@@ -68,7 +68,7 @@ pub use scene::{
 };
 pub use scene_export::{export_scene_file, export_scene_file_with_deleted};
 pub use scene_runtime::{SceneLoadReport, SceneNodeMeta, SpawnedScene};
-pub use script::ScriptApi;
+pub use script::{ScriptApi, ScriptEvent, ScriptEvents};
 pub use sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
 };

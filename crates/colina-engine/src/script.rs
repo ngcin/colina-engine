@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 
 use bevy_ecs::prelude::Resource;
+use serde::Serialize;
 
 use crate::rng::RngDomain;
 use crate::world::EngineWorld;
@@ -67,6 +68,68 @@ impl ScriptLog {
     }
 }
 
+/// One host-directed event a script emitted with `engine.emit`.
+///
+/// `payload` is JSON text: the VM's JS wrapper stringifies the value, so a host
+/// parses it against the schema belonging to `name`. Events are host display
+/// data — they never enter ECS, scenes, saves, snapshots or the state digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScriptEvent {
+    pub name: String,
+    pub payload: String,
+}
+
+/// Bounded sink for `engine.emit`.
+///
+/// A full queue drops the newest event and counts it: order matters (a host
+/// applies commands in order), so dropping the oldest would silently skip a
+/// create while keeping later updates addressed to it. The host drains the
+/// queue after each tick; a script can see `false` from `engine.emit` and retry
+/// on a later frame.
+#[derive(Resource, Default)]
+pub struct ScriptEvents {
+    events: VecDeque<ScriptEvent>,
+    /// Events dropped because the queue was full or a field was over its cap.
+    dropped: u64,
+}
+
+impl ScriptEvents {
+    /// Events kept at most.
+    pub const CAPACITY: usize = 256;
+    /// Longest event name, in bytes.
+    pub const MAX_NAME_BYTES: usize = 64;
+    /// Longest JSON payload, in bytes.
+    pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+
+    fn push(&mut self, name: &str, payload: &str) -> bool {
+        if name.is_empty()
+            || name.len() > Self::MAX_NAME_BYTES
+            || payload.len() > Self::MAX_PAYLOAD_BYTES
+            || self.events.len() == Self::CAPACITY
+        {
+            self.dropped += 1;
+            return false;
+        }
+        self.events.push_back(ScriptEvent {
+            name: name.to_owned(),
+            payload: payload.to_owned(),
+        });
+        true
+    }
+
+    /// Take every queued event, oldest first, plus the number dropped since
+    /// the last drain.
+    pub(crate) fn drain(&mut self) -> (Vec<ScriptEvent>, u64) {
+        let events = self.events.drain(..).collect();
+        (events, std::mem::take(&mut self.dropped))
+    }
+
+    /// Queued events and drops since the last drain, without clearing either.
+    pub fn counts(&self) -> (usize, u64) {
+        (self.events.len(), self.dropped)
+    }
+}
+
 pub trait ScriptApi {
     /// `engine.spawn(kind, x, y) -> id`
     fn api_spawn(&mut self, kind: &str, x: f32, y: f32) -> i64;
@@ -82,6 +145,10 @@ pub trait ScriptApi {
     fn api_rand(&self, domain: &str, key: i64) -> f64;
     /// `engine.tick() -> number`: the current simulation tick counter.
     fn api_tick(&self) -> u32;
+    /// `engine.emit(name, payloadJson) -> bool`: queue one host event; `false`
+    /// when the queue is full or a field is over its cap (the dropped count is
+    /// reported on the next drain).
+    fn api_emit(&mut self, name: &str, payload: &str) -> bool;
     /// `engine.positions()` column-store lending channel: current column-store generation; empty
     /// scene -> `None` (empty column vs "byteLength==0 invalid" is ambiguous, so the precheck rejects).
     fn api_soa_generation(&self) -> Option<u64>;
@@ -126,6 +193,12 @@ impl ScriptApi for EngineWorld {
         self.sim_tick().tick
     }
 
+    fn api_emit(&mut self, name: &str, payload: &str) -> bool {
+        self.world_mut()
+            .get_resource_mut::<ScriptEvents>()
+            .is_some_and(|mut events| events.push(name, payload))
+    }
+
     fn api_soa_generation(&self) -> Option<u64> {
         (!self.sprites().is_empty()).then(|| self.sprites().generation())
     }
@@ -135,5 +208,42 @@ impl ScriptApi for EngineWorld {
             return None;
         }
         Some(self.sprites_mut().take_xy())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_drain_in_order_and_report_drops() {
+        let mut events = ScriptEvents::default();
+        assert!(events.push("first", "{\"n\":1}"));
+        assert!(events.push("second", "{\"n\":2}"));
+        assert_eq!(events.counts(), (2, 0));
+        let (drained, dropped) = events.drain();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].name, "first");
+        assert_eq!(drained[1].payload, "{\"n\":2}");
+        assert_eq!(dropped, 0);
+        assert_eq!(events.counts(), (0, 0));
+
+        for i in 0..=ScriptEvents::CAPACITY {
+            let queued = events.push("overflow", &i.to_string());
+            assert_eq!(queued, i < ScriptEvents::CAPACITY);
+        }
+        let (drained, dropped) = events.drain();
+        assert_eq!(drained.len(), ScriptEvents::CAPACITY);
+        assert_eq!(dropped, 1);
+    }
+
+    #[test]
+    fn events_reject_empty_or_oversized_fields() {
+        let mut events = ScriptEvents::default();
+        assert!(!events.push("", "null"));
+        assert!(!events.push(&"n".repeat(ScriptEvents::MAX_NAME_BYTES + 1), "null"));
+        assert!(!events.push("ok", &"p".repeat(ScriptEvents::MAX_PAYLOAD_BYTES + 1)));
+        assert!(events.push("ok", "null"));
+        assert_eq!(events.counts(), (1, 3));
     }
 }

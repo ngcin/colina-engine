@@ -15,6 +15,9 @@ colina-engine = { path = "../colina-engine" }
 rquickjs = { workspace = true }
 log = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 # One test file, two hosts: `tests/watchdog.rs` also runs on wasm32 via Node.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
