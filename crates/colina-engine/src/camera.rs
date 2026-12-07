@@ -1,0 +1,244 @@
+//! The 2D camera: what the viewport shows, how far it is magnified, and how
+//! the world is turned on screen.
+//!
+//! Coordinates: top-left origin, y down, 1 unit = 1 logical px at zoom 1.
+//! Rotation is in radians; positive rotation is clockwise **on screen** (the
+//! same convention as [`crate::LocalTransform`]). Trigonometry goes through
+//! the pure-Rust `libm` crate, so a camera renders the same pixels on native
+//! and wasm.
+//!
+//! The camera is display-only: it never enters the simulation, the state
+//! hash or a scene file. A host hands one to the renderer for drawing, and
+//! uses [`Camera2d::framing`] and the screen/world conversions here for its
+//! own input and picking, so every path shares one inverse.
+
+use glam::{Mat4, Vec2};
+
+/// A world or pixel rectangle, `x`/`y` top-left, `w`/`h` positive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    /// `None` unless every field is finite and the size is positive.
+    fn checked(self) -> Option<Self> {
+        let finite = [self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|value| value.is_finite());
+        (finite && self.w > 0.0 && self.h > 0.0).then_some(self)
+    }
+}
+
+/// How a camera's viewport meets a surface with a different aspect ratio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// Show the whole viewport, letterboxed (bars on the short side).
+    Contain,
+    /// Fill the whole surface, cropping the viewport on the long side.
+    Cover,
+}
+
+/// The world rectangle a frame shows and the surface-pixel rectangle it draws
+/// into. For [`Fit::Contain`] the drawn rectangle (plus letterbox bars) is the
+/// target; for [`Fit::Cover`] it is exactly the target and the world is
+/// cropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Framing {
+    pub world: Rect,
+    pub surface: Rect,
+}
+
+/// A 2D camera over a logical design viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera2d {
+    /// World point at the centre of the view.
+    pub center: Vec2,
+    /// Logical pixels per world unit at 1:1 (the view is `viewport / zoom`).
+    pub zoom: f32,
+    /// Radians; positive turns the world clockwise on screen (y-down).
+    pub rotation: f32,
+    /// Logical size of the design view before zoom.
+    pub viewport: Vec2,
+}
+
+impl Camera2d {
+    pub fn new(center: Vec2, zoom: f32, rotation: f32, viewport: Vec2) -> Self {
+        Self {
+            center,
+            zoom,
+            rotation,
+            viewport,
+        }
+    }
+
+    /// Finite centre/rotation, positive zoom and a positive viewport; a bad
+    /// host value is rejected before it reaches the renderer.
+    pub fn is_valid(&self) -> bool {
+        self.center.is_finite()
+            && self.zoom.is_finite()
+            && self.zoom > 0.0
+            && self.rotation.is_finite()
+            && self.viewport.is_finite()
+            && self.viewport.x > 0.0
+            && self.viewport.y > 0.0
+    }
+
+    /// World size the viewport covers at the current zoom.
+    pub fn view_size(&self) -> Vec2 {
+        self.viewport / self.zoom
+    }
+
+    /// Map the camera onto a surface of `surface` pixels. `None` for an
+    /// invalid camera or surface; the caller keeps its last valid view.
+    pub fn framing(&self, surface: Vec2, fit: Fit) -> Option<Framing> {
+        if !self.is_valid() || !surface.is_finite() || surface.x <= 0.0 || surface.y <= 0.0 {
+            return None;
+        }
+        let view = self.view_size();
+        let scale = match fit {
+            Fit::Contain => (surface.x / view.x).min(surface.y / view.y),
+            Fit::Cover => (surface.x / view.x).max(surface.y / view.y),
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let world = match fit {
+            Fit::Contain => Rect {
+                x: self.center.x - view.x * 0.5,
+                y: self.center.y - view.y * 0.5,
+                w: view.x,
+                h: view.y,
+            },
+            Fit::Cover => {
+                let w = surface.x / scale;
+                let h = surface.y / scale;
+                Rect {
+                    x: self.center.x - w * 0.5,
+                    y: self.center.y - h * 0.5,
+                    w,
+                    h,
+                }
+            }
+        };
+        let drawn = match fit {
+            Fit::Contain => Rect {
+                x: (surface.x - view.x * scale) * 0.5,
+                y: (surface.y - view.y * scale) * 0.5,
+                w: view.x * scale,
+                h: view.y * scale,
+            },
+            Fit::Cover => Rect {
+                x: 0.0,
+                y: 0.0,
+                w: surface.x,
+                h: surface.y,
+            },
+        };
+        Some(Framing {
+            world: world.checked()?,
+            surface: drawn.checked()?,
+        })
+    }
+
+    /// World -> clip matrix for the world rectangle a frame shows: the
+    /// y-down orthographic projection, then a rotation about the camera
+    /// centre (which is the rectangle's centre for both fit modes).
+    pub fn view_proj(&self, world: Rect) -> Mat4 {
+        let left = world.x;
+        let right = world.x + world.w;
+        let bottom = world.y + world.h;
+        let top = world.y;
+        let ortho =
+            glam::camera::rh::proj::opengl::orthographic(left, right, bottom, top, -1.0, 1.0);
+        let (sin, cos) = (libm::sinf(self.rotation), libm::cosf(self.rotation));
+        // Column vectors: x axis (cos, sin), y axis (-sin, cos) in y-down
+        // space; a positive angle therefore turns +x toward +y (clockwise).
+        let rotation = Mat4::from_cols_array(&[
+            cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        let centre = Mat4::from_translation(glam::Vec3::new(self.center.x, self.center.y, 0.0));
+        let origin = Mat4::from_translation(glam::Vec3::new(-self.center.x, -self.center.y, 0.0));
+        ortho * centre * rotation * origin
+    }
+
+    /// Surface pixel -> world. `None` for an invalid camera/surface, and for
+    /// a point in the letterbox bars of [`Fit::Contain`].
+    pub fn screen_to_world(&self, point: Vec2, surface: Vec2, fit: Fit) -> Option<Vec2> {
+        if !point.is_finite() {
+            return None;
+        }
+        let framing = self.framing(surface, fit)?;
+        let (fx, fy) = fraction(point, framing.surface)?;
+        let turned = Vec2::new(
+            framing.world.x + fx * framing.world.w,
+            framing.world.y + fy * framing.world.h,
+        );
+        Some(self.unrotate(turned))
+    }
+
+    /// World -> surface pixel. `None` for an invalid camera/surface, and for
+    /// a world point outside the frame.
+    pub fn world_to_screen(&self, point: Vec2, surface: Vec2, fit: Fit) -> Option<Vec2> {
+        if !point.is_finite() {
+            return None;
+        }
+        let framing = self.framing(surface, fit)?;
+        let turned = self.rotate(point);
+        let fx = (turned.x - framing.world.x) / framing.world.w;
+        let fy = (turned.y - framing.world.y) / framing.world.h;
+        if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+            return None;
+        }
+        Some(Vec2::new(
+            framing.surface.x + fx * framing.surface.w,
+            framing.surface.y + fy * framing.surface.h,
+        ))
+    }
+
+    /// Snap the camera to whole device pixels: the centre moves to the
+    /// `1 / (zoom * dpr)` world grid. A rotated world grid cannot align to
+    /// both pixel axes, so a nonzero rotation is left alone.
+    pub fn snap_to_pixels(&mut self, dpr: f32) {
+        if self.rotation != 0.0 {
+            return;
+        }
+        let scale = self.zoom * dpr;
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.center.x = libm::roundf(self.center.x * scale) / scale;
+        self.center.y = libm::roundf(self.center.y * scale) / scale;
+    }
+
+    fn rotate(&self, point: Vec2) -> Vec2 {
+        let (sin, cos) = (libm::sinf(self.rotation), libm::cosf(self.rotation));
+        let delta = point - self.center;
+        self.center + Vec2::new(cos * delta.x - sin * delta.y, sin * delta.x + cos * delta.y)
+    }
+
+    fn unrotate(&self, point: Vec2) -> Vec2 {
+        let (sin, cos) = (libm::sinf(self.rotation), libm::cosf(self.rotation));
+        let delta = point - self.center;
+        self.center
+            + Vec2::new(
+                cos * delta.x + sin * delta.y,
+                -sin * delta.x + cos * delta.y,
+            )
+    }
+}
+
+/// A surface point as a 0..=1 fraction of the drawn rectangle; points in the
+/// bars (or outside a cover frame) are `None`.
+fn fraction(point: Vec2, rect: Rect) -> Option<(f32, f32)> {
+    let fx = (point.x - rect.x) / rect.w;
+    let fy = (point.y - rect.y) / rect.h;
+    if (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy) {
+        Some((fx, fy))
+    } else {
+        None
+    }
+}

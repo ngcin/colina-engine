@@ -15,8 +15,8 @@
 //! device, a queue and a target, then hands them in: the surface frame of a
 //! window or canvas, or an offscreen texture for a capture.
 
-use colina_engine::{GpuCounts, OverlayQuad, SpriteCols, TextCols};
-use glam::Mat2;
+use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols};
+use glam::{Mat2, Mat4, Vec2};
 
 use crate::ledger::{GpuKind, GpuLedger, Tracked};
 use crate::palette;
@@ -83,6 +83,14 @@ struct ViewSpec {
     surface_h: f32,
 }
 
+/// What the renderer draws through: an explicit world/letterbox pair (the
+/// pre-camera host API) or a [`Camera2d`] framed onto the target size.
+#[derive(Clone, Copy)]
+enum View {
+    Rect(ViewSpec),
+    Camera { camera: Camera2d, fit: Fit },
+}
+
 /// A texture and the bind group that samples it. The texture, view and
 /// sampler stay alive with the entry so the bind group never points at a
 /// dropped resource; every one of them is counted by the ledger.
@@ -122,7 +130,7 @@ pub struct Renderer {
     /// Text draw runs `(page, first instance)` of the last frame (persistent
     /// reuse: no per-frame alloc).
     text_runs: Vec<(u32, u32)>,
-    view: Option<ViewSpec>,
+    view: Option<View>,
 }
 
 impl Renderer {
@@ -467,7 +475,7 @@ impl Renderer {
         if !finite || world_w <= 0.0 || world_h <= 0.0 || surface_w <= 0.0 || surface_h <= 0.0 {
             return;
         }
-        self.view = Some(ViewSpec {
+        self.view = Some(View::Rect(ViewSpec {
             world_left,
             world_top,
             world_w,
@@ -476,7 +484,18 @@ impl Renderer {
             surface_y,
             surface_w,
             surface_h,
-        });
+        }));
+    }
+
+    /// Draw through a camera framed onto the target size. The renderer keeps
+    /// the camera, computes its world rectangle and letterbox every frame (a
+    /// resize changes them), and turns the world about its centre. An invalid
+    /// camera is ignored: the last valid view stays.
+    pub fn set_camera(&mut self, camera: Camera2d, fit: Fit) {
+        if !camera.is_valid() {
+            return;
+        }
+        self.view = Some(View::Camera { camera, fit });
     }
 
     /// Column-store rendering: pack `SpriteCols` in one pass into persistent scratch
@@ -624,24 +643,24 @@ impl Renderer {
         }
 
         // top-left origin, y down; no view set keeps the fixed whole-arena ortho
-        let (left, right, bottom, top) = match self.view {
-            Some(v) => (
-                v.world_left,
-                v.world_left + v.world_w,
-                v.world_top + v.world_h,
-                v.world_top,
+        let (proj, letterbox) = match self.view {
+            Some(View::Rect(view)) => (
+                rect_view_proj(view),
+                clamp_letterbox(view, target.width, target.height),
             ),
-            None => (0.0, 1280.0, 720.0, 0.0),
+            Some(View::Camera { camera, fit }) => {
+                match camera_view(camera, fit, target.width, target.height) {
+                    Some((view, proj)) => {
+                        (proj, clamp_letterbox(view, target.width, target.height))
+                    }
+                    None => (whole_arena_view_proj(), None),
+                }
+            }
+            None => (whole_arena_view_proj(), None),
         };
-        let proj =
-            glam::camera::rh::proj::opengl::orthographic(left, right, bottom, top, -1.0, 1.0);
         let cols = proj.to_cols_array();
         self.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(&cols[..]));
-
-        let letterbox = self
-            .view
-            .and_then(|v| clamp_letterbox(v, target.width, target.height));
 
         let mut encoder = self
             .device
@@ -874,6 +893,43 @@ fn push_instance(
     ]);
 }
 
+/// The y-down orthographic projection over a world/letterbox pair.
+fn rect_view_proj(view: ViewSpec) -> Mat4 {
+    orthographic(
+        view.world_left,
+        view.world_left + view.world_w,
+        view.world_top + view.world_h,
+        view.world_top,
+    )
+}
+
+/// The fixed whole-arena projection used when no host view is set.
+fn whole_arena_view_proj() -> Mat4 {
+    orthographic(0.0, 1280.0, 720.0, 0.0)
+}
+
+fn orthographic(left: f32, right: f32, bottom: f32, top: f32) -> Mat4 {
+    glam::camera::rh::proj::opengl::orthographic(left, right, bottom, top, -1.0, 1.0)
+}
+
+/// A camera framed onto a target: the world/letterbox pair the draw rules
+/// expect plus the world rotation matrix. `None` when the camera or target
+/// cannot produce a frame (the caller keeps its last valid view).
+fn camera_view(camera: Camera2d, fit: Fit, width: u32, height: u32) -> Option<(ViewSpec, Mat4)> {
+    let framing = camera.framing(Vec2::new(width as f32, height as f32), fit)?;
+    let view = ViewSpec {
+        world_left: framing.world.x,
+        world_top: framing.world.y,
+        world_w: framing.world.w,
+        world_h: framing.world.h,
+        surface_x: framing.surface.x,
+        surface_y: framing.surface.y,
+        surface_w: framing.surface.w,
+        surface_h: framing.surface.h,
+    };
+    Some((view, camera.view_proj(framing.world)))
+}
+
 /// Clamp the letterbox to the surface in integer pixels; empty => None.
 fn clamp_letterbox(view: ViewSpec, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
     let max_w = width as f32;
@@ -886,4 +942,53 @@ fn clamp_letterbox(view: ViewSpec, width: u32, height: u32) -> Option<(u32, u32,
         return None;
     }
     Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-3
+    }
+
+    #[test]
+    fn a_camera_without_rotation_matches_the_rect_view() {
+        let camera = Camera2d::new(Vec2::new(640.0, 360.0), 1.0, 0.0, Vec2::new(1280.0, 720.0));
+        let (view, proj) = camera_view(camera, Fit::Contain, 1280, 720).unwrap();
+        let rect = ViewSpec {
+            world_left: 0.0,
+            world_top: 0.0,
+            world_w: 1280.0,
+            world_h: 720.0,
+            surface_x: 0.0,
+            surface_y: 0.0,
+            surface_w: 1280.0,
+            surface_h: 720.0,
+        };
+        assert!(close(view.world_left, rect.world_left));
+        assert!(close(view.world_top, rect.world_top));
+        assert!(close(view.world_w, rect.world_w));
+        assert!(close(view.world_h, rect.world_h));
+        assert!(close(view.surface_w, rect.surface_w));
+        assert_eq!(proj, rect_view_proj(rect));
+    }
+
+    #[test]
+    fn cover_fills_the_surface_and_crops_the_world() {
+        let camera = Camera2d::new(Vec2::new(640.0, 360.0), 1.0, 0.0, Vec2::new(1280.0, 720.0));
+        let (view, _) = camera_view(camera, Fit::Cover, 1000, 1000).unwrap();
+        assert!(close(view.surface_x, 0.0));
+        assert!(close(view.surface_w, 1000.0));
+        assert!(close(view.surface_h, 1000.0));
+        assert!(close(view.world_w, 720.0));
+        assert!(close(view.world_h, 720.0));
+        assert!(close(view.world_left, 280.0));
+    }
+
+    #[test]
+    fn an_invalid_camera_has_no_frame() {
+        let camera = Camera2d::new(Vec2::new(0.0, 0.0), 0.0, 0.0, Vec2::new(1280.0, 720.0));
+        assert!(camera_view(camera, Fit::Contain, 1280, 720).is_none());
+    }
 }

@@ -29,16 +29,18 @@ use colina_engine::play::{
 };
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
-    engine_10k, entity_hashes, AssetGuid, EditError, EntityHash, EntitySnapshot, GpuCounts,
-    NewNode, OverlayQuad, SnapshotPayload, SpriteTexture, StatsPayload, TextureBinding,
+    engine_10k, entity_hashes, AssetGuid, Camera2d, EditError, EntityHash, EntitySnapshot,
+    GpuCounts, NewNode, OverlayQuad, SnapshotPayload, SpriteTexture, StatsPayload, TextureBinding,
     TextureSlots, DEFAULT_SEED,
 };
+use glam::Vec2;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 use colina_binding::{script_boot, AppSim, BOOT_JS};
 use colina_render::TextureFilter;
 
+use crate::camera_state::{fit_from_code, CameraState};
 use crate::field_value::{to_field_value, LeafInput};
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
@@ -113,6 +115,9 @@ pub struct EngineHost {
     /// Component registry shared by the component-info export and per-entity reads.
     registry: ComponentRegistry,
     view: CanvasRenderer,
+    /// The last valid camera a host set; the screen -> world inverse for
+    /// picking. Display state, never part of a world.
+    camera: CameraState,
     /// Baked-texture states and the GUID-to-slot table the active world binds
     /// against; host-owned, so it survives play sessions and world swaps.
     textures: TextureLibrary,
@@ -168,6 +173,7 @@ async fn create_host_on(
         parked: None,
         registry: ComponentRegistry::with_builtins(),
         view,
+        camera: CameraState::new(),
         textures: TextureLibrary::new(),
         text: TextState::new(),
         paused: false,
@@ -1174,6 +1180,55 @@ impl EngineHost {
             surface_width,
             surface_height,
         );
+    }
+
+    /// Draw through a camera: centre, zoom, rotation (radians), the logical
+    /// design viewport and the fit mode (`0` contain, `1` cover). A
+    /// non-finite or non-positive value, or an unknown fit, is ignored: the
+    /// last valid camera stays (a bad host value must not blank the viewport).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_camera(
+        &mut self,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        rotation: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+        fit: u32,
+    ) {
+        let Some(fit) = fit_from_code(fit) else {
+            return;
+        };
+        let camera = Camera2d::new(
+            Vec2::new(center_x, center_y),
+            zoom,
+            rotation,
+            Vec2::new(viewport_width, viewport_height),
+        );
+        if self.camera.set(camera, fit) {
+            self.view.set_camera(camera, fit);
+        }
+    }
+
+    /// Convert a surface pixel to a world point through the last valid
+    /// camera, in the same pixel space as `resize`. Returns `[x, y]`, or
+    /// `null` without a camera, for an invalid surface, or outside the frame
+    /// (a letterbox bar, or beyond a cover crop).
+    pub fn screen_to_world(
+        &self,
+        x: f32,
+        y: f32,
+        surface_width: f32,
+        surface_height: f32,
+    ) -> JsValue {
+        match self
+            .camera
+            .screen_to_world(Vec2::new(x, y), Vec2::new(surface_width, surface_height))
+        {
+            Some(point) => to_js(&[point.x, point.y]).unwrap_or(JsValue::NULL),
+            None => JsValue::NULL,
+        }
     }
 
     pub fn set_paused(&mut self, paused: bool) {

@@ -942,6 +942,7 @@ dependencies = [
  "colina-render",
  "colina-text",
  "console_error_panic_hook",
+ "glam 0.34.1",
  "js-sys",
  "log",
  "serde",

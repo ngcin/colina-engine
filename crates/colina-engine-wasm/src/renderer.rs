@@ -6,7 +6,7 @@
 //! `colina_render::Renderer`, so the canvas viewport and the native shell
 //! cannot drift apart.
 
-use colina_engine::{GpuCounts, OverlayQuad, SpriteCols, TextCols};
+use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols};
 use colina_render::{Renderer, Target, TextureFilter};
 use web_sys::HtmlCanvasElement;
 
@@ -233,6 +233,11 @@ impl CanvasRenderer {
         self.renderer.set_view(
             world_left, world_top, world_w, world_h, surface_x, surface_y, surface_w, surface_h,
         );
+    }
+
+    /// Draw through a camera framed onto the surface (see [`Renderer::set_camera`]).
+    pub fn set_camera(&mut self, camera: Camera2d, fit: Fit) {
+        self.renderer.set_camera(camera, fit);
     }
 
     /// Upload one host glyph page (see [`Renderer::upload_text_atlas`]).
