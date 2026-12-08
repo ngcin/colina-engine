@@ -9,7 +9,7 @@ use colina_engine::{
     DEFAULT_SEED,
 };
 
-use crate::quickjs::{QuickJsVm, ScriptError};
+use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
 
 pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
 pub const STEP: f32 = 1.0 / 60.0;
@@ -62,6 +62,20 @@ impl ScriptFuse {
     }
 }
 
+/// One host frame's script cost. The host takes this once per frame; taking
+/// resets the window, so the numbers describe the frame that just ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScriptMetrics {
+    /// Native `engine.*` calls addressed at one entity (`spawn`, `kill`, and
+    /// the per-entity facade when it lands).
+    pub entity_calls: u64,
+    /// Wall time inside user callbacks (init/update/report) in milliseconds;
+    /// zero when the host installed no clock.
+    pub frame_ms: f64,
+    /// QuickJS allocator calls (malloc/calloc/realloc) in the window.
+    pub allocs: u64,
+}
+
 pub struct AppSim {
     pub engine: Rc<RefCell<EngineWorld>>,
     /// `None` = the QuickJS runtime failed to be created (pure-engine degraded mode); a boot
@@ -70,6 +84,9 @@ pub struct AppSim {
     fuse: ScriptFuse,
     accumulator: f32,
     pub frames: u64,
+    counters: Rc<ScriptCounters>,
+    script_ms: f64,
+    clock: Option<Box<dyn FnMut() -> f64>>,
 }
 
 impl Default for AppSim {
@@ -93,6 +110,8 @@ impl AppSim {
     pub fn boot_with_seed(src: &str, seed: u64) -> Self {
         let mut sim = Self::with_context(Rc::new(RefCell::new(EngineWorld::with_seed(seed))), src);
         sim.call_callback("init", 0.0);
+        // Boot work is not a game frame; start the first host frame clean.
+        let _ = sim.take_script_metrics();
         sim
     }
 
@@ -106,25 +125,33 @@ impl AppSim {
     /// context. The world's columns must not be lent to another context; a
     /// lent store degrades to empty frames until its next structural rebuild.
     pub fn resume(engine: EngineWorld, src: &str) -> Self {
-        Self::with_context(Rc::new(RefCell::new(engine)), src)
+        let mut sim = Self::with_context(Rc::new(RefCell::new(engine)), src);
+        // Evaluation builds the context's globals; the first frame should not
+        // inherit boot-cost allocations in its meter.
+        let _ = sim.take_script_metrics();
+        sim
     }
 
     /// The shared construction: a fresh QuickJS context bound to `engine`,
     /// with `src` evaluated and no callback called yet.
     fn with_context(engine: Rc<RefCell<EngineWorld>>, src: &str) -> Self {
+        let counters = Rc::new(ScriptCounters::default());
         let mut sim = Self {
             engine,
             vm: None,
             fuse: ScriptFuse::default(),
             accumulator: 0.0,
             frames: 0,
+            counters: Rc::clone(&counters),
+            script_ms: 0.0,
+            clock: None,
         };
         if let Some(violation) = sim.engine.borrow().sim_order_violation() {
             let line =
                 format!("[colina] sim schedule audit failed, simulation disabled: {violation}");
             sim.fuse.record(line);
         }
-        let vm = match QuickJsVm::new() {
+        let vm = match QuickJsVm::new(counters) {
             Ok(vm) => vm,
             Err(err) => {
                 sim.fuse
@@ -186,8 +213,15 @@ impl AppSim {
     /// fuse. `init` is not called: the world already exists, the same rule as
     /// [`resume`](Self::resume).
     pub fn reload_script(&mut self, src: &str) -> Result<(), String> {
+        let outcome = self.reload_script_inner(src);
+        // A reload is authoring work, not a game frame.
+        let _ = self.take_script_metrics();
+        outcome
+    }
+
+    fn reload_script_inner(&mut self, src: &str) -> Result<(), String> {
         let was_lent = self.engine.borrow().sprites().lent();
-        let new_vm = Self::build_script_vm(&self.engine, src, was_lent)?;
+        let new_vm = Self::build_script_vm(&self.engine, src, was_lent, &self.counters)?;
         if was_lent {
             self.detach_lent_columns();
         }
@@ -204,8 +238,9 @@ impl AppSim {
         engine: &Rc<RefCell<EngineWorld>>,
         src: &str,
         was_lent: bool,
+        counters: &Rc<ScriptCounters>,
     ) -> Result<QuickJsVm, String> {
-        let vm = QuickJsVm::new()
+        let vm = QuickJsVm::new(Rc::clone(counters))
             .map_err(|err| format!("[colina] QuickJS runtime creation failed: {err:?}"))?;
         vm.bind_api(Rc::clone(engine))
             .map_err(|err| format!("[colina] engine.* bind failed: {err:?}"))?;
@@ -275,14 +310,51 @@ impl AppSim {
         if self.fuse.tripped() {
             return;
         }
-        let Some(vm) = &self.vm else {
+        if self.vm.is_none() {
             return;
-        };
-        if let Err(err) = vm.call(name, dt) {
+        }
+        let started = self.now_ms();
+        let result = self
+            .vm
+            .as_ref()
+            .map(|vm| vm.call(name, dt))
+            .unwrap_or(Ok(()));
+        if let (Some(started), Some(ended)) = (started, self.now_ms()) {
+            self.script_ms += (ended - started).max(0.0);
+        }
+        if let Err(err) = result {
             let kind = if err.watchdog { "watchdog" } else { "throw" };
             let line = format!("[colina] script '{name}' {kind}: {}", err.message);
             log::error!("{line}");
             self.fuse.record_failure(&err, line);
+        }
+    }
+
+    /// Wall-clock milliseconds from the host clock; `None` when no clock is
+    /// installed. Binding code never reads the wall clock itself (the
+    /// deterministic simulation redline); each host installs its own clock.
+    fn now_ms(&mut self) -> Option<f64> {
+        self.clock.as_mut().map(|clock| clock())
+    }
+
+    /// Install the host's wall clock for `script_frame_ms`. The wasm host
+    /// passes `performance.now`; a native shell passes `Instant`.
+    pub fn set_clock(&mut self, clock: Box<dyn FnMut() -> f64>) {
+        self.clock = Some(clock);
+    }
+
+    pub fn has_clock(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// Take the script cost since the last take and reset the window. A host
+    /// calls this once per frame, after advancing the simulation.
+    pub fn take_script_metrics(&mut self) -> ScriptMetrics {
+        let (entity_calls, allocs) = self.counters.take();
+        ScriptMetrics {
+            entity_calls,
+            frame_ms: std::mem::take(&mut self.script_ms),
+            allocs,
         }
     }
 

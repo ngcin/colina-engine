@@ -6,6 +6,7 @@
 #   2. native (dev)      det_script  — colina-binding/tests/det_script.rs
 #   3. native (release)  det_golden
 #   4. wasm   (release)  det_golden  — wasm-bindgen-test under Node
+#   5. wasm   (release)  det_script  — QuickJS clock import staged on NODE_PATH
 #
 # Dependencies: the wasm32-unknown-unknown target and `wasm-bindgen-test-runner`
 # on PATH. The runner wiring itself lives in the local, untracked
@@ -24,7 +25,16 @@ cd "$(dirname "$0")/.."
 ENGINE_GOLDEN="crates/colina-engine/tests/fixtures/det_golden.txt"
 SCRIPT_GOLDEN="crates/colina-binding/tests/fixtures/det_script_golden.txt"
 LOG="$(mktemp -t colina-det-check.XXXXXX.log)"
-trap 'rm -f "$LOG"' EXIT
+STAGE="$(mktemp -d -t colina-det-check-env.XXXXXX)"
+trap 'rm -rf "$STAGE"; rm -f "$LOG"' EXIT
+
+# Same contract as the hand-off package's env.js (an ES module), in the
+# CommonJS form the Node test runner loads. The script VM imports its clock.
+cat >"$STAGE/env.js" <<'JS'
+module.exports = {
+  __rquickjs_host_now_us: () => Date.now() * 1000,
+};
+JS
 
 fail() {
   echo "FAIL det-check: $1" >&2
@@ -63,5 +73,7 @@ step "native-release det_golden" \
   cargo test --release -p colina-engine --test det_golden
 step "wasm-node-release det_golden" \
   cargo test --release --target wasm32-unknown-unknown -p colina-engine --test det_golden
+step "wasm-node-release det_script" \
+  env NODE_PATH="$STAGE" cargo test --release --target wasm32-unknown-unknown -p colina-binding --test det_script
 
-echo "DET CHECK OK: native(dev) det_golden + det_script, native(release) det_golden, wasm(Node) det_golden == golden"
+echo "DET CHECK OK: native(dev) det_golden + det_script, native(release) det_golden, wasm(Node) det_golden + det_script == golden"

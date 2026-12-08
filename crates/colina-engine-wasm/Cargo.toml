@@ -35,4 +35,5 @@ web-sys = { workspace = true, features = [
     "Window",
     "HtmlCanvasElement",
     "console",
+    "Performance",
 ] }

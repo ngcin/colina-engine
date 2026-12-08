@@ -27,6 +27,7 @@ use crate::layers::{LayerMask, VisibilityLayer};
 use crate::ordering::RenderOrder;
 use crate::rng::{SimRng, SimTick};
 use crate::scene_runtime::SceneNodeMeta;
+use crate::script_state::ScriptState;
 use crate::sim::SimTime;
 use crate::state_hash::{audited_entities, hashed_components, StateHashError};
 use crate::transform::{GlobalTransform, LocalTransform};
@@ -84,10 +85,10 @@ impl EngineWorld {
     /// The copy has its own raw entity numbers and the same seed, built-in
     /// observers and simulation schedule. Component values, `ChildOf` links in
     /// `Children` order, the scalar resources (`SimTick`, `SimRng`, `SimTime`,
-    /// `OrderSerialAllocator`, `LocalIdAllocator`, `SpawnCounter`, `LayerMask`)
-    /// and the export-base document are carried over; the column store is
-    /// rebuilt once from the copy. `ScriptLog` and `StructureRev` stay with the
-    /// host and the copy respectively.
+    /// `OrderSerialAllocator`, `LocalIdAllocator`, `SpawnCounter`, `LayerMask`,
+    /// `ScriptState`) and the export-base document are carried over; the column
+    /// store is rebuilt once from the copy. `ScriptLog` and `StructureRev` stay
+    /// with the host and the copy respectively.
     ///
     /// The per-entity name is `snapshot_world` because the per-entity pick
     /// read already owns `snapshot`.
@@ -209,6 +210,7 @@ fn copy_resources(source: &World, target: &mut World) {
     copy_resource::<LocalIdAllocator>(source, target);
     copy_resource::<SpawnCounter>(source, target);
     copy_resource::<LayerMask>(source, target);
+    copy_resource::<ScriptState>(source, target);
 }
 
 fn copy_resource<R: Resource + Clone>(source: &World, target: &mut World) {

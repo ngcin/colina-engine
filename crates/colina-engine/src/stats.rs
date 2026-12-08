@@ -46,5 +46,11 @@ pub struct StatsPayload {
     pub script_errors: u32,
     pub fuse_tripped: bool,
     pub script_error: Option<String>,
+    /// Native calls addressed at one entity in the last host frame.
+    pub script_entity_calls: f64,
+    /// Wall time inside user script callbacks in the last host frame.
+    pub script_frame_ms: f64,
+    /// QuickJS allocator calls in the last host frame.
+    pub script_allocs: f64,
     pub gpu: GpuCounts,
 }

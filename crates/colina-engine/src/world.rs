@@ -25,6 +25,7 @@ use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFA
 use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile, SceneKind};
 use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
 use crate::script::{ScriptEvent, ScriptEvents, ScriptLog};
+use crate::script_state::ScriptState;
 use crate::sim::*;
 use crate::sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
@@ -169,6 +170,7 @@ impl EngineWorld {
         app.init_resource::<StructureRev>();
         app.init_resource::<ScriptLog>();
         app.init_resource::<ScriptEvents>();
+        app.init_resource::<ScriptState>();
         app.init_resource::<UiCommands>();
         app.init_resource::<LayerMask>();
         app.init_resource::<OrderSerialAllocator>();
@@ -517,6 +519,13 @@ impl EngineWorld {
 
     pub fn clear_monsters(&mut self) {
         crate::sim::despawn_all_with::<Monster>(self.world_mut());
+    }
+
+    /// The declared script-state table, if the world was built through
+    /// [`EngineWorld`] (it always is; the `Option` keeps a hand-built world
+    /// from panicking on a read).
+    pub fn script_state(&self) -> Option<&ScriptState> {
+        self.world().get_resource::<ScriptState>()
     }
 
     /// Advance the simulation by `dt` seconds (one main-loop iteration).

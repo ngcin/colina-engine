@@ -39,7 +39,7 @@ use glam::Vec2;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-use colina_binding::{script_boot, AppSim, BOOT_JS};
+use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS};
 use colina_render::TextureFilter;
 use colina_ui::{UiImage, UiImageRef};
 
@@ -161,9 +161,22 @@ pub struct EngineHost {
     script_applies: u64,
     /// Last failed `set_script` text; a host call, not a game throw.
     script_error: Option<String>,
+    /// Script cost of the last host frame (taken after `advance`).
+    script_metrics: ScriptMetrics,
     /// Last frame's panel-layer layout and paint time (ms, Date clock — for
     /// host UI and smoke assertions).
     ui_frame_ms: f64,
+}
+
+/// The host's wall clock for script metering. `std::time::Instant` panics on
+/// wasm32-unknown-unknown; `performance.now` has sub-millisecond resolution.
+fn performance_clock() -> Box<dyn FnMut() -> f64> {
+    let performance = web_sys::window().and_then(|window| window.performance());
+    Box::new(move || {
+        performance
+            .as_ref()
+            .map_or(0.0, |performance| performance.now())
+    })
 }
 
 /// Where a panel-layer image draws from: its asset's slot and the rectangle
@@ -239,6 +252,7 @@ async fn create_host_on(
         script_events_dropped: 0,
         script_applies: 0,
         script_error: None,
+        script_metrics: ScriptMetrics::default(),
         ui_frame_ms: 0.0,
     })
 }
@@ -403,6 +417,9 @@ impl EngineHost {
     /// is applied, laid out and drawn after the world text.
     pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
         let t0 = js_sys::Date::now();
+        if !self.sim.has_clock() {
+            self.sim.set_clock(performance_clock());
+        }
         if !self.paused {
             self.sim.advance(dt.clamp(0.0, 0.1));
             self.frames += 1;
@@ -486,6 +503,7 @@ impl EngineHost {
             text,
             ui,
             last_frame_ms,
+            script_metrics,
             ..
         } = self;
         let text_cols = text.cols();
@@ -493,6 +511,7 @@ impl EngineHost {
         let rendered =
             sim.with_sprite_columns(|cols| view.render(cols, overlay, text_cols, ui_cols));
         *last_frame_ms = js_sys::Date::now() - t0;
+        *script_metrics = sim.take_script_metrics();
         let rendered = match (rendered, text_error) {
             (Err(error), _) => Err(error),
             (Ok(()), Some(error)) => Err(error),
@@ -1354,6 +1373,23 @@ impl EngineHost {
             ScriptSource::None => "none",
             ScriptSource::Project(_) => "project",
         };
+        let engine = self.sim.engine.borrow();
+        let (state_fields, state_hash) = match engine.script_state() {
+            Some(state) => {
+                let fields = state
+                    .fields()
+                    .map(|(name, field)| {
+                        serde_json::json!({
+                            "name": name,
+                            "kind": field.kind.as_str(),
+                            "value": &field.value,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (fields, state.digest().to_hex())
+            }
+            None => (Vec::new(), String::new()),
+        };
         serde_json::json!({
             "source": source,
             "bytes": self.script.src().len(),
@@ -1362,6 +1398,11 @@ impl EngineHost {
             "events": self.script_events.len(),
             "dropped": self.script_events_dropped,
             "reload_error": self.script_error,
+            "state": {
+                "count": state_fields.len(),
+                "hash": state_hash,
+                "fields": state_fields,
+            },
         })
         .to_string()
     }
@@ -1813,6 +1854,9 @@ impl EngineHost {
             script_errors: self.sim.script_error_count(),
             fuse_tripped: self.sim.fuse_tripped(),
             script_error: self.sim.last_script_error().map(str::to_owned),
+            script_entity_calls: self.script_metrics.entity_calls as f64,
+            script_frame_ms: self.script_metrics.frame_ms,
+            script_allocs: self.script_metrics.allocs as f64,
             gpu: self.view.gpu_counts(),
         };
         to_js(&payload).unwrap_or_else(|| js_sys::Object::new().into())

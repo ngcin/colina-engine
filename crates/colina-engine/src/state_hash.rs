@@ -34,12 +34,13 @@ use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
 use crate::rng::{SimRng, SimTick};
 use crate::scene_runtime::SceneNodeMeta;
+use crate::script_state::ScriptState;
 use crate::sim::SimTime;
 use crate::transform::{GlobalTransform, LocalTransform};
 use crate::world::SpawnCounter;
 
 /// Bump when the digest definition changes; golden vectors must be re-pinned with it.
-pub const STATE_HASH_FORMAT: u64 = 2;
+pub const STATE_HASH_FORMAT: u64 = 3;
 
 /// 128-bit simulation state digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,6 +143,15 @@ impl StateHasher {
 
     pub fn write_bool(&mut self, flag: bool) {
         self.write_u8(u8::from(flag));
+    }
+
+    /// Length prefix then the UTF-8 bytes, one per step; names and string
+    /// values are bounded, so the byte loop stays cheap.
+    pub fn write_str(&mut self, text: &str) {
+        self.write_usize(text.len());
+        for &byte in text.as_bytes() {
+            self.write_u8(byte);
+        }
     }
 
     /// NaN payloads differ across platforms and invalid operations; only the
@@ -346,6 +356,12 @@ pub fn state_hash(world: &World) -> Result<StateDigest, StateHashError> {
     let clock = world.get_resource::<SimTime>();
     hasher.write_f32(clock.map_or(0.0, |time| time.dt));
     hasher.write_f32(clock.map_or(0.0, |time| time.elapsed));
+    match world.get_resource::<ScriptState>() {
+        Some(state) => state.hash_into(&mut hasher),
+        // A world that never declared state has an empty table; the zero count
+        // keeps the head self-delimiting.
+        None => hasher.write_usize(0),
+    }
 
     let keyed = keyed_entities(world)?;
     let children = serial_less_children(world, &keyed);

@@ -8,4 +8,16 @@ export type StatsPayload = { entities: number, monsters: number, players: number
 /**
  * Whether the world is a play-session snapshot rather than authored state.
  */
-playing: boolean, arena_w: number, arena_h: number, frame_ms: number, script_errors: number, fuse_tripped: boolean, script_error: string | null, gpu: GpuCounts, };
+playing: boolean, arena_w: number, arena_h: number, frame_ms: number, script_errors: number, fuse_tripped: boolean, script_error: string | null, 
+/**
+ * Native calls addressed at one entity in the last host frame.
+ */
+script_entity_calls: number, 
+/**
+ * Wall time inside user script callbacks in the last host frame.
+ */
+script_frame_ms: number, 
+/**
+ * QuickJS allocator calls in the last host frame.
+ */
+script_allocs: number, gpu: GpuCounts, };

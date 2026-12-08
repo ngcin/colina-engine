@@ -23,6 +23,7 @@ pub mod scene;
 pub mod scene_export;
 pub mod scene_runtime;
 pub mod script;
+pub mod script_state;
 pub mod sim;
 pub mod sim_order;
 pub mod snapshot;
@@ -70,6 +71,10 @@ pub use scene::{
 pub use scene_export::{export_scene_file, export_scene_file_with_deleted};
 pub use scene_runtime::{SceneLoadReport, SceneNodeMeta, SpawnedScene};
 pub use script::{ScriptApi, ScriptEvent, ScriptEvents};
+pub use script_state::{
+    ScriptState, StateError, StateField, StateKind, StateValue, MAX_DECLARE_BYTES, MAX_FIELDS,
+    MAX_NAME_BYTES, MAX_STRING_BYTES, SCRIPT_STATE_FORMAT,
+};
 pub use sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
 };

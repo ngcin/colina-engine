@@ -14,10 +14,12 @@
 //! entry instead of never returning.
 
 use std::cell::{Cell, RefCell};
+use std::ptr;
 use std::rc::Rc;
 
-use colina_engine::{EngineWorld, ScriptApi, ScriptEvents, UiEdit};
+use colina_engine::{EngineWorld, ScriptApi, ScriptEvents, StateValue, UiEdit};
 use rquickjs::{
+    allocator::{Allocator, RustAllocator},
     Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, Object, Runtime, Type,
     Value,
 };
@@ -72,6 +74,54 @@ fn node_id(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<u32, JsError> {
             &format!("engine.ui: {name} must be an integer node id"),
         ))
     }
+}
+
+/// The typed readers share one error shape: a field of another kind or a
+/// refused read is a script exception with the engine's text.
+fn read_number(
+    ctx: &Ctx<'_>,
+    value: &Result<StateValue, String>,
+    field: &str,
+) -> Result<f64, JsError> {
+    match value {
+        Ok(StateValue::Number(number)) => Ok(*number),
+        Ok(other) => Err(kind_error(ctx, field, other, "number")),
+        Err(message) => Err(Exception::throw_message(ctx, message)),
+    }
+}
+
+fn read_bool(
+    ctx: &Ctx<'_>,
+    value: &Result<StateValue, String>,
+    field: &str,
+) -> Result<bool, JsError> {
+    match value {
+        Ok(StateValue::Bool(flag)) => Ok(*flag),
+        Ok(other) => Err(kind_error(ctx, field, other, "boolean")),
+        Err(message) => Err(Exception::throw_message(ctx, message)),
+    }
+}
+
+fn read_string(
+    ctx: &Ctx<'_>,
+    value: &Result<StateValue, String>,
+    field: &str,
+) -> Result<String, JsError> {
+    match value {
+        Ok(StateValue::String(text)) => Ok(text.clone()),
+        Ok(other) => Err(kind_error(ctx, field, other, "string")),
+        Err(message) => Err(Exception::throw_message(ctx, message)),
+    }
+}
+
+fn kind_error(ctx: &Ctx<'_>, field: &str, value: &StateValue, expected: &str) -> JsError {
+    Exception::throw_message(
+        ctx,
+        &format!(
+            "engine.state: '{field}' is {}, not {expected}",
+            value.kind().as_str()
+        ),
+    )
 }
 
 /// Installed before any user script. `Math.random` is the runtime entry point
@@ -154,6 +204,60 @@ const UI_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.state.*`: the public table over the declaration and typed accessor
+/// natives. The shim checks `typeof` before a write (QuickJS would otherwise
+/// coerce a number into a string argument) and builds one accessor pair per
+/// declared field. The raw natives are removed so the surface is exactly
+/// `declare` plus the frozen view.
+const STATE_SHIM: &str = r#"{
+    const state = engine.state;
+    const declareNative = state._declare;
+    const readNumber = state._readNumber;
+    const readBool = state._readBool;
+    const readString = state._readString;
+    const write = state._write;
+    delete state._declare;
+    delete state._readNumber;
+    delete state._readBool;
+    delete state._readString;
+    delete state._write;
+    const readers = { number: readNumber, boolean: readBool, string: readString };
+    const kindOf = (value) => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+    state.declare = (defaults) => {
+        if (typeof defaults !== "object" || defaults === null || Array.isArray(defaults)) {
+            throw new Error("engine.state.declare: defaults must be an object");
+        }
+        const declaration = Object.create(null);
+        for (const name of Object.keys(defaults)) {
+            const value = defaults[name];
+            if (typeof value === "number") {
+                if (!Number.isFinite(value)) {
+                    throw new Error("engine.state.declare: '" + name + "' must default to a finite number, a boolean or a string");
+                }
+            } else if (typeof value !== "boolean" && typeof value !== "string") {
+                throw new Error("engine.state.declare: '" + name + "' must default to a finite number, a boolean or a string, got " + kindOf(value));
+            }
+            declaration[name] = value;
+        }
+        const current = JSON.parse(declareNative(JSON.stringify(declaration)));
+        const view = Object.create(null);
+        for (const name of Object.keys(current)) {
+            const kind = typeof current[name];
+            const read = readers[kind];
+            if (read === undefined) {
+                throw new Error("engine.state.declare: the engine returned an unsupported value for '" + name + "'");
+            }
+            Object.defineProperty(view, name, {
+                enumerable: true,
+                get: () => read(name),
+                set: (value) => write(name, value),
+            });
+        }
+        return Object.freeze(view);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -189,6 +293,140 @@ pub const DEFAULT_STEP_BUDGET: u64 = 1_000_000;
 /// did not run out.
 const SCRIPT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
+/// Per-host-frame counters shared by the VM, the native API and the heap
+/// allocator. The host takes them once per frame; taking them resets the
+/// window, so a later command sees "since the last read", not a lifetime total.
+#[derive(Default)]
+pub struct ScriptCounters {
+    entity_calls: Cell<u64>,
+    allocs: Cell<u64>,
+}
+
+impl ScriptCounters {
+    fn entity_call(&self) {
+        self.entity_calls
+            .set(self.entity_calls.get().saturating_add(1));
+    }
+
+    fn alloc(&self) {
+        self.allocs.set(self.allocs.get().saturating_add(1));
+    }
+
+    /// Entity-addressed native calls and allocator calls since the last take.
+    pub(crate) fn take(&self) -> (u64, u64) {
+        (self.entity_calls.replace(0), self.allocs.replace(0))
+    }
+}
+
+/// QuickJS heap allocator: delegates to the crate's Rust allocator, enforces
+/// the fixed cap itself (`Runtime::set_memory_limit` is a noop with a custom
+/// allocator) and counts successful allocation calls.
+struct TrackingAllocator {
+    used: usize,
+    limit: usize,
+    counters: Rc<ScriptCounters>,
+}
+
+impl TrackingAllocator {
+    fn new(limit: usize, counters: Rc<ScriptCounters>) -> Self {
+        Self {
+            used: 0,
+            limit,
+            counters,
+        }
+    }
+
+    fn fits(&self, size: usize) -> bool {
+        self.used
+            .checked_add(size)
+            .is_some_and(|total| total <= self.limit)
+    }
+
+    fn account(&mut self, ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
+        // unsafe-reason: the pointer was just returned by RustAllocator and is valid for usable_size
+        self.used = self
+            .used
+            .saturating_add(unsafe { RustAllocator::usable_size(ptr) });
+        self.counters.alloc();
+    }
+}
+
+// unsafe-reason: delegates to rquickjs's RustAllocator; every operation keeps its
+// pointer/header contract and only adds a size check and a counter around it
+unsafe impl Allocator for TrackingAllocator {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        if !self.fits(size) {
+            return ptr::null_mut();
+        }
+        let ptr = RustAllocator.alloc(size);
+        self.account(ptr);
+        ptr
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        let Some(total) = count.checked_mul(size) else {
+            return ptr::null_mut();
+        };
+        if !self.fits(total) {
+            return ptr::null_mut();
+        }
+        let ptr = RustAllocator.calloc(count, size);
+        self.account(ptr);
+        ptr
+    }
+
+    // unsafe-reason: QuickJS hands back a live allocation from this same allocator
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
+        // unsafe-reason: the size header belongs to the pointer being freed
+        let size = unsafe { RustAllocator::usable_size(ptr) };
+        self.used = self.used.saturating_sub(size);
+        // unsafe-reason: forwards the same live pointer to the allocator that made it
+        unsafe { RustAllocator.dealloc(ptr) };
+    }
+
+    // unsafe-reason: a live allocation from this allocator; realloc keeps the
+    // header contract and the limit check covers the new size
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return self.alloc(new_size);
+        }
+        // unsafe-reason: the size header belongs to the pointer being reallocated
+        let old_size = unsafe { RustAllocator::usable_size(ptr) };
+        let without_old = self.used.saturating_sub(old_size);
+        if without_old
+            .checked_add(new_size)
+            .is_none_or(|total| total > self.limit)
+        {
+            return ptr::null_mut();
+        }
+        // unsafe-reason: forwards the same live pointer to the allocator that made it
+        let next = unsafe { RustAllocator.realloc(ptr, new_size) };
+        if !next.is_null() {
+            // unsafe-reason: the returned pointer is live and carries a size header
+            let new_used = unsafe { RustAllocator::usable_size(next) };
+            self.used = without_old.saturating_add(new_used);
+            self.counters.alloc();
+        }
+        next
+    }
+
+    // unsafe-reason: the pointer must be one this allocator handed out; a null
+    // pointer has no size and is reported as zero rather than read
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        if ptr.is_null() {
+            return 0;
+        }
+        // unsafe-reason: the size header belongs to the caller's live pointer
+        unsafe { RustAllocator::usable_size(ptr) }
+    }
+}
+
 /// Why an entry into script code failed.
 pub struct ScriptError {
     pub message: String,
@@ -202,18 +440,17 @@ pub struct QuickJsVm {
     /// Steps charged since the current entry began, and how many it may take.
     steps_used: Rc<Cell<u64>>,
     step_budget: Rc<Cell<u64>>,
+    counters: Rc<ScriptCounters>,
 }
 
 impl QuickJsVm {
-    pub fn new() -> Result<Self, JsError> {
-        let rt = Runtime::new()?;
+    pub fn new(counters: Rc<ScriptCounters>) -> Result<Self, JsError> {
+        let allocator = TrackingAllocator::new(SCRIPT_MEMORY_LIMIT, Rc::clone(&counters));
+        let rt = Runtime::new_with_alloc(allocator)?;
         // Mandatory on wasm32-unknown-unknown: quickjs's default 1MB shadow
         // stack wraps against the wasm 1MB stack and silently loses overflow
         // detection (deep recursion becomes a hard trap instead of RangeError).
         rt.set_max_stack_size(256 * 1024);
-        // Applied before the context exists so the cap covers the whole VM
-        // (runtime, context and every script allocation), not a warmed-up one.
-        rt.set_memory_limit(SCRIPT_MEMORY_LIMIT);
         let ctx = Context::full(&rt)?;
         let steps_used = Rc::new(Cell::new(0u64));
         let step_budget = Rc::new(Cell::new(DEFAULT_STEP_BUDGET));
@@ -230,6 +467,7 @@ impl QuickJsVm {
             ctx,
             steps_used,
             step_budget,
+            counters,
         };
         // Fail-soft: a failed guard eval only disables this VM (the caller
         // reports it as red text); it never panics.
@@ -287,8 +525,10 @@ impl QuickJsVm {
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
                 let f = Function::new(ctx.clone(), move |kind: String, x: f64, y: f64| -> i64 {
                     steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    counters.entity_call();
                     api.borrow_mut().api_spawn(&kind, x as f32, y as f32)
                 })?;
                 table.set("spawn", f)?;
@@ -296,8 +536,10 @@ impl QuickJsVm {
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
                 let f = Function::new(ctx.clone(), move |id: i64| {
                     steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    counters.entity_call();
                     api.borrow_mut().api_kill(id)
                 })?;
                 table.set("kill", f)?;
@@ -419,10 +661,103 @@ impl QuickJsVm {
             }
             table.set("ui", ui)?;
 
+            // `engine.state.*`: one declaration call and typed accessor
+            // natives. The shim below owns the public object; every native
+            // charges the same watchdog steps as a structural call.
+            let state = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, json: String| -> Result<String, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        api.borrow_mut()
+                            .api_state_declare(&json)
+                            .map_err(|message| Exception::throw_message(&ctx, &message))
+                    },
+                )?;
+                state.set("_declare", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, field: String| -> Result<f64, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        read_number(&ctx, &api.borrow().api_state_read(&field), &field)
+                    },
+                )?;
+                state.set("_readNumber", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, field: String| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        read_bool(&ctx, &api.borrow().api_state_read(&field), &field)
+                    },
+                )?;
+                state.set("_readBool", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, field: String| -> Result<String, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        read_string(&ctx, &api.borrow().api_state_read(&field), &field)
+                    },
+                )?;
+                state.set("_readString", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, field: String, value: Value<'_>| -> Result<(), JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let value = if let Some(number) = value.as_number() {
+                            StateValue::Number(number)
+                        } else if let Some(flag) = value.as_bool() {
+                            StateValue::Bool(flag)
+                        } else if let Some(text) = value.as_string() {
+                            let text = text.to_string().map_err(|_| {
+                                Exception::throw_message(
+                                    &ctx,
+                                    "engine.state: the string is not valid UTF-8",
+                                )
+                            })?;
+                            StateValue::String(text)
+                        } else {
+                            return Err(Exception::throw_message(
+                                &ctx,
+                                &format!(
+                                    "engine.state: '{}' must be a number, a boolean or a string, got {}",
+                                    field,
+                                    value.type_of()
+                                ),
+                            ));
+                        };
+                        api.borrow_mut()
+                            .api_state_write(&field, value)
+                            .map_err(|message| Exception::throw_message(&ctx, &message))
+                    },
+                )?;
+                state.set("_write", f)?;
+            }
+            table.set("state", state)?;
+
             ctx.globals().set("engine", table)?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
             ctx.eval::<(), _>(UI_SHIM)?;
+            ctx.eval::<(), _>(STATE_SHIM)?;
             Ok(())
         })
     }

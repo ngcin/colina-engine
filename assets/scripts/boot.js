@@ -10,6 +10,12 @@
 //   engine.rand(domain, key) -> number in [0, 1)
 //   engine.tick() -> number
 //
+// Declarative game state (stored by the engine, part of the state digest;
+// a hot reload keeps a field's value while its name and type survive):
+//
+//   const S = engine.state.declare({ gold: 0, level: 0, muted: false });
+//   S.gold += 1;                     // number / boolean / string accessors
+//
 // The panel layer (a host draws it over the world; it enters no state hash):
 //
 //   engine.ui.panel(parent, style) -> node id
@@ -22,6 +28,7 @@
 // at the top level, since a project script is evaluated without `init`.
 
 let tick = 0;
+const state = engine.state.declare({ ticks: 0, spawned: 0 });
 
 function init() {
     engine.log("boot.js: init");
@@ -33,6 +40,7 @@ function init() {
 
 function update(dt) {
     tick += 1;
+    state.ticks = tick;
     if (tick === 180) {
         engine.log("t=3s monsters=" + engine.count("monster"));
     }
@@ -40,6 +48,7 @@ function update(dt) {
         // trickle in new monsters from script space; the draw is addressed by
         // the current engine tick, so it depends on nothing but (seed, tick)
         const k = engine.tick();
+        state.spawned = state.spawned + 1;
         engine.spawn("monster", engine.rand("spawn.x", k) * 1280, engine.rand("spawn.y", k) * 720);
     }
 }

@@ -12,8 +12,9 @@
 //! 4. a memory failure in `update` is an ordinary throw for the fuse: it counts
 //!    a strike, fuses at the threshold, and the engine keeps ticking.
 //!
-//! Mutation proof: remove `set_memory_limit` in `QuickJsVm::new` and tests 2–4
-//! go red (the allocations succeed, or the host is left holding gigabytes).
+//! Mutation proof: drop the cap check in `TrackingAllocator` (quickjs.rs) and
+//! tests 2–4 go red (the allocations succeed, or the host is left holding
+//! gigabytes).
 
 use colina_binding::{AppSim, SCRIPT_FUSE_THRESHOLD, STEP};
 

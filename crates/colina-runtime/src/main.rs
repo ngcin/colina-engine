@@ -141,10 +141,15 @@ struct WindowApp {
 
 impl WindowApp {
     fn new() -> Self {
+        let mut sim = AppSim::new();
+        // The native shell is not the simulation: the wall clock only feeds the
+        // host-side `script_frame_ms` meter.
+        let start = Instant::now();
+        sim.set_clock(Box::new(move || start.elapsed().as_secs_f64() * 1000.0));
         Self {
             window: None,
             viewport: None,
-            sim: AppSim::new(),
+            sim,
             last_frame: Instant::now(),
             frame: 0,
             fatal: None,

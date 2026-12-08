@@ -3,11 +3,20 @@
 //! checked-in digest natively and under wasm. The fixture is shared by both
 //! sides; it is regenerated natively only.
 
+// One test file, two hosts: native `cargo test` and wasm via wasm-bindgen-test
+// (Node). `tools/det-check.sh` runs both against the same fixture.
+#[cfg(not(target_arch = "wasm32"))]
+use core::prelude::v1::test;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 use colina_binding::{script_boot, AppSim, BOOT_JS, SCRIPT_FUSE_THRESHOLD, STEP};
-use colina_engine::{mix, state_hash, to_unit_f64, RngDomain, DET_SEED, STATE_HASH_FORMAT};
+#[cfg(not(target_arch = "wasm32"))]
+use colina_engine::STATE_HASH_FORMAT;
+use colina_engine::{mix, state_hash, to_unit_f64, RngDomain, DET_SEED};
 
 /// Compile-time copy: the tests do no file IO, only regeneration writes.
 const GOLDEN: &str = include_str!("fixtures/det_script_golden.txt");

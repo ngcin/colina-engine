@@ -10,6 +10,7 @@ use bevy_ecs::prelude::Resource;
 use serde::Serialize;
 
 use crate::rng::RngDomain;
+use crate::script_state::{ScriptState, StateValue};
 use crate::ui::{UiCommands, UiEdit};
 use crate::world::EngineWorld;
 
@@ -163,6 +164,15 @@ pub trait ScriptApi {
     /// `engine.ui.<edit>(id, payloadJson) -> bool`: queue one edit of a node
     /// the script added; `false` when the command was refused.
     fn api_ui_edit(&mut self, edit: UiEdit, id: u32, payload: Option<&str>) -> bool;
+    /// `engine.state.declare(defaults)`: replace the declared field schema and
+    /// return the current values as a JSON object (`{name: value}`). A field
+    /// that survives with the same kind keeps its value. Errors are English
+    /// text for the script; the previous schema is left untouched.
+    fn api_state_declare(&mut self, json: &str) -> Result<String, String>;
+    /// Read one declared field.
+    fn api_state_read(&self, name: &str) -> Result<StateValue, String>;
+    /// Write one declared field; the kind must match the declaration.
+    fn api_state_write(&mut self, name: &str, value: StateValue) -> Result<(), String>;
 }
 
 impl ScriptApi for EngineWorld {
@@ -229,6 +239,42 @@ impl ScriptApi for EngineWorld {
         self.world_mut()
             .get_resource_mut::<UiCommands>()
             .is_some_and(|mut ui| ui.edit(edit, id, payload))
+    }
+
+    fn api_state_declare(&mut self, json: &str) -> Result<String, String> {
+        let mut state = self
+            .world_mut()
+            .get_resource_mut::<ScriptState>()
+            .ok_or_else(|| "engine.state: the world has no script state".to_owned())?;
+        state
+            .declare_from_json(json)
+            .map_err(|error| error.to_string())?;
+        let mut values = serde_json::Map::new();
+        for (name, field) in state.fields() {
+            let value = serde_json::to_value(&field.value).map_err(|error| {
+                format!("engine.state.declare: cannot serialize '{name}': {error}")
+            })?;
+            values.insert(name.to_owned(), value);
+        }
+        serde_json::to_string(&values).map_err(|error| {
+            format!("engine.state.declare: cannot serialize the current values: {error}")
+        })
+    }
+
+    fn api_state_read(&self, name: &str) -> Result<StateValue, String> {
+        let state = self
+            .world()
+            .get_resource::<ScriptState>()
+            .ok_or_else(|| "engine.state: the world has no script state".to_owned())?;
+        state.read(name).cloned().map_err(|error| error.to_string())
+    }
+
+    fn api_state_write(&mut self, name: &str, value: StateValue) -> Result<(), String> {
+        let mut state = self
+            .world_mut()
+            .get_resource_mut::<ScriptState>()
+            .ok_or_else(|| "engine.state: the world has no script state".to_owned())?;
+        state.write(name, value).map_err(|error| error.to_string())
     }
 }
 

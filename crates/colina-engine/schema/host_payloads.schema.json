@@ -574,8 +574,18 @@
           "description": "Whether the world is a play-session snapshot rather than authored state.",
           "type": "boolean"
         },
+        "script_allocs": {
+          "description": "QuickJS allocator calls in the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
         "script_available": {
           "type": "boolean"
+        },
+        "script_entity_calls": {
+          "description": "Native calls addressed at one entity in the last host frame.",
+          "format": "double",
+          "type": "number"
         },
         "script_error": {
           "type": [
@@ -587,6 +597,11 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "script_frame_ms": {
+          "description": "Wall time inside user script callbacks in the last host frame.",
+          "format": "double",
+          "type": "number"
         },
         "sprites": {
           "format": "double",
@@ -613,6 +628,9 @@
         "frame_ms",
         "script_errors",
         "fuse_tripped",
+        "script_entity_calls",
+        "script_frame_ms",
+        "script_allocs",
         "gpu"
       ],
       "type": "object"
