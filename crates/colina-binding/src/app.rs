@@ -12,7 +12,7 @@ use colina_engine::{
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
 
 pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
-pub const STEP: f32 = 1.0 / 60.0;
+pub const STEP: f32 = 1.0 / colina_engine::TICK_HZ as f32;
 
 /// Longest suspend gap settled in one `settle(seconds)` callback. A host can
 /// measure a machine asleep for days; the script gets one day at most.
@@ -431,6 +431,11 @@ impl AppSim {
         let outcome = self.engine.borrow_mut().tick(dt);
         self.follow_lent(outcome);
         self.call_callback("update", f64::from(dt));
+        // A script may rebind sprites after its tick's column refresh
+        // (`engine.anim.play`); one more read shows the frame this tick.
+        if self.engine.borrow().bindings_dirty() {
+            self.sync_after_edit();
+        }
         self.accumulator = (self.accumulator - dt).max(0.0);
         self.frames += 1;
     }

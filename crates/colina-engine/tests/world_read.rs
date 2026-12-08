@@ -330,6 +330,7 @@ fn component_info_json_exports_every_kind() {
         ids,
         vec![
             "Transform",
+            "Animator",
             "RenderOrder",
             "SpriteSize",
             "SpriteTexture",

@@ -266,6 +266,46 @@ const STATE_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.anim.*`: the public table over the five natives. A script id is
+/// the number `engine.spawn` returned; a wrong-shaped id or a key that is no
+/// string answers `false` (`-1` for `frame`) instead of a throw, the same as
+/// an id that is no live entity or a key no loaded clip is keyed by.
+const ANIM_SHIM: &str = r#"{
+    const anim = engine.anim;
+    const play = anim._play, pause = anim._pause, resume = anim._resume;
+    const frame = anim._frame, finished = anim._finished;
+    delete anim._play;
+    delete anim._pause;
+    delete anim._resume;
+    delete anim._frame;
+    delete anim._finished;
+    const entity = (id) => {
+        if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 0) return null;
+        return id;
+    };
+    anim.play = (id, key) => {
+        const value = entity(id);
+        return value !== null && typeof key === "string" && play(value, key);
+    };
+    anim.pause = (id) => {
+        const value = entity(id);
+        return value !== null && pause(value);
+    };
+    anim.resume = (id) => {
+        const value = entity(id);
+        return value !== null && resume(value);
+    };
+    anim.frame = (id) => {
+        const value = entity(id);
+        return value === null ? -1 : frame(value);
+    };
+    anim.finished = (id) => {
+        const value = entity(id);
+        return value !== null && finished(value);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -771,11 +811,64 @@ impl QuickJsVm {
             }
             table.set("state", state)?;
 
+            // `engine.anim.*`: five natives over the clip table. The shim
+            // installed below owns the public table; a state-changing call
+            // charges the same watchdog steps as a structural call.
+            let anim = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |id: i64, key: String| -> bool {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        counters.entity_call();
+                        api.borrow_mut().api_anim_play(id, &key)
+                    },
+                )?;
+                anim.set("_play", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |id: i64| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_anim_pause(id)
+                })?;
+                anim.set("_pause", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |id: i64| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_anim_resume(id)
+                })?;
+                anim.set("_resume", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move |id: i64| -> i32 {
+                    api.borrow().api_anim_frame(id)
+                })?;
+                anim.set("_frame", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move |id: i64| -> bool {
+                    api.borrow().api_anim_finished(id)
+                })?;
+                anim.set("_finished", f)?;
+            }
+            table.set("anim", anim)?;
+
             ctx.globals().set("engine", table)?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
             ctx.eval::<(), _>(UI_SHIM)?;
             ctx.eval::<(), _>(STATE_SHIM)?;
+            ctx.eval::<(), _>(ANIM_SHIM)?;
             Ok(())
         })
     }

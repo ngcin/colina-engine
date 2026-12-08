@@ -101,7 +101,7 @@ impl AssetIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::{write_meta, AssetMeta, AtlasGrid, TextureFilterSetting};
+    use crate::meta::{write_meta, AssetMeta, AtlasGrid, AtlasSettings, TextureFilterSetting};
 
     fn meta(guid: u128) -> String {
         write_meta(&AssetMeta::texture(
@@ -136,9 +136,12 @@ mod tests {
     #[test]
     fn rebuild_skips_a_sidecar_with_an_out_of_range_atlas_grid() {
         let mut meta = AssetMeta::texture(AssetGuid::from_u128(9), TextureFilterSetting::Nearest);
-        meta.import.as_mut().expect("import settings").atlas = Some(AtlasGrid {
-            columns: 0,
-            rows: 1,
+        meta.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 0,
+                rows: 1,
+            },
+            names: Vec::new(),
         });
         let rebuild = AssetIndex::rebuild([("tiles.png".to_owned(), write_meta(&meta))]);
         assert!(rebuild.index.is_empty());

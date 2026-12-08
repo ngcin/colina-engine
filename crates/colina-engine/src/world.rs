@@ -13,6 +13,7 @@ use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_scene::{prelude::*, ScenePlugin};
 use glam::Mat2;
 
+use crate::anim::{animate, ClipTable};
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::*;
 use crate::edit::{EditError, NewNode};
@@ -30,7 +31,9 @@ use crate::sim::*;
 use crate::sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
 };
-use crate::soa::{bump_structure_on_add, bump_structure_on_remove, SpriteSoa, StructureRev};
+use crate::soa::{
+    bump_structure_on_add, bump_structure_on_remove, BindingsDirty, SpriteSoa, StructureRev,
+};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
 use crate::ui::{
     UiCommand, UiCommands, UiEvents, UiHover, UiPointerEvent, UiPointerKind, UiScroll,
@@ -118,12 +121,22 @@ fn ensure_spawn_metadata(world: &mut World, entity: Entity) {
 fn install_sim_schedule(app: &mut App) -> Result<SimOrderReport, SimOrderViolation> {
     let mut schedule = Schedule::new(Sim);
     schedule.set_executor(SingleThreadedExecutor::new());
-    schedule.add_systems((movement, wrap_bounds, propagate_transforms, despawn_dead).chain());
+    schedule.add_systems(
+        (
+            movement,
+            wrap_bounds,
+            propagate_transforms,
+            animate,
+            despawn_dead,
+        )
+            .chain(),
+    );
     let pins = [
         SystemPin::new(movement, SIM_SYSTEM_NAMES[0]),
         SystemPin::new(wrap_bounds, SIM_SYSTEM_NAMES[1]),
         SystemPin::new(propagate_transforms, SIM_SYSTEM_NAMES[2]),
-        SystemPin::new(despawn_dead, SIM_SYSTEM_NAMES[3]),
+        SystemPin::new(animate, SIM_SYSTEM_NAMES[3]),
+        SystemPin::new(despawn_dead, SIM_SYSTEM_NAMES[4]),
     ];
     let report = audit_schedule(&mut schedule, app.world_mut(), &pins);
     if report.is_ok() {
@@ -170,9 +183,11 @@ impl EngineWorld {
         app.insert_resource(SimTime::default());
         app.init_resource::<SpawnCounter>();
         app.init_resource::<StructureRev>();
+        app.init_resource::<BindingsDirty>();
         app.init_resource::<ScriptLog>();
         app.init_resource::<ScriptEvents>();
         app.init_resource::<ScriptState>();
+        app.init_resource::<ClipTable>();
         app.init_resource::<UiCommands>();
         app.init_resource::<UiEvents>();
         app.init_resource::<LayerMask>();
@@ -569,10 +584,19 @@ impl EngineWorld {
     }
 
     /// Refresh the column store without running systems (budget accounting / borrower structural reconcile).
+    /// A binding written outside the engine tick is read here and the marker
+    /// goes away.
     pub fn refresh_sprites(&mut self) -> crate::soa::Refresh {
         let world = self.app.world_mut();
+        world.remove_resource::<BindingsDirty>();
         let rev = world.resource::<StructureRev>().0;
         self.sprites.refresh(world, rev)
+    }
+
+    /// Whether a script rebound a sprite since the last column refresh: the
+    /// columns do not show that binding yet.
+    pub fn bindings_dirty(&self) -> bool {
+        self.world().contains_resource::<BindingsDirty>()
     }
 
     /// Set the visibility-layer mask and refresh the sprite columns right

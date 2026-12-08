@@ -6,11 +6,15 @@
 
 use std::collections::VecDeque;
 
+use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::Resource;
 use serde::Serialize;
 
+use crate::anim::{Animator, ClipDef, ClipTable};
+use crate::assets::SpriteTexture;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
+use crate::soa::BindingsDirty;
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -178,6 +182,27 @@ pub trait ScriptApi {
     fn api_state_read(&self, name: &str) -> Result<StateValue, String>;
     /// Write one declared field; the kind must match the declaration.
     fn api_state_write(&mut self, name: &str, value: StateValue) -> Result<(), String>;
+    /// `engine.anim.play(id, key) -> bool`: switch the entity to the clip the
+    /// project-relative `key` names, from its first frame, playing; the first
+    /// frame shows at once. An entity without an animator gets one, and the
+    /// clip's first frame becomes the sprite's binding.
+    fn api_anim_play(&mut self, id: i64, key: &str) -> bool;
+    /// `engine.anim.pause(id) -> bool`: stand still on the current frame.
+    fn api_anim_pause(&mut self, id: i64) -> bool;
+    /// `engine.anim.resume(id) -> bool`: walk on from the current frame.
+    fn api_anim_resume(&mut self, id: i64) -> bool;
+    /// `engine.anim.frame(id) -> number`: the frame the entity shows; `-1`
+    /// without an animator or when its clip is not loaded.
+    fn api_anim_frame(&self, id: i64) -> i32;
+    /// `engine.anim.finished(id) -> bool`: an `once` clip that ran past its
+    /// end; always `false` for a clip that loops.
+    fn api_anim_finished(&self, id: i64) -> bool;
+}
+
+/// The entity a script id names: the bits `engine.spawn` returned. Anything
+/// else — zero, a negative number, a pattern that is no entity — is `None`.
+fn script_entity(id: i64) -> Option<Entity> {
+    Entity::try_from_bits(id as u64)
 }
 
 impl ScriptApi for EngineWorld {
@@ -288,6 +313,104 @@ impl ScriptApi for EngineWorld {
             .get_resource_mut::<ScriptState>()
             .ok_or_else(|| "engine.state: the world has no script state".to_owned())?;
         state.write(name, value).map_err(|error| error.to_string())
+    }
+
+    fn api_anim_play(&mut self, id: i64, key: &str) -> bool {
+        let Some(entity) = script_entity(id) else {
+            return anim_refused(self, "play", id, "is not an entity id");
+        };
+        if self.world().get_entity(entity).is_err() {
+            return anim_refused(self, "play", id, "is not a live entity");
+        }
+        // The clip, its sheet and the region of its first frame.
+        let loaded = self.world().get_resource::<ClipTable>().and_then(|table| {
+            let clip = table.guid_of(key)?;
+            let def = table.get(clip)?;
+            Some((clip, def.sheet, *def.frames.first()?))
+        });
+        let Some((clip, sheet, first)) = loaded else {
+            return anim_refused(self, "play", id, &format!("names no loaded clip: {key:?}"));
+        };
+        // The speed stays the entity's own. The clip, the phase and the
+        // playing flag are what `play` sets, and the first frame is written
+        // at once: the sprite changes on the tick of the call.
+        let world = self.world_mut();
+        let animator = world.get::<Animator>(entity).map_or_else(
+            || Animator::start(clip),
+            |animator| Animator {
+                clip,
+                phase: 0,
+                playing: true,
+                ..*animator
+            },
+        );
+        world.entity_mut(entity).insert((
+            animator,
+            SpriteTexture {
+                guid: sheet,
+                region: first,
+            },
+        ));
+        // The tick's column refresh already ran: ask for one more read so
+        // the first frame reaches the columns now and not next tick.
+        world.insert_resource(BindingsDirty);
+        true
+    }
+
+    fn api_anim_pause(&mut self, id: i64) -> bool {
+        self.anim_set_playing(id, false, "pause")
+    }
+
+    fn api_anim_resume(&mut self, id: i64) -> bool {
+        self.anim_set_playing(id, true, "resume")
+    }
+
+    fn api_anim_frame(&self, id: i64) -> i32 {
+        script_entity(id)
+            .and_then(|entity| self.anim_state(entity))
+            .map_or(-1, |(animator, def)| animator.frame(def) as i32)
+    }
+
+    fn api_anim_finished(&self, id: i64) -> bool {
+        script_entity(id)
+            .and_then(|entity| self.anim_state(entity))
+            .is_some_and(|(animator, def)| animator.finished(def))
+    }
+}
+
+/// Answer a refused `engine.anim` call: `false` and one line in the bounded
+/// log. Never a throw — a wrong id or key is a script slip, not a fault.
+fn anim_refused(world: &mut EngineWorld, call: &str, id: i64, reason: &str) -> bool {
+    world.api_log(&format!("engine.anim.{call}: {id} {reason}"));
+    false
+}
+
+impl EngineWorld {
+    /// The entity's animator and the clip it plays; `None` without either.
+    fn anim_state(&self, entity: Entity) -> Option<(Animator, &ClipDef)> {
+        let animator = *self.world().get_entity(entity).ok()?.get::<Animator>()?;
+        let def = self
+            .world()
+            .get_resource::<ClipTable>()?
+            .get(animator.clip)?;
+        Some((animator, def))
+    }
+
+    /// `pause` and `resume`: set the playing flag of a live entity's animator.
+    fn anim_set_playing(&mut self, id: i64, playing: bool, call: &str) -> bool {
+        let Some(entity) =
+            script_entity(id).filter(|entity| self.world().get_entity(*entity).is_ok())
+        else {
+            return anim_refused(self, call, id, "is not a live entity");
+        };
+        let set = self
+            .world_mut()
+            .get_mut::<Animator>(entity)
+            .is_some_and(|mut animator| {
+                animator.playing = playing;
+                true
+            });
+        set || anim_refused(self, call, id, "has no animator")
     }
 }
 

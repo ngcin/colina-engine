@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
-use bevy_ecs::world::{EntityRef, EntityWorldMut};
+use bevy_ecs::world::{EntityRef, EntityWorldMut, World};
 use glam::Vec2;
 use serde_json::{json, Value};
 
@@ -19,7 +19,7 @@ use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
 use colina_engine::scene::{PrefabLibrary, SceneError, SceneFile, SceneKind};
 use colina_engine::transform::{GlobalTransform, LocalTransform};
-use colina_engine::{AssetGuid, EngineWorld, SceneNodeMeta, SpriteTexture};
+use colina_engine::{Animator, AssetGuid, EngineWorld, SceneNodeMeta, SpriteTexture};
 
 const PREFAB_GUID: &str = "018f0000-0000-7000-8000-0000000000aa";
 
@@ -46,7 +46,7 @@ fn renamed_descriptor() -> ComponentDescriptor {
         FIELDS
     }
 
-    fn read(_entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    fn read(_world: &World, _entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
         None
     }
 
@@ -101,7 +101,7 @@ fn note_descriptor() -> ComponentDescriptor {
         FIELDS
     }
 
-    fn read(entity: &EntityRef) -> Option<Leaves> {
+    fn read(_world: &World, entity: &EntityRef) -> Option<Leaves> {
         entity
             .get::<Note>()
             .map(|note| vec![("text", FieldValue::String(note.0.clone()))])
@@ -152,7 +152,7 @@ fn read_leaves(
 ) -> Option<Leaves> {
     let descriptor = registry.get(id).expect("descriptor is registered");
     let entity_ref = world.world().get_entity(entity).ok()?;
-    (descriptor.read)(&entity_ref)
+    (descriptor.read)(world.world(), &entity_ref)
 }
 
 /// Every registered component's leaves on one entity, in registry order.
@@ -361,6 +361,7 @@ fn ordered_puts_categories_first_then_ids() {
         seen,
         vec![
             ("transform", "Transform"),
+            ("render", "Animator"),
             ("render", "RenderOrder"),
             ("render", "SpriteSize"),
             ("render", "SpriteTexture"),
@@ -433,20 +434,24 @@ fn builtin_reads_match_their_field_tables() {
         .id();
 
     let registry = ComponentRegistry::with_builtins();
-    // The texture component rides the monster probe: it has no prefab default.
-    world.world_mut().entity_mut(monster).insert(SpriteTexture {
-        guid: AssetGuid::nil(),
-        region: 0,
-    });
+    // The texture and animator components ride the monster probe: neither
+    // has a prefab default.
+    world.world_mut().entity_mut(monster).insert((
+        SpriteTexture {
+            guid: AssetGuid::nil(),
+            region: 0,
+        },
+        Animator::default(),
+    ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 12, "all builtins take part");
+    assert_eq!(descriptors.len(), 13, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
             .into_iter()
             .find_map(|entity| {
                 let entity_ref = world.world().get_entity(entity).ok()?;
-                let leaves = (descriptor.read)(&entity_ref)?;
+                let leaves = (descriptor.read)(world.world(), &entity_ref)?;
                 Some((entity, leaves))
             })
             .unwrap_or_else(|| panic!("no probe entity carries {}", descriptor.id));
@@ -466,7 +471,7 @@ fn builtin_reads_match_their_field_tables() {
     // Values come from the live components, not from defaults.
     let player_ref = world.world().get_entity(player).expect("player is alive");
     let transform = registry.get("Transform").expect("Transform is registered");
-    let leaves = (transform.read)(&player_ref).expect("player has a transform");
+    let leaves = (transform.read)(world.world(), &player_ref).expect("player has a transform");
     assert!(leaves.contains(&("translation.x", FieldValue::F32(10.0))));
     assert!(leaves.contains(&("translation.y", FieldValue::F32(20.0))));
     assert!(leaves.contains(&("world_translation.x", FieldValue::F32(10.0))));
@@ -475,23 +480,41 @@ fn builtin_reads_match_their_field_tables() {
         .get("SpriteSize")
         .expect("SpriteSize is registered");
     assert_eq!(
-        (sprite.read)(&player_ref),
+        (sprite.read)(world.world(), &player_ref),
         Some(vec![("size", FieldValue::F32(24.0))])
     );
     let team = registry.get("Team").expect("Team is registered");
     assert_eq!(
-        (team.read)(&player_ref),
+        (team.read)(world.world(), &player_ref),
         Some(vec![("value", FieldValue::U8(0))])
+    );
+    // An animator without a loaded clip shows no frame.
+    let monster_ref = world.world().get_entity(monster).expect("monster is alive");
+    let animator = registry.get("Animator").expect("Animator is registered");
+    assert_eq!(
+        (animator.read)(world.world(), &monster_ref),
+        Some(vec![
+            ("clip", FieldValue::String(AssetGuid::nil().to_string())),
+            ("speed", FieldValue::I32(100)),
+            ("playing", FieldValue::Bool(true)),
+            ("frame", FieldValue::I32(-1)),
+        ])
     );
 
     // A label reads an empty list when present and `None` when absent.
     let player_tag = registry.get("Player").expect("Player is registered");
-    assert_eq!((player_tag.read)(&player_ref), Some(Vec::new()));
+    assert_eq!(
+        (player_tag.read)(world.world(), &player_ref),
+        Some(Vec::new())
+    );
     let hitbox_ref = world.world().get_entity(hitbox).expect("hitbox is alive");
-    assert_eq!((player_tag.read)(&hitbox_ref), None);
+    assert_eq!((player_tag.read)(world.world(), &hitbox_ref), None);
     let hitbox_tag = registry.get("Hitbox").expect("Hitbox is registered");
-    assert_eq!((hitbox_tag.read)(&hitbox_ref), Some(Vec::new()));
-    let transform_read = (transform.read)(&hitbox_ref);
+    assert_eq!(
+        (hitbox_tag.read)(world.world(), &hitbox_ref),
+        Some(Vec::new())
+    );
+    let transform_read = (transform.read)(world.world(), &hitbox_ref);
     assert_eq!(transform_read, None, "no transform, no Transform section");
 
     // Scene node metadata reads the display name and the two authoring flags.
@@ -501,7 +524,7 @@ fn builtin_reads_match_their_field_tables() {
         .get_entity(scene_node)
         .expect("scene node entity is alive");
     assert_eq!(
-        (scene_row.read)(&node_ref),
+        (scene_row.read)(world.world(), &node_ref),
         Some(vec![
             ("name", FieldValue::String("Turret B".to_owned())),
             ("visible", FieldValue::Bool(true)),
@@ -524,7 +547,8 @@ fn transform_read_falls_back_to_the_local_transform() {
     let registry = ComponentRegistry::with_builtins();
     let entity_ref = world.world().get_entity(entity).expect("entity is alive");
     let transform = registry.get("Transform").expect("Transform is registered");
-    let leaves = (transform.read)(&entity_ref).expect("the entity has a local transform");
+    let leaves =
+        (transform.read)(world.world(), &entity_ref).expect("the entity has a local transform");
     let leaf = |name: &str| {
         leaves
             .iter()

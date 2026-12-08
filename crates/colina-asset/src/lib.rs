@@ -10,6 +10,7 @@
 use colina_engine::AssetGuid;
 
 pub mod baked;
+pub mod clip;
 pub mod index;
 pub mod loader;
 pub mod meta;
@@ -21,12 +22,17 @@ pub use baked::{
     decode_baked, encode_baked, BakedError, BakedTexture, TexturePart, TextureRegion,
     BLOCK_VERSION, MAX_PACK_PARTS, MAX_REGIONS, SINGLE_VERSION,
 };
+pub use clip::{
+    loop_as_str, parse_clip, resolve_clip, write_clip, Clip, ClipEntry, ClipError, ClipFrame,
+    ClipLibrary, ClipStatus, CLIP_FORMAT, CLIP_VERSION, MAX_CLIP_FPS, MAX_CLIP_FRAMES,
+    MAX_CLIP_PATH, MAX_CLIP_TEXT_BYTES,
+};
 pub use index::{AssetIndex, IndexRebuild, IndexedAsset};
 pub use loader::{LoadState, TextureLibrary};
 pub use meta::{
-    meta_path, parse_meta, validate_pack_name, write_meta, AssetMeta, AtlasGrid, MetaError,
-    TextureFilterSetting, TextureImportSettings, KIND_TEXTURE, MAX_PACK_NAME, META_FORMAT,
-    META_SUFFIX, META_VERSION,
+    meta_path, parse_meta, validate_pack_name, validate_region_names, write_meta, AssetMeta,
+    AtlasGrid, AtlasSettings, MetaError, TextureFilterSetting, TextureImportSettings, KIND_CLIP,
+    KIND_TEXTURE, MAX_PACK_NAME, MAX_REGION_NAME, META_FORMAT, META_SUFFIX, META_VERSION,
 };
 pub use pack::{
     bake_pack, pack_textures, PackError, PackPng, PackSource, MAX_PACK_SOURCES, MAX_SOURCE_DIM,

@@ -73,7 +73,7 @@ pub fn export_scene_file_with_deleted(
             node.locked = meta.locked;
         }
         let loaded = scene_runtime::load_node_state(&node.components, node.id);
-        export_components(registry, &entity_ref, &loaded, &mut node.components);
+        export_components(world, registry, &entity_ref, &loaded, &mut node.components);
     }
 
     let new_nodes = collect_new_nodes(world, &source_ids);
@@ -104,7 +104,7 @@ pub fn export_scene_file_with_deleted(
             name: meta.name.clone(),
             visible: meta.visible,
             locked: meta.locked,
-            components: canonical_components(registry, &entity_ref),
+            components: canonical_components(world, registry, &entity_ref),
             prefab: None,
             extra: Map::new(),
         });
@@ -159,6 +159,7 @@ fn collect_new_nodes(world: &World, source_ids: &BTreeSet<u32>) -> Vec<(u32, u32
 
 /// Rewrite one node's component map from the live entity.
 fn export_components(
+    world: &World,
     registry: &ComponentRegistry,
     entity: &EntityRef,
     loaded: &scene_runtime::LoadedNode,
@@ -170,7 +171,7 @@ fn export_components(
             // the source value passes through untouched.
             continue;
         };
-        let Some(raw) = (descriptor.read)(entity) else {
+        let Some(raw) = (descriptor.read)(world, entity) else {
             // The live entity no longer carries the component. A component the
             // file declared and the loader installed was removed by an edit;
             // an implicit or malformed one stays as the file had it.
@@ -286,6 +287,7 @@ fn canonical_component(
 
 /// Every known component on the live entity, in canonical shape.
 pub(crate) fn canonical_components(
+    world: &World,
     registry: &ComponentRegistry,
     entity: &EntityRef,
 ) -> Map<String, Value> {
@@ -294,7 +296,7 @@ pub(crate) fn canonical_components(
         let Some(descriptor) = registry.get(spec.id) else {
             continue;
         };
-        let Some(raw) = (descriptor.read)(entity) else {
+        let Some(raw) = (descriptor.read)(world, entity) else {
             continue;
         };
         let live = writable_leaves(registry, spec.id, raw);

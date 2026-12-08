@@ -30,10 +30,11 @@ use bevy_ecs::schedule::{
 pub struct Sim;
 
 /// Pinned execution order of the simulation systems (names are for diagnostics only).
-pub const SIM_SYSTEM_NAMES: [&str; 4] = [
+pub const SIM_SYSTEM_NAMES: [&str; 5] = [
     "movement",
     "wrap_bounds",
     "propagate_transforms",
+    "animate",
     "despawn_dead",
 ];
 

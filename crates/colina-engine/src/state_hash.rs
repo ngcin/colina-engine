@@ -27,6 +27,7 @@ use bevy_ecs::observer::Observer;
 use bevy_ecs::prelude::*;
 use bevy_ecs::resource::IsResource;
 
+use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{OrderSerial, OrderSerialAllocator};
@@ -217,6 +218,46 @@ const fn entry<T: 'static>(name: &'static str, sink: ComponentSink) -> Component
     }
 }
 
+/// One simulation component hashed after the component table.
+struct TaggedEntry {
+    name: &'static str,
+    type_id: TypeId,
+    /// Writes the component's block when the entity carries it, nothing otherwise.
+    hash: fn(&EntityRef, &mut StateHasher),
+}
+
+/// Simulation components that joined after the component table was frozen.
+///
+/// A table entry writes an existence flag for every entity, so adding one
+/// there changes every digest ever taken. A tagged component instead writes a
+/// block only on the entities that carry it, opened by a tag byte that no
+/// flag can equal: a world without such a component hashes exactly as before,
+/// and a save written under the older digest still verifies. A component that
+/// joins later gets its own tag and block the same way.
+const TAGGED_BLOCKS: [TaggedEntry; 1] = [TaggedEntry {
+    name: "Animator",
+    type_id: TypeId::of::<Animator>(),
+    hash: hash_animator,
+}];
+
+/// Opens the animator block; neither existence flag (0 or 1) can equal it.
+const ANIM_TAG: u8 = 0xA7;
+
+/// `[ANIM_TAG, clip low, clip high, speed, playing, phase]`: the animator's
+/// four fields, all of them simulation state.
+fn hash_animator(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(animator) = entity.get::<Animator>() else {
+        return;
+    };
+    let clip = animator.clip.0.as_u128();
+    hasher.write_u8(ANIM_TAG);
+    hasher.write_u64(clip as u64);
+    hasher.write_u64((clip >> 64) as u64);
+    hasher.write_u32(u32::from(animator.speed));
+    hasher.write_bool(animator.playing);
+    hasher.write_u64(animator.phase);
+}
+
 /// Presence-only component: the marker carries no simulation state.
 const fn marker<T: Component>(name: &'static str) -> ComponentEntry {
     entry::<T>(name, |_, entity, hasher| {
@@ -244,15 +285,16 @@ fn hash_field<T: Component>(
 /// `ChildOf` (whose sink writes the parent serial) and its element order
 /// already decides the order of the serial-less children below; `SceneNodeMeta`
 /// is authoring identity for the host, not simulation state; `SpriteTexture`
-/// binds an entity to an asset the host uploads, which the simulation never
-/// reads or changes.
+/// is the author's binding or an animator's derived output, which the
+/// simulation never reads.
 const EXEMPT: [(&str, TypeId); 3] = [
     ("Children", TypeId::of::<Children>()),
     ("SceneNodeMeta", TypeId::of::<SceneNodeMeta>()),
     ("SpriteTexture", TypeId::of::<SpriteTexture>()),
 ];
 
-/// Register a new simulation component here or it fails the coverage audit.
+/// The per-entity component table. A component added here changes every digest
+/// ever taken: a new simulation component goes into [`TAGGED_BLOCKS`] instead.
 const COMPONENT_TABLE: [ComponentEntry; 13] = [
     entry::<LocalTransform>("LocalTransform", |_, e, h| {
         hash_field::<LocalTransform>(e, h, |t, h| {
@@ -330,8 +372,13 @@ const COMPONENT_TABLE: [ComponentEntry; 13] = [
 
 fn registered_names() -> String {
     let table = COMPONENT_TABLE.iter().map(|entry| entry.name);
+    let tagged = TAGGED_BLOCKS.iter().map(|entry| entry.name);
     let exempt = EXEMPT.iter().map(|(name, _)| *name);
-    table.chain(exempt).collect::<Vec<_>>().join(", ")
+    table
+        .chain(tagged)
+        .chain(exempt)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Digest of the whole simulation state of an `EngineWorld` world.
@@ -473,6 +520,11 @@ pub(crate) fn hashed_components() -> impl Iterator<Item = (&'static str, TypeId)
     COMPONENT_TABLE
         .iter()
         .map(|entry| (entry.name, entry.type_id))
+        .chain(
+            TAGGED_BLOCKS
+                .iter()
+                .map(|entry| (entry.name, entry.type_id)),
+        )
 }
 
 /// Entities carrying an `OrderSerial`, ascending by serial. Equal serials are
@@ -536,6 +588,9 @@ fn hash_entity(
     for entry in &COMPONENT_TABLE {
         (entry.sink)(world, &entity_ref, hasher)?;
     }
+    for block in &TAGGED_BLOCKS {
+        (block.hash)(&entity_ref, hasher);
+    }
     Ok(())
 }
 
@@ -545,6 +600,7 @@ fn audit_coverage(world: &World, seen: &BTreeSet<ComponentId>) -> Result<(), Sta
     let covered: BTreeSet<ComponentId> = COMPONENT_TABLE
         .iter()
         .map(|entry| entry.type_id)
+        .chain(TAGGED_BLOCKS.iter().map(|entry| entry.type_id))
         .chain(EXEMPT.iter().map(|(_, type_id)| *type_id))
         .filter_map(|type_id| world.components().get_id(type_id))
         .collect();

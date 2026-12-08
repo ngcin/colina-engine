@@ -18,6 +18,9 @@
 /// Only the wasm host calls it, hence crate-private.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod camera_state;
+/// The clip library a host owns has no target dependency either.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod clip_state;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod field_value;
 /// Play-exit texture accounting has no target dependency either, so native

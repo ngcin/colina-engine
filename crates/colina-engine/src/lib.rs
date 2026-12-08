@@ -5,6 +5,7 @@
 //! - `binding` depends on `engine` only.
 //! - downstream hosts (runtime, tooling) depend on `engine` + `binding`.
 
+pub mod anim;
 pub mod assets;
 pub mod camera;
 pub mod component;
@@ -36,6 +37,9 @@ pub mod transform;
 pub mod ui;
 pub mod world;
 
+pub use anim::{
+    animate, sample, slots_at, Animator, ClipDef, ClipTable, LoopMode, MAX_ANIM_SPEED, TICK_HZ,
+};
 pub use assets::{SpriteTexture, TextureBinding, TextureSlots};
 pub use camera::{Camera2d, Fit, Framing, Rect};
 pub use component::{
@@ -44,8 +48,8 @@ pub use component::{
 };
 pub use components::{EntityKind, OverlayQuad};
 pub use det::{
-    engine_10k, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED, ENGINE_10K_CHECKPOINTS,
-    ENGINE_10K_MONSTERS,
+    engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
+    ENGINE_10K_CHECKPOINTS, ENGINE_10K_MONSTERS, ENGINE_ANIM_CHECKPOINTS, ENGINE_ANIM_ENTITIES,
 };
 pub use edit::{EditError, NewNode};
 pub use identity::{
@@ -68,7 +72,7 @@ pub use rng::{
 pub use save::{
     pack_save, script_digest, unpack_save, SaveContainer, SaveError, MAX_SAVE_BODY_BYTES,
     MAX_SAVE_ENTITIES, SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, WORLD_SAVE_BLOCK_TYPE,
-    WORLD_SAVE_VERSION,
+    WORLD_SAVE_VERSION, WORLD_SAVE_VERSION_V1,
 };
 pub use scene::{
     PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,
@@ -84,7 +88,7 @@ pub use script_state::{
 pub use sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
 };
-pub use soa::{Refresh, SpriteCols, SpriteSoa, StructureRev};
+pub use soa::{BindingsDirty, Refresh, SpriteCols, SpriteSoa, StructureRev};
 pub use state_hash::{
     entity_hashes, state_hash, EntityHash, StateDigest, StateHashError, StateHasher,
     STATE_HASH_FORMAT,

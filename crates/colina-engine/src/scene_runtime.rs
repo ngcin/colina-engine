@@ -19,6 +19,7 @@ use bevy_ecs::prelude::*;
 use glam::Vec2;
 use serde_json::{Map, Value};
 
+use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
@@ -135,6 +136,9 @@ pub fn spawn_resolved_scene(
         if let Some(texture) = bundle.sprite_texture {
             entity.insert(texture);
         }
+        if let Some(animator) = bundle.animator {
+            entity.insert(animator);
+        }
         if bundle.player {
             entity.insert(Player);
         }
@@ -180,6 +184,7 @@ struct NodeBundle {
     health: Option<Health>,
     velocity: Option<Velocity>,
     sprite_texture: Option<SpriteTexture>,
+    animator: Option<Animator>,
     player: bool,
     monster: bool,
     hitbox: bool,
@@ -218,6 +223,7 @@ const TEAM_ID: &str = "Team";
 const HEALTH_ID: &str = "Health";
 const VELOCITY_ID: &str = "Velocity";
 const SPRITE_TEXTURE_ID: &str = "SpriteTexture";
+const ANIMATOR_ID: &str = "Animator";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
 const HITBOX_ID: &str = "Hitbox";
@@ -279,6 +285,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_sprite_texture,
         leaves: sprite_texture_leaves,
         write_leaf: write_sprite_texture_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: ANIMATOR_ID,
+        apply: apply_animator,
+        leaves: animator_leaves,
+        write_leaf: write_animator_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -399,6 +412,29 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(TEAM_ID, state);
     }
 
+    // A malformed animator degrades to its default, like a team does, so the
+    // node still carries the component and an edit can repair it.
+    if let Some(LoadedState::Degraded(_)) = states.get(ANIMATOR_ID) {
+        bundle.animator = Some(Animator::default());
+        let leaves = animator_leaves(&bundle);
+        states.insert(ANIMATOR_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
+    // An animator shows its frames through a sprite texture. A node with the
+    // one and not the other gets the nil binding, which an export leaves out
+    // of the file exactly like an implicit component until it is edited.
+    if bundle.animator.is_some()
+        && !matches!(states.get(SPRITE_TEXTURE_ID), Some(LoadedState::Parsed(_)))
+    {
+        bundle.sprite_texture = Some(SpriteTexture::default());
+        let leaves = sprite_texture_leaves(&bundle);
+        let state = match states.get(SPRITE_TEXTURE_ID) {
+            Some(LoadedState::Degraded(_)) => LoadedState::Degraded(Some(leaves)),
+            _ => LoadedState::Parsed(leaves),
+        };
+        states.insert(SPRITE_TEXTURE_ID, state);
+    }
+
     LoadedNode {
         bundle,
         states,
@@ -461,6 +497,11 @@ fn apply_sprite_texture(value: &Value, bundle: &mut NodeBundle) -> Result<(), St
             .ok_or_else(|| format!("region must be a non-negative integer, got {value}"))?,
     };
     bundle.sprite_texture = Some(SpriteTexture { guid, region });
+    Ok(())
+}
+
+fn apply_animator(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.animator = Some(parse_animator(value)?);
     Ok(())
 }
 
@@ -545,6 +586,17 @@ fn sprite_texture_leaves(bundle: &NodeBundle) -> ComponentLeaves {
                 "region",
                 FieldValue::I32(i32::try_from(texture.region).unwrap_or(i32::MAX)),
             ),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn animator_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.animator {
+        Some(animator) => vec![
+            ("clip", FieldValue::String(animator.clip.to_string())),
+            ("speed", FieldValue::I32(i32::from(animator.speed))),
+            ("playing", FieldValue::Bool(animator.playing)),
         ],
         None => Vec::new(),
     }
@@ -752,6 +804,24 @@ fn write_sprite_texture_leaf(
     }
 }
 
+fn write_animator_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if !matches!(path, "clip" | "speed" | "playing") {
+        return false;
+    }
+    match target {
+        Value::Object(map) => {
+            map.insert(path.to_owned(), json_value(value));
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Label components carry presence only, so no leaf exists to write.
 fn write_no_leaf(_target: &mut Value, _path: &str, _value: &FieldValue, _leaves: &LeafMap) -> bool {
     false
@@ -866,6 +936,36 @@ fn parse_visibility_layer(value: &Value) -> Result<VisibilityLayer, String> {
             )
         })?;
     Ok(VisibilityLayer(layer))
+}
+
+/// `{ "clip": "<uuid>", "speed"?: <percent>, "playing"?: <bool> }`. The phase
+/// is runtime state and has no authoring form.
+pub(crate) fn parse_animator(value: &Value) -> Result<Animator, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with a clip, got {value}"))?;
+    let clip_text = map
+        .get("clip")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "expected a clip guid string".to_owned())?;
+    let clip = AssetGuid::parse(clip_text)
+        .map_err(|err| format!("clip {clip_text:?} is not a UUID: {err}"))?;
+    let mut animator = Animator::start(clip);
+    if let Some(speed) = map.get("speed") {
+        let raw = speed
+            .as_u64()
+            .ok_or_else(|| format!("speed must be a non-negative integer, got {speed}"))?;
+        animator.speed = u16::try_from(raw)
+            .ok()
+            .filter(|speed| *speed <= MAX_ANIM_SPEED)
+            .ok_or_else(|| format!("speed {raw} is outside 0..={MAX_ANIM_SPEED}"))?;
+    }
+    if let Some(playing) = map.get("playing") {
+        animator.playing = playing
+            .as_bool()
+            .ok_or_else(|| format!("playing must be a bool, got {playing}"))?;
+    }
+    Ok(animator)
 }
 
 pub(crate) fn parse_team(value: &Value) -> Result<Team, String> {

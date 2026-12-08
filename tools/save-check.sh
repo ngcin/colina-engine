@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Save cross-host check: two fixtures, five host profiles, all compared byte
-# for byte.
+# Save cross-host check: three fixtures, five host profiles, all compared
+# byte for byte. The world save is written at its current body version; the
+# version 1 fixture is only read back.
 #
 #   1. native (dev)      save_golden    — crates/colina-save/tests/save_golden.rs
 #   2. native (release)  save_golden
@@ -23,7 +24,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 GOLDEN="crates/colina-save/tests/fixtures/save_v1.bin"
-WORLD_GOLDEN="crates/colina-binding/tests/fixtures/world_save_v1.bin"
+WORLD_GOLDEN="crates/colina-binding/tests/fixtures/world_save_v2.bin"
+WORLD_GOLDEN_V1="crates/colina-binding/tests/fixtures/world_save_v1.bin"
 LOG="$(mktemp -t colina-save-check.XXXXXX.log)"
 STAGE="$(mktemp -d -t colina-save-check-env.XXXXXX)"
 trap 'rm -rf "$STAGE"; rm -f "$LOG"' EXIT
@@ -36,6 +38,7 @@ fail() {
 # preflight ------------------------------------------------------------------
 [ -f "$GOLDEN" ] || fail "missing fixture $GOLDEN"
 [ -f "$WORLD_GOLDEN" ] || fail "missing fixture $WORLD_GOLDEN"
+[ -f "$WORLD_GOLDEN_V1" ] || fail "missing fixture $WORLD_GOLDEN_V1"
 if ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
   fail "the wasm32-unknown-unknown target is not installed (rustup target add wasm32-unknown-unknown)"
 fi

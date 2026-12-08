@@ -39,13 +39,18 @@ fn the_per_axis_max_an_absent_and_a_null_atlas_still_parse() {
         "rows": AtlasGrid::MAX_AXIS,
     })))
     .expect("the per-axis maximum parses");
+    let atlas = parsed
+        .import
+        .and_then(|import| import.atlas)
+        .expect("the atlas survives");
     assert_eq!(
-        parsed.import.and_then(|import| import.atlas),
-        Some(AtlasGrid {
+        atlas.grid,
+        AtlasGrid {
             columns: AtlasGrid::MAX_AXIS,
             rows: AtlasGrid::MAX_AXIS,
-        })
+        }
     );
+    assert!(atlas.names.is_empty(), "an unnamed grid stays unnamed");
 
     let absent = json!({
         "format": "colina",
@@ -59,7 +64,8 @@ fn the_per_axis_max_an_absent_and_a_null_atlas_still_parse() {
         parse_meta(&absent)
             .expect("an absent atlas parses")
             .import
-            .and_then(|import| import.atlas),
+            .and_then(|import| import.atlas)
+            .map(|atlas| atlas.grid),
         None
     );
 
@@ -67,7 +73,8 @@ fn the_per_axis_max_an_absent_and_a_null_atlas_still_parse() {
         parse_meta(&meta_with_atlas(Value::Null))
             .expect("a null atlas parses")
             .import
-            .and_then(|import| import.atlas),
+            .and_then(|import| import.atlas)
+            .map(|atlas| atlas.grid),
         None
     );
 }

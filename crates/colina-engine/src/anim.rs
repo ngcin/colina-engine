@@ -1,0 +1,423 @@
+//! Frame animation: clips, the `Animator` component and the `animate` system.
+//!
+//! Three things each own one part. A sprite sheet's `.meta` names its regions
+//! and a `.clip` says which frames play in what order (both live in the asset
+//! crate, which also resolves a clip into this module's numeric form);
+//! [`Animator`] says which frame an entity shows now.
+//!
+//! Time is counted in simulation ticks. The phase is an integer that grows by
+//! the speed every tick and the frame is a pure function of the phase: no
+//! float, no platform libm, no accumulated error, so one phase is one frame on
+//! every host and after every save.
+//!
+//! [`ClipTable`] is host-owned like the texture slots. It is asset data: it
+//! enters no digest, snapshot or save, and the host reinstalls it into
+//! whichever world is active. [`Animator`] is simulation state: it is hashed
+//! as a tagged block after the component table, copied into a play snapshot
+//! and saved.
+
+use bevy_ecs::prelude::*;
+
+use crate::assets::SpriteTexture;
+use crate::identity::AssetGuid;
+
+/// Simulation tick rate: one tick is `1 / TICK_HZ` seconds and the animation
+/// clock counts ticks. Bindings and hosts derive their step from it.
+pub const TICK_HZ: u64 = 60;
+
+/// Playback at real time: the phase grows by this much per tick.
+const NORMAL_SPEED: u16 = 100;
+
+/// Fastest playback, ten times real time.
+pub const MAX_ANIM_SPEED: u16 = 1000;
+
+/// Which clip an entity plays and how far it got. The four fields are the
+/// whole state; the frame is derived from the phase.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Animator {
+    /// The clip asset; the nil GUID plays nothing.
+    pub clip: AssetGuid,
+    /// Playback speed in percent of real time, `0..=MAX_ANIM_SPEED`; 0 freezes.
+    pub speed: u16,
+    /// `false` pauses: the phase stands still.
+    pub playing: bool,
+    /// Playback phase in hundredths of a tick at real time.
+    pub phase: u64,
+}
+
+impl Default for Animator {
+    fn default() -> Self {
+        Self {
+            clip: AssetGuid::nil(),
+            speed: NORMAL_SPEED,
+            playing: true,
+            phase: 0,
+        }
+    }
+}
+
+impl Animator {
+    /// `clip` from its first frame at real time.
+    pub fn start(clip: AssetGuid) -> Self {
+        Self {
+            clip,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `def` has run past its end at this animator's phase.
+    pub fn finished(&self, def: &ClipDef) -> bool {
+        def.sample(slots_at(self.phase, def.fps)).1
+    }
+
+    /// The frame of `def` this animator's phase shows.
+    pub fn frame(&self, def: &ClipDef) -> usize {
+        def.sample(slots_at(self.phase, def.fps)).0
+    }
+}
+
+/// How a clip repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopMode {
+    /// The last frame is followed by the first.
+    Loop,
+    /// The clip stops on its last frame.
+    Once,
+    /// The clip plays forward, then back, starting and ending on frame 0.
+    PingPong,
+}
+
+/// One clip in the engine's numeric form: every frame is a region of one sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipDef {
+    pub sheet: AssetGuid,
+    /// Row-major region of the sheet per frame, in play order.
+    pub frames: Vec<u32>,
+    /// Frames per second at real time, `1..=60`.
+    pub fps: u16,
+    pub r#loop: LoopMode,
+}
+
+impl ClipDef {
+    /// The frame `slots` frame slots into the clip, and whether the clip has
+    /// run past its end (only an `once` clip ever does).
+    pub fn sample(&self, slots: u128) -> (usize, bool) {
+        sample(&self.frames, self.r#loop, slots)
+    }
+}
+
+/// Frame slots a phase has reached: how many frame lengths fit in it.
+pub fn slots_at(phase: u64, fps: u16) -> u128 {
+    u128::from(phase) * u128::from(fps) / (u128::from(NORMAL_SPEED) * u128::from(TICK_HZ))
+}
+
+/// The frame index `slots` shows in a clip of `frames` frames, and whether the
+/// clip ran past its end.
+///
+/// A clip always has at least one frame (the parser refuses an empty one); an
+/// empty slice still answers frame 0 so a caller never indexes out of bounds.
+pub fn sample(frames: &[u32], mode: LoopMode, slots: u128) -> (usize, bool) {
+    let Some(last) = frames.len().checked_sub(1) else {
+        return (0, false);
+    };
+    let count = frames.len() as u128;
+    match mode {
+        LoopMode::Loop => ((slots % count) as usize, false),
+        LoopMode::Once => {
+            let finished = slots >= count;
+            (if finished { last } else { slots as usize }, finished)
+        }
+        // One frame has nothing to bounce between.
+        LoopMode::PingPong if last == 0 => (0, false),
+        LoopMode::PingPong => {
+            let period = 2 * (count - 1);
+            let position = slots % period;
+            let frame = if position < count {
+                position
+            } else {
+                period - position
+            };
+            (frame as usize, false)
+        }
+    }
+}
+
+/// Runtime clip table: clip GUID -> resolved clip, plus the project-relative
+/// path each clip is keyed by for scripts.
+///
+/// The host registers every clip it loaded and reinstalls the table into
+/// whichever world is active, the same way it reinstalls the texture slots.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipTable {
+    /// Sorted by GUID: lookups are binary searches.
+    clips: Vec<(AssetGuid, ClipDef)>,
+    /// The same clips sorted by path: `(path, GUID)`.
+    paths: Vec<(String, AssetGuid)>,
+}
+
+impl ClipTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn clip_index(&self, guid: AssetGuid) -> Result<usize, usize> {
+        self.clips.binary_search_by(|(known, _)| known.cmp(&guid))
+    }
+
+    fn path_index(&self, path: &str) -> Result<usize, usize> {
+        self.paths
+            .binary_search_by(|(known, _)| known.as_str().cmp(path))
+    }
+
+    /// Add or replace one clip, keyed by its project-relative `path`. The
+    /// clip and the path each lose the partner they had: a clip re-keyed
+    /// under a new path is no longer found by the old one, and a path that
+    /// names another clip drops that clip from the table. Every clip in the
+    /// table is therefore keyed by exactly one path.
+    pub fn insert(&mut self, guid: AssetGuid, path: impl Into<String>, def: ClipDef) {
+        let path = path.into();
+        if let Ok(index) = self.path_index(&path) {
+            let displaced = self.paths[index].1;
+            if displaced != guid {
+                self.remove(displaced);
+            }
+        }
+        self.paths.retain(|(_, keyed)| *keyed != guid);
+        match self.path_index(&path) {
+            Ok(index) => self.paths[index].1 = guid,
+            Err(index) => self.paths.insert(index, (path, guid)),
+        }
+        match self.clip_index(guid) {
+            Ok(index) => self.clips[index].1 = def,
+            Err(index) => self.clips.insert(index, (guid, def)),
+        }
+    }
+
+    /// Drop one clip and its path key; `false` when the table did not have it.
+    pub fn remove(&mut self, guid: AssetGuid) -> bool {
+        self.paths.retain(|(_, keyed)| *keyed != guid);
+        match self.clip_index(guid) {
+            Ok(index) => {
+                self.clips.remove(index);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn get(&self, guid: AssetGuid) -> Option<&ClipDef> {
+        self.clip_index(guid).ok().map(|index| &self.clips[index].1)
+    }
+
+    /// The path a clip is keyed by.
+    pub fn path_of(&self, guid: AssetGuid) -> Option<&str> {
+        self.paths
+            .iter()
+            .find(|(_, keyed)| *keyed == guid)
+            .map(|(path, _)| path.as_str())
+    }
+
+    /// The clip a project-relative path keys.
+    pub fn guid_of(&self, path: &str) -> Option<AssetGuid> {
+        self.path_index(path).ok().map(|index| self.paths[index].1)
+    }
+
+    /// Every clip in path order: `(GUID, path, clip)`.
+    pub fn iter(&self) -> impl Iterator<Item = (AssetGuid, &str, &ClipDef)> + '_ {
+        self.paths.iter().map(|(path, guid)| {
+            let def = self
+                .get(*guid)
+                .expect("a path key always names a clip in the table");
+            (*guid, path.as_str(), def)
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.clips.clear();
+        self.paths.clear();
+    }
+}
+
+/// One tick of animation: advance every [`Animator`] and show its frame.
+///
+/// A paused animator, one without a clip and one whose clip is not in the
+/// table do not move. A playing animator whose clip is loaded grows its phase
+/// by its speed (an `once` clip stops growing where it ended), and an entity
+/// with a [`SpriteTexture`] gets the frame's region written into it — only
+/// when it differs, so a steady frame leaves the component untouched. The
+/// system reads only the table and writes only the animator's own entity, so
+/// the iteration order never matters.
+pub fn animate(
+    mut query: Query<(&mut Animator, Option<&mut SpriteTexture>)>,
+    table: Res<ClipTable>,
+) {
+    for (mut animator, texture) in &mut query {
+        let Some(def) = table.get(animator.clip) else {
+            continue;
+        };
+        if animator.playing && !(def.r#loop == LoopMode::Once && animator.finished(def)) {
+            let step = u64::from(animator.speed.min(MAX_ANIM_SPEED));
+            animator.phase = animator.phase.saturating_add(step);
+        }
+        let Some(mut texture) = texture else {
+            continue;
+        };
+        let target = SpriteTexture {
+            guid: def.sheet,
+            region: def.frames[animator.frame(def)],
+        };
+        if *texture != target {
+            *texture = target;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(fps: u16, frames: usize, mode: LoopMode) -> ClipDef {
+        ClipDef {
+            sheet: AssetGuid::from_u128(1),
+            frames: (0..frames as u32).collect(),
+            fps,
+            r#loop: mode,
+        }
+    }
+
+    fn sequence(def: &ClipDef, ticks: u64, speed: u16) -> Vec<usize> {
+        (1..=ticks)
+            .map(|tick| def.sample(slots_at(tick * u64::from(speed), def.fps)).0)
+            .collect()
+    }
+
+    #[test]
+    fn eight_fps_walks_six_frames_in_forty_five_ticks() {
+        let walk = clip(8, 6, LoopMode::Loop);
+        assert_eq!(
+            sequence(&walk, 45, NORMAL_SPEED),
+            [
+                0, 0, 0, 0, 0, 0, 0, // ticks 1-7
+                1, 1, 1, 1, 1, 1, 1, // ticks 8-14
+                2, 2, 2, 2, 2, 2, 2, 2, // ticks 15-22
+                3, 3, 3, 3, 3, 3, 3, // ticks 23-29
+                4, 4, 4, 4, 4, 4, 4, 4, // ticks 30-37
+                5, 5, 5, 5, 5, 5, 5, // ticks 38-44
+                0, // tick 45: back to the first frame
+            ],
+            "frame lengths are 8, 7, 8, 7… ticks and one lap is exactly 45"
+        );
+        assert_eq!(walk.sample(0).0, 0);
+    }
+
+    #[test]
+    fn once_clamps_to_the_last_frame_and_ping_pong_bounces() {
+        let once = clip(8, 6, LoopMode::Once);
+        assert_eq!(once.sample(5), (5, false));
+        assert_eq!(
+            once.sample(6),
+            (5, true),
+            "past the end it stays on the last frame"
+        );
+        assert_eq!(once.sample(1000), (5, true));
+
+        let bounce = clip(8, 6, LoopMode::PingPong);
+        let lap: Vec<usize> = (0..10).map(|slot| bounce.sample(slot).0).collect();
+        assert_eq!(
+            lap,
+            [0, 1, 2, 3, 4, 5, 4, 3, 2, 1],
+            "the period is ten frame slots"
+        );
+        assert_eq!(bounce.sample(10).0, 0, "and it starts over on frame 0");
+
+        let single = clip(8, 1, LoopMode::PingPong);
+        assert_eq!(
+            (single.sample(0), single.sample(7)),
+            ((0, false), (0, false))
+        );
+        assert_eq!(sample(&[], LoopMode::Loop, 3), (0, false));
+    }
+
+    #[test]
+    fn speed_stretches_and_squeezes_time() {
+        let walk = clip(8, 6, LoopMode::Loop);
+        // Half speed: a frame lasts twice as long, so the first frame is
+        // still showing at tick 14 and one lap is 90 ticks.
+        assert_eq!(sequence(&walk, 14, 50), [0; 14]);
+        assert_eq!(sequence(&walk, 15, 50)[14], 1);
+        assert_eq!(sequence(&walk, 90, 50)[89], 0);
+        // Real time at 60 fps is one frame slot a tick; top speed is ten.
+        let fast = clip(60, 6, LoopMode::Loop);
+        assert_eq!(sequence(&fast, 6, NORMAL_SPEED), [1, 2, 3, 4, 5, 0]);
+        assert_eq!(sequence(&fast, 6, MAX_ANIM_SPEED), [4, 2, 0, 4, 2, 0]);
+        // Speed 0 freezes on the current frame.
+        assert_eq!(sequence(&walk, 5, 0), [0; 5]);
+        // The product is computed wide: no phase can overflow it.
+        assert_eq!(slots_at(u64::MAX, 60), u128::from(u64::MAX) / 100);
+    }
+
+    #[test]
+    fn the_table_keys_clips_by_guid_and_by_path() {
+        let mut table = ClipTable::new();
+        assert!(table.is_empty());
+        table.insert(
+            AssetGuid::from_u128(2),
+            "anims/b.clip",
+            clip(8, 2, LoopMode::Loop),
+        );
+        table.insert(
+            AssetGuid::from_u128(1),
+            "anims/a.clip",
+            clip(8, 6, LoopMode::Loop),
+        );
+        let paths: Vec<&str> = table.iter().map(|(_, path, _)| path).collect();
+        assert_eq!(
+            paths,
+            ["anims/a.clip", "anims/b.clip"],
+            "reports run in path order"
+        );
+        assert_eq!(table.guid_of("anims/b.clip"), Some(AssetGuid::from_u128(2)));
+        assert_eq!(table.path_of(AssetGuid::from_u128(1)), Some("anims/a.clip"));
+        assert_eq!(table.get(AssetGuid::nil()), None);
+
+        // A clip that moved is keyed by its new path only; a path that now
+        // names another clip keys that one only.
+        table.insert(
+            AssetGuid::from_u128(2),
+            "anims/c.clip",
+            clip(8, 3, LoopMode::Loop),
+        );
+        assert_eq!(table.guid_of("anims/b.clip"), None);
+        assert_eq!(table.len(), 2);
+        table.insert(
+            AssetGuid::from_u128(3),
+            "anims/c.clip",
+            clip(8, 1, LoopMode::Once),
+        );
+        assert_eq!(table.path_of(AssetGuid::from_u128(2)), None);
+        assert_eq!(
+            table
+                .get(AssetGuid::from_u128(3))
+                .map(|def| def.frames.len()),
+            Some(1)
+        );
+        // A path that names another clip drops the clip it named.
+        assert_eq!(table.get(AssetGuid::from_u128(2)), None);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.iter().count(), table.len(), "one path key per clip");
+
+        assert!(table.remove(AssetGuid::from_u128(3)));
+        assert!(!table.remove(AssetGuid::from_u128(3)));
+        assert_eq!(table.guid_of("anims/c.clip"), None);
+        table.clear();
+        assert!(table.is_empty());
+    }
+}

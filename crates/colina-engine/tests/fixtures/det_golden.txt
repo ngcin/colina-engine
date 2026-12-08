@@ -16,3 +16,7 @@ engine_10k seed=0x5eedcafe tick=1 e2f844423d3f826c421e273952079a62
 engine_10k seed=0x5eedcafe tick=60 c36c763d09c9a9a77a8d6a5dca7e9b7a
 engine_10k seed=0x5eedcafe tick=300 b08a302ab85bc6037418f7ca076137c8
 engine_10k seed=0x5eedcafe tick=600 a40002751cced8cf59d1b6c550c4e3f5
+anim seed=0x5eedcafe tick=1 d961a4cf0ab5df385b2f0e60fd533ada
+anim seed=0x5eedcafe tick=45 7f81a50b1b43d75fe054d5a3dadc0cd0
+anim seed=0x5eedcafe tick=90 0cde46aaa6a856be864150ecb721ecaf
+anim seed=0x5eedcafe tick=150 08d1a3ae1c1d000d6dc393581a713116

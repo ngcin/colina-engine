@@ -13,8 +13,8 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use bevy_ecs::prelude::ChildOf;
 use colina_engine::{
-    engine_10k, global_of, mix, spawn_hierarchy, EngineWorld, GlobalTransform, RngDomain, DET_SEED,
-    STATE_HASH_FORMAT,
+    engine_10k, engine_anim, global_of, mix, spawn_hierarchy, EngineWorld, GlobalTransform,
+    RngDomain, DET_SEED, ENGINE_ANIM_CHECKPOINTS, STATE_HASH_FORMAT,
 };
 use glam::Vec2;
 
@@ -27,6 +27,7 @@ struct Golden {
     format: u64,
     rng: Vec<u64>,
     engine_10k: Vec<(u64, u32, String)>,
+    anim: Vec<(u64, u32, String)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,6 +51,7 @@ fn parse_golden(text: &str) -> Golden {
         format: 0,
         rng: Vec::new(),
         engine_10k: Vec::new(),
+        anim: Vec::new(),
     };
     for (line_number, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -72,6 +74,15 @@ fn parse_golden(text: &str) -> Golden {
                         panic!("line {}: bad tick value: {err}", line_number + 1)
                     });
                 golden.engine_10k.push((seed, tick, fields[3].to_string()));
+            }
+            "anim" => {
+                let seed = parse_hex(parse_field(fields[1], "seed="));
+                let tick = parse_field(fields[2], "tick=")
+                    .parse()
+                    .unwrap_or_else(|err| {
+                        panic!("line {}: bad tick value: {err}", line_number + 1)
+                    });
+                golden.anim.push((seed, tick, fields[3].to_string()));
             }
             other => panic!("line {}: unknown record {other}", line_number + 1),
         }
@@ -145,6 +156,36 @@ fn engine_10k_matches_golden() {
         actual,
         expected,
         "engine_10k digests diverge from tests/fixtures/det_golden.txt\n\
+         --- expected (fixture) ---\n{}\n--- actual ---\n{}",
+        format_table(&expected),
+        format_table(&actual)
+    );
+}
+
+/// The animation probe: integer phase and frame arithmetic on every host.
+#[test]
+fn engine_anim_matches_golden() {
+    let golden = parse_golden(GOLDEN);
+    let expected: Vec<(u32, String)> = golden
+        .anim
+        .iter()
+        .filter(|(seed, _, _)| *seed == DET_SEED)
+        .map(|(_, tick, hex)| (*tick, hex.clone()))
+        .collect();
+    assert_eq!(
+        expected.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
+        ENGINE_ANIM_CHECKPOINTS,
+        "the fixture pins every animation checkpoint"
+    );
+    let actual: Vec<(u32, String)> = engine_anim(DET_SEED, ENGINE_ANIM_CHECKPOINTS[3])
+        .expect("engine_anim must hash cleanly")
+        .into_iter()
+        .map(|checkpoint| (checkpoint.tick, checkpoint.digest.to_hex()))
+        .collect();
+    assert_eq!(
+        actual,
+        expected,
+        "engine_anim digests diverge from tests/fixtures/det_golden.txt\n\
          --- expected (fixture) ---\n{}\n--- actual ---\n{}",
         format_table(&expected),
         format_table(&actual)
@@ -241,6 +282,15 @@ fn regenerate_golden() {
     for checkpoint in engine_10k(DET_SEED, 600).expect("engine_10k must hash cleanly") {
         text.push_str(&format!(
             "engine_10k seed=0x{DET_SEED:x} tick={} {}\n",
+            checkpoint.tick,
+            checkpoint.digest.to_hex()
+        ));
+    }
+    for checkpoint in
+        engine_anim(DET_SEED, ENGINE_ANIM_CHECKPOINTS[3]).expect("engine_anim must hash cleanly")
+    {
+        text.push_str(&format!(
+            "anim seed=0x{DET_SEED:x} tick={} {}\n",
             checkpoint.tick,
             checkpoint.digest.to_hex()
         ));

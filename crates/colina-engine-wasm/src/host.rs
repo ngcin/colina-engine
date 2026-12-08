@@ -19,8 +19,8 @@ use std::collections::VecDeque;
 
 use bevy_ecs::entity::Entity;
 use colina_asset::{
-    atlas_regions, bake_pack, encode_baked, import_png, new_guid, write_meta, AssetIndex,
-    AssetMeta, AtlasGrid, BakedTexture, PackPng, TextureFilterSetting, TextureLibrary,
+    atlas_regions, bake_pack, encode_baked, import_png, new_guid, write_meta, AssetMeta, AtlasGrid,
+    BakedTexture, PackPng, TextureFilterSetting, TextureLibrary,
 };
 use colina_engine::component::ComponentRegistry;
 use colina_engine::identity::{EntityHandle, EntityId};
@@ -31,8 +31,8 @@ use colina_engine::play::{
 };
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
-    engine_10k, entity_hashes, pack_save, script_digest, unpack_save, AssetGuid, Camera2d,
-    EditError, EngineWorld, EntityHash, EntitySnapshot, GpuCounts, NewNode, OverlayQuad,
+    engine_10k, engine_anim, entity_hashes, pack_save, script_digest, unpack_save, AssetGuid,
+    Camera2d, EditError, EngineWorld, EntityHash, EntitySnapshot, GpuCounts, NewNode, OverlayQuad,
     ScriptEvent, SnapshotPayload, SpriteTexture, StateDigest, StatsPayload, TextureBinding,
     TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED, WORLD_SAVE_VERSION,
 };
@@ -40,11 +40,12 @@ use glam::Vec2;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS};
+use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS, STEP};
 use colina_render::TextureFilter;
 use colina_ui::{UiImage, UiImageRef};
 
 use crate::camera_state::{fit_from_code, CameraState};
+use crate::clip_state::ClipState;
 use crate::field_value::{to_field_value, LeafInput};
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
@@ -67,7 +68,6 @@ const SCRIPT_EVENT_RING: usize = 64;
 /// A panel-layer image whose asset is not ready yet draws the white texture:
 /// the node shows where the image will be, and the image replaces it.
 const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-
 /// How payload structs become JS objects: the JSON-compatible shape (an
 /// absent optional reads `null`, as the generated declarations say) with
 /// 64-bit integers as `bigint` — the one that crosses is a runtime entity id,
@@ -168,6 +168,10 @@ pub struct EngineHost {
     /// Baked-texture states and the GUID-to-slot table the active world binds
     /// against; host-owned, so it survives play sessions and world swaps.
     textures: TextureLibrary,
+    /// The clips the host loaded and the table the active world's animators
+    /// read; host-owned like the textures, so it survives play sessions and
+    /// world swaps and never enters a world body.
+    clips: ClipState,
     /// Fonts, labels and the glyph page: display data, host-owned like the
     /// selection, never part of a world.
     text: TextState,
@@ -270,6 +274,7 @@ async fn create_host_on(
         view,
         camera: CameraState::new(),
         textures: TextureLibrary::new(),
+        clips: ClipState::default(),
         text: TextState::new(),
         ui: UiState::new(),
         paused: false,
@@ -344,37 +349,6 @@ struct TextReport {
     skipped: u32,
     pages: u32,
     atlas: Option<TextAtlasReport>,
-    errors: Vec<String>,
-}
-
-/// One `rebuild_asset_index` input row: a project-relative path and the
-/// `.meta` text found beside it.
-#[derive(serde::Deserialize)]
-struct IndexEntryInput {
-    path: String,
-    meta: String,
-}
-
-#[derive(Serialize)]
-struct AtlasGridReport {
-    columns: u32,
-    rows: u32,
-}
-
-/// One indexed asset as the editor's asset browser consumes it.
-#[derive(Serialize)]
-struct AssetIndexRow<'a> {
-    path: &'a str,
-    guid: String,
-    kind: &'a str,
-    filter: Option<&'static str>,
-    atlas: Option<AtlasGridReport>,
-    pack: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct AssetIndexReport<'a> {
-    assets: Vec<AssetIndexRow<'a>>,
     errors: Vec<String>,
 }
 
@@ -833,52 +807,54 @@ impl EngineHost {
     }
 
     /// Rebuild the generated asset index from `[{path, meta}]` rows with the
-    /// same Rust parser the rest of the pipeline trusts. Returns JSON text
-    /// `{assets:[{path,guid,kind,filter,atlas,pack}],errors:[…]}`; malformed
-    /// input degrades to an error list, never a throw.
-    pub fn rebuild_asset_index(&self, entries_json: &str) -> String {
-        let entries: Vec<IndexEntryInput> = match serde_json::from_str(entries_json) {
-            Ok(entries) => entries,
-            Err(err) => {
-                let report = AssetIndexReport {
-                    assets: Vec::new(),
-                    errors: vec![format!("asset index input is not valid JSON: {err}")],
-                };
-                return serde_json::to_string(&report).unwrap_or_else(|_| {
-                    r#"{"assets":[],"errors":["asset index report failed to serialize"]}"#
-                        .to_owned()
-                });
-            }
-        };
-        let rebuild =
-            AssetIndex::rebuild(entries.into_iter().map(|entry| (entry.path, entry.meta)));
-        let assets: Vec<AssetIndexRow<'_>> = rebuild
-            .index
-            .iter()
-            .map(|asset| {
-                let import = asset.import.as_ref();
-                AssetIndexRow {
-                    path: &asset.path,
-                    guid: asset.guid.to_string(),
-                    kind: &asset.kind,
-                    filter: import.map(|import| import.filter.as_str()),
-                    atlas: import
-                        .and_then(|import| import.atlas)
-                        .map(|grid| AtlasGridReport {
-                            columns: grid.columns,
-                            rows: grid.rows,
-                        }),
-                    pack: import.and_then(|import| import.pack.as_deref()),
-                }
-            })
-            .collect();
-        let report = AssetIndexReport {
-            assets,
-            errors: rebuild.errors,
-        };
-        serde_json::to_string(&report).unwrap_or_else(|_| {
-            r#"{"assets":[],"errors":["asset index report failed to serialize"]}"#.to_owned()
-        })
+    /// same Rust parser the rest of the pipeline trusts, and keep it: the next
+    /// `load_clips` resolves every clip's frames against it. Returns JSON text
+    /// `{assets:[{path,guid,kind,filter,atlas:{columns,rows,names},pack}],errors:[…]}`;
+    /// malformed input degrades to an error list and leaves the kept index as
+    /// it was, never a throw.
+    pub fn rebuild_asset_index(&mut self, entries_json: &str) -> String {
+        self.clips.rebuild_index(entries_json)
+    }
+
+    /// A fresh clip `.meta` text: format/version, a new UUID v7 and the
+    /// `clip` kind. The editor writes it beside a `.clip` that has no sidecar.
+    pub fn new_clip_meta(&self) -> String {
+        write_meta(&AssetMeta::clip(new_guid()))
+    }
+
+    /// Load every clip of the project at once: `[{path, guid, text}]`, the
+    /// project-relative path, the GUID of the clip's sidecar and the file
+    /// text. Each clip is parsed and its frames resolved against the asset
+    /// index of the last `rebuild_asset_index`; the table is rebuilt from
+    /// exactly this list and put into the active world, so a clip missing
+    /// from it is no longer on disk and is dropped.
+    ///
+    /// Returns JSON text `{clips:[{path,guid,ok,frames,fps,loop,sheet,error}],errors}`.
+    /// A clip that does not parse or resolve is a refused row (`ok:false`)
+    /// and leaves the table: whatever played it stops on its current frame
+    /// until the file is fixed. A payload that cannot be read at all is one
+    /// error line, and the loaded clips stay. Never throws.
+    pub fn load_clips(&mut self, entries_json: &str) -> String {
+        let report = self.clips.load(entries_json);
+        self.apply_clip_table();
+        report
+    }
+
+    /// How every loaded clip stands, in the shape of a `load_clips` answer.
+    pub fn clip_report(&self) -> String {
+        self.clips.report()
+    }
+
+    /// Put the host's clips into the active world. A world swap — scene load
+    /// or reset, play enter or exit — installs a world without them, exactly
+    /// as it does without the texture slots.
+    fn apply_clip_table(&mut self) {
+        let table = self.clips.table();
+        self.sim
+            .engine
+            .borrow_mut()
+            .world_mut()
+            .insert_resource(table);
     }
 
     /// Import one PNG into baked bytes (the body of a `.baked` file). `filter`
@@ -1470,6 +1446,7 @@ impl EngineHost {
                 self.reset_ui_input();
                 self.selected = None;
                 self.apply_texture_slots();
+                self.apply_clip_table();
                 inspect::load_report_json(&report)
             }
             Err(err) => inspect::load_error_json(&err),
@@ -1491,6 +1468,7 @@ impl EngineHost {
         self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
         self.apply_texture_slots();
+        self.apply_clip_table();
         Ok(())
     }
 
@@ -1714,6 +1692,7 @@ impl EngineHost {
         self.reset_ui_input();
         self.selected = None;
         self.apply_texture_slots();
+        self.apply_clip_table();
         play_enter_json(&PlayEnter {
             ok: true,
             entities,
@@ -1761,6 +1740,7 @@ impl EngineHost {
         self.reset_ui_input();
         self.selected = None;
         self.apply_texture_slots();
+        self.apply_clip_table();
         // The exit reading is taken once the play simulation is gone.
         let exit_gpu = self.view.gpu_counts();
         // No release path exists yet, so the net can only grow today; the
@@ -1987,14 +1967,15 @@ impl EngineHost {
     /// Deterministic stepping for tests / step-debugging.
     pub fn tick_n(&mut self, n: u32) {
         for _ in 0..n {
-            self.sim.tick(1.0 / 60.0);
+            self.sim.tick(STEP);
             self.frames += 1;
         }
     }
 
     /// Determinism probe for the smoke test: runs `scenario` on a private
     /// simulation and returns `{ scenario, seed, ticks, checkpoints: [{ tick, hash }] }`.
-    /// `scenario` 0 = `engine_10k`, 1 = `script_boot` (a single checkpoint at `ticks`).
+    /// `scenario` 0 = `engine_10k`, 1 = `script_boot` (a single checkpoint at
+    /// `ticks`), 2 = `engine_anim` (a checkpoint at each of its pinned ticks).
     /// Bad arguments are rejected with a descriptive error, never saturate.
     pub fn det_probe(&self, scenario: u32, seed: f64, ticks: f64) -> Result<JsValue, JsValue> {
         if !(seed.is_finite()
@@ -2012,7 +1993,7 @@ impl EngineHost {
             )));
         }
         match scenario {
-            0 | 1 => {}
+            0..=2 => {}
             other => {
                 return Err(JsValue::from_str(&format!(
                     "det_probe: unknown scenario {other}"
@@ -2023,19 +2004,27 @@ impl EngineHost {
         // The ranges above are validated, so these conversions are exact.
         let seed = seed as u64;
         let ticks = ticks as u32;
+        let hash_failed = |e: colina_engine::StateHashError| {
+            JsValue::from_str(&format!("det_probe: state hash failed: {e}"))
+        };
         let checkpoints: Vec<(u32, String)> = if scenario == 0 {
             engine_10k(seed, ticks)
-                .map_err(|e| JsValue::from_str(&format!("det_probe: state hash failed: {e}")))?
+                .map_err(hash_failed)?
                 .into_iter()
                 .map(|checkpoint| (checkpoint.tick, checkpoint.digest.to_hex()))
                 .collect()
-        } else {
-            // Scenario 1 boots a second private AppSim — another QuickJS runtime —
-            // inside this wasm instance. That is deliberate: the probe must not
-            // disturb the host session that is already running.
-            let digest = script_boot(seed, ticks)
-                .map_err(|e| JsValue::from_str(&format!("det_probe: state hash failed: {e}")))?;
+        } else if scenario == 1 {
+            // Scenario 1 boots a second private AppSim — another QuickJS
+            // runtime — inside this wasm instance. That is deliberate: the
+            // probe must not disturb the host session that is already running.
+            let digest = script_boot(seed, ticks).map_err(hash_failed)?;
             vec![(ticks, digest.to_hex())]
+        } else {
+            engine_anim(seed, ticks)
+                .map_err(hash_failed)?
+                .into_iter()
+                .map(|checkpoint| (checkpoint.tick, checkpoint.digest.to_hex()))
+                .collect()
         };
 
         let obj = js_sys::Object::new();

@@ -136,7 +136,7 @@ pub fn entity_components(
         .ordered()
         .into_iter()
         .filter_map(|descriptor| {
-            let leaves = (descriptor.read)(&entity_ref)?;
+            let leaves = (descriptor.read)(world, &entity_ref)?;
             Some(ComponentValues {
                 id: descriptor.id.to_owned(),
                 fields: leaves

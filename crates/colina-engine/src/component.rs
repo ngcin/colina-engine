@@ -8,19 +8,20 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bevy_ecs::component::Component;
-use bevy_ecs::world::{EntityRef, EntityWorldMut};
+use bevy_ecs::world::{EntityRef, EntityWorldMut, World};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
-    parse_health, parse_sprite_size, parse_team, parse_velocity, SceneNodeMeta,
+    parse_animator, parse_health, parse_sprite_size, parse_team, parse_velocity, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -139,8 +140,10 @@ impl serde::Serialize for FieldValue {
 }
 
 /// Reads one component present on a live entity into leaf values (paths like
-/// `"translation.x"`); an entity without the component reads `None`.
-pub type ReadFn = fn(&EntityRef) -> Option<Vec<(&'static str, FieldValue)>>;
+/// `"translation.x"`); an entity without the component reads `None`. The
+/// world is handed in for a derived leaf that needs a resource: the
+/// animator's frame is looked up in the clip table.
+pub type ReadFn = fn(&World, &EntityRef) -> Option<Vec<(&'static str, FieldValue)>>;
 
 /// Writes one writable leaf of a component present on one entity. A missing
 /// component, an unknown leaf and a value of another kind each fail without
@@ -216,6 +219,7 @@ impl ComponentRegistry {
             health_descriptor(),
             velocity_descriptor(),
             sprite_texture_descriptor(),
+            animator_descriptor(),
             tag_descriptor::<Player>("Player"),
             tag_descriptor::<Monster>("Monster"),
             tag_descriptor::<Hitbox>("Hitbox"),
@@ -618,6 +622,58 @@ fn sprite_texture_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// Animation: which clip the sprite plays, how fast and whether it rolls.
+/// `frame` is derived from the phase through the clip table: the Inspector
+/// shows it and no file carries it.
+fn animator_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "Animator",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "clip": "00000000-0000-0000-0000-000000000000",
+                "speed": 100,
+                "playing": true,
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "clip",
+                    kind: FieldKind::String,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "speed",
+                    kind: FieldKind::I32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "playing",
+                    kind: FieldKind::Bool,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "frame",
+                    kind: FieldKind::I32,
+                    required: false,
+                    read_only: true,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Render,
+        read: read_animator,
+        write: write_animator,
+        insert: Some(insert_animator),
+        remove: Some(remove_animator),
+        migrate: None,
+    }
+}
+
 /// Label components carry presence only: no fields, no authoring payload and no
 /// writable leaf. They are attachable; adding one inserts the marker component.
 fn tag_descriptor<T: Component + Default>(id: &'static str) -> ComponentDescriptor {
@@ -677,7 +733,7 @@ fn scene_node_descriptor() -> ComponentDescriptor {
     }
 }
 
-fn read_transform(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_transform(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     let local = *entity.get::<LocalTransform>()?;
     let world = entity
         .get::<GlobalTransform>()
@@ -699,13 +755,16 @@ fn read_transform(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>>
     ])
 }
 
-fn read_sprite_size(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_sprite_size(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     entity
         .get::<SpriteSize>()
         .map(|size| vec![("size", FieldValue::F32(size.0))])
 }
 
-fn read_render_order(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_render_order(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<RenderOrder>().map(|order| {
         vec![
             ("layer", FieldValue::I16(order.layer)),
@@ -715,19 +774,22 @@ fn read_render_order(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue
     })
 }
 
-fn read_visibility_layer(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_visibility_layer(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
     entity
         .get::<VisibilityLayer>()
         .map(|layer| vec![("value", FieldValue::U8(layer.0))])
 }
 
-fn read_team(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_team(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     entity
         .get::<Team>()
         .map(|team| vec![("value", FieldValue::U8(team.0))])
 }
 
-fn read_health(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_health(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<Health>().map(|health| {
         vec![
             ("current", FieldValue::F32(health.0)),
@@ -736,7 +798,7 @@ fn read_health(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     })
 }
 
-fn read_velocity(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_velocity(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<Velocity>().map(|velocity| {
         vec![
             ("value.x", FieldValue::F32(velocity.0.x)),
@@ -745,7 +807,10 @@ fn read_velocity(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> 
     })
 }
 
-fn read_sprite_texture(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_sprite_texture(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<SpriteTexture>().map(|texture| {
         vec![
             ("guid", FieldValue::String(texture.guid.to_string())),
@@ -757,13 +822,31 @@ fn read_sprite_texture(entity: &EntityRef) -> Option<Vec<(&'static str, FieldVal
     })
 }
 
+/// The current frame reads `-1` without a clip or when the clip is not loaded.
+fn read_animator(world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    let animator = *entity.get::<Animator>()?;
+    let frame = world
+        .get_resource::<ClipTable>()
+        .and_then(|table| table.get(animator.clip))
+        .map_or(-1, |def| animator.frame(def) as i32);
+    Some(vec![
+        ("clip", FieldValue::String(animator.clip.to_string())),
+        ("speed", FieldValue::I32(i32::from(animator.speed))),
+        ("playing", FieldValue::Bool(animator.playing)),
+        ("frame", FieldValue::I32(frame)),
+    ])
+}
+
 /// A present label reads an empty field list; an absent one reads `None`.
-fn read_tag<T: Component>(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_tag<T: Component>(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<T>().map(|_| Vec::new())
 }
 
 /// Scene-node rows read their display name; a generated entity reads `None`.
-fn read_scene_node(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+fn read_scene_node(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<SceneNodeMeta>().map(|meta| {
         vec![
             ("name", FieldValue::String(meta.name.clone())),
@@ -1035,6 +1118,38 @@ fn write_sprite_texture(
     Ok(())
 }
 
+fn write_animator(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&animator_descriptor(), field)?;
+    let mut animator = entity
+        .get_mut::<Animator>()
+        .ok_or_else(|| absent_component("Animator"))?;
+    match field {
+        "clip" => {
+            let FieldValue::String(text) = value else {
+                return Err(kind_mismatch("Animator", field, FieldKind::String, &value));
+            };
+            animator.clip = AssetGuid::parse(&text)
+                .map_err(|err| format!("clip {text:?} is not a UUID: {err}"))?;
+        }
+        "speed" => {
+            let speed = expect_i32("Animator", field, value)?;
+            if !(0..=i32::from(MAX_ANIM_SPEED)).contains(&speed) {
+                return Err(format!(
+                    "speed must be in 0..={MAX_ANIM_SPEED}, got {speed}"
+                ));
+            }
+            animator.speed = speed as u16;
+        }
+        "playing" => animator.playing = expect_bool("Animator", field, value)?,
+        other => return Err(unknown_leaf("Animator", other)),
+    }
+    Ok(())
+}
+
 /// Labels carry presence only: no leaf exists to write.
 fn write_label(
     _entity: &mut EntityWorldMut,
@@ -1108,6 +1223,12 @@ fn insert_sprite_texture(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_animator(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let animator = parse_animator(&(animator_descriptor().default)())?;
+    entity.insert(animator);
+    Ok(())
+}
+
 fn insert_tag<T: Component + Default>(entity: &mut EntityWorldMut) -> Result<(), String> {
     entity.insert(T::default());
     Ok(())
@@ -1131,6 +1252,12 @@ fn remove_velocity(entity: &mut EntityWorldMut) {
 
 fn remove_sprite_texture(entity: &mut EntityWorldMut) {
     entity.remove::<SpriteTexture>();
+}
+
+/// The last frame an animator wrote stays bound: from here on the sprite
+/// texture is the author's binding again.
+fn remove_animator(entity: &mut EntityWorldMut) {
+    entity.remove::<Animator>();
 }
 
 fn remove_tag<T: Component>(entity: &mut EntityWorldMut) {

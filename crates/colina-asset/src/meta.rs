@@ -4,6 +4,8 @@
 //! GUID, the asset kind and the importer settings. Unknown fields survive a
 //! load/save round trip so an older tool never destroys newer data.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -17,6 +19,8 @@ pub const META_VERSION: u32 = 1;
 pub const META_SUFFIX: &str = ".meta";
 /// `kind` of a texture asset.
 pub const KIND_TEXTURE: &str = "texture";
+/// `kind` of an animation clip asset.
+pub const KIND_CLIP: &str = "clip";
 
 /// The sidecar path for one source file (`logo.png` -> `logo.png.meta`).
 pub fn meta_path(asset_path: &str) -> String {
@@ -90,6 +94,79 @@ impl AtlasGrid {
     }
 }
 
+/// The importer's atlas block: a row-major grid and, optionally, one name per
+/// cell, in the same JSON object. The grid stays a plain `Copy` value for the
+/// code that only slices; the names are a layer above the cell numbers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtlasSettings {
+    #[serde(flatten)]
+    pub grid: AtlasGrid,
+    /// Region names, one per row-major cell (`row * columns + col`); an empty
+    /// entry or a missing tail entry leaves that cell unnamed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+impl AtlasSettings {
+    /// Cell a region name addresses: the position of its exact match, `None`
+    /// when no cell carries the name. An empty entry is a cell without a name
+    /// and matches nothing, not even the empty string.
+    pub fn region_of(&self, name: &str) -> Option<u32> {
+        self.names
+            .iter()
+            .position(|known| !known.is_empty() && known == name)
+            .map(|index| index as u32)
+    }
+}
+
+/// Longest accepted region name, in bytes.
+pub const MAX_REGION_NAME: usize = 64;
+
+/// Region names are optional and exact-match: 1..=64 bytes of UTF-8, no
+/// control characters, no leading or trailing whitespace, unique inside one
+/// sheet, and never more of them than the grid has cells. An empty string
+/// names nothing.
+pub fn validate_region_names(names: &[String], grid: AtlasGrid) -> Result<(), String> {
+    let cells = grid.columns as usize * grid.rows as usize;
+    if names.len() > cells {
+        return Err(format!(
+            "atlas names {} regions of a {}x{} grid ({} cells)",
+            names.len(),
+            grid.columns,
+            grid.rows,
+            cells
+        ));
+    }
+    let mut first_of: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, name) in names.iter().enumerate() {
+        if name.is_empty() {
+            continue;
+        }
+        if name.len() > MAX_REGION_NAME {
+            return Err(format!(
+                "region name {name:?} is {} bytes (limit {MAX_REGION_NAME})",
+                name.len()
+            ));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(format!(
+                "region name {name:?} must not contain control characters"
+            ));
+        }
+        if name.trim() != name {
+            return Err(format!(
+                "region name {name:?} must not start or end with whitespace"
+            ));
+        }
+        if let Some(first) = first_of.insert(name.as_str(), index) {
+            return Err(format!(
+                "region name {name:?} is used by cells {first} and {index}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Longest accepted pack group name, in bytes.
 pub const MAX_PACK_NAME: usize = 64;
 
@@ -137,9 +214,10 @@ pub struct TextureImportSettings {
     /// whole import block is missing.
     #[serde(default)]
     pub filter: TextureFilterSetting,
-    /// Grid slicing; `None` imports the image as one whole-texture region.
+    /// Grid slicing and region names; `None` imports the image as one
+    /// whole-texture region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub atlas: Option<AtlasGrid>,
+    pub atlas: Option<AtlasSettings>,
     /// Pack group: sources in the same directory naming the same group are
     /// baked into one `<pack>.baked` atlas. `None` keeps a whole-file bake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +266,18 @@ impl AssetMeta {
         }
     }
 
+    /// An animation clip sidecar: identity only, no importer settings.
+    pub fn clip(guid: AssetGuid) -> Self {
+        Self {
+            format: META_FORMAT.to_owned(),
+            version: META_VERSION,
+            guid,
+            kind: KIND_CLIP.to_owned(),
+            import: None,
+            extra: Map::new(),
+        }
+    }
+
     /// The importer's filter choice; `None` for anything but a texture.
     pub fn texture_filter(&self) -> Option<TextureFilterSetting> {
         (self.kind == KIND_TEXTURE).then(|| {
@@ -204,7 +294,8 @@ pub enum MetaError {
     Json(String),
     WrongFormat(String),
     UnsupportedVersion(u32),
-    /// The import block declares an atlas grid outside the axis range.
+    /// The import block declares an unusable atlas: a grid outside the axis range
+    /// or region names that are illegal for it.
     Atlas(String),
     /// The import block declares an unusable pack group name.
     Pack(String),
@@ -261,8 +352,10 @@ pub fn parse_meta(text: &str) -> Result<AssetMeta, MetaError> {
         .map_err(|err| MetaError::Json(err.to_string()))
         .and_then(|meta: AssetMeta| {
             if let Some(import) = meta.import.as_ref() {
-                if let Some(grid) = import.atlas {
-                    AtlasGrid::check_axes(grid.columns, grid.rows).map_err(MetaError::Atlas)?;
+                if let Some(atlas) = import.atlas.as_ref() {
+                    AtlasGrid::check_axes(atlas.grid.columns, atlas.grid.rows)
+                        .map_err(MetaError::Atlas)?;
+                    validate_region_names(&atlas.names, atlas.grid).map_err(MetaError::Atlas)?;
                 }
                 if let Some(pack) = import.pack.as_deref() {
                     validate_pack_name(pack).map_err(MetaError::Pack)?;
@@ -312,9 +405,12 @@ mod tests {
     fn atlas_settings_round_trip_and_validate() {
         let mut meta = AssetMeta::texture(guid(8), TextureFilterSetting::Nearest);
         let import = meta.import.as_mut().expect("import settings");
-        import.atlas = Some(AtlasGrid {
-            columns: 4,
-            rows: 2,
+        import.atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 4,
+                rows: 2,
+            },
+            names: Vec::new(),
         });
         let text = write_meta(&meta);
         let parsed = parse_meta(&text).expect("round trip parses");
@@ -323,7 +419,8 @@ mod tests {
         let grid = parsed
             .import
             .as_ref()
-            .and_then(|import| import.atlas)
+            .and_then(|import| import.atlas.as_ref())
+            .map(|atlas| atlas.grid)
             .expect("atlas");
         assert_eq!(grid.validate(8, 4), Ok(()));
         assert!(
@@ -343,6 +440,98 @@ mod tests {
         }
         .validate(4096, 1)
         .is_err());
+    }
+
+    #[test]
+    fn region_names_live_inside_the_atlas_object_and_validate() {
+        let mut meta = AssetMeta::texture(guid(12), TextureFilterSetting::Nearest);
+        let atlas = meta.import.as_mut().expect("import settings");
+        atlas.atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 3,
+                rows: 1,
+            },
+            names: vec!["walk".to_owned(), String::new(), "idle".to_owned()],
+        });
+        let text = write_meta(&meta);
+        assert!(
+            text.contains(
+                "\"names\": [\n        \"walk\",\n        \"\",\n        \"idle\"\n      ]"
+            ),
+            "names sit beside columns and rows: {text}"
+        );
+        let parsed = parse_meta(&text).expect("round trip parses");
+        let atlas = parsed
+            .import
+            .and_then(|import| import.atlas)
+            .expect("the atlas survives");
+        assert_eq!(atlas.region_of("walk"), Some(0));
+        assert_eq!(atlas.region_of("idle"), Some(2));
+        assert_eq!(atlas.region_of(""), None, "an empty entry names nothing");
+        assert_eq!(atlas.region_of("Walk"), None, "names are case-sensitive");
+        assert_eq!(atlas.region_of("jump"), None, "an unnamed cell has no name");
+
+        for (names, needle) in [
+            (
+                vec!["a".to_owned(), "a".to_owned()],
+                "used by cells 0 and 1",
+            ),
+            (vec![" a".to_owned()], "whitespace"),
+            (vec!["a\tb".to_owned()], "control characters"),
+            (vec!["a".repeat(MAX_REGION_NAME + 1)], "bytes (limit 64)"),
+            (
+                vec![
+                    "a".to_owned(),
+                    "b".to_owned(),
+                    "c".to_owned(),
+                    "d".to_owned(),
+                ],
+                "4 regions of a 3x1 grid",
+            ),
+        ] {
+            let mut meta = AssetMeta::texture(guid(13), TextureFilterSetting::Nearest);
+            meta.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {
+                grid: AtlasGrid {
+                    columns: 3,
+                    rows: 1,
+                },
+                names,
+            });
+            let err =
+                parse_meta(&write_meta(&meta)).expect_err("an illegal region name must be refused");
+            assert!(matches!(err, MetaError::Atlas(_)), "{err:?}");
+            assert!(err.to_string().contains(needle), "{err}");
+        }
+        let mut meta = AssetMeta::texture(guid(14), TextureFilterSetting::Nearest);
+        let longest = "a".repeat(MAX_REGION_NAME);
+        meta.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 1,
+                rows: 1,
+            },
+            names: vec![longest.clone()],
+        });
+        assert_eq!(
+            parse_meta(&write_meta(&meta))
+                .expect("a name of exactly the limit parses")
+                .import
+                .and_then(|import| import.atlas)
+                .map(|atlas| atlas.names),
+            Some(vec![longest])
+        );
+    }
+
+    #[test]
+    fn a_clip_sidecar_carries_identity_only() {
+        let meta = AssetMeta::clip(guid(15));
+        let parsed = parse_meta(&write_meta(&meta)).expect("round trip parses");
+        assert_eq!(parsed, meta);
+        assert_eq!(parsed.kind, KIND_CLIP);
+        assert_eq!(parsed.texture_filter(), None);
+        assert_eq!(
+            write_meta(&AssetMeta::clip(guid(15))),
+            "{\n  \"format\": \"colina\",\n  \"version\": 1,\n  \"guid\": \"00000000-0000-0000-0000-00000000000f\",\n  \"kind\": \"clip\"\n}"
+        );
     }
 
     #[test]

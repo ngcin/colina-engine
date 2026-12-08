@@ -51,6 +51,13 @@ pub fn bump_structure_on_remove(_t: On<Remove<LocalTransform>>, mut rev: ResMut<
     rev.0 += 1;
 }
 
+/// Marker for a sprite binding written outside the engine tick: a script's
+/// `engine.anim.play` runs after its tick's column refresh, and a rebound
+/// sprite is neither an add nor a remove, so nothing structural announces it.
+/// Present until the next column refresh reads it.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BindingsDirty;
+
 /// Read-only view of every column (the lent path supplies x/y from the JS
 /// buffer and borrows the rest from here).
 #[derive(Clone, Copy)]

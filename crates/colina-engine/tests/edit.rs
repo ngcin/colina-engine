@@ -4,7 +4,7 @@
 
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
-use bevy_ecs::world::{EntityRef, EntityWorldMut};
+use bevy_ecs::world::{EntityRef, EntityWorldMut, World};
 use serde_json::{json, Value};
 
 use colina_engine::component::{
@@ -39,7 +39,7 @@ fn note_descriptor() -> ComponentDescriptor {
         FIELDS
     }
 
-    fn read(entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    fn read(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
         entity
             .get::<Note>()
             .map(|note| vec![("text", FieldValue::String(note.0.clone()))])

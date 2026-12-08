@@ -9,16 +9,20 @@
 //! is re-hashed before it is returned.
 //!
 //! The wire version is the container block version ([`WORLD_SAVE_VERSION`]);
-//! the body carries no duplicate version field. Field order is the v1 layout
-//! and is frozen: a new field belongs to v2 with a migration.
+//! the body carries no duplicate version field. The head and a row's fixed
+//! fields are the v1 layout and are frozen. A component that is not one of
+//! them is an extension record ([`SavedExtension`]): version 2 added the
+//! records, and every later component appends a variant. A version 1 body is
+//! still read, through its own row layout.
 
 use std::collections::{HashMap, HashSet};
 
 use bevy_ecs::prelude::*;
 use colina_save::{block, decode_typed, decode_with_limit, encode, Block};
 use glam::{Affine2, Mat2, Vec2};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
@@ -39,8 +43,10 @@ pub const WORLD_SAVE_BLOCK_TYPE: u32 = 0x574C_4F43;
 /// Container block type for the script digest, `COLS` in file order.
 pub const SCRIPT_DIGEST_BLOCK_TYPE: u32 = 0x534C_4F43;
 /// Current body version. The container skips newer versions; this decoder
-/// accepts only this one (older versions need a migration).
-pub const WORLD_SAVE_VERSION: u16 = 1;
+/// reads this one and [`WORLD_SAVE_VERSION_V1`].
+pub const WORLD_SAVE_VERSION: u16 = 2;
+/// The body version before extension records; still read, migrated on load.
+pub const WORLD_SAVE_VERSION_V1: u16 = 1;
 /// Script digest block version this build reads.
 pub const SCRIPT_DIGEST_VERSION: u16 = 1;
 /// Upper bound of one decoded save body: 32 MiB.
@@ -49,6 +55,10 @@ pub const MAX_SAVE_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SAVE_ENTITIES: usize = 500_000;
 /// Upper bound of a saved authoring name: 4 KiB.
 const MAX_SAVE_NAME_BYTES: usize = 4096;
+/// Extension records one row may hold. A row carries at most one of each
+/// variant, so the bound only keeps a hostile body from turning a few bytes
+/// into a long vector.
+pub const MAX_SAVE_EXTENSIONS: usize = 64;
 /// Compression level of a packed save; the container fixtures use the same.
 const SAVE_ZSTD_LEVEL: i32 = 3;
 /// Decompressed container cap: the body cap plus the fixed block framing.
@@ -60,25 +70,78 @@ const MAX_SAVE_CONTAINER_BYTES: usize = MAX_SAVE_BODY_BYTES + 4096;
 pub enum SaveError {
     StateHash(StateHashError),
     Postcard(String),
-    UnsupportedVersion { version: u16 },
-    TooLarge { bytes: usize, limit: usize },
-    TooManyEntities { count: usize, limit: usize },
+    UnsupportedVersion {
+        version: u16,
+    },
+    TooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    TooManyEntities {
+        count: usize,
+        limit: usize,
+    },
     DuplicateSerial(u64),
-    BadNextSerial { next: u64, max: u64 },
-    BadNextLocalId { next: u32, max: u32 },
-    UncoveredChild { parent: u32 },
-    ChildOutOfRange { parent: u32, child: u32 },
-    SelfChild { row: u32 },
-    DuplicateChild { parent: u32, child: u32 },
-    ChildWithoutSerialParent { parent: u32, child: u32 },
-    SerialLessChildWithChildren { row: u32 },
-    SerialLessRowWithoutParent { row: u32 },
+    BadNextSerial {
+        next: u64,
+        max: u64,
+    },
+    BadNextLocalId {
+        next: u32,
+        max: u32,
+    },
+    UncoveredChild {
+        parent: u32,
+    },
+    ChildOutOfRange {
+        parent: u32,
+        child: u32,
+    },
+    SelfChild {
+        row: u32,
+    },
+    DuplicateChild {
+        parent: u32,
+        child: u32,
+    },
+    ChildWithoutSerialParent {
+        parent: u32,
+        child: u32,
+    },
+    SerialLessChildWithChildren {
+        row: u32,
+    },
+    SerialLessRowWithoutParent {
+        row: u32,
+    },
     ChildCycle,
-    NonFinite { field: &'static str },
-    NameTooLong { row: u32, bytes: usize },
-    BadStateKind { index: usize, kind: u8 },
+    NonFinite {
+        field: &'static str,
+    },
+    NameTooLong {
+        row: u32,
+        bytes: usize,
+    },
+    TooManyExtensions {
+        row: u32,
+        count: usize,
+        limit: usize,
+    },
+    DuplicateExtension {
+        row: u32,
+    },
+    BadAnimator {
+        row: u32,
+    },
+    BadStateKind {
+        index: usize,
+        kind: u8,
+    },
     State(StateError),
-    DigestMismatch { expected: u128, actual: u128 },
+    DigestMismatch {
+        expected: u128,
+        actual: u128,
+    },
     Container(String),
 }
 
@@ -133,6 +196,17 @@ impl std::fmt::Display for SaveError {
             Self::NameTooLong { row, bytes } => write!(
                 f,
                 "save row {row} scene name is {bytes} bytes (limit {MAX_SAVE_NAME_BYTES})"
+            ),
+            Self::TooManyExtensions { row, count, limit } => write!(
+                f,
+                "save row {row} has {count} extension records (limit {limit})"
+            ),
+            Self::DuplicateExtension { row } => {
+                write!(f, "save row {row} repeats an extension record")
+            }
+            Self::BadAnimator { row } => write!(
+                f,
+                "save row {row} has an animator faster than {MAX_ANIM_SPEED}"
             ),
             Self::BadStateKind { index, kind } => write!(
                 f,
@@ -249,9 +323,10 @@ pub fn unpack_save(bytes: &[u8]) -> Result<SaveContainer, SaveError> {
     })
 }
 
-/// The v1 body. Field order is the wire layout.
+/// The world-wide fields of a body, ahead of the entity rows. Field order is
+/// the wire layout, and every body version starts with it unchanged.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct WorldSave {
+struct WorldHead {
     tick: u32,
     epoch: u32,
     seed: u64,
@@ -264,7 +339,21 @@ struct WorldSave {
     layer_mask: u32,
     state_digest: u128,
     script_state: Vec<SavedStateField>,
+}
+
+/// The body version 2 writes: the head, then one row per audited entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct WorldSave {
+    head: WorldHead,
     entities: Vec<SavedEntity>,
+}
+
+/// The body version 1 wrote, kept to read it. A postcard struct carries no
+/// tags, so a v1 row is the shared fields followed directly by `children`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct WorldSaveV1 {
+    head: WorldHead,
+    entities: Vec<SavedEntityV1>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -311,10 +400,10 @@ impl From<StateValue> for SavedStateValue {
     }
 }
 
-/// One entity row. Field order is the wire layout; `children` points at row
-/// indices, never raw entity bits.
+/// The component fields every body version writes for one row. Field order
+/// is the wire layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct SavedEntity {
+struct EntityParts {
     serial: Option<u64>,
     local: Option<SavedTransform>,
     global: Option<SavedAffine>,
@@ -329,7 +418,77 @@ struct SavedEntity {
     hitbox: bool,
     scene_meta: Option<SavedSceneNodeMeta>,
     texture: Option<SavedSpriteTexture>,
+}
+
+/// A record a row holds beyond its fixed fields. Variants are appended and
+/// never reordered: the variant index is the wire tag, so an index this build
+/// does not know fails to decode instead of being skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum SavedExtension {
+    Animator(SavedAnimator),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedAnimator {
+    clip: AssetGuid,
+    speed: u16,
+    playing: bool,
+    phase: u64,
+}
+
+/// A row as version 1 wrote it: the shared fields, then `children`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedEntityV1 {
+    parts: EntityParts,
     children: Vec<u32>,
+}
+
+/// One entity row as version 2 writes it. `children` points at row indices,
+/// never raw entity bits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedEntity {
+    parts: EntityParts,
+    /// Decoded through [`decode_extensions`]: a length over the cap is refused
+    /// while decoding, before it can turn into an allocation.
+    #[serde(deserialize_with = "decode_extensions")]
+    extensions: Vec<SavedExtension>,
+    children: Vec<u32>,
+}
+
+/// A row's extension records, refused as soon as one more than the cap
+/// arrives. The record list is the one field whose wire form is far smaller
+/// than its memory form, so the bound is enforced here and not only in
+/// [`WorldSave::validate`], which runs after the whole body is in memory.
+fn decode_extensions<'de, D>(deserializer: D) -> Result<Vec<SavedExtension>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // serde's traits by name: the ECS prelude brings its own `Visitor`.
+    struct Capped;
+    impl<'de> serde::de::Visitor<'de> for Capped {
+        type Value = Vec<SavedExtension>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence of extension records")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut extensions = Vec::new();
+            while let Some(extension) = seq.next_element()? {
+                if extensions.len() == MAX_SAVE_EXTENSIONS {
+                    return Err(<A::Error as serde::de::Error>::custom(format!(
+                        "a row holds more than {MAX_SAVE_EXTENSIONS} extension records"
+                    )));
+                }
+                extensions.push(extension);
+            }
+            Ok(extensions)
+        }
+    }
+    deserializer.deserialize_seq(Capped)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -377,28 +536,28 @@ struct SavedSpriteTexture {
     region: u32,
 }
 
-impl WorldSave {
-    fn capture(engine: &EngineWorld) -> Result<Self, SaveError> {
-        let world = engine.world();
-        let digest = state_hash(world).map_err(SaveError::StateHash)?;
-        let rows = audited_rows(world).map_err(SaveError::StateHash)?;
-        if rows.len() > MAX_SAVE_ENTITIES {
-            return Err(SaveError::TooManyEntities {
-                count: rows.len(),
-                limit: MAX_SAVE_ENTITIES,
-            });
+impl WorldSaveV1 {
+    /// The same world as a version 2 body holds it: no v1 row carried a
+    /// record beyond its fixed fields. This is the first link of the
+    /// migration chain.
+    fn migrate(self) -> WorldSave {
+        WorldSave {
+            head: self.head,
+            entities: self
+                .entities
+                .into_iter()
+                .map(|row| SavedEntity {
+                    parts: row.parts,
+                    extensions: Vec::new(),
+                    children: row.children,
+                })
+                .collect(),
         }
-        let row_of: HashMap<Entity, u32> = rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.entity, index as u32))
-            .collect();
+    }
+}
 
-        let mut entities = Vec::with_capacity(rows.len());
-        for (index, row) in rows.iter().enumerate() {
-            entities.push(SavedEntity::capture(world, row, index as u32, &row_of)?);
-        }
-
+impl WorldHead {
+    fn capture(world: &World, digest: StateDigest) -> Self {
         let tick = world.get_resource::<SimTick>().copied().unwrap_or_default();
         let seed = world.get_resource::<SimRng>().map_or(0, |rng| rng.seed);
         let (time_dt, time_elapsed) = world
@@ -430,8 +589,7 @@ impl WorldSave {
                     .collect()
             })
             .unwrap_or_default();
-
-        Ok(Self {
+        Self {
             tick: tick.tick,
             epoch: tick.epoch,
             seed,
@@ -444,60 +602,7 @@ impl WorldSave {
             layer_mask,
             state_digest: digest.0,
             script_state,
-            entities,
-        })
-    }
-
-    fn into_world(self) -> Result<EngineWorld, SaveError> {
-        self.validate()?;
-        let script_state = self.restore_script_state()?;
-        let mut engine = EngineWorld::with_seed(self.seed);
-        let mut entities = Vec::with_capacity(self.entities.len());
-        for row in &self.entities {
-            let entity = engine.world_mut().spawn_empty().id();
-            row.insert_components(engine.world_mut(), entity);
-            entities.push(entity);
         }
-        for (parent, row) in self.entities.iter().enumerate() {
-            for &child in &row.children {
-                let child = entities[child as usize];
-                engine
-                    .world_mut()
-                    .entity_mut(child)
-                    .insert(ChildOf(entities[parent]));
-            }
-        }
-        {
-            let world = engine.world_mut();
-            world.insert_resource(SimTick {
-                tick: self.tick,
-                epoch: self.epoch,
-            });
-            world.insert_resource(SimRng { seed: self.seed });
-            world.insert_resource(SimTime {
-                dt: self.time_dt,
-                elapsed: self.time_elapsed,
-            });
-            world.insert_resource(OrderSerialAllocator::with_next(self.next_serial));
-            world.insert_resource(LocalIdAllocator {
-                next: self.next_local_id,
-            });
-            world.insert_resource(SpawnCounter {
-                monsters: self.spawn_monsters,
-                players: self.spawn_players,
-            });
-            world.insert_resource(LayerMask(self.layer_mask));
-            world.insert_resource(script_state);
-        }
-        engine.refresh_sprites();
-        let actual = state_hash(engine.world()).map_err(SaveError::StateHash)?;
-        if actual.0 != self.state_digest {
-            return Err(SaveError::DigestMismatch {
-                expected: self.state_digest,
-                actual: actual.0,
-            });
-        }
-        Ok(engine)
     }
 
     fn restore_script_state(&self) -> Result<ScriptState, SaveError> {
@@ -514,6 +619,109 @@ impl WorldSave {
         ScriptState::restore(fields).map_err(SaveError::State)
     }
 
+    /// Put the world-wide state back: tick, seed, allocators, counters, the
+    /// layer mask and the script state. The clip table is not saved state:
+    /// the host owns it and reinstalls it after the swap.
+    fn install(&self, world: &mut World) -> Result<(), SaveError> {
+        let script_state = self.restore_script_state()?;
+        world.insert_resource(SimTick {
+            tick: self.tick,
+            epoch: self.epoch,
+        });
+        world.insert_resource(SimRng { seed: self.seed });
+        world.insert_resource(SimTime {
+            dt: self.time_dt,
+            elapsed: self.time_elapsed,
+        });
+        world.insert_resource(OrderSerialAllocator::with_next(self.next_serial));
+        world.insert_resource(LocalIdAllocator {
+            next: self.next_local_id,
+        });
+        world.insert_resource(SpawnCounter {
+            monsters: self.spawn_monsters,
+            players: self.spawn_players,
+        });
+        world.insert_resource(LayerMask(self.layer_mask));
+        world.insert_resource(script_state);
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), SaveError> {
+        if !self.time_dt.is_finite() || !self.time_elapsed.is_finite() {
+            return Err(SaveError::NonFinite { field: "SimTime" });
+        }
+        for (index, field) in self.script_state.iter().enumerate() {
+            if field.kind != field.value.tag() {
+                return Err(SaveError::BadStateKind {
+                    index,
+                    kind: field.kind,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WorldSave {
+    /// The world is hashed first: a component outside the audit table, an
+    /// unkeyed entity or a duplicate serial refuses the save instead of
+    /// writing state the digest cannot vouch for.
+    fn capture(engine: &EngineWorld) -> Result<Self, SaveError> {
+        let world = engine.world();
+        let digest = state_hash(world).map_err(SaveError::StateHash)?;
+        let rows = audited_rows(world).map_err(SaveError::StateHash)?;
+        if rows.len() > MAX_SAVE_ENTITIES {
+            return Err(SaveError::TooManyEntities {
+                count: rows.len(),
+                limit: MAX_SAVE_ENTITIES,
+            });
+        }
+        let row_of: HashMap<Entity, u32> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.entity, index as u32))
+            .collect();
+        let entities = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| SavedEntity::capture(world, row, index as u32, &row_of))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            head: WorldHead::capture(world, digest),
+            entities,
+        })
+    }
+
+    fn into_world(self) -> Result<EngineWorld, SaveError> {
+        self.validate()?;
+        let mut engine = EngineWorld::with_seed(self.head.seed);
+        let mut entities = Vec::with_capacity(self.entities.len());
+        for row in &self.entities {
+            let entity = engine.world_mut().spawn_empty().id();
+            row.insert_components(engine.world_mut(), entity);
+            entities.push(entity);
+        }
+        for (parent, row) in self.entities.iter().enumerate() {
+            for &child in &row.children {
+                let child = entities[child as usize];
+                engine
+                    .world_mut()
+                    .entity_mut(child)
+                    .insert(ChildOf(entities[parent]));
+            }
+        }
+        self.head.install(engine.world_mut())?;
+        engine.refresh_sprites();
+        let actual = state_hash(engine.world()).map_err(SaveError::StateHash)?;
+        if actual.0 != self.head.state_digest {
+            return Err(SaveError::DigestMismatch {
+                expected: self.head.state_digest,
+                actual: actual.0,
+            });
+        }
+        Ok(engine)
+    }
+
     fn validate(&self) -> Result<(), SaveError> {
         if self.entities.len() > MAX_SAVE_ENTITIES {
             return Err(SaveError::TooManyEntities {
@@ -521,35 +729,33 @@ impl WorldSave {
                 limit: MAX_SAVE_ENTITIES,
             });
         }
-        if !self.time_dt.is_finite() || !self.time_elapsed.is_finite() {
-            return Err(SaveError::NonFinite { field: "SimTime" });
-        }
+        self.head.validate()?;
         let mut serials = HashSet::new();
         let mut max_serial = 0u64;
         let mut has_serial = false;
         let mut max_local_id = 0u32;
         for (index, row) in self.entities.iter().enumerate() {
             row.validate(index as u32)?;
-            if let Some(serial) = row.serial {
+            if let Some(serial) = row.parts.serial {
                 if !serials.insert(serial) {
                     return Err(SaveError::DuplicateSerial(serial));
                 }
                 max_serial = max_serial.max(serial);
                 has_serial = true;
             }
-            if let Some(meta) = &row.scene_meta {
+            if let Some(meta) = &row.parts.scene_meta {
                 max_local_id = max_local_id.max(meta.local_id);
             }
         }
-        if has_serial && self.next_serial <= max_serial {
+        if has_serial && self.head.next_serial <= max_serial {
             return Err(SaveError::BadNextSerial {
-                next: self.next_serial,
+                next: self.head.next_serial,
                 max: max_serial,
             });
         }
-        if self.next_local_id <= max_local_id {
+        if self.head.next_local_id <= max_local_id {
             return Err(SaveError::BadNextLocalId {
-                next: self.next_local_id,
+                next: self.head.next_local_id,
                 max: max_local_id,
             });
         }
@@ -581,18 +787,18 @@ impl WorldSave {
 
         for (index, row) in self.entities.iter().enumerate() {
             match parent_of[index] {
-                Some(parent) if self.entities[parent].serial.is_none() => {
+                Some(parent) if self.entities[parent].parts.serial.is_none() => {
                     return Err(SaveError::ChildWithoutSerialParent {
                         parent: parent as u32,
                         child: index as u32,
                     });
                 }
-                None if row.serial.is_none() => {
+                None if row.parts.serial.is_none() => {
                     return Err(SaveError::SerialLessRowWithoutParent { row: index as u32 });
                 }
                 _ => {}
             }
-            if row.serial.is_none() && !row.children.is_empty() {
+            if row.parts.serial.is_none() && !row.children.is_empty() {
                 return Err(SaveError::SerialLessChildWithChildren { row: index as u32 });
             }
         }
@@ -619,39 +825,13 @@ impl WorldSave {
                 marks[node] = 2;
             }
         }
-
-        for (index, field) in self.script_state.iter().enumerate() {
-            if field.kind != field.value.tag() {
-                return Err(SaveError::BadStateKind {
-                    index,
-                    kind: field.kind,
-                });
-            }
-        }
         Ok(())
     }
 }
 
-impl SavedEntity {
-    fn capture(
-        world: &World,
-        row: &AuditedRow,
-        row_index: u32,
-        row_of: &HashMap<Entity, u32>,
-    ) -> Result<Self, SaveError> {
+impl EntityParts {
+    fn capture(world: &World, row: &AuditedRow, row_index: u32) -> Result<Self, SaveError> {
         let entity = row.entity;
-        let children = match world.get::<Children>(entity) {
-            Some(children) => children
-                .iter()
-                .map(|child| {
-                    row_of
-                        .get(&child)
-                        .copied()
-                        .ok_or(SaveError::UncoveredChild { parent: row_index })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None => Vec::new(),
-        };
         let scene_meta = match world.get::<SceneNodeMeta>(entity) {
             Some(meta) => {
                 if meta.name.len() > MAX_SAVE_NAME_BYTES {
@@ -719,7 +899,6 @@ impl SavedEntity {
                     guid: texture.guid,
                     region: texture.region,
                 }),
-            children,
         })
     }
 
@@ -775,8 +954,7 @@ impl SavedEntity {
         Ok(())
     }
 
-    fn insert_components(&self, world: &mut World, entity: Entity) {
-        let mut entity = world.entity_mut(entity);
+    fn insert(&self, entity: &mut EntityWorldMut) {
         if let Some(serial) = self.serial {
             entity.insert(OrderSerial(serial));
         }
@@ -848,8 +1026,91 @@ impl SavedEntity {
     }
 }
 
+impl SavedEntity {
+    fn capture(
+        world: &World,
+        row: &AuditedRow,
+        row_index: u32,
+        row_of: &HashMap<Entity, u32>,
+    ) -> Result<Self, SaveError> {
+        let entity = row.entity;
+        let children = match world.get::<Children>(entity) {
+            Some(children) => children
+                .iter()
+                .map(|child| {
+                    row_of
+                        .get(&child)
+                        .copied()
+                        .ok_or(SaveError::UncoveredChild { parent: row_index })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
+        let extensions = world
+            .get::<Animator>(entity)
+            .map(|animator| {
+                SavedExtension::Animator(SavedAnimator {
+                    clip: animator.clip,
+                    speed: animator.speed,
+                    playing: animator.playing,
+                    phase: animator.phase,
+                })
+            })
+            .into_iter()
+            .collect();
+        Ok(Self {
+            parts: EntityParts::capture(world, row, row_index)?,
+            extensions,
+            children,
+        })
+    }
+
+    fn validate(&self, row: u32) -> Result<(), SaveError> {
+        self.parts.validate(row)?;
+        if self.extensions.len() > MAX_SAVE_EXTENSIONS {
+            return Err(SaveError::TooManyExtensions {
+                row,
+                count: self.extensions.len(),
+                limit: MAX_SAVE_EXTENSIONS,
+            });
+        }
+        let mut seen = HashSet::new();
+        for extension in &self.extensions {
+            match extension {
+                SavedExtension::Animator(animator) => {
+                    if animator.speed > MAX_ANIM_SPEED {
+                        return Err(SaveError::BadAnimator { row });
+                    }
+                }
+            }
+            if !seen.insert(std::mem::discriminant(extension)) {
+                return Err(SaveError::DuplicateExtension { row });
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_components(&self, world: &mut World, entity: Entity) {
+        let mut entity = world.entity_mut(entity);
+        self.parts.insert(&mut entity);
+        for extension in &self.extensions {
+            match extension {
+                SavedExtension::Animator(saved) => {
+                    entity.insert(Animator {
+                        clip: saved.clip,
+                        speed: saved.speed,
+                        playing: saved.playing,
+                        phase: saved.phase,
+                    });
+                }
+            }
+        }
+    }
+}
+
 impl EngineWorld {
-    /// Serialize the audited simulation state into one v1 body.
+    /// Serialize the audited simulation state into one body of
+    /// [`WORLD_SAVE_VERSION`].
     ///
     /// The world is hashed first: a component outside the audit table, an
     /// unkeyed entity or a duplicate serial refuses the save instead of
@@ -868,24 +1129,32 @@ impl EngineWorld {
         Ok(body)
     }
 
-    /// Restore a world from one v1 body.
+    /// Restore a world from one body.
     ///
-    /// `version` is the container block version. A version other than
-    /// [`WORLD_SAVE_VERSION`] is refused; the container already skips a newer
-    /// version as an unknown block. The restored world is re-hashed and must
-    /// match the digest stored in the body.
+    /// `version` is the container block version. [`WORLD_SAVE_VERSION`] is
+    /// the body this build writes; [`WORLD_SAVE_VERSION_V1`] is read through
+    /// its own row layout and migrated with no extension records. Anything
+    /// else is refused, and the container already skips a newer version as an
+    /// unknown block. The restored world is re-hashed and must match the
+    /// digest stored in the body.
     pub fn load_body(version: u16, body: &[u8]) -> Result<EngineWorld, SaveError> {
-        if version != WORLD_SAVE_VERSION {
-            return Err(SaveError::UnsupportedVersion { version });
-        }
         if body.len() > MAX_SAVE_BODY_BYTES {
             return Err(SaveError::TooLarge {
                 bytes: body.len(),
                 limit: MAX_SAVE_BODY_BYTES,
             });
         }
-        let save: WorldSave =
-            postcard::from_bytes(body).map_err(|err| SaveError::Postcard(err.to_string()))?;
+        // The layout is picked by the version alone: the two bodies differ by
+        // one length prefix per row, so a body read as the other version would
+        // be misaligned, never migrated.
+        let save = match version {
+            WORLD_SAVE_VERSION => postcard::from_bytes::<WorldSave>(body),
+            WORLD_SAVE_VERSION_V1 => {
+                postcard::from_bytes::<WorldSaveV1>(body).map(WorldSaveV1::migrate)
+            }
+            version => return Err(SaveError::UnsupportedVersion { version }),
+        }
+        .map_err(|err| SaveError::Postcard(err.to_string()))?;
         save.into_world()
     }
 }
@@ -939,38 +1208,43 @@ mod tests {
 
     fn row(serial: Option<u64>, children: Vec<u32>) -> SavedEntity {
         SavedEntity {
-            serial,
-            local: None,
-            global: None,
-            sprite_size: None,
-            team: None,
-            health: None,
-            velocity: None,
-            render_order: None,
-            visibility: None,
-            player: false,
-            monster: false,
-            hitbox: false,
-            scene_meta: None,
-            texture: None,
+            parts: EntityParts {
+                serial,
+                local: None,
+                global: None,
+                sprite_size: None,
+                team: None,
+                health: None,
+                velocity: None,
+                render_order: None,
+                visibility: None,
+                player: false,
+                monster: false,
+                hitbox: false,
+                scene_meta: None,
+                texture: None,
+            },
+            extensions: Vec::new(),
             children,
         }
     }
 
     fn empty_save() -> WorldSave {
         WorldSave {
-            tick: 0,
-            epoch: 0,
-            seed: 1,
-            time_dt: 0.0,
-            time_elapsed: 0.0,
-            next_serial: 0,
-            next_local_id: 1,
-            spawn_monsters: 0,
-            spawn_players: 0,
-            layer_mask: LAYER_MASK_ALL,
-            state_digest: 0,
-            script_state: Vec::new(),
+            head: WorldHead {
+                tick: 0,
+                epoch: 0,
+                seed: 1,
+                time_dt: 0.0,
+                time_elapsed: 0.0,
+                next_serial: 0,
+                next_local_id: 1,
+                spawn_monsters: 0,
+                spawn_players: 0,
+                layer_mask: LAYER_MASK_ALL,
+                state_digest: 0,
+                script_state: Vec::new(),
+            },
             entities: Vec::new(),
         }
     }
@@ -1111,7 +1385,7 @@ mod tests {
     fn hostile_parent_links_are_refused() {
         let mut save = empty_save();
         save.entities = vec![row(Some(0), vec![1]), row(Some(1), vec![0])];
-        save.next_serial = 2;
+        save.head.next_serial = 2;
         assert_eq!(save.validate(), Err(SaveError::ChildCycle));
 
         let mut save = empty_save();
@@ -1120,7 +1394,7 @@ mod tests {
             row(Some(1), vec![]),
             row(None, vec![]),
         ];
-        save.next_serial = 2;
+        save.head.next_serial = 2;
         assert_eq!(
             save.validate(),
             Err(SaveError::DuplicateChild {
@@ -1131,7 +1405,7 @@ mod tests {
 
         let mut save = empty_save();
         save.entities = vec![row(Some(0), vec![])];
-        save.next_serial = 0;
+        save.head.next_serial = 0;
         assert_eq!(
             save.validate(),
             Err(SaveError::BadNextSerial { next: 0, max: 0 })
@@ -1146,7 +1420,7 @@ mod tests {
 
         let mut save = empty_save();
         save.entities = vec![row(Some(0), vec![1]), row(None, vec![0])];
-        save.next_serial = 1;
+        save.head.next_serial = 1;
         assert_eq!(
             save.validate(),
             Err(SaveError::ChildWithoutSerialParent {
@@ -1156,14 +1430,14 @@ mod tests {
         );
 
         let mut save = empty_save();
-        save.time_dt = f32::NAN;
+        save.head.time_dt = f32::NAN;
         assert_eq!(
             save.validate(),
             Err(SaveError::NonFinite { field: "SimTime" })
         );
 
         let mut save = empty_save();
-        save.script_state = vec![SavedStateField {
+        save.head.script_state = vec![SavedStateField {
             name: "gold".to_owned(),
             kind: 9,
             value: SavedStateValue::Number(1.0),
@@ -1171,6 +1445,122 @@ mod tests {
         assert_eq!(
             save.validate(),
             Err(SaveError::BadStateKind { index: 0, kind: 9 })
+        );
+    }
+
+    #[test]
+    fn hostile_extension_records_are_refused() {
+        let record = |speed: u16| {
+            SavedExtension::Animator(SavedAnimator {
+                clip: AssetGuid::from_u128(4),
+                speed,
+                playing: true,
+                phase: 7,
+            })
+        };
+
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        save.entities[0].extensions = vec![record(MAX_ANIM_SPEED)];
+        assert!(save.validate().is_ok(), "one record is inside every bound");
+
+        save.entities[0].extensions = vec![record(MAX_ANIM_SPEED); MAX_SAVE_EXTENSIONS + 1];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::TooManyExtensions {
+                row: 0,
+                count: MAX_SAVE_EXTENSIONS + 1,
+                limit: MAX_SAVE_EXTENSIONS,
+            })
+        );
+
+        save.entities[0].extensions = vec![record(100), record(100)];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::DuplicateExtension { row: 0 })
+        );
+
+        save.entities[0].extensions = vec![record(MAX_ANIM_SPEED + 1)];
+        assert_eq!(save.validate(), Err(SaveError::BadAnimator { row: 0 }));
+
+        // A variant index this build does not know is a decode error, never a
+        // skipped record.
+        let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
+        assert_eq!(known[0], 0, "the animator is variant 0");
+        assert!(postcard::from_bytes::<SavedExtension>(&[1, 0]).is_err());
+
+        // A hostile length is refused while the list decodes, whatever the
+        // surrounding body says about it.
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        save.entities[0].extensions = vec![record(100); MAX_SAVE_EXTENSIONS + 1];
+        let oversized = postcard::to_stdvec(&save).expect("the body serializes");
+        // The refusal is a decode failure and not the later validation: the
+        // list never became a vector. (postcard keeps no custom text.)
+        assert!(matches!(
+            EngineWorld::load_body(WORLD_SAVE_VERSION, &oversized),
+            Err(SaveError::Postcard(_))
+        ));
+    }
+
+    #[test]
+    fn a_v1_body_loads_and_a_body_never_reads_as_the_other_version() {
+        let source = saved_world();
+        let body = source.save_body().expect("the world saves");
+        let restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        let source_digest = state_hash(source.world()).expect("the source hashes");
+
+        // The same world as version 1 wrote it: rows without the record list.
+        let save = WorldSave::capture(&source).expect("the world captures");
+        let v1 = postcard::to_stdvec(&WorldSaveV1 {
+            head: save.head,
+            entities: save
+                .entities
+                .into_iter()
+                .map(|row| SavedEntityV1 {
+                    parts: row.parts,
+                    children: row.children,
+                })
+                .collect(),
+        })
+        .expect("the v1 body serializes");
+        assert_eq!(
+            body.len() - v1.len(),
+            audited_rows(restored.world())
+                .expect("the restored world audits")
+                .len(),
+            "v2 adds exactly one byte per row: the empty record list"
+        );
+        let migrated = EngineWorld::load_body(WORLD_SAVE_VERSION_V1, &v1).expect("v1 loads");
+        assert_eq!(
+            state_hash(migrated.world()).expect("the migrated world hashes"),
+            source_digest,
+            "a v1 digest was taken under the same hash format and still verifies"
+        );
+        assert_eq!(
+            migrated.save_body().expect("the migrated world saves"),
+            body,
+            "a migrated world saves as v2 with no change but the record lists"
+        );
+        for (version, bytes) in [
+            (WORLD_SAVE_VERSION, v1.as_slice()),
+            (WORLD_SAVE_VERSION_V1, body.as_slice()),
+        ] {
+            assert!(
+                matches!(
+                    EngineWorld::load_body(version, bytes),
+                    Err(SaveError::Postcard(_)) | Err(SaveError::DigestMismatch { .. })
+                ),
+                "version {version} must not read a body of the other version"
+            );
+        }
+        assert_eq!(
+            EngineWorld::load_body(WORLD_SAVE_VERSION + 1, &body).err(),
+            Some(SaveError::UnsupportedVersion {
+                version: WORLD_SAVE_VERSION + 1
+            })
         );
     }
 
@@ -1195,7 +1585,7 @@ mod tests {
         );
 
         let mut save = WorldSave::capture(&source).expect("the world captures");
-        save.state_digest ^= 1;
+        save.head.state_digest ^= 1;
         let tampered = postcard::to_stdvec(&save).expect("the tampered body serializes");
         assert!(matches!(
             EngineWorld::load_body(WORLD_SAVE_VERSION, &tampered),

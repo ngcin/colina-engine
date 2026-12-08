@@ -224,7 +224,7 @@ pub fn despawn_node(world: &mut World, handle: EntityHandle) -> Result<(), EditE
 fn component_present(world: &World, entity: Entity, descriptor: &ComponentDescriptor) -> bool {
     world
         .get_entity(entity)
-        .is_ok_and(|entity_ref| (descriptor.read)(&entity_ref).is_some())
+        .is_ok_and(|entity_ref| (descriptor.read)(world, &entity_ref).is_some())
 }
 
 /// One successful add/remove changes the sprite set from the column store's
@@ -396,7 +396,7 @@ pub fn duplicate_node(
             name: meta.name.clone(),
             visible: meta.visible,
             locked: meta.locked,
-            components: crate::scene_export::canonical_components(registry, &entity_ref),
+            components: crate::scene_export::canonical_components(world, registry, &entity_ref),
             prefab: None,
             extra: Map::new(),
         });

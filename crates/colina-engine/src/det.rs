@@ -5,8 +5,12 @@ use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::ChildOf;
 use glam::Vec2;
 
+use crate::anim::{Animator, ClipDef, ClipTable, LoopMode};
+use crate::assets::SpriteTexture;
 use crate::components::{Health, Velocity};
+use crate::identity::AssetGuid;
 use crate::rng::RngDomain;
+use crate::script::ScriptApi;
 use crate::state_hash::{state_hash, StateDigest, StateHashError};
 use crate::transform::{reparent_preserving_world, set_world_position, LocalTransform};
 use crate::world::EngineWorld;
@@ -15,6 +19,15 @@ pub const DET_SEED: u64 = 0x5EED_CAFE; // JS-safe: <= 2^53
 pub const ENGINE_10K_MONSTERS: usize = 10_000;
 /// Ticks at which [`engine_10k`] records a digest.
 pub const ENGINE_10K_CHECKPOINTS: [u32; 4] = [1, 60, 300, 600];
+/// Animators the animation probe drives.
+pub const ENGINE_ANIM_ENTITIES: usize = 24;
+/// Ticks at which [`engine_anim`] records a digest.
+pub const ENGINE_ANIM_CHECKPOINTS: [u32; 4] = [1, 45, 90, 150];
+/// Sheet and clips of the animation probe, as a host loads them from files.
+const ANIM_SHEET: u128 = 0x000A_11CE_0001;
+const ANIM_WALK: u128 = 0x000A_11CE_0002;
+const ANIM_HIT: u128 = 0x000A_11CE_0003;
+const ANIM_SWAY: u128 = 0x000A_11CE_0004;
 const STEP: f32 = 1.0 / 60.0;
 
 /// One recorded digest of a probe scenario.
@@ -140,6 +153,108 @@ pub fn engine_10k(seed: u64, ticks: u32) -> Result<Vec<Checkpoint>, StateHashErr
             }
         }
         if ENGINE_10K_CHECKPOINTS.contains(&tick) {
+            checkpoints.push(Checkpoint {
+                tick,
+                digest: state_hash(world.world())?,
+            });
+        }
+    }
+    Ok(checkpoints)
+}
+
+/// The animation probe: `ENGINE_ANIM_ENTITIES` monsters, each on one of
+/// three clips — a loop, an `once` and a ping-pong — at a seeded speed and
+/// every other one paused. From tick 30 on, the script calls drive them the
+/// way a game script would: switches, resumes, pauses, and at tick 120 the
+/// calls a slip makes, which must change nothing. Animation is integer
+/// arithmetic, so the probe pins that every host advances the same phase and
+/// writes the same frame, and that a refused call leaves no trace.
+pub fn engine_anim(seed: u64, ticks: u32) -> Result<Vec<Checkpoint>, StateHashError> {
+    let mut table = ClipTable::new();
+    let sheet = AssetGuid::from_u128(ANIM_SHEET);
+    let clip = |frames: Vec<u32>, fps: u16, mode: LoopMode| ClipDef {
+        sheet,
+        frames,
+        fps,
+        r#loop: mode,
+    };
+    table.insert(
+        AssetGuid::from_u128(ANIM_WALK),
+        "anims/walk.clip",
+        clip((0..6).collect(), 8, LoopMode::Loop),
+    );
+    table.insert(
+        AssetGuid::from_u128(ANIM_HIT),
+        "anims/hit.clip",
+        clip((6..10).collect(), 60, LoopMode::Once),
+    );
+    table.insert(
+        AssetGuid::from_u128(ANIM_SWAY),
+        "anims/sway.clip",
+        clip(vec![10, 11, 12], 4, LoopMode::PingPong),
+    );
+    let clips = [ANIM_WALK, ANIM_HIT, ANIM_SWAY].map(AssetGuid::from_u128);
+
+    let mut world = EngineWorld::with_seed(seed);
+    world.world_mut().insert_resource(table);
+    let place_x = RngDomain::from_name("det.anim.x");
+    let place_y = RngDomain::from_name("det.anim.y");
+    let choice = RngDomain::from_name("det.anim.clip");
+    let pace = RngDomain::from_name("det.anim.pace");
+    let held = RngDomain::from_name("det.anim.held");
+    let mut entities = Vec::with_capacity(ENGINE_ANIM_ENTITIES);
+    for index in 0..ENGINE_ANIM_ENTITIES as u64 {
+        let x = world.rand_f32(place_x, index) * 1280.0;
+        let y = world.rand_f32(place_y, index) * 720.0;
+        let entity = world.spawn_monster(x, y);
+        let picked = clips[(world.rand_f32(choice, index) * 3.0) as usize % clips.len()];
+        let speed = 50 * (1 + (world.rand_f32(pace, index) * 5.0) as u16);
+        let playing = world.rand_f32(held, index) < 0.5;
+        world.world_mut().entity_mut(entity).insert((
+            Animator {
+                clip: picked,
+                speed,
+                playing,
+                phase: 0,
+            },
+            SpriteTexture {
+                guid: sheet,
+                region: 0,
+            },
+        ));
+        entities.push(entity);
+    }
+    let id = |entity: Entity| entity.to_bits() as i64;
+
+    let mut checkpoints = Vec::with_capacity(ENGINE_ANIM_CHECKPOINTS.len());
+    for tick in 1..=ticks {
+        world.tick(STEP);
+        // The script runs after its tick's engine step, so its calls land here.
+        for (index, entity) in entities.iter().enumerate() {
+            let picked = index % 3;
+            if tick == 30 && picked == 0 {
+                world.api_anim_play(id(*entity), "anims/hit.clip");
+            }
+            if tick == 60 && index % 4 == 1 {
+                world.api_anim_resume(id(*entity));
+            }
+            if tick == 90 && index % 5 == 0 {
+                world.api_anim_play(id(*entity), "anims/sway.clip");
+            }
+            if tick == 90 && index % 7 == 0 {
+                world.api_anim_pause(id(*entity));
+            }
+            if tick == 120 && index == 0 {
+                // Refused, and each must leave the world as it was: an
+                // id that is no entity, a key no clip is keyed by, a
+                // negative id.
+                world.api_anim_play(0, "anims/walk.clip");
+                world.api_anim_play(id(*entity), "anims/none.clip");
+                world.api_anim_pause(-1);
+                world.api_anim_finished(0);
+            }
+        }
+        if ENGINE_ANIM_CHECKPOINTS.contains(&tick) {
             checkpoints.push(Checkpoint {
                 tick,
                 digest: state_hash(world.world())?,

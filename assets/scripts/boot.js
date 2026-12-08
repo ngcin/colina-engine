@@ -26,6 +26,17 @@
 //
 // `parent` 0 is the viewport. The tree belongs to the running script: build it
 // at the top level, since a project script is evaluated without `init`.
+//
+// Frame animation. A clip is named by its project-relative path; `id` is the
+// entity id `engine.spawn` returned (any sprite can be driven, components and
+// all):
+//
+//   engine.anim.play(id, "anims/hero-walk.clip") -> bool   // from the first frame
+//   engine.anim.pause(id) -> bool   engine.anim.resume(id) -> bool
+//   engine.anim.frame(id) -> number        // -1 without a loaded clip
+//   engine.anim.finished(id) -> bool       // true once an `once` clip ended
+//
+// A wrong id or an unknown key answers false and is logged; nothing throws.
 
 let tick = 0;
 const state = engine.state.declare({ ticks: 0, spawned: 0 });
