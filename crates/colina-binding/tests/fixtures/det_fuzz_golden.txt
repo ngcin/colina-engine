@@ -1,0 +1,13 @@
+# colina determinism golden, operation fuzz (real QuickJS over EngineWorld).
+# Regenerate (native only) after an intentional change to the fuzz driver, the RNG,
+# the state hash or the engine; record the reason in the commit message:
+#   cargo test -p colina-binding --test det_fuzz -- --ignored regenerate_golden
+# Then confirm the wasm side: bash tools/det-check.sh
+fuzz seed=0x8390ddbbcba408d5 steps=192 60f2675264b0c9b9e659e79784fd186f
+fuzz seed=0xead909a64f5bb8b1 steps=192 ef1812b4fa9aeeb41abb19bb8bb2ee75
+fuzz seed=0xe95c5b0b2d38cb1a steps=192 cecdb172f00534027b530f92795e1057
+fuzz seed=0xf3acb63b7653e71a steps=192 89699465b9b2b15d09aea9665e8dbaea
+fuzz seed=0x6744721b75ff94c1 steps=192 048ba15d49e94da21956660f931d1b1a
+fuzz seed=0x71e16b6bef068d78 steps=192 d8f9dcfff30bbf301cf5fff9c680379e
+fuzz seed=0xb0a06d4fbe19b317 steps=192 a832199017736c09b227853be7075c07
+fuzz seed=0x41899a8464800dea steps=192 7c822abfcaa37c38728aeb8907e44435
