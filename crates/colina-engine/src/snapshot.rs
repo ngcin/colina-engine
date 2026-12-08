@@ -22,7 +22,9 @@ use bevy_ecs::prelude::*;
 
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::components::{
+    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
+};
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer};
 use crate::ordering::RenderOrder;
@@ -63,7 +65,7 @@ const fn copy_entry<T: Component + Clone>() -> CopyEntry {
 /// Components copied value by value. It is the digest's component table plus
 /// the authoring metadata, minus `ChildOf`: links are rebuilt from `Children`
 /// so their order survives, and `Children` itself is derived by bevy.
-const COPY_TABLE: [CopyEntry; 15] = [
+const COPY_TABLE: [CopyEntry; 16] = [
     copy_entry::<LocalTransform>(),
     copy_entry::<GlobalTransform>(),
     copy_entry::<SpriteSize>(),
@@ -79,6 +81,7 @@ const COPY_TABLE: [CopyEntry; 15] = [
     copy_entry::<SceneNodeMeta>(),
     copy_entry::<SpriteTexture>(),
     copy_entry::<Animator>(),
+    copy_entry::<SpriteAnchor>(),
 ];
 
 impl EngineWorld {

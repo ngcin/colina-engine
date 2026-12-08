@@ -29,7 +29,9 @@ use bevy_ecs::resource::IsResource;
 
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::components::{
+    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
+};
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
@@ -286,11 +288,13 @@ fn hash_field<T: Component>(
 /// already decides the order of the serial-less children below; `SceneNodeMeta`
 /// is authoring identity for the host, not simulation state; `SpriteTexture`
 /// is the author's binding or an animator's derived output, which the
-/// simulation never reads.
-const EXEMPT: [(&str, TypeId); 3] = [
+/// simulation never reads; `SpriteAnchor` is presentation placement the
+/// renderer and the pick read, never a simulation input.
+const EXEMPT: [(&str, TypeId); 4] = [
     ("Children", TypeId::of::<Children>()),
     ("SceneNodeMeta", TypeId::of::<SceneNodeMeta>()),
     ("SpriteTexture", TypeId::of::<SpriteTexture>()),
+    ("SpriteAnchor", TypeId::of::<SpriteAnchor>()),
 ];
 
 /// The per-entity component table. A component added here changes every digest

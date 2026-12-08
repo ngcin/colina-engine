@@ -1,7 +1,7 @@
 //! Host picking: hit-testing and selection snapshots.
 
 use bevy_ecs::prelude::*;
-use colina_engine::components::{Hitbox, SpriteSize, Velocity};
+use colina_engine::components::{Hitbox, SpriteAnchor, SpriteSize, Velocity};
 use colina_engine::identity::OrderSerial;
 use colina_engine::ordering::RenderOrder;
 use colina_engine::pick::resolve_handle;
@@ -484,6 +484,91 @@ fn shaped_sprite(
     }
     propagate_transforms(world.world_mut());
     entity
+}
+
+#[test]
+fn a_bottom_anchor_puts_the_quad_above_the_entity_position() {
+    let mut world = EngineWorld::new();
+    let sprite = still_sprite(&mut world, 100.0, 100.0, 20.0, RenderOrder::default());
+    world
+        .world_mut()
+        .entity_mut(sprite)
+        .insert(SpriteAnchor(Vec2::new(0.5, 1.0)));
+
+    assert_eq!(
+        world.pick(100.0, 100.0),
+        Some(sprite),
+        "the entity position is the bottom edge"
+    );
+    assert_eq!(
+        world.pick(100.0, 80.0),
+        Some(sprite),
+        "the top edge is one full size above the position"
+    );
+    assert_eq!(
+        world.pick(100.0, 90.0),
+        Some(sprite),
+        "the quad's centre stands half a size above the position"
+    );
+    assert_eq!(
+        world.pick(100.0, 101.0),
+        None,
+        "nothing is drawn below the anchor point"
+    );
+    assert_eq!(
+        world.pick(110.0, 100.0),
+        Some(sprite),
+        "the closed right edge still hits"
+    );
+    assert_eq!(
+        world.pick(111.0, 100.0),
+        None,
+        "past the closed right edge nothing hits"
+    );
+}
+
+#[test]
+fn a_rotated_anchor_rotates_the_hit_quad_the_same_way_as_the_draw() {
+    let rotation = std::f32::consts::FRAC_PI_4;
+    let mut world = EngineWorld::new();
+    let sprite = shaped_sprite(
+        &mut world,
+        LocalTransform {
+            translation: Vec2::new(100.0, 100.0),
+            rotation,
+            scale: Vec2::ONE,
+        },
+        20.0,
+        None,
+    );
+    world
+        .world_mut()
+        .entity_mut(sprite)
+        .insert(SpriteAnchor(Vec2::new(0.5, 1.0)));
+
+    // The quad centre in local space is (0, -half); the same linear part the
+    // renderer places the corners with maps it into the world.
+    let linear = glam::Mat2::from_angle(rotation);
+    let center = Vec2::new(100.0, 100.0) + linear * Vec2::new(0.0, -10.0);
+    assert_eq!(
+        world.pick(center.x, center.y),
+        Some(sprite),
+        "the rotated quad's centre is inside"
+    );
+    let inside = center + linear * Vec2::new(0.0, 9.5);
+    assert_eq!(world.pick(inside.x, inside.y), Some(sprite));
+    let outside = center + linear * Vec2::new(0.0, 10.5);
+    assert_eq!(
+        world.pick(outside.x, outside.y),
+        None,
+        "past the local bottom edge of the rotated quad"
+    );
+    let corner = center + linear * Vec2::new(9.5, -9.5);
+    assert_eq!(
+        world.pick(corner.x, corner.y),
+        Some(sprite),
+        "a rotated corner stays inside the quad"
+    );
 }
 
 #[test]

@@ -505,6 +505,7 @@ impl RefFrame {
             team: &self.team,
             texture: &self.texture,
             uv: &self.uv,
+            anchor: &[],
             tint: &self.tint,
             render_index: &self.render_index,
             generation: 0,

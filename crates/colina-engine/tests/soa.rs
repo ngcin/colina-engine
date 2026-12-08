@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use bevy_ecs::prelude::ChildOf;
 use bevy_scene::prelude::bsn;
-use colina_engine::components::SpriteSize;
+use colina_engine::components::{SpriteAnchor, SpriteSize};
 use colina_engine::{
     ComponentRegistry, EngineWorld, EntityHandle, EntityId, FieldValue, GlobalTransform,
     LocalTransform, Refresh,
@@ -187,6 +187,62 @@ fn columns_stale_reports_an_edit_no_tick_has_published() {
 
     w.clear_monsters();
     assert!(w.columns_stale());
+}
+
+/// The column store carries each sprite's normalized anchor; a sprite without
+/// the component reads the centre, and an edit reaches the owned and the lent
+/// path alike.
+#[test]
+fn columns_carry_the_sprite_anchor_and_follow_edits() {
+    let mut w = EngineWorld::new();
+    let registry = ComponentRegistry::with_builtins();
+    let centred = w.spawn_monster(10.0, 20.0);
+    let footed = w.spawn_monster(30.0, 40.0);
+    w.world_mut()
+        .entity_mut(footed)
+        .insert(SpriteAnchor(Vec2::new(0.5, 1.0)));
+    let _ = w.tick(1.0 / 60.0);
+
+    let anchor_of = |w: &EngineWorld, entity| -> [f32; 2] {
+        let row = w.sprites().row_of(entity).expect("the sprite has a row") as usize;
+        w.sprites().cols().anchor[row]
+    };
+    assert_eq!(anchor_of(&w, centred), [0.5, 0.5]);
+    assert_eq!(anchor_of(&w, footed), [0.5, 1.0]);
+
+    let handle = EntityHandle::Runtime(EntityId::from_entity(footed));
+    w.set_field(
+        &registry,
+        handle,
+        "SpriteAnchor",
+        "anchor.y",
+        FieldValue::F32(0.0),
+    )
+    .unwrap();
+    w.refresh_sprites();
+    assert_eq!(
+        anchor_of(&w, footed),
+        [0.5, 0.0],
+        "a steady refresh publishes an anchor edit"
+    );
+
+    let (mut x, mut y) = w.sprites_mut().take_xy();
+    w.set_field(
+        &registry,
+        handle,
+        "SpriteAnchor",
+        "anchor.x",
+        FieldValue::F32(0.25),
+    )
+    .unwrap();
+    w.sprites_write_xy(&mut x, &mut y).unwrap();
+    w.refresh_sprites();
+    assert_eq!(
+        anchor_of(&w, footed),
+        [0.25, 0.0],
+        "the lent path publishes the anchor too"
+    );
+    w.sprites_mut().restore_xy(x, y);
 }
 
 /// The renderer places a sprite's corners by the `linear` column, so the

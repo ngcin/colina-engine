@@ -635,7 +635,7 @@ impl Renderer {
                     Some((last, _)) if *last == texture => {}
                     _ => self.runs.push((texture, start)),
                 }
-                let (x, y) = row_position(&cols, row, alpha);
+                let (x, y) = sprite_center(&cols, row, alpha);
                 push_instance(
                     &mut self.pack,
                     x,
@@ -999,6 +999,27 @@ fn row_position(cols: &SpriteCols<'_>, row: usize, alpha: f32) -> (f32, f32) {
     (prev_x + (x - prev_x) * alpha, prev_y + (y - prev_y) * alpha)
 }
 
+/// The sprite quad's centre in world space: the row's interpolated position
+/// (the point on the anchor) moved by the anchor offset, so a bottom-anchored
+/// quad stands above its entity position.
+fn sprite_center(cols: &SpriteCols<'_>, row: usize, alpha: f32) -> (f32, f32) {
+    let (x, y) = row_position(cols, row, alpha);
+    let (offset_x, offset_y) = anchor_offset(cols, row);
+    (x + offset_x, y + offset_y)
+}
+
+/// World-space offset from the entity position to the quad centre:
+/// `linear * ((0.5 - anchor) * size)`. A missing anchor row means the centre.
+fn anchor_offset(cols: &SpriteCols<'_>, row: usize) -> (f32, f32) {
+    let anchor = cols.anchor.get(row).copied().unwrap_or([0.5, 0.5]);
+    let offset = cols.linear[row]
+        * glam::Vec2::new(
+            (0.5 - anchor[0]) * cols.size[row],
+            (0.5 - anchor[1]) * cols.size[row],
+        );
+    (offset.x, offset.y)
+}
+
 /// A world rectangle a frame shows; culling drops sprites wholly outside it.
 #[derive(Clone, Copy, Debug)]
 struct WorldRect {
@@ -1082,7 +1103,7 @@ fn build_cull_index(
         if row >= n {
             continue;
         }
-        let (x, y) = row_position(cols, row, alpha);
+        let (x, y) = sprite_center(cols, row, alpha);
         if !sprite_culled(x, y, cols.linear[row], cols.size[row], rect) {
             out.push(packed);
         }
@@ -1192,11 +1213,81 @@ mod tests {
             team,
             texture: &[],
             uv: &[],
+            anchor: &[],
             tint: &[],
             render_index: &[],
             generation: 0,
             alpha,
         }
+    }
+
+    #[test]
+    fn an_anchor_places_the_entity_position_on_the_quad_not_the_centre() {
+        let linear = [Mat2::IDENTITY];
+        let size = [20.0];
+        let team = [0];
+        let base = lerp_cols(&[100.0], &[100.0], &[], &[], &linear, &size, &team, 1.0);
+
+        // No anchor row and an explicit centre draw the same quad: the
+        // pre-anchor picture is unchanged.
+        assert_eq!(sprite_center(&base, 0, 1.0), (100.0, 100.0));
+        let centred = SpriteCols {
+            anchor: &[[0.5, 0.5]],
+            ..base
+        };
+        assert_eq!(sprite_center(&centred, 0, 1.0), (100.0, 100.0));
+
+        // A foot anchor stands half a size above the entity position.
+        let footed = SpriteCols {
+            anchor: &[[0.5, 1.0]],
+            ..base
+        };
+        assert_eq!(sprite_center(&footed, 0, 1.0), (100.0, 90.0));
+
+        // A turned sprite moves the offset through the same linear part the
+        // corners are placed by.
+        let turned = Mat2::from_angle(std::f32::consts::FRAC_PI_4);
+        let cols = SpriteCols {
+            linear: &[turned],
+            anchor: &[[0.5, 0.0]],
+            ..base
+        };
+        let offset = turned * Vec2::new(0.0, 10.0);
+        let (x, y) = sprite_center(&cols, 0, 1.0);
+        assert!(close(x, 100.0 + offset.x));
+        assert!(close(y, 100.0 + offset.y));
+    }
+
+    #[test]
+    fn culling_follows_the_anchor_offset() {
+        let rect = arena();
+        // Position y = 115 is outside a quad centred there, but a foot-anchored
+        // 20 px quad stands from 95 to 115 and reaches the frame.
+        let x = [50.0];
+        let y = [115.0];
+        let linear = [Mat2::IDENTITY];
+        let size = [20.0];
+        let team = [0];
+        let render_index = [0];
+        let cols = SpriteCols {
+            anchor: &[[0.5, 1.0]],
+            render_index: &render_index,
+            ..lerp_cols(&x, &y, &[], &[], &linear, &size, &team, 1.0)
+        };
+        let mut out = Vec::new();
+        build_cull_index(&mut out, &cols, 1, 1.0, rect);
+        assert_eq!(out, vec![0], "the anchored quad reaches the frame");
+
+        let centred = SpriteCols {
+            anchor: &[],
+            ..cols
+        };
+        let mut out = Vec::new();
+        build_cull_index(&mut out, &centred, 1, 1.0, rect);
+        assert!(
+            out.is_empty(),
+            "the same position without the anchor is outside"
+        );
     }
 
     #[test]

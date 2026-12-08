@@ -32,7 +32,7 @@ use bevy_ecs::prelude::*;
 use glam::Mat2;
 
 use crate::assets::{SpriteTexture, TextureSlots};
-use crate::components::{SpriteSize, Team};
+use crate::components::{SpriteAnchor, SpriteSize, Team};
 use crate::identity::OrderSerial;
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
@@ -77,6 +77,10 @@ pub struct SpriteCols<'a> {
     /// Texture rectangle per row (`u0`, `v0`, `u1`, `v1`). A missing row means
     /// the full texture.
     pub uv: &'a [[f32; 4]],
+    /// Normalized quad anchor per row: the point of the `size` x `size` quad
+    /// the entity position sits on, y growing downward like the texture. A
+    /// missing row means the centre (`[0.5, 0.5]`).
+    pub anchor: &'a [[f32; 2]],
     /// Linear RGBA tint per row, used by textured sprites. A missing row means
     /// white; solid sprites keep their team colour.
     pub tint: &'a [[f32; 4]],
@@ -104,6 +108,10 @@ impl Refresh {
         }
     }
 }
+
+/// The default sprite anchor, the centre: what a sprite without the component
+/// carries.
+const CENTER_ANCHOR: [f32; 2] = [0.5, 0.5];
 
 /// The default texture rectangle and tint of a column row: the whole texture,
 /// untinted. Solid sprites (slot 0) never read either value.
@@ -138,6 +146,7 @@ struct RowEntry {
     team: u8,
     texture: u32,
     uv: [f32; 4],
+    anchor: [f32; 2],
     tint: [f32; 4],
     visibility: VisibilityLayer,
     order: RenderOrder,
@@ -156,6 +165,7 @@ pub struct SpriteSoa {
     team: Vec<u8>,
     texture: Vec<u32>,
     uv: Vec<[f32; 4]>,
+    anchor: Vec<[f32; 2]>,
     tint: Vec<[f32; 4]>,
     visibility: Vec<VisibilityLayer>,
     render_index: Vec<u32>,
@@ -207,6 +217,7 @@ impl SpriteSoa {
             team: &self.team,
             texture: &self.texture,
             uv: &self.uv,
+            anchor: &self.anchor,
             tint: &self.tint,
             render_index: &self.render_index,
             generation: self.generation,
@@ -258,13 +269,14 @@ impl SpriteSoa {
             &OrderSerial,
             Option<&VisibilityLayer>,
             Option<&SpriteTexture>,
+            Option<&SpriteAnchor>,
             Option<&SceneNodeMeta>,
         )>();
         query
             .iter(world)
-            .filter(|(_, _, _, _, _, _, _, _, meta)| !meta.is_some_and(|meta| meta.hidden))
+            .filter(|(_, _, _, _, _, _, _, _, _, meta)| !meta.is_some_and(|meta| meta.hidden))
             .map(
-                |(entity, global, size, team, order, serial, visibility, texture, _)| {
+                |(entity, global, size, team, order, serial, visibility, texture, anchor, _)| {
                     let translation = global.translation();
                     let (texture, uv, tint) = resolve_texture(slots, texture);
                     RowEntry {
@@ -276,6 +288,7 @@ impl SpriteSoa {
                         team: team.0,
                         texture,
                         uv,
+                        anchor: anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array()),
                         tint,
                         visibility: visibility.copied().unwrap_or_default(),
                         order: *order,
@@ -325,6 +338,7 @@ impl SpriteSoa {
         self.team.clear();
         self.texture.clear();
         self.uv.clear();
+        self.anchor.clear();
         self.tint.clear();
         self.visibility.clear();
         self.order.clear();
@@ -341,6 +355,7 @@ impl SpriteSoa {
             self.team.push(entry.team);
             self.texture.push(entry.texture);
             self.uv.push(entry.uv);
+            self.anchor.push(entry.anchor);
             self.tint.push(entry.tint);
             self.visibility.push(entry.visibility);
             self.order.push(entry.order);
@@ -377,8 +392,11 @@ impl SpriteSoa {
             &OrderSerial,
             Option<&VisibilityLayer>,
             Option<&SpriteTexture>,
+            Option<&SpriteAnchor>,
         )>();
-        for (entity, global, size, team, order, serial, visibility, texture) in query.iter(world) {
+        for (entity, global, size, team, order, serial, visibility, texture, anchor) in
+            query.iter(world)
+        {
             let Some(row) = self.row_of.get(&entity).copied() else {
                 continue;
             };
@@ -392,6 +410,7 @@ impl SpriteSoa {
             let (texture, uv, tint) = resolve_texture(slots, texture);
             self.texture[row] = texture;
             self.uv[row] = uv;
+            self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
             self.tint[row] = tint;
             self.visibility[row] = visibility.copied().unwrap_or_default();
             self.order[row] = *order;
@@ -421,8 +440,11 @@ impl SpriteSoa {
             &OrderSerial,
             Option<&VisibilityLayer>,
             Option<&SpriteTexture>,
+            Option<&SpriteAnchor>,
         )>();
-        for (entity, global, size, team, order, serial, visibility, texture) in query.iter(world) {
+        for (entity, global, size, team, order, serial, visibility, texture, anchor) in
+            query.iter(world)
+        {
             let Some(row) = self.row_of.get(&entity).copied() else {
                 continue;
             };
@@ -433,6 +455,7 @@ impl SpriteSoa {
             let (texture, uv, tint) = resolve_texture(slots, texture);
             self.texture[row] = texture;
             self.uv[row] = uv;
+            self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
             self.tint[row] = tint;
             self.visibility[row] = visibility.copied().unwrap_or_default();
             self.order[row] = *order;

@@ -14,7 +14,7 @@ use colina_engine::component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue,
 };
-use colina_engine::components::{Health, Hitbox, Player, SpriteSize, Team, Velocity};
+use colina_engine::components::{Health, Hitbox, Player, SpriteAnchor, SpriteSize, Team, Velocity};
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
 use colina_engine::scene::{PrefabLibrary, SceneError, SceneFile, SceneKind};
@@ -181,6 +181,7 @@ fn spawn_full_entity(world: &mut EngineWorld) -> Entity {
             local,
             GlobalTransform::from_local(local),
             SpriteSize(24.0),
+            SpriteAnchor(Vec2::new(0.5, 0.5)),
             Team(0),
             Health(7.0, 9.0),
             Velocity(Vec2::new(1.0, 2.0)),
@@ -225,6 +226,10 @@ fn builtin_defaults_are_stable() {
         Some(json!({ "size": 16.0 }))
     );
     assert_eq!(
+        registry.default_value("SpriteAnchor"),
+        Some(json!([0.5, 0.5]))
+    );
+    assert_eq!(
         registry.default_value("RenderOrder"),
         Some(json!({ "layer": 0, "z": 0, "y_sort": false }))
     );
@@ -251,6 +256,7 @@ fn builtin_defaults_are_stable() {
     for id in [
         "Transform",
         "SpriteSize",
+        "SpriteAnchor",
         "RenderOrder",
         "SpriteTexture",
         "VisibilityLayer",
@@ -363,6 +369,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("transform", "Transform"),
             ("render", "Animator"),
             ("render", "RenderOrder"),
+            ("render", "SpriteAnchor"),
             ("render", "SpriteSize"),
             ("render", "SpriteTexture"),
             ("render", "VisibilityLayer"),
@@ -434,17 +441,18 @@ fn builtin_reads_match_their_field_tables() {
         .id();
 
     let registry = ComponentRegistry::with_builtins();
-    // The texture and animator components ride the monster probe: neither
-    // has a prefab default.
+    // The texture, animator and anchor components ride the monster probe:
+    // none has a prefab default.
     world.world_mut().entity_mut(monster).insert((
         SpriteTexture {
             guid: AssetGuid::nil(),
             region: 0,
         },
         Animator::default(),
+        SpriteAnchor(Vec2::new(0.5, 1.0)),
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 13, "all builtins take part");
+    assert_eq!(descriptors.len(), 14, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -776,6 +784,13 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
     let registry = ComponentRegistry::with_builtins();
     let cases: Vec<(&str, Leaves)> = vec![
         ("SpriteSize", vec![("size", FieldValue::F32(16.0))]),
+        (
+            "SpriteAnchor",
+            vec![
+                ("anchor.x", FieldValue::F32(0.5)),
+                ("anchor.y", FieldValue::F32(0.5)),
+            ],
+        ),
         ("Team", vec![("value", FieldValue::U8(1))]),
         (
             "Health",
@@ -851,6 +866,7 @@ fn builtin_descriptors_agree_on_attachable() {
         ("RenderOrder", false),
         ("VisibilityLayer", false),
         ("SpriteSize", true),
+        ("SpriteAnchor", true),
         ("Health", true),
         ("Hitbox", true),
         ("Monster", true),
@@ -925,6 +941,8 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Transform", "scale.x", FieldKind::F32),
         ("Transform", "scale.y", FieldKind::F32),
         ("SpriteSize", "size", FieldKind::F32),
+        ("SpriteAnchor", "anchor.x", FieldKind::F32),
+        ("SpriteAnchor", "anchor.y", FieldKind::F32),
         ("RenderOrder", "layer", FieldKind::I16),
         ("RenderOrder", "z", FieldKind::I32),
         ("RenderOrder", "y_sort", FieldKind::Bool),
@@ -1006,6 +1024,7 @@ fn write_rejects_an_absent_component_without_touching_the_world() {
 
     for (id, field, value) in [
         ("SpriteSize", "size", FieldValue::F32(8.0)),
+        ("SpriteAnchor", "anchor.y", FieldValue::F32(0.0)),
         ("Health", "current", FieldValue::F32(1.0)),
         ("Velocity", "value.x", FieldValue::F32(1.0)),
         ("RenderOrder", "z", FieldValue::I32(1)),
@@ -1040,6 +1059,7 @@ fn write_rejects_a_value_kind_mismatch_without_touching_the_world() {
         ("RenderOrder", "z", FieldValue::I16(1)),
         ("RenderOrder", "y_sort", FieldValue::U8(1)),
         ("SpriteSize", "size", FieldValue::I32(1)),
+        ("SpriteAnchor", "anchor.x", FieldValue::Bool(true)),
         ("Team", "value", FieldValue::F32(1.0)),
         ("VisibilityLayer", "value", FieldValue::I32(1)),
         ("Health", "current", FieldValue::String("full".to_owned())),
@@ -1114,6 +1134,8 @@ fn write_changes_only_the_targeted_leaf() {
         ("RenderOrder", "z", FieldValue::I32(-5)),
         ("RenderOrder", "y_sort", FieldValue::Bool(true)),
         ("SpriteSize", "size", FieldValue::F32(8.0)),
+        ("SpriteAnchor", "anchor.x", FieldValue::F32(0.25)),
+        ("SpriteAnchor", "anchor.y", FieldValue::F32(1.0)),
         ("Team", "value", FieldValue::U8(3)),
         ("VisibilityLayer", "value", FieldValue::U8(1)),
         ("Health", "current", FieldValue::F32(2.5)),

@@ -1122,6 +1122,20 @@ impl EngineHost {
         to_js(&report).unwrap_or(JsValue::NULL)
     }
 
+    /// Pixel width and height of one region of a ready texture, as `[w, h]`.
+    /// A texture loaded without an atlas grid is one whole-image region,
+    /// index 0. An unknown GUID, a texture that is not ready and a region
+    /// index outside the bake throw English text; never a panic.
+    pub fn asset_region_size(&self, guid: &str, region: u32) -> Result<JsValue, JsValue> {
+        let guid = parse_guid(guid)?;
+        let (width, height) = self
+            .textures
+            .region_size(guid, region)
+            .map_err(|error| JsValue::from_str(&error))?;
+        to_js(&[width, height])
+            .ok_or_else(|| JsValue::from_str("asset region size did not serialize"))
+    }
+
     /// Admit one font file's bytes and return the face number labels name.
     /// Fonts are project data: bytes arrive from the host and are never
     /// compiled in. Unreadable bytes are an English error and leave the face

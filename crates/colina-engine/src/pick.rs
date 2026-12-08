@@ -45,12 +45,14 @@ pub struct EntitySnapshot {
 /// the eye removes it from the picture and the lock keeps it from being picked.
 /// Anything else is not drawn and cannot be clicked. A sprite contains the
 /// point when the point, taken into its local space through the inverse global
-/// transform, lies in its `size` x `size` quad centered on the node origin, so
+/// transform and shifted off the anchor, lies in its `size` x `size` quad, so
 /// rotation, scale (own and inherited, mirrors included) and shear all shape
-/// the hit area. Among the sprites under the point the largest render key
-/// wins, so the answer never depends on query order. Identical keys (a
-/// duplicated serial) fall back to the order the sprite columns lay out fresh
-/// rows: the larger entity bits are drawn later.
+/// the hit area. A sprite without [`SpriteAnchor`] sits on the quad's centre;
+/// any other anchor places the entity position on that normalized point, the
+/// same rule the renderer draws with. Among the sprites under the point the
+/// largest render key wins, so the answer never depends on query order.
+/// Identical keys (a duplicated serial) fall back to the order the sprite
+/// columns lay out fresh rows: the larger entity bits are drawn later.
 pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
     let point = Vec2::new(x, y);
     let mask = layer_mask_of(world);
@@ -61,18 +63,20 @@ pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
         &RenderOrder,
         &OrderSerial,
         Option<&VisibilityLayer>,
+        Option<&SpriteAnchor>,
         Option<&SceneNodeMeta>,
     )>();
     let mut best: Option<(RenderKey, Entity)> = None;
 
-    for (entity, global, size, order, serial, visibility, meta) in query.iter(world) {
+    for (entity, global, size, order, serial, visibility, anchor, meta) in query.iter(world) {
         if meta.is_some_and(|meta| meta.hidden || meta.locked) {
             continue;
         }
         if !layer_visible(visibility.copied().unwrap_or_default().0, mask) {
             continue;
         }
-        if !contains(global, size.0, point) {
+        let anchor = anchor.copied().unwrap_or_default();
+        if !contains(global, size.0, anchor, point) {
             continue;
         }
         let key = RenderKey::for_row(*order, global.translation().y, *serial);
@@ -88,21 +92,25 @@ pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
     best.map(|(_, entity)| entity)
 }
 
-/// Local-space hit test: the sprite quad is `size` wide and centered on the
-/// node origin, placed by the global affine, so the point is inside when its
-/// inverse-transformed local coordinates lie in that closed square.
+/// Local-space hit test: the sprite quad is `size` wide and sits with its
+/// `anchor` point on the node origin, so the point is inside when its
+/// inverse-transformed local coordinates, shifted by the anchor offset, lie in
+/// the closed square around the quad's centre.
 ///
 /// Written as the closed-interval comparison it is, never as a `>` early-out:
 /// a non-finite point fails every comparison and misses instead of sneaking
 /// through. A transform without an inverse (zero scale, non-finite entries)
 /// has no hit area and misses too.
-fn contains(global: &GlobalTransform, size: f32, point: Vec2) -> bool {
+fn contains(global: &GlobalTransform, size: f32, anchor: SpriteAnchor, point: Vec2) -> bool {
     let Some(inverse) = transform::try_invert(global.affine()) else {
         return false;
     };
     let local = inverse.transform_point2(point);
     let half = size * 0.5;
-    local.x.abs() <= half && local.y.abs() <= half
+    let offset = (Vec2::splat(0.5) - anchor.0) * size;
+    let x = local.x - offset.x;
+    let y = local.y - offset.y;
+    x.abs() <= half && y.abs() <= half
 }
 
 /// Pickable kind of one entity, shared by snapshots and node tables.

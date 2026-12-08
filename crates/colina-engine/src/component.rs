@@ -16,12 +16,15 @@ use ts_rs::TS;
 
 use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::components::{
+    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
+};
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
-    parse_animator, parse_health, parse_sprite_size, parse_team, parse_velocity, SceneNodeMeta,
+    parse_animator, parse_health, parse_sprite_anchor, parse_sprite_size, parse_team,
+    parse_velocity, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -213,6 +216,7 @@ impl ComponentRegistry {
         for descriptor in [
             transform_descriptor(),
             sprite_size_descriptor(),
+            sprite_anchor_descriptor(),
             render_order_descriptor(),
             visibility_layer_descriptor(),
             team_descriptor(),
@@ -439,6 +443,32 @@ fn sprite_size_descriptor() -> ComponentDescriptor {
         write: write_sprite_size,
         insert: Some(insert_sprite_size),
         remove: Some(remove_sprite_size),
+        migrate: None,
+    }
+}
+
+/// Where the entity position sits inside the sprite quad: a normalized
+/// `[x, y]` pair, y growing downward like the texture. Both axes are written
+/// one at a time, like every vector field.
+fn sprite_anchor_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "SpriteAnchor",
+        version: 1,
+        default: || serde_json::json!([0.5, 0.5]),
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[FieldSchema {
+                name: "anchor",
+                kind: FieldKind::Vec2,
+                required: true,
+                read_only: false,
+            }];
+            FIELDS
+        },
+        category: ComponentCategory::Render,
+        read: read_sprite_anchor,
+        write: write_sprite_anchor,
+        insert: Some(insert_sprite_anchor),
+        remove: Some(remove_sprite_anchor),
         migrate: None,
     }
 }
@@ -761,6 +791,18 @@ fn read_sprite_size(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static 
         .map(|size| vec![("size", FieldValue::F32(size.0))])
 }
 
+fn read_sprite_anchor(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<SpriteAnchor>().map(|anchor| {
+        vec![
+            ("anchor.x", FieldValue::F32(anchor.0.x)),
+            ("anchor.y", FieldValue::F32(anchor.0.y)),
+        ]
+    })
+}
+
 fn read_render_order(
     _world: &World,
     entity: &EntityRef,
@@ -1004,6 +1046,24 @@ fn write_sprite_size(
     Ok(())
 }
 
+fn write_sprite_anchor(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&sprite_anchor_descriptor(), field)?;
+    let value = expect_f32("SpriteAnchor", field, value)?;
+    let mut anchor = entity
+        .get_mut::<SpriteAnchor>()
+        .ok_or_else(|| absent_component("SpriteAnchor"))?;
+    match field {
+        "anchor.x" => anchor.0.x = value,
+        "anchor.y" => anchor.0.y = value,
+        other => return Err(unknown_leaf("SpriteAnchor", other)),
+    }
+    Ok(())
+}
+
 fn write_render_order(
     entity: &mut EntityWorldMut,
     field: &str,
@@ -1200,6 +1260,12 @@ fn insert_sprite_size(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_sprite_anchor(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let anchor = parse_sprite_anchor(&(sprite_anchor_descriptor().default)())?;
+    entity.insert(anchor);
+    Ok(())
+}
+
 fn insert_team(entity: &mut EntityWorldMut) -> Result<(), String> {
     let team = parse_team(&(team_descriptor().default)())?;
     entity.insert(team);
@@ -1236,6 +1302,10 @@ fn insert_tag<T: Component + Default>(entity: &mut EntityWorldMut) -> Result<(),
 
 fn remove_sprite_size(entity: &mut EntityWorldMut) {
     entity.remove::<SpriteSize>();
+}
+
+fn remove_sprite_anchor(entity: &mut EntityWorldMut) {
+    entity.remove::<SpriteAnchor>();
 }
 
 fn remove_team(entity: &mut EntityWorldMut) {

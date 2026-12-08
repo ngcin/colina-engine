@@ -49,6 +49,9 @@ struct Entry {
     slot: Option<u32>,
     /// Region UV rectangles of the last good bake, row-major; empty = whole.
     regions: Vec<[f32; 4]>,
+    /// Pixel rectangles (`x`, `y`, `width`, `height`) of the last good bake,
+    /// row-major; an unsliced image is one whole-image rectangle.
+    region_pixels: Vec<[u32; 4]>,
     error: Option<String>,
 }
 
@@ -106,6 +109,30 @@ impl TextureLibrary {
             .map_or(0, |entry| entry.regions.len())
     }
 
+    /// Pixel width and height of one region of a ready texture. A texture
+    /// loaded without an atlas grid is one whole-image region, index 0. An
+    /// unknown GUID, a texture that is not ready and a region index outside
+    /// the bake are English text errors, never a panic.
+    pub fn region_size(&self, guid: AssetGuid, region: u32) -> Result<(u32, u32), String> {
+        let entry = self
+            .entries
+            .get(&guid)
+            .ok_or_else(|| format!("texture {guid} is not tracked"))?;
+        if entry.state != LoadState::Ready {
+            return Err(format!(
+                "texture {guid} is {}, load it before asking for a region size",
+                entry.state.as_str()
+            ));
+        }
+        let rect = entry.region_pixels.get(region as usize).ok_or_else(|| {
+            format!(
+                "texture {guid} has {} region(s), got region {region}",
+                entry.region_pixels.len()
+            )
+        })?;
+        Ok((rect[2], rect[3]))
+    }
+
     /// Renderer slots currently holding a texture: a successful first upload
     /// binds one; a failed first load or read, and an unload, give it back. A
     /// pending load holds none; a reload keeps its slot throughout. Only distinct
@@ -131,6 +158,7 @@ impl TextureLibrary {
                 entry.state = LoadState::Importing;
                 entry.slot = None;
                 entry.regions.clear();
+                entry.region_pixels.clear();
                 entry.error = None;
                 Ok(())
             }
@@ -209,6 +237,7 @@ impl TextureLibrary {
         entry.state = LoadState::Ready;
         entry.slot = Some(slot);
         entry.regions = region_uvs(&texture);
+        entry.region_pixels = region_pixels(&texture, &texture.regions);
         entry.error = None;
         Ok(slot)
     }
@@ -230,6 +259,7 @@ impl TextureLibrary {
             entry.state = LoadState::Importing;
             entry.slot = None;
             entry.regions.clear();
+            entry.region_pixels.clear();
             entry.error = None;
         }
         Ok(())
@@ -362,15 +392,21 @@ impl TextureLibrary {
         }
         for guid in guids {
             // The part and its slice were checked above and by decode.
-            let regions = texture
+            let (regions, pixels) = texture
                 .part(*guid)
                 .and_then(|part| texture.part_regions(part))
-                .map(|rects| region_uvs_of(&texture, rects))
+                .map(|rects| {
+                    (
+                        region_uvs_of(&texture, rects),
+                        region_pixels(&texture, rects),
+                    )
+                })
                 .unwrap_or_default();
             let entry = self.entries.entry(*guid).or_default();
             entry.state = LoadState::Ready;
             entry.slot = Some(slot);
             entry.regions = regions;
+            entry.region_pixels = pixels;
             entry.error = None;
         }
         Ok(slot)
@@ -437,6 +473,7 @@ impl TextureLibrary {
             entry.state = LoadState::Unloaded;
             entry.slot = None;
             entry.regions.clear();
+            entry.region_pixels.clear();
             entry.error = None;
         }
         self.release_slot(slot);
@@ -456,6 +493,7 @@ impl TextureLibrary {
                 entry.state = LoadState::Failed;
                 entry.slot = None;
                 entry.regions.clear();
+                entry.region_pixels.clear();
             }
         }
         entry.error = Some(reason);
@@ -540,6 +578,18 @@ fn region_uvs(texture: &BakedTexture) -> Vec<[f32; 4]> {
     region_uvs_of(texture, &texture.regions)
 }
 
+/// Pixel rectangles (`x`, `y`, `width`, `height`) of a bake's regions; a bake
+/// without a grid is one whole-image rectangle.
+fn region_pixels(texture: &BakedTexture, regions: &[TextureRegion]) -> Vec<[u32; 4]> {
+    if regions.is_empty() {
+        return vec![[0, 0, texture.width, texture.height]];
+    }
+    regions
+        .iter()
+        .map(|region| [region.x, region.y, region.width, region.height])
+        .collect()
+}
+
 /// UV rectangles of one part's regions in the atlas.
 fn region_uvs_of(texture: &BakedTexture, regions: &[TextureRegion]) -> Vec<[f32; 4]> {
     let width = texture.width.max(1) as f32;
@@ -606,6 +656,91 @@ mod tests {
 
     fn upload(_texture: &BakedTexture, _slot: u32) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Two differently sized regions on a 4x2 atlas.
+    fn uneven_slices() -> Vec<u8> {
+        encode_baked(&BakedTexture {
+            width: 4,
+            height: 2,
+            filter: TextureFilterSetting::Nearest,
+            rgba: vec![0; 32],
+            regions: vec![
+                TextureRegion {
+                    x: 1,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                },
+                TextureRegion {
+                    x: 0,
+                    y: 1,
+                    width: 3,
+                    height: 1,
+                },
+            ],
+            parts: Vec::new(),
+        })
+        .expect("encode")
+    }
+
+    #[test]
+    fn region_sizes_follow_the_bake() {
+        let mut library = TextureLibrary::new();
+        let whole = guid(1);
+        library.begin(whole).expect("begin");
+        library.finish(whole, &baked(), upload).expect("finish");
+        assert_eq!(
+            library.region_size(whole, 0),
+            Ok((1, 1)),
+            "an unsliced image is one whole-image region"
+        );
+        assert!(
+            library.region_size(whole, 1).is_err(),
+            "an image without a grid has no second region"
+        );
+
+        let sliced = guid(2);
+        library.begin(sliced).expect("begin");
+        library
+            .finish(sliced, &uneven_slices(), upload)
+            .expect("finish");
+        assert_eq!(library.region_size(sliced, 0), Ok((2, 1)));
+        assert_eq!(library.region_size(sliced, 1), Ok((3, 1)));
+        assert!(library.region_size(sliced, 2).is_err());
+
+        let pending = guid(3);
+        library.begin(pending).expect("begin");
+        assert!(
+            library.region_size(pending, 0).is_err(),
+            "a texture in flight has no region size yet"
+        );
+        assert!(library.region_size(guid(9), 0).is_err(), "unknown GUID");
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_last_good_region_sizes() {
+        let mut library = TextureLibrary::new();
+        let a = guid(1);
+        library.begin(a).expect("begin");
+        library.finish(a, &uneven_slices(), upload).expect("finish");
+        library.reload(a).expect("reload");
+        assert!(library.finish(a, b"not baked", upload).is_err());
+        assert_eq!(library.region_size(a, 0), Ok((2, 1)));
+        assert_eq!(library.region_size(a, 1), Ok((3, 1)));
+    }
+
+    #[test]
+    fn a_pack_region_size_reads_its_part_rectangle() {
+        let mut library = TextureLibrary::new();
+        let (a, b) = (guid(1), guid(2));
+        library.begin_pack(&[a, b]).expect("begin");
+        library
+            .finish_pack(&[a, b], &pack_bake(a, b), upload)
+            .expect("finish");
+        assert_eq!(library.region_size(a, 0), Ok((2, 2)));
+        assert_eq!(library.region_size(b, 0), Ok((2, 2)));
+        assert!(library.region_size(a, 1).is_err());
     }
 
     #[test]

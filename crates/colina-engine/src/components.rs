@@ -34,6 +34,21 @@ impl Default for SpriteSize {
     }
 }
 
+/// Normalized point of the sprite quad the entity position sits on.
+///
+/// The axes run like the texture: y grows downward, so `(0, 0)` is the
+/// top-left corner and `(0.5, 1.0)` the bottom centre (the feet). A sprite
+/// without the component is anchored at the centre, the picture every
+/// pre-anchor scene already had.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SpriteAnchor(pub Vec2);
+
+impl Default for SpriteAnchor {
+    fn default() -> Self {
+        Self(Vec2::new(0.5, 0.5))
+    }
+}
+
 /// 0 = player side, 1 = monster side. Renderer maps this to colors.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct Team(pub u8);

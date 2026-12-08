@@ -22,7 +22,9 @@ use serde_json::{Map, Value};
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::components::{
+    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
+};
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
@@ -127,6 +129,9 @@ pub fn spawn_resolved_scene(
         } else if let Some(team) = bundle.team {
             entity.insert(team);
         }
+        if let Some(anchor) = bundle.sprite_anchor {
+            entity.insert(anchor);
+        }
         if let Some(health) = bundle.health {
             entity.insert(health);
         }
@@ -180,6 +185,7 @@ struct NodeBundle {
     render_order: RenderOrder,
     visibility_layer: VisibilityLayer,
     sprite_size: Option<SpriteSize>,
+    sprite_anchor: Option<SpriteAnchor>,
     team: Option<Team>,
     health: Option<Health>,
     velocity: Option<Velocity>,
@@ -217,6 +223,7 @@ type WriteLeafFn = fn(&mut Value, &str, &FieldValue, &BTreeMap<&'static str, Fie
 
 const TRANSFORM_ID: &str = "Transform";
 const SPRITE_SIZE_ID: &str = "SpriteSize";
+const SPRITE_ANCHOR_ID: &str = "SpriteAnchor";
 const RENDER_ORDER_ID: &str = "RenderOrder";
 const VISIBILITY_LAYER_ID: &str = "VisibilityLayer";
 const TEAM_ID: &str = "Team";
@@ -243,6 +250,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_sprite_size,
         leaves: sprite_size_leaves,
         write_leaf: write_sprite_size_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: SPRITE_ANCHOR_ID,
+        apply: apply_sprite_anchor,
+        leaves: sprite_anchor_leaves,
+        write_leaf: write_sprite_anchor_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -420,6 +434,14 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(ANIMATOR_ID, LoadedState::Degraded(Some(leaves)));
     }
 
+    // A malformed anchor degrades to the centred default, the picture the
+    // node would have without the component.
+    if let Some(LoadedState::Degraded(_)) = states.get(SPRITE_ANCHOR_ID) {
+        bundle.sprite_anchor = Some(SpriteAnchor::default());
+        let leaves = sprite_anchor_leaves(&bundle);
+        states.insert(SPRITE_ANCHOR_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
     // An animator shows its frames through a sprite texture. A node with the
     // one and not the other gets the nil binding, which an export leaves out
     // of the file exactly like an implicit component until it is edited.
@@ -449,6 +471,11 @@ fn apply_transform(value: &Value, bundle: &mut NodeBundle) -> Result<(), String>
 
 fn apply_sprite_size(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.sprite_size = Some(parse_sprite_size(value)?);
+    Ok(())
+}
+
+fn apply_sprite_anchor(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.sprite_anchor = Some(parse_sprite_anchor(value)?);
     Ok(())
 }
 
@@ -534,6 +561,16 @@ fn transform_leaves(bundle: &NodeBundle) -> ComponentLeaves {
 fn sprite_size_leaves(bundle: &NodeBundle) -> ComponentLeaves {
     match bundle.sprite_size {
         Some(size) => vec![("size", FieldValue::F32(size.0))],
+        None => Vec::new(),
+    }
+}
+
+fn sprite_anchor_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.sprite_anchor {
+        Some(anchor) => vec![
+            ("anchor.x", FieldValue::F32(anchor.0.x)),
+            ("anchor.y", FieldValue::F32(anchor.0.y)),
+        ],
         None => Vec::new(),
     }
 }
@@ -718,6 +755,20 @@ fn write_sprite_size_leaf(
     }
 }
 
+/// `[x, y]` array or `{ "x": .., "y": .. }` object, normalized to the quad.
+fn write_sprite_anchor_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    match path {
+        "anchor.x" => write_pair_axis(target, 0, value),
+        "anchor.y" => write_pair_axis(target, 1, value),
+        _ => false,
+    }
+}
+
 fn write_render_order_leaf(
     target: &mut Value,
     path: &str,
@@ -892,6 +943,12 @@ pub(crate) fn parse_sprite_size(value: &Value) -> Result<SpriteSize, String> {
         }
         _ => Ok(SpriteSize(parse_f32(value)?)),
     }
+}
+
+/// A normalized `[x, y]` pair; the loader rejects a non-finite axis and the
+/// node keeps the centred default.
+pub(crate) fn parse_sprite_anchor(value: &Value) -> Result<SpriteAnchor, String> {
+    parse_pair(value, "anchor").map(SpriteAnchor)
 }
 
 fn parse_render_order(value: &Value) -> Result<RenderOrder, String> {

@@ -24,7 +24,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteSize, Team, Velocity};
+use crate::components::{
+    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
+};
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
 use crate::ordering::RenderOrder;
@@ -423,17 +425,25 @@ struct EntityParts {
 /// A record a row holds beyond its fixed fields. Variants are appended and
 /// never reordered: the variant index is the wire tag, so an index this build
 /// does not know fails to decode instead of being skipped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum SavedExtension {
     Animator(SavedAnimator),
+    SpriteAnchor(SavedAnchor),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedAnimator {
     clip: AssetGuid,
     speed: u16,
     playing: bool,
     phase: u64,
+}
+
+/// Normalized anchor of the sprite quad; validated finite before it reaches
+/// the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedAnchor {
+    anchor: [f32; 2],
 }
 
 /// A row as version 1 wrote it: the shared fields, then `children`.
@@ -1057,6 +1067,11 @@ impl SavedEntity {
                 })
             })
             .into_iter()
+            .chain(world.get::<SpriteAnchor>(entity).map(|anchor| {
+                SavedExtension::SpriteAnchor(SavedAnchor {
+                    anchor: anchor.0.to_array(),
+                })
+            }))
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1082,6 +1097,13 @@ impl SavedEntity {
                         return Err(SaveError::BadAnimator { row });
                     }
                 }
+                SavedExtension::SpriteAnchor(anchor) => {
+                    if !anchor.anchor[0].is_finite() || !anchor.anchor[1].is_finite() {
+                        return Err(SaveError::NonFinite {
+                            field: "SpriteAnchor",
+                        });
+                    }
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1102,6 +1124,9 @@ impl SavedEntity {
                         playing: saved.playing,
                         phase: saved.phase,
                     });
+                }
+                SavedExtension::SpriteAnchor(saved) => {
+                    entity.insert(SpriteAnchor(Vec2::from(saved.anchor)));
                 }
             }
         }
@@ -1485,10 +1510,28 @@ mod tests {
         assert_eq!(save.validate(), Err(SaveError::BadAnimator { row: 0 }));
 
         // A variant index this build does not know is a decode error, never a
-        // skipped record.
+        // skipped record. The animator is 0, the anchor 1, so 2 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
-        assert!(postcard::from_bytes::<SavedExtension>(&[1, 0]).is_err());
+        let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
+            anchor: [0.5, 1.0],
+        }))
+        .expect("an anchor record serializes");
+        assert_eq!(anchor[0], 1, "the anchor is the appended variant 1");
+        assert!(postcard::from_bytes::<SavedExtension>(&[2, 0]).is_err());
+
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        save.entities[0].extensions = vec![SavedExtension::SpriteAnchor(SavedAnchor {
+            anchor: [f32::NAN, 0.5],
+        })];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::NonFinite {
+                field: "SpriteAnchor"
+            })
+        );
 
         // A hostile length is refused while the list decodes, whatever the
         // surrounding body says about it.
@@ -1503,6 +1546,29 @@ mod tests {
             EngineWorld::load_body(WORLD_SAVE_VERSION, &oversized),
             Err(SaveError::Postcard(_))
         ));
+    }
+
+    #[test]
+    fn a_sprite_anchor_round_trips_as_an_extension_record() {
+        let mut source = saved_world();
+        let entity = source.spawn_monster(70.0, 80.0);
+        source
+            .world_mut()
+            .entity_mut(entity)
+            .insert(SpriteAnchor(Vec2::new(0.5, 1.0)));
+        let body = source.save_body().expect("the world saves");
+        let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        let mut query = restored.world_mut().query::<&SpriteAnchor>();
+        let anchors: Vec<[f32; 2]> = query
+            .iter(restored.world())
+            .map(|anchor| anchor.0.to_array())
+            .collect();
+        assert_eq!(anchors, vec![[0.5, 1.0]], "the anchor travels alone");
+        assert_eq!(
+            restored.save_body().expect("the restored world saves"),
+            body,
+            "save -> load -> save keeps the extension record"
+        );
     }
 
     #[test]

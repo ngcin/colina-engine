@@ -572,6 +572,7 @@ impl AppSim {
                 team: cols.team,
                 texture: cols.texture,
                 uv: cols.uv,
+                anchor: &[],
                 tint: cols.tint,
                 render_index: cols.render_index,
                 generation: cols.generation,
@@ -587,13 +588,14 @@ impl AppSim {
             });
         }
         let generation = soa.generation();
-        let (size, team, texture, uv, tint, linear, prev_x, prev_y, render_index) = {
+        let (size, team, texture, uv, anchor, tint, linear, prev_x, prev_y, render_index) = {
             let cols = soa.cols();
             (
                 cols.size,
                 cols.team,
                 cols.texture,
                 cols.uv,
+                cols.anchor,
                 cols.tint,
                 cols.linear,
                 cols.prev_x,
@@ -625,6 +627,7 @@ impl AppSim {
                     team,
                     texture,
                     uv,
+                    anchor,
                     tint,
                     render_index,
                     generation,
@@ -672,6 +675,7 @@ fn degrade_frame<R>(
         team: &[],
         texture: &[],
         uv: &[],
+        anchor: &[],
         tint: &[],
         render_index: &[],
         generation,
