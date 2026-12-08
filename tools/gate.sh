@@ -8,7 +8,8 @@
 #             exist only on that target)
 #   tests     cargo test --workspace
 #   redlines  every tools/redline_*.sh
-#   golden    tools/det-check.sh (native dev / release and wasm against the goldens)
+#   golden    tools/det-check.sh + tools/save-check.sh (native and wasm against
+#             the determinism and save fixtures)
 #
 # Usage: bash tools/gate.sh                 all groups, in the order above
 #        bash tools/gate.sh l0 tests        only these groups, any order
@@ -36,6 +37,11 @@ group_redlines() {
     echo "== $s"
     bash "$s" || return 1
   done
+}
+
+group_golden() {
+  bash tools/det-check.sh || return 1
+  bash tools/save-check.sh || return 1
 }
 
 detail_tests() {
@@ -88,7 +94,7 @@ for g in "$@"; do
     l0) run l0 group_l0 ;;
     tests) run tests cargo test --workspace ;;
     redlines) run redlines group_redlines ;;
-    golden) run golden bash tools/det-check.sh ;;
+    golden) run golden group_golden ;;
   esac
 done
 

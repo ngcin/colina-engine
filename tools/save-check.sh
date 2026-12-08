@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Save-container cross-host check: one fixture, three host profiles, all
-# compared byte for byte.
+# Save cross-host check: two fixtures, five host profiles, all compared byte
+# for byte.
 #
-#   1. native (dev)      save_golden  — crates/colina-save/tests/save_golden.rs
+#   1. native (dev)      save_golden    — crates/colina-save/tests/save_golden.rs
 #   2. native (release)  save_golden
-#   3. wasm   (release)  save_golden  — wasm-bindgen-test under Node
+#   3. wasm   (release)  save_golden    — wasm-bindgen-test under Node
+#   4. native (dev)      world_save     — crates/colina-binding/tests/save_roundtrip.rs
+#   5. wasm   (release)  world_save     — QuickJS clock import staged on NODE_PATH
 #
 # Dependencies: the wasm32-unknown-unknown target and `wasm-bindgen-test-runner`
 # on PATH. The runner wiring itself lives in the local, untracked
 # `.cargo/config.toml`; CI does not run this script yet.
 #
-# Regenerate the fixture (native only, never from wasm):
+# Regenerate the fixtures (native only, never from wasm):
 #   cargo test -p colina-save --test save_golden -- --ignored regenerate_golden
-# Then record the reason in the DevLog and rerun this script.
+#   cargo test -p colina-binding --test save_roundtrip -- --ignored regenerate_golden
+# Then rerun this script and state the reason in the commit body.
 #
 # Fail-closed: any missing dependency or red test exits non-zero.
 set -euo pipefail
@@ -20,8 +23,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 GOLDEN="crates/colina-save/tests/fixtures/save_v1.bin"
+WORLD_GOLDEN="crates/colina-binding/tests/fixtures/world_save_v1.bin"
 LOG="$(mktemp -t colina-save-check.XXXXXX.log)"
-trap 'rm -f "$LOG"' EXIT
+STAGE="$(mktemp -d -t colina-save-check-env.XXXXXX)"
+trap 'rm -rf "$STAGE"; rm -f "$LOG"' EXIT
 
 fail() {
   echo "FAIL save-check: $1" >&2
@@ -30,12 +35,21 @@ fail() {
 
 # preflight ------------------------------------------------------------------
 [ -f "$GOLDEN" ] || fail "missing fixture $GOLDEN"
+[ -f "$WORLD_GOLDEN" ] || fail "missing fixture $WORLD_GOLDEN"
 if ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
   fail "the wasm32-unknown-unknown target is not installed (rustup target add wasm32-unknown-unknown)"
 fi
 if ! command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
   fail "wasm-bindgen-test-runner not found on PATH"
 fi
+
+# The wasm binding imports the QuickJS clock from the host; the Node test
+# runner needs the same CommonJS module on its search path.
+cat >"$STAGE/env.js" <<'JS'
+module.exports = {
+  __rquickjs_host_now_us: () => Date.now() * 1000,
+};
+JS
 
 # steps ----------------------------------------------------------------------
 step() {
@@ -58,4 +72,13 @@ step "native-release save_golden" \
 step "wasm-node-release save_golden" \
   cargo test --release --target wasm32-unknown-unknown -p colina-save --test save_golden
 
-echo "SAVE CHECK OK: native(dev) + native(release) + wasm(Node, release) == fixture"
+world_save_wasm() {
+  NODE_PATH="$STAGE" \
+    cargo test --release --target wasm32-unknown-unknown -p colina-binding --test save_roundtrip
+}
+
+step "native-dev world_save" \
+  cargo test -p colina-binding --test save_roundtrip
+step "wasm-node-release world_save" world_save_wasm
+
+echo "SAVE CHECK OK: save container native(dev/release) + wasm, world save native(dev) + wasm == fixtures"

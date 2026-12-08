@@ -909,6 +909,7 @@ name = "colina-binding"
 version = "0.1.0"
 dependencies = [
  "colina-engine",
+ "colina-save",
  "log",
  "rquickjs",
  "serde_json",
@@ -925,6 +926,7 @@ dependencies = [
  "bevy_scene",
  "glam 0.34.1",
  "libm",
+ "postcard",
  "schemars",
  "serde",
  "serde_json",

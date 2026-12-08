@@ -55,7 +55,7 @@ impl StateKind {
     }
 
     /// Stable digest tag; never renumber an existing kind.
-    fn tag(self) -> u8 {
+    pub(crate) fn tag(self) -> u8 {
         match self {
             Self::Number => 1,
             Self::Bool => 2,
@@ -124,6 +124,9 @@ pub enum StateError {
         declared: StateKind,
         found: StateKind,
     },
+    DuplicateField {
+        name: String,
+    },
     UnknownField {
         name: String,
     },
@@ -162,6 +165,9 @@ impl fmt::Display for StateError {
                 declared.as_str(),
                 found.as_str()
             ),
+            Self::DuplicateField { name } => {
+                write!(f, "engine.state: '{name}' is declared twice")
+            }
             Self::UnknownField { name } => {
                 write!(f, "engine.state: '{name}' is not a declared field")
             }
@@ -291,6 +297,37 @@ impl ScriptState {
             declarations.push((name.clone(), value));
         }
         self.declare(declarations)
+    }
+
+    /// Build a state table from a decoded save.
+    ///
+    /// The save body is external data: every name and value goes through the
+    /// same bounds as a script write, duplicate names are refused, and `-0`
+    /// is canonicalized. The caller has already checked that the wire kind
+    /// matches the value; this function derives the kind from the value.
+    pub(crate) fn restore(fields: Vec<(String, StateValue)>) -> Result<Self, StateError> {
+        if fields.len() > MAX_FIELDS {
+            return Err(StateError::TooManyFields {
+                count: fields.len(),
+            });
+        }
+        let mut next = BTreeMap::new();
+        for (name, value) in fields {
+            validate_name(&name)?;
+            validate_value(&name, &value)?;
+            if next.contains_key(&name) {
+                return Err(StateError::DuplicateField { name });
+            }
+            let value = value.canonical();
+            next.insert(
+                name,
+                StateField {
+                    kind: value.kind(),
+                    value,
+                },
+            );
+        }
+        Ok(Self { fields: next })
     }
 
     /// Write one field. The kind must match the declaration; numbers are
@@ -533,6 +570,49 @@ mod tests {
             .write("title", StateValue::String("other".into()))
             .unwrap();
         assert_ne!(first.digest(), second.digest(), "a string change moves it");
+    }
+
+    #[test]
+    fn restore_validates_a_decoded_table() {
+        let state = ScriptState::restore(vec![
+            ("gold".to_owned(), number(-0.0)),
+            ("muted".to_owned(), StateValue::Bool(true)),
+            ("title".to_owned(), StateValue::String("run".into())),
+        ])
+        .expect("a valid table restores");
+        assert_eq!(state.len(), 3);
+        assert_eq!(state.read("gold"), Ok(&number(0.0)), "-0 is canonicalized");
+        assert_eq!(state.read("muted"), Ok(&StateValue::Bool(true)));
+
+        assert!(matches!(
+            ScriptState::restore(vec![
+                ("gold".to_owned(), number(1.0)),
+                ("gold".to_owned(), number(2.0)),
+            ]),
+            Err(StateError::DuplicateField { .. })
+        ));
+        assert!(matches!(
+            ScriptState::restore(vec![("x".repeat(MAX_NAME_BYTES + 1), number(1.0))]),
+            Err(StateError::NameTooLong { .. })
+        ));
+        assert!(matches!(
+            ScriptState::restore(vec![(
+                "text".to_owned(),
+                StateValue::String("x".repeat(MAX_STRING_BYTES + 1))
+            )]),
+            Err(StateError::StringTooLong { .. })
+        ));
+        assert!(matches!(
+            ScriptState::restore(vec![("gold".to_owned(), number(f64::INFINITY))]),
+            Err(StateError::NotFinite { .. })
+        ));
+        let many = (0..=MAX_FIELDS)
+            .map(|index| (format!("f{index}"), number(0.0)))
+            .collect();
+        assert!(matches!(
+            ScriptState::restore(many),
+            Err(StateError::TooManyFields { .. })
+        ));
     }
 
     #[test]

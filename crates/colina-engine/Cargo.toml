@@ -17,6 +17,7 @@ bevy_asset = { workspace = true }
 bevy_scene = { workspace = true }
 glam = { workspace = true }
 libm = { workspace = true }
+postcard = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

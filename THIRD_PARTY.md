@@ -19,7 +19,7 @@
 | rquickjs | 0.14.0（预生成绑定 `src/bindings/<target>.rs`；内嵌 quickjs-ng 0.16.2 C 源 + wasm32 档 vendor wasi-libc / wasm-shim，版本随 rquickjs-sys 钉进 Cargo.lock） | MIT | QuickJS 绑定（刻意不开 `parallel`，与「QuickJS 仅主线程」的红线相冲） |
 | serde | 1.0.229（derive） | MIT OR Apache-2.0 | 序列化框架（场景 / prefab JSON 与存档块体类型面） |
 | serde_json | 1.0.154（`Map` 默认 BTreeMap，保确定性键序） | MIT OR Apache-2.0 | 作者态 `.scene` / `.prefab` JSON 解析与 golden 往返（未知字段保留） |
-| postcard | 1.2.0（`default-features = false`，只开 `use-std`；硬依赖 `cobs 0.3.0`；可选的 `embedded-io` 进锁文件但不参与构建） | MIT OR Apache-2.0 | 存档块体的紧凑序列化（`colina-save`；容器格式自身是裸字节帧法，不绑 serde schema 演进） |
+| postcard | 1.2.0（`default-features = false`，只开 `use-std`；硬依赖 `cobs 0.3.0`；可选的 `embedded-io` 进锁文件但不参与构建） | MIT OR Apache-2.0 | 存档体与存档块体的紧凑序列化（`colina-engine` 的 v1 世界存档体；`colina-save` 的容器格式自身是裸字节帧法，不绑 serde schema 演进） |
 | zstd | 0.13.6（经 `zstd-safe 7.4.2` 到 `zstd-sys 2.2.0+zstd.1.6.0`，内嵌 libzstd 的 C 源；wasm32 档走 `tools/zig-wasm-cc.sh`） | BSD-3-Clause（三者同）；zstd-sys 另含 BSD-2-Clause | 存档容器整层压缩：单帧、带 content checksum |
 | criterion | 0.7.0（`colina-save` 的 dev-dependency，仅非 wasm 目标；关默认特性，只开 `cargo_bench_support`；bench 专用，不进任何发布闭包） | Apache-2.0 OR MIT | 存档往返 microbench 的统计框架（`tools/bench-save.sh` 的判据来源） |
 | png | 0.18.1（`colina-asset` 的运行时依赖（纹理导入解码）+ `colina-render` 的 dev-dependency（基准截图编解码）；传递 `flate2` / `miniz_oxide` / `fdeflate` / `crc32fast` 均为宽松许可，无需放宽白名单） | MIT OR Apache-2.0 | PNG 导入解码与截图 golden 的基线读写（`tools/shot-check.sh`） |

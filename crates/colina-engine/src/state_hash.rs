@@ -426,6 +426,47 @@ pub(crate) fn audited_entities(world: &World) -> Vec<Entity> {
     entities
 }
 
+/// One entity in the deterministic audit order shared by the digest and the
+/// whole-world save. `serial` is `None` for a serial-less child.
+pub(crate) struct AuditedRow {
+    pub entity: Entity,
+    pub serial: Option<OrderSerial>,
+}
+
+/// Entities the digest and a world save both cover, in save order: keyed
+/// entities by ascending [`OrderSerial`], each followed by its serial-less
+/// children in `Children` order.
+///
+/// Raw `Entity` bits never enter this order: they shift with resource and
+/// observer registration, so native and wasm would otherwise write different
+/// save bytes for the same world.
+pub(crate) fn audited_rows(world: &World) -> Result<Vec<AuditedRow>, StateHashError> {
+    let keyed = keyed_entities(world)?;
+    let children = serial_less_children(world, &keyed);
+    let child_count: usize = children.iter().map(Vec::len).sum();
+    let row_count = keyed.len() + child_count;
+    let audited = audited_entity_count(world);
+    if audited != row_count {
+        return Err(StateHashError::UnkeyedEntities {
+            count: audited.abs_diff(row_count),
+        });
+    }
+    let mut rows = Vec::with_capacity(row_count);
+    for ((serial, entity), serial_less) in keyed.iter().zip(&children) {
+        rows.push(AuditedRow {
+            entity: *entity,
+            serial: Some(*serial),
+        });
+        for &child in serial_less {
+            rows.push(AuditedRow {
+                entity: child,
+                serial: None,
+            });
+        }
+    }
+    Ok(rows)
+}
+
 /// The hashed component table as `(name, type id)` pairs. A world snapshot
 /// mirrors this list and checks the alignment at runtime.
 pub(crate) fn hashed_components() -> impl Iterator<Item = (&'static str, TypeId)> {

@@ -19,6 +19,7 @@ pub mod pick;
 pub mod play;
 pub mod prefabs;
 pub mod rng;
+pub mod save;
 pub mod scene;
 pub mod scene_export;
 pub mod scene_runtime;
@@ -63,6 +64,9 @@ pub use play::{
 pub use rng::{
     mix, splitmix64_out, to_u32, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick,
     DEFAULT_SEED, GAMMA,
+};
+pub use save::{
+    SaveError, MAX_SAVE_BODY_BYTES, MAX_SAVE_ENTITIES, WORLD_SAVE_BLOCK_TYPE, WORLD_SAVE_VERSION,
 };
 pub use scene::{
     PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,
