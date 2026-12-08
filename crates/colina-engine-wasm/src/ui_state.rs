@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 
 use colina_engine::{UiCols, UiCommand, UiEdit, UiOp, UiQuad, UiTexture};
 use colina_ui::{
-    PaintQuad, PaintTexture, UiContent, UiCounts, UiImage, UiImageRef, UiNode, UiNodeAdd,
-    UiStylePatch, UiText, UiTree,
+    PaintQuad, PaintTexture, ScrollOutcome, UiContent, UiCounts, UiHit, UiImage, UiImageRef,
+    UiNode, UiNodeAdd, UiStylePatch, UiText, UiTree,
 };
 
 /// Most command errors kept for the report; the tree keeps its own.
@@ -25,6 +25,14 @@ const MAX_ERRORS: usize = 8;
 
 /// Smallest and largest scale a host may set: physical pixels per logical one.
 const SCALE_RANGE: (f64, f64) = (0.25, 4.0);
+
+/// What a left release did to the press target.
+pub struct PointerUp {
+    /// The interactive node under the release, if any.
+    pub released: Option<UiHit>,
+    /// Whether the release landed on the press target.
+    pub click: bool,
+}
 
 /// The panel layer of one script context.
 pub struct UiState {
@@ -40,6 +48,14 @@ pub struct UiState {
     errors: Vec<String>,
     /// The last paint as the tree produced it.
     paint: Vec<PaintQuad>,
+    /// The last logical pointer position inside the surface.
+    pointer: Option<(f32, f32)>,
+    /// The interactive node under the pointer.
+    hover: Option<UiHit>,
+    /// The node a left press started on.
+    pressed: Option<UiNode>,
+    /// The hover the world was last told about (the mirror's diff base).
+    pushed_hover: Option<UiHit>,
 }
 
 impl Default for UiState {
@@ -58,6 +74,10 @@ impl UiState {
             refused: 0,
             errors: Vec::new(),
             paint: Vec::new(),
+            pointer: None,
+            hover: None,
+            pressed: None,
+            pushed_hover: None,
         }
     }
 
@@ -122,6 +142,7 @@ impl UiState {
         self.tree.paint(self.scale, text, images, &mut self.paint);
         self.quads.clear();
         self.quads.extend(self.paint.iter().copied().map(host_quad));
+        self.refresh_hover();
     }
 
     /// The frame's quads in draw order; `None` when there is nothing to draw.
@@ -130,9 +151,112 @@ impl UiState {
     }
 
     /// Where the last layout put a node: `x, y, width, height` in logical
-    /// pixels from the viewport's top-left.
+    /// pixels from the viewport's top-left, scrolled positions included.
     pub fn rect(&self, id: u32) -> Option<[f32; 4]> {
         self.tree.rect(UiNode(id))
+    }
+
+    /// Move the pointer (logical px); the hover follows on the next frame.
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        if x.is_finite() && y.is_finite() {
+            self.pointer = Some((x, y));
+        }
+    }
+
+    /// The pointer left the surface: no position, no hover. A press stays
+    /// until its release or cancel.
+    pub fn pointer_leave(&mut self) {
+        self.pointer = None;
+        self.hover = None;
+    }
+
+    /// A left press at a logical point. Returns the interactive node that
+    /// took it (and becomes the press target), or `None` when the pointer
+    /// passes through.
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> Option<UiHit> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        self.pointer = Some((x, y));
+        let hit = self.tree.hit_test(x, y);
+        self.hover = hit.clone();
+        self.pressed = hit.as_ref().map(|hit| hit.node);
+        hit
+    }
+
+    /// A left release: `None` when no press was taken; otherwise the press
+    /// target, the node under the release and whether they are the same.
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> Option<PointerUp> {
+        let pressed = self.pressed.take()?;
+        if x.is_finite() && y.is_finite() {
+            self.pointer = Some((x, y));
+        }
+        let released = self.pointer.and_then(|(x, y)| self.tree.hit_test(x, y));
+        self.hover = released.clone();
+        let click = released.as_ref().is_some_and(|hit| hit.node == pressed);
+        Some(PointerUp { released, click })
+    }
+
+    /// Drop a press without a click (a cancelled pointer).
+    pub fn pointer_cancel(&mut self) {
+        self.pressed = None;
+    }
+
+    /// One wheel step over a logical point. `Some` when a scroll container is
+    /// there — the wheel is consumed — with what it applied.
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Option<ScrollOutcome> {
+        if !x.is_finite() || !y.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        self.pointer = Some((x, y));
+        self.tree.scroll_wheel(x, y, 0.0, dy)
+    }
+
+    /// Recompute hover from the last pointer position; runs after the frame's
+    /// layout, so a node that moved under the pointer changes the hover too.
+    pub fn refresh_hover(&mut self) {
+        let hover = self.pointer.and_then(|(x, y)| self.tree.hit_test(x, y));
+        if hover != self.hover {
+            self.hover = hover;
+        }
+        if let Some(pressed) = self.pressed {
+            if self.tree.rect(pressed).is_none() {
+                self.pressed = None;
+            }
+        }
+    }
+
+    /// The hover the world should mirror, when it differs from the last one
+    /// taken.
+    pub fn take_hover_change(&mut self) -> Option<Option<UiHit>> {
+        if self.hover == self.pushed_hover {
+            return None;
+        }
+        self.pushed_hover = self.hover.clone();
+        Some(self.hover.clone())
+    }
+
+    /// The last pointer position, logical px.
+    pub fn pointer(&self) -> Option<(f32, f32)> {
+        self.pointer
+    }
+
+    /// The hovered node id, for `ui_report`.
+    pub fn hover_node(&self) -> Option<u32> {
+        self.hover.as_ref().map(|hit| hit.node.0)
+    }
+
+    /// The press target's node id, for `ui_report`.
+    pub fn pressed_node(&self) -> Option<u32> {
+        self.pressed.map(|node| node.0)
+    }
+
+    /// Forget position, hover and press (a UI context swap).
+    pub fn clear_pointer(&mut self) {
+        self.pointer = None;
+        self.hover = None;
+        self.pressed = None;
+        self.pushed_hover = None;
     }
 
     pub fn scale(&self) -> f32 {
@@ -473,5 +597,108 @@ mod tests {
             two_lines > one_line,
             "wrapped text takes more than one line: {two_lines} vs {one_line}"
         );
+    }
+
+    #[test]
+    fn hover_and_press_follow_the_hit_and_clear() {
+        let mut ui = UiState::new();
+        ui.apply(
+            vec![
+                add(
+                    1,
+                    0,
+                    r##"{"style":{"width":100,"height":50,"bg":"#101010"}}"##,
+                ),
+                add(
+                    2,
+                    1,
+                    r##"{"style":{"width":20,"height":20,"bg":"#FFFFFF"}}"##,
+                ),
+            ],
+            0,
+            (200.0, 100.0),
+        );
+        frame(&mut ui, &mut FakeText::default());
+        ui.pointer_move(30.0, 30.0);
+        frame(&mut ui, &mut FakeText::default());
+        assert_eq!(ui.hover_node(), Some(1));
+        let change = ui.take_hover_change().expect("the hover changed");
+        assert_eq!(change.map(|hit| hit.node.0), Some(1));
+        assert!(
+            ui.take_hover_change().is_none(),
+            "the mirror is not pushed twice"
+        );
+
+        let hit = ui.pointer_down(30.0, 30.0).expect("the panel takes it");
+        assert_eq!(hit.node.0, 1);
+        assert_eq!(ui.pressed_node(), Some(1));
+        let up = ui.pointer_up(150.0, 80.0).expect("the press releases");
+        assert!(!up.click, "released on nothing: no click");
+        assert!(ui.pointer_up(30.0, 30.0).is_none(), "no press, no release");
+
+        ui.pointer_down(30.0, 30.0);
+        let up = ui.pointer_up(35.0, 35.0).expect("release");
+        assert!(up.click);
+        assert_eq!(ui.pressed_node(), None);
+
+        ui.pointer_leave();
+        frame(&mut ui, &mut FakeText::default());
+        assert_eq!(ui.hover_node(), None);
+        let change = ui.take_hover_change().expect("the leave mirrors");
+        assert!(change.is_none());
+
+        ui.pointer_down(30.0, 30.0);
+        ui.pointer_cancel();
+        assert_eq!(ui.pressed_node(), None);
+    }
+
+    #[test]
+    fn wheel_scrolls_a_container_and_reports_the_offset() {
+        let mut ui = UiState::new();
+        ui.apply(
+            vec![
+                add(1, 0, r##"{"style":{"width":100,"height":40,"direction":"column","overflow":"scroll","bg":"#101010"}}"##),
+                add(2, 1, r##"{"style":{"width":100,"height":120,"shrink":0,"bg":"#202020"}}"##),
+            ],
+            0,
+            (200.0, 100.0),
+        );
+        frame(&mut ui, &mut FakeText::default());
+        let outcome = ui
+            .wheel(50.0, 20.0, 30.0)
+            .expect("the container takes the wheel");
+        assert_eq!(outcome.node.0, 1);
+        assert_eq!(outcome.offset, [0.0, 30.0]);
+        assert_eq!(ui.rect(2), Some([0.0, -30.0, 100.0, 120.0]));
+        let stuck = ui.wheel(50.0, 20.0, 1000.0).expect("consumed at the end");
+        assert_eq!(stuck.applied, [0.0, 50.0]);
+        assert_eq!(stuck.offset, [0.0, 80.0]);
+        assert!(
+            ui.wheel(300.0, 300.0, 10.0).is_none(),
+            "not over a container"
+        );
+        assert_eq!(ui.hover_node(), None, "the wheel does not hover");
+    }
+
+    #[test]
+    fn reset_clears_the_pointer_state() {
+        let mut ui = UiState::new();
+        ui.apply(
+            vec![add(
+                1,
+                0,
+                r##"{"style":{"width":100,"height":50,"bg":"#101010"}}"##,
+            )],
+            0,
+            (200.0, 100.0),
+        );
+        frame(&mut ui, &mut FakeText::default());
+        ui.pointer_down(10.0, 10.0);
+        assert_eq!(ui.pressed_node(), Some(1));
+        ui.reset();
+        assert_eq!(ui.rect(1), None);
+        assert_eq!(ui.pressed_node(), None);
+        assert_eq!(ui.hover_node(), None);
+        assert_eq!(ui.pointer(), None);
     }
 }

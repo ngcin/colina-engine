@@ -34,5 +34,6 @@ pub use text::{
     IconBox, UiContent, UiSpan, UiText, UiTextAlign, UiTextOut, UiTextSize, UiTextSpec,
 };
 pub use tree::{
-    UiCounts, UiNode, UiTree, MAX_DEPTH, MAX_ICONS, MAX_LABELS, MAX_NODES, MAX_QUADS, MAX_SPANS,
+    ScrollOutcome, UiCounts, UiHit, UiNode, UiTree, MAX_DEPTH, MAX_ICONS, MAX_LABELS, MAX_NODES,
+    MAX_QUADS, MAX_SPANS,
 };

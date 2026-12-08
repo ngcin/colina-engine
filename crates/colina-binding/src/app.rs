@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use colina_engine::{
-    state_hash, EngineWorld, Refresh, SpriteCols, StateDigest, StateHashError, UiCommand,
-    DEFAULT_SEED,
+    state_hash, EngineWorld, Refresh, SpriteCols, StateDigest, StateHashError, UiCommand, UiHover,
+    UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -286,6 +286,41 @@ impl AppSim {
     /// first, plus the number dropped since then.
     pub fn drain_ui_commands(&mut self) -> (Vec<UiCommand>, u64) {
         self.engine.borrow_mut().drain_ui_commands()
+    }
+
+    /// Queue one discrete pointer action for the running script.
+    pub fn push_ui_pointer(
+        &mut self,
+        kind: UiPointerKind,
+        node: u32,
+        path: Vec<u32>,
+        x: f32,
+        y: f32,
+        button: u8,
+    ) {
+        self.engine
+            .borrow_mut()
+            .push_ui_pointer(kind, node, path, x, y, button);
+    }
+
+    /// Replace the hover state the running script diffs against.
+    pub fn set_ui_hover(&mut self, hover: Option<UiHover>) {
+        self.engine.borrow_mut().set_ui_hover(hover);
+    }
+
+    /// Record one scroll container's net offset.
+    pub fn set_ui_scroll(&mut self, scroll: UiScroll) {
+        self.engine.borrow_mut().set_ui_scroll(scroll);
+    }
+
+    /// Forget queued actions and both sides of the state diff.
+    pub fn clear_ui_events(&mut self) {
+        self.engine.borrow_mut().clear_ui_events();
+    }
+
+    /// Queued actions and drops since the last clear.
+    pub fn ui_event_counts(&self) -> (usize, u64) {
+        self.engine.borrow().ui_event_counts()
     }
 
     /// Evaluate an expression to f64 (test/diagnostic use; does not count toward the fuse).

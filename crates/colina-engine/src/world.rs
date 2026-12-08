@@ -32,7 +32,9 @@ use crate::sim_order::{
 };
 use crate::soa::{bump_structure_on_add, bump_structure_on_remove, SpriteSoa, StructureRev};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
-use crate::ui::{UiCommand, UiCommands};
+use crate::ui::{
+    UiCommand, UiCommands, UiEvents, UiHover, UiPointerEvent, UiPointerKind, UiScroll,
+};
 
 /// Live entity counters maintained by lifecycle observers (no query needed).
 #[derive(Resource, Default, Clone, Copy)]
@@ -172,6 +174,7 @@ impl EngineWorld {
         app.init_resource::<ScriptEvents>();
         app.init_resource::<ScriptState>();
         app.init_resource::<UiCommands>();
+        app.init_resource::<UiEvents>();
         app.init_resource::<LayerMask>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
@@ -723,6 +726,69 @@ impl EngineWorld {
             .get_resource_mut::<UiCommands>()
             .map(|mut ui| ui.drain())
             .unwrap_or_default()
+    }
+
+    /// The current tick and its overflow epoch as one number: the stamp a
+    /// pointer action carries when the host queues it.
+    pub fn ui_tick(&self) -> u64 {
+        let tick = self.sim_tick();
+        (u64::from(tick.epoch) << 32) | u64::from(tick.tick)
+    }
+
+    /// Queue one discrete pointer action for the script, stamped with the
+    /// current tick. Called by a host that hit-tests its panel layer; host
+    /// display data, never part of the digest or a snapshot.
+    pub fn push_ui_pointer(
+        &mut self,
+        kind: UiPointerKind,
+        node: u32,
+        path: Vec<u32>,
+        x: f32,
+        y: f32,
+        button: u8,
+    ) {
+        let tick = self.ui_tick();
+        if let Some(mut events) = self.world_mut().get_resource_mut::<UiEvents>() {
+            events.push_pointer(UiPointerEvent {
+                kind,
+                node,
+                path,
+                x,
+                y,
+                tick,
+                button,
+            });
+        }
+    }
+
+    /// Replace the hover state a script diffs against.
+    pub fn set_ui_hover(&mut self, hover: Option<UiHover>) {
+        if let Some(mut events) = self.world_mut().get_resource_mut::<UiEvents>() {
+            events.set_hover(hover);
+        }
+    }
+
+    /// Record one scroll container's net offset.
+    pub fn set_ui_scroll(&mut self, scroll: UiScroll) {
+        if let Some(mut events) = self.world_mut().get_resource_mut::<UiEvents>() {
+            events.set_scroll(scroll);
+        }
+    }
+
+    /// Forget queued actions and both sides of the state diff (a UI context
+    /// swap: a new scene, script or play session).
+    pub fn clear_ui_events(&mut self) {
+        if let Some(mut events) = self.world_mut().get_resource_mut::<UiEvents>() {
+            events.clear();
+        }
+    }
+
+    /// Queued actions and drops since the last clear.
+    pub fn ui_event_counts(&self) -> (usize, u64) {
+        self.world()
+            .get_resource::<UiEvents>()
+            .map(|events| events.counts())
+            .unwrap_or((0, 0))
     }
 
     pub fn kill(&mut self, id: i64) {

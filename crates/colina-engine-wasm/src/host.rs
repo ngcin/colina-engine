@@ -33,7 +33,7 @@ use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, entity_hashes, AssetGuid, Camera2d, EditError, EntityHash, EntitySnapshot,
     GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload, SpriteTexture, StatsPayload,
-    TextureBinding, TextureSlots, DEFAULT_SEED,
+    TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 use glam::Vec2;
 use serde::Serialize;
@@ -491,6 +491,17 @@ impl EngineHost {
             );
             let started = js_sys::Date::now();
             ui.frame(text, &mut |image| resolve_ui_image(textures, image));
+            // The hover is state, not a queued event: the world mirrors it
+            // only when it moved, so sweeping a grid cannot flood anything.
+            if let Some(hover) = ui.take_hover_change() {
+                let (px, py) = ui.pointer().unwrap_or((0.0, 0.0));
+                sim.set_ui_hover(hover.map(|hit| UiHover {
+                    node: hit.node.0,
+                    path: hit.path.iter().map(|node| node.0).collect(),
+                    x: px,
+                    y: py,
+                }));
+            }
             self.ui_frame_ms = js_sys::Date::now() - started;
             text.finish(|page, width, height, rgba| {
                 view.upload_text_atlas(page, width, height, rgba)
@@ -1201,13 +1212,16 @@ impl EngineHost {
 
     /// The panel layer's state for host UI and the gates, as JSON text:
     /// `{"nodes":n,"panels":n,"labels":n,"images":n,"depth":n,"quads":n,
-    /// "glyphs":n,"commands":n,"refused":n,"scale":s,"frameMs":f,"errors":[…]}`.
+    /// "glyphs":n,"commands":n,"refused":n,"hover":id|null,"pressed":id|null,
+    /// "events":n,"eventDrops":n,"scale":s,"frameMs":f,"errors":[…]}`.
     /// The counts describe the last frame; `commands` and `refused` count
-    /// since the running script context started; `errors` keeps the newest
-    /// reasons a command or a frame failed.
+    /// since the running script context started; `hover` and `pressed` are
+    /// the pointer targets; `events` and `eventDrops` are the queued pointer
+    /// actions; `errors` keeps the newest reasons a command or a frame failed.
     pub fn ui_report(&self) -> String {
         let counts = self.ui.counts();
         let (commands, refused) = self.ui.commands();
+        let (events, event_drops) = self.sim.ui_event_counts();
         serde_json::json!({
             "nodes": counts.nodes,
             "panels": counts.panels,
@@ -1218,6 +1232,10 @@ impl EngineHost {
             "glyphs": counts.glyphs,
             "commands": commands,
             "refused": refused,
+            "hover": self.ui.hover_node(),
+            "pressed": self.ui.pressed_node(),
+            "events": events,
+            "eventDrops": event_drops,
             "scale": self.ui.scale(),
             "frameMs": self.ui_frame_ms,
             "errors": self.ui.errors(),
@@ -1226,13 +1244,117 @@ impl EngineHost {
     }
 
     /// Where the panel layer's last layout put a node: `[x, y, width, height]`
-    /// in logical pixels from the viewport's top-left, or `null` for the
-    /// root, a hidden node or an id nothing answers for.
+    /// in logical pixels from the viewport's top-left, ancestor scroll offsets
+    /// included; `null` for the root, a hidden node or an id nothing answers
+    /// for.
     pub fn ui_rect(&self, id: u32) -> JsValue {
         self.ui
             .rect(id)
             .and_then(|rect| to_js(&rect))
             .unwrap_or(JsValue::NULL)
+    }
+
+    /// Move the UI pointer (logical px from the canvas' top-left). The hover
+    /// follows on the next frame.
+    pub fn ui_pointer_move(&mut self, x: f64, y: f64) {
+        self.ui.pointer_move(x as f32, y as f32);
+    }
+
+    /// The UI pointer left the canvas.
+    pub fn ui_pointer_leave(&mut self) {
+        self.ui.pointer_leave();
+        self.push_hover_change();
+    }
+
+    /// A left press at a logical point. `true` when the panel layer took it —
+    /// the host must then not pick the world.
+    pub fn ui_pointer_down(&mut self, x: f64, y: f64) -> bool {
+        let Some(hit) = self.ui.pointer_down(x as f32, y as f32) else {
+            return false;
+        };
+        self.push_hover_change();
+        self.sim.push_ui_pointer(
+            UiPointerKind::Down,
+            hit.node.0,
+            hit.path.iter().map(|node| node.0).collect(),
+            x as f32,
+            y as f32,
+            0,
+        );
+        true
+    }
+
+    /// A left release at a logical point. `true` when the panel layer held
+    /// the press (the release belongs to it even if it lands elsewhere).
+    pub fn ui_pointer_up(&mut self, x: f64, y: f64) -> bool {
+        let Some(up) = self.ui.pointer_up(x as f32, y as f32) else {
+            return false;
+        };
+        self.push_hover_change();
+        let (node, path) = match &up.released {
+            Some(hit) => (
+                hit.node.0,
+                hit.path.iter().map(|node| node.0).collect::<Vec<_>>(),
+            ),
+            None => (0, Vec::new()),
+        };
+        self.sim
+            .push_ui_pointer(UiPointerKind::Up, node, path, x as f32, y as f32, 0);
+        if up.click {
+            if let Some(hit) = &up.released {
+                self.sim.push_ui_pointer(
+                    UiPointerKind::Click,
+                    hit.node.0,
+                    hit.path.iter().map(|node| node.0).collect(),
+                    x as f32,
+                    y as f32,
+                    0,
+                );
+            }
+        }
+        true
+    }
+
+    /// A cancelled pointer: the press is dropped without a click.
+    pub fn ui_pointer_cancel(&mut self) {
+        self.ui.pointer_cancel();
+    }
+
+    /// One wheel step over a logical point. `true` when a scroll container
+    /// took it — the host must then not zoom the camera.
+    pub fn ui_wheel(&mut self, x: f64, y: f64, dy: f64) -> bool {
+        let Some(outcome) = self.ui.wheel(x as f32, y as f32, dy as f32) else {
+            return false;
+        };
+        self.sim.set_ui_scroll(UiScroll {
+            node: outcome.node.0,
+            path: outcome.path.iter().map(|node| node.0).collect(),
+            x: x as f32,
+            y: y as f32,
+            offset: outcome.offset,
+        });
+        true
+    }
+
+    /// Mirror a hover change into the world, when the host-side state moved.
+    fn push_hover_change(&mut self) {
+        if let Some(hover) = self.ui.take_hover_change() {
+            let (x, y) = self.ui.pointer().unwrap_or((0.0, 0.0));
+            self.sim.set_ui_hover(hover.map(|hit| UiHover {
+                node: hit.node.0,
+                path: hit.path.iter().map(|node| node.0).collect(),
+                x,
+                y,
+            }));
+        }
+    }
+
+    /// A UI context is being replaced: drop the pointer state and both sides
+    /// of the input queues, so no stale hover or click survives into the new
+    /// script context.
+    fn reset_ui_input(&mut self) {
+        self.ui.clear_pointer();
+        self.sim.clear_ui_events();
     }
 
     /// Component registry export for host property panels: every component
@@ -1311,6 +1433,7 @@ impl EngineHost {
                 }
                 self.sim = sim;
                 self.ui.reset();
+                self.reset_ui_input();
                 self.selected = None;
                 self.apply_texture_slots();
                 inspect::load_report_json(&report)
@@ -1328,6 +1451,7 @@ impl EngineHost {
         self.script = ScriptSource::Boot;
         self.script_error = None;
         self.ui.reset();
+        self.reset_ui_input();
         self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
         self.apply_texture_slots();
@@ -1355,6 +1479,7 @@ impl EngineHost {
                 self.script_applies += 1;
                 self.script_error = None;
                 self.ui.reset();
+                self.reset_ui_input();
                 Ok(())
             }
             Err(error) => {
@@ -1477,9 +1602,13 @@ impl EngineHost {
         let session = AppSim::resume(world, self.script.src());
         // The session's script evaluates from the top, so it builds its own
         // panel layer: the authoring one is parked with its simulation, and
-        // the session starts from an empty tree at the same scale.
+        // the session starts from an empty tree at the same scale. Pointer
+        // state and both input queues park empty, so no click from before the
+        // session lands in it.
         let scale = f64::from(self.ui.scale());
-        let ui = std::mem::take(&mut self.ui);
+        let mut ui = std::mem::take(&mut self.ui);
+        ui.clear_pointer();
+        self.sim.clear_ui_events();
         self.ui.set_scale(scale);
         self.parked = Some(Parked {
             sim: std::mem::replace(&mut self.sim, session),
@@ -1489,6 +1618,7 @@ impl EngineHost {
             text_atlas,
             ui,
         });
+        self.reset_ui_input();
         self.selected = None;
         self.apply_texture_slots();
         play_enter_json(&PlayEnter {
@@ -1526,6 +1656,7 @@ impl EngineHost {
         self.sim = parked.sim;
         self.ui = parked.ui;
         self.ui.set_scale(scale);
+        self.reset_ui_input();
         self.selected = None;
         self.apply_texture_slots();
         // The exit reading is taken once the play simulation is gone.

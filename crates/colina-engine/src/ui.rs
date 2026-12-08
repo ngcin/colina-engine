@@ -1,8 +1,9 @@
-//! UI draw data and script commands for the runtime panel layer.
+//! UI draw data, script commands and script input for the runtime panel
+//! layer.
 //!
 //! The panel layer — a retained tree a host lays out and paints as
 //! screen-space quads over the world — is host display data. The engine core
-//! knows two things about it and nothing more:
+//! knows three things about it and nothing more:
 //!
 //! - [`UiQuad`] / [`UiCols`]: what one quad needs to be drawn. Like
 //!   [`TextQuad`](crate::TextQuad) it carries no font or GPU knowledge; the
@@ -10,10 +11,13 @@
 //! - [`UiCommands`]: what a script asked for through `engine.ui.*`. Scripts
 //!   never reach the tree (it belongs to the host), so every call becomes one
 //!   command in a bounded queue that the host drains after the sim step.
+//! - [`UiEvents`]: what the host's pointer did with that tree — discrete
+//!   `down` / `up` / `click` actions plus hover and scroll state that the
+//!   script takes through `engine.ui.events()`.
 //!
-//! A command never enters the ECS, a scene, a save or the state digest: the
-//! queue is a resource for ownership only, and a play session's world starts
-//! with an empty one.
+//! Neither channel enters the ECS, a scene, a save or the state digest: the
+//! queues are resources for ownership only, and a play session's world
+//! starts with empty ones.
 
 use std::collections::VecDeque;
 
@@ -194,6 +198,213 @@ impl UiCommands {
     }
 }
 
+/// What a queued pointer action is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiPointerKind {
+    Down,
+    Up,
+    Click,
+}
+
+/// The node the host last hit-tested under the cursor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiHover {
+    pub node: u32,
+    /// `node` first, then its ancestors; the root is excluded.
+    pub path: Vec<u32>,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// One scroll container's state after a wheel step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiScroll {
+    pub node: u32,
+    /// The container first, then its ancestors; the root is excluded.
+    pub path: Vec<u32>,
+    pub x: f32,
+    pub y: f32,
+    /// Net offsets, logical pixels.
+    pub offset: [f32; 2],
+}
+
+/// One discrete pointer action the host queued, stamped with its tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiPointerEvent {
+    pub kind: UiPointerKind,
+    pub node: u32,
+    pub path: Vec<u32>,
+    pub x: f32,
+    pub y: f32,
+    pub tick: u64,
+    pub button: u8,
+}
+
+/// The script-facing input channel of the panel layer: [`UiCommands`] in
+/// reverse.
+///
+/// The host pushes two things:
+/// - discrete pointer actions (`down` / `up` / `click`) into a bounded queue;
+///   a full queue drops the newest and counts it, as a human cannot produce
+///   them faster than a tick takes them;
+/// - state: the node under the cursor and each container's net scroll offset.
+///   Hovering across a grid and scrolling queue nothing, so stale pointer
+///   noise can never push a click out of the queue.
+///
+/// `engine.ui.events()` takes a batch. State is diffed against what was last
+/// reported: a changed hover becomes `leave` / `enter`, each container's net
+/// movement one `scroll`. State events carry the taking tick; queued actions
+/// keep their enqueue tick. Actions come after the state in the batch.
+#[derive(Resource, Default)]
+pub struct UiEvents {
+    queue: VecDeque<UiPointerEvent>,
+    dropped: u64,
+    hover: Option<UiHover>,
+    reported_hover: Option<UiHover>,
+    scrolls: Vec<UiScroll>,
+    /// Node and offset as of the last report; the diff base.
+    reported_scrolls: Vec<(u32, [f32; 2])>,
+}
+
+impl UiEvents {
+    /// Actions kept at most.
+    pub const CAPACITY: usize = 64;
+
+    /// Queue one action; `false` when the queue was full (the drop is
+    /// counted for the next report).
+    pub fn push_pointer(&mut self, event: UiPointerEvent) -> bool {
+        if self.queue.len() == Self::CAPACITY {
+            self.dropped += 1;
+            return false;
+        }
+        self.queue.push_back(event);
+        true
+    }
+
+    /// Replace the current hover state.
+    pub fn set_hover(&mut self, hover: Option<UiHover>) {
+        self.hover = hover;
+    }
+
+    /// Replace one container's scroll state.
+    pub fn set_scroll(&mut self, scroll: UiScroll) {
+        match self
+            .scrolls
+            .iter_mut()
+            .find(|state| state.node == scroll.node)
+        {
+            Some(slot) => *slot = scroll,
+            None => self.scrolls.push(scroll),
+        }
+    }
+
+    /// Queued actions and drops since the last clear.
+    pub fn counts(&self) -> (usize, u64) {
+        (self.queue.len(), self.dropped)
+    }
+
+    /// Forget queued actions and both sides of the state diff.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Take the batch as JSON text — state differences for `tick`, then the
+    /// queued actions in order — or an empty string when there is nothing to
+    /// report.
+    pub fn report(&mut self, tick: u64) -> String {
+        let mut events: Vec<serde_json::Value> = Vec::new();
+        if self.hover != self.reported_hover {
+            if let Some(old) = &self.reported_hover {
+                events.push(state_event(
+                    "leave", old.node, &old.path, old.x, old.y, tick,
+                ));
+            }
+            if let Some(new) = &self.hover {
+                events.push(state_event(
+                    "enter", new.node, &new.path, new.x, new.y, tick,
+                ));
+            }
+            self.reported_hover = self.hover.clone();
+        }
+        {
+            let Self {
+                scrolls,
+                reported_scrolls,
+                ..
+            } = self;
+            for current in scrolls.iter() {
+                let previous = reported_scrolls
+                    .iter()
+                    .find(|(node, _)| *node == current.node)
+                    .map(|(_, offset)| *offset)
+                    .unwrap_or([0.0; 2]);
+                let delta = [
+                    current.offset[0] - previous[0],
+                    current.offset[1] - previous[1],
+                ];
+                match reported_scrolls
+                    .iter_mut()
+                    .find(|(node, _)| *node == current.node)
+                {
+                    Some(slot) => slot.1 = current.offset,
+                    None => reported_scrolls.push((current.node, current.offset)),
+                }
+                if delta == [0.0, 0.0] {
+                    continue;
+                }
+                events.push(serde_json::json!({
+                    "type": "scroll",
+                    "node": current.node,
+                    "path": current.path,
+                    "x": current.x,
+                    "y": current.y,
+                    "tick": tick,
+                    "dx": delta[0],
+                    "dy": delta[1],
+                }));
+            }
+        }
+        if events.is_empty() && self.queue.is_empty() {
+            return String::new();
+        }
+        for event in self.queue.drain(..) {
+            events.push(serde_json::json!({
+                "type": match event.kind {
+                    UiPointerKind::Down => "down",
+                    UiPointerKind::Up => "up",
+                    UiPointerKind::Click => "click",
+                },
+                "node": event.node,
+                "path": event.path,
+                "x": event.x,
+                "y": event.y,
+                "tick": event.tick,
+                "button": event.button,
+            }));
+        }
+        serde_json::to_string(&events).unwrap_or_default()
+    }
+}
+
+/// One state-difference event object.
+fn state_event(
+    kind: &str,
+    node: u32,
+    path: &[u32],
+    x: f32,
+    y: f32,
+    tick: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": kind,
+        "node": node,
+        "path": path,
+        "x": x,
+        "y": y,
+        "tick": tick,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +477,127 @@ mod tests {
         // The refused add did not spend an id either: the next one continues
         // from where the applied commands stopped.
         assert_eq!(ui.add(0, "{}"), UiCommands::CAPACITY as u32 + 1);
+    }
+
+    fn hover(node: u32, path: &[u32]) -> UiHover {
+        UiHover {
+            node,
+            path: path.to_vec(),
+            x: 1.0,
+            y: 2.0,
+        }
+    }
+
+    fn action(kind: UiPointerKind, node: u32) -> UiPointerEvent {
+        UiPointerEvent {
+            kind,
+            node,
+            path: vec![node],
+            x: 3.0,
+            y: 4.0,
+            tick: 7,
+            button: 0,
+        }
+    }
+
+    fn report_events(events: &mut UiEvents, tick: u64) -> Vec<serde_json::Value> {
+        serde_json::from_str(&events.report(tick)).expect("report is JSON")
+    }
+
+    #[test]
+    fn state_diffs_and_actions_arrive_in_one_batch_once() {
+        let mut events = UiEvents::default();
+        events.set_hover(Some(hover(5, &[5, 2])));
+        events.set_scroll(UiScroll {
+            node: 9,
+            path: vec![9],
+            x: 3.0,
+            y: 4.0,
+            offset: [0.0, 30.0],
+        });
+        assert!(events.push_pointer(action(UiPointerKind::Down, 5)));
+        let parsed = report_events(&mut events, 100);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0]["type"], "enter");
+        assert_eq!(parsed[0]["node"], 5);
+        assert_eq!(parsed[0]["path"], serde_json::json!([5, 2]));
+        assert_eq!(parsed[0]["tick"], 100, "state carries the taking tick");
+        assert_eq!(parsed[1]["type"], "scroll");
+        assert_eq!(parsed[1]["dx"], 0.0);
+        assert_eq!(parsed[1]["dy"], 30.0);
+        assert_eq!(parsed[2]["type"], "down");
+        assert_eq!(parsed[2]["tick"], 7, "an action keeps its enqueue tick");
+        assert_eq!(parsed[2]["button"], 0);
+        // Nothing new from the same state.
+        assert_eq!(events.report(101), "");
+        // Actions queue again, without a state echo.
+        assert!(events.push_pointer(action(UiPointerKind::Click, 5)));
+        let again = report_events(&mut events, 102);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0]["type"], "click");
+    }
+
+    #[test]
+    fn hover_changes_are_reported_as_net_leave_then_enter() {
+        let mut events = UiEvents::default();
+        events.set_hover(Some(hover(1, &[1])));
+        assert!(events.report(10).contains("\"enter\""));
+        events.set_hover(Some(hover(2, &[2])));
+        let second = report_events(&mut events, 11);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0]["type"], "leave");
+        assert_eq!(second[0]["node"], 1);
+        assert_eq!(second[1]["type"], "enter");
+        assert_eq!(second[1]["node"], 2);
+        events.set_hover(None);
+        let third = report_events(&mut events, 12);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0]["type"], "leave");
+    }
+
+    #[test]
+    fn scrolling_two_containers_reports_one_net_delta_each() {
+        let mut events = UiEvents::default();
+        let scroll = |node: u32, y: f32| UiScroll {
+            node,
+            path: vec![node],
+            x: 0.0,
+            y: 0.0,
+            offset: [0.0, y],
+        };
+        events.set_scroll(scroll(3, 10.0));
+        events.set_scroll(scroll(4, 5.0));
+        let first = report_events(&mut events, 1);
+        assert_eq!(first.len(), 2);
+        // Net movement between reports: 3 goes back to zero, 4 moves on.
+        events.set_scroll(scroll(3, 0.0));
+        events.set_scroll(scroll(4, 8.0));
+        let second = report_events(&mut events, 2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0]["node"], 3);
+        assert_eq!(second[0]["dy"], -10.0);
+        assert_eq!(second[1]["node"], 4);
+        assert_eq!(second[1]["dy"], 3.0);
+        // A state that did not move emits nothing.
+        events.set_scroll(scroll(3, 0.0));
+        assert_eq!(events.report(3), "");
+    }
+
+    #[test]
+    fn a_full_action_queue_drops_the_newest_and_clear_resets_state() {
+        let mut events = UiEvents::default();
+        for _ in 0..UiEvents::CAPACITY {
+            assert!(events.push_pointer(action(UiPointerKind::Click, 1)));
+        }
+        assert!(!events.push_pointer(action(UiPointerKind::Click, 1)));
+        assert_eq!(events.counts(), (UiEvents::CAPACITY, 1));
+        events.set_hover(Some(hover(1, &[1])));
+        events.clear();
+        assert_eq!(events.counts(), (0, 0));
+        assert_eq!(
+            events.report(5),
+            "",
+            "clear also forgets the reported states"
+        );
     }
 }

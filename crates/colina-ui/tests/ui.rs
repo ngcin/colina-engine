@@ -1294,3 +1294,298 @@ fn text_align_and_span_defaults_reach_the_text_stack() {
     assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 200.0, 40.0]));
     assert_eq!(text.seen.last().unwrap().len(), 1);
 }
+
+#[test]
+fn hit_test_finds_the_topmost_later_sibling() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    let abs = serde_json::json!({
+        "position": "absolute", "inset": [0, "auto", "auto", 0],
+        "width": 100, "height": 50
+    });
+    let mut first = abs.clone();
+    first["bg"] = serde_json::json!("#FF0000");
+    let mut second = abs.clone();
+    second["bg"] = serde_json::json!("#00FF00");
+    add_panel(&mut tree, 1, 0, first);
+    add_panel(&mut tree, 2, 0, second);
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(
+        tree.hit_test(10.0, 10.0).map(|hit| hit.node),
+        Some(UiNode(2)),
+        "the later sibling is painted on top"
+    );
+    assert!(tree.hit_test(500.0, 10.0).is_none(), "outside the viewport");
+}
+
+#[test]
+fn transparent_panels_pass_the_pointer_through_and_labels_take_it() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "position": "absolute", "inset": [0, "auto", "auto", 0],
+            "width": 100, "height": 50
+        }),
+    );
+    add_label(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 30, "height": 10, "px": 10, "lineHeight": 1 }),
+        "ok",
+    );
+    add_label(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "width": 30, "height": 10, "px": 10, "lineHeight": 1 }),
+        "",
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    let hit = tree
+        .hit_test(10.0, 5.0)
+        .expect("the label paints and takes it");
+    assert_eq!(hit.node, UiNode(2));
+    assert_eq!(hit.path, vec![UiNode(2), UiNode(1)]);
+    assert!(
+        tree.hit_test(60.0, 30.0).is_none(),
+        "the transparent panel and the empty label pass through"
+    );
+    tree.set_style(UiNode(1), patch(serde_json::json!({ "bg": "#101010" })))
+        .expect("fill");
+    tree.layout(&mut text);
+    assert_eq!(
+        tree.hit_test(60.0, 30.0).map(|hit| hit.node),
+        Some(UiNode(1)),
+        "a visible fill makes the panel itself interactive"
+    );
+}
+
+#[test]
+fn clipped_children_are_not_hittable() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "position": "absolute", "inset": [0, "auto", "auto", 0],
+            "width": 100, "height": 100, "overflow": "hidden", "bg": "#101010"
+        }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({
+            "position": "absolute", "inset": [80, "auto", "auto", 80],
+            "width": 100, "height": 100, "bg": "#FF0000"
+        }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), Some([80.0, 80.0, 100.0, 100.0]));
+    assert_eq!(
+        tree.hit_test(90.0, 90.0).map(|hit| hit.node),
+        Some(UiNode(2)),
+        "inside both, the child is on top"
+    );
+    assert_eq!(
+        tree.hit_test(50.0, 50.0).map(|hit| hit.node),
+        Some(UiNode(1)),
+        "the parent's own fill answers where no child is"
+    );
+    assert!(
+        tree.hit_test(120.0, 120.0).is_none(),
+        "the child is clipped to the parent's padding box, and the point is outside the parent"
+    );
+    assert!(tree.hit_test(180.0, 50.0).is_none(), "outside the parent");
+}
+
+#[test]
+fn a_visible_panel_with_a_hidden_subtree_is_still_hittable() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 50, "bg": "#101010" }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 20, "height": 20, "bg": "#FF0000", "display": "none" }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), None);
+    assert_eq!(
+        tree.hit_test(10.0, 10.0).map(|hit| hit.node),
+        Some(UiNode(1))
+    );
+}
+
+#[test]
+fn a_wheel_scrolls_the_nearest_container_and_children_move_with_it() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "position": "absolute", "inset": [0, "auto", "auto", 0],
+            "width": 100, "height": 40, "direction": "column",
+            "overflow": "scroll", "bg": "#101010"
+        }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 100, "height": 120, "shrink": 0, "bg": "#202020" }),
+    );
+    add_label(
+        &mut tree,
+        3,
+        2,
+        serde_json::json!({ "width": 100, "height": 10, "px": 10, "lineHeight": 1 }),
+        "row",
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, 0.0, 100.0, 120.0]));
+
+    let outcome = tree
+        .scroll_wheel(50.0, 20.0, 0.0, 30.0)
+        .expect("a container is under the wheel");
+    assert_eq!(outcome.node, UiNode(1));
+    assert_eq!(outcome.path, vec![UiNode(1)]);
+    assert_eq!(outcome.applied, [0.0, 30.0]);
+    assert_eq!(outcome.offset, [0.0, 30.0]);
+    assert_eq!(tree.scroll_offset(UiNode(1)), Some([0.0, 30.0]));
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, -30.0, 100.0, 120.0]));
+    assert_eq!(
+        tree.hit_test(50.0, 5.0).map(|hit| hit.node),
+        Some(UiNode(2)),
+        "the row scrolled away; the panel is under the point"
+    );
+
+    let end = tree
+        .scroll_wheel(50.0, 20.0, 0.0, 1000.0)
+        .expect("an end clamp is still consumed");
+    assert_eq!(end.applied, [0.0, 50.0]);
+    assert_eq!(end.offset, [0.0, 80.0]);
+    let stuck = tree
+        .scroll_wheel(50.0, 20.0, 0.0, 10.0)
+        .expect("still consumed at the end");
+    assert_eq!(stuck.applied, [0.0, 0.0]);
+    assert_eq!(stuck.offset, [0.0, 80.0]);
+
+    assert!(
+        tree.scroll_wheel(300.0, 300.0, 0.0, 10.0).is_none(),
+        "not over a container"
+    );
+}
+
+#[test]
+fn shrinking_content_clamps_the_scroll_offset() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "position": "absolute", "inset": [0, "auto", "auto", 0],
+            "width": 100, "height": 40, "direction": "column",
+            "overflow": "scroll", "bg": "#101010"
+        }),
+    );
+    add_panel(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 100, "height": 120, "shrink": 0 }),
+    );
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(
+        tree.scroll_wheel(10.0, 10.0, 0.0, 80.0)
+            .expect("scrolls to the end")
+            .offset,
+        [0.0, 80.0]
+    );
+    tree.set_style(UiNode(2), patch(serde_json::json!({ "height": 50 })))
+        .expect("shrink");
+    tree.layout(&mut text);
+    assert_eq!(tree.scroll_offset(UiNode(1)), Some([0.0, 10.0]));
+    assert_eq!(tree.rect(UiNode(2)), Some([0.0, -10.0, 100.0, 50.0]));
+}
+
+#[test]
+fn scroll_belongs_to_a_panel() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    let error = tree
+        .add(
+            UiNode(1),
+            UiNode(0),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "overflow": "scroll" })),
+                text: Some(UiContent::Plain("x".to_owned())),
+                ..UiNodeAdd::default()
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("scroll"), "{error}");
+}
+
+#[test]
+fn a_row_at_the_end_of_a_scrolled_container_is_hittable() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(400.0, 300.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "position": "absolute", "inset": [16, 16, "auto", "auto"],
+            "width": 200, "height": 120, "direction": "column",
+            "overflow": "scroll", "bg": "#101010", "border": "#FFFFFF", "borderWidth": 1
+        }),
+    );
+    for i in 0..10u32 {
+        add_panel(
+            &mut tree,
+            2 + i,
+            1,
+            serde_json::json!({ "width": "100%", "height": 32, "shrink": 0, "bg": "#222833" }),
+        );
+    }
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    let end = tree
+        .scroll_wheel(200.0, 50.0, 0.0, 1000.0)
+        .expect("scrolled to the end");
+    assert_eq!(end.offset, [0.0, 202.0]);
+    assert_eq!(
+        tree.rect(UiNode(11)),
+        Some([185.0, 103.0, 198.0, 32.0]),
+        "the last row sits at the bottom of the viewport"
+    );
+    let hit = tree
+        .hit_test(200.0, 119.0)
+        .expect("the revealed row is hit");
+    assert_eq!(hit.node, UiNode(11));
+    assert_eq!(hit.path, vec![UiNode(11), UiNode(1)]);
+}

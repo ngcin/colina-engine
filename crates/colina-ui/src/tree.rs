@@ -53,6 +53,29 @@ pub struct UiCounts {
     pub glyphs: usize,
 }
 
+/// Where a pointer lands: the topmost interactive node under it and that
+/// node's ancestor chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiHit {
+    /// The hit node.
+    pub node: UiNode,
+    /// `node` first, then its ancestors; the root is excluded.
+    pub path: Vec<UiNode>,
+}
+
+/// One wheel step applied to a scroll container.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollOutcome {
+    /// The container the wheel scrolled.
+    pub node: UiNode,
+    /// The container first, then its ancestors; the root is excluded.
+    pub path: Vec<UiNode>,
+    /// What the offsets actually moved by (zero at a clamp).
+    pub applied: [f32; 2],
+    /// The container's offsets after the step.
+    pub offset: [f32; 2],
+}
+
 /// What a node holds and paints.
 enum NodeContent {
     Panel,
@@ -78,8 +101,13 @@ struct Node {
     style: UiStyle,
     children: Vec<UiNode>,
     depth: usize,
-    /// The last layout's border box, absolute and in logical pixels.
+    /// The last collection's border box on screen: layout plus every
+    /// ancestor scroll offset, in logical pixels.
     rect: [f32; 4],
+    /// Scroll offset in logical pixels; zero on a node that does not scroll.
+    scroll: [f32; 2],
+    /// Scrollable content extent from the last collection; zero otherwise.
+    content_size: [f32; 2],
     /// Whether the node and all of its ancestors are shown.
     visible: bool,
     /// Whether the last layout placed the node (it did unless it is hidden).
@@ -222,6 +250,8 @@ impl UiTree {
             children: Vec::new(),
             depth,
             rect: [0.0; 4],
+            scroll: [0.0; 2],
+            content_size: [0.0; 2],
             visible: false,
             laid_out: false,
             text_failed: false,
@@ -453,11 +483,13 @@ impl UiTree {
     /// a node's fill, its children, then its border — so a bordered panel
     /// covers the edge its content might overlap. A node with a transparent
     /// fill, no border and nothing to show paints no quad. Children that
-    /// outgrow a `hidden` node's padding box are cut off at it (the cut is a
-    /// rectangle; rounded corners never cut). A label's lines start at the
-    /// top-left of its content box, sit in it by `textAlign`, and are always
-    /// cut off at it; each icon span paints `image` where the text left a
-    /// box for it, as `images` resolved it. Paint stops at [`MAX_QUADS`].
+    /// outgrow a `hidden` or `scroll` node's padding box are cut off at it
+    /// (the cut is a rectangle; rounded corners never cut); a `scroll` node's
+    /// children already carry its offset in their rectangles. A label's lines
+    /// start at the top-left of its content box, sit in it by `textAlign`, and
+    /// are always cut off at it; each icon span paints `image` where the text
+    /// left a box for it, as `images` resolved it. Paint stops at
+    /// [`MAX_QUADS`].
     pub fn paint(
         &mut self,
         scale: f32,
@@ -506,9 +538,10 @@ impl UiTree {
         }
     }
 
-    /// Where the last layout put a live node: `x, y, width, height` in
-    /// logical pixels from the top-left of the viewport, border box
-    /// included. `None` for the root, a hidden node and an unknown id.
+    /// Where a live node sits on screen: `x, y, width, height` in logical
+    /// pixels from the top-left of the viewport, border box included, with
+    /// every ancestor scroll offset applied. `None` for the root, a hidden
+    /// node and an unknown id.
     pub fn rect(&self, id: UiNode) -> Option<[f32; 4]> {
         if id.0 == 0 {
             return None;
@@ -519,6 +552,130 @@ impl UiTree {
             return None;
         }
         Some(node.rect)
+    }
+
+    /// A live node's scroll offset in logical pixels; `[0, 0]` on a node that
+    /// does not scroll.
+    pub fn scroll_offset(&self, id: UiNode) -> Option<[f32; 2]> {
+        if id.0 == 0 {
+            return None;
+        }
+        self.live_index(id).map(|index| self.nodes[index].scroll)
+    }
+
+    /// The topmost interactive node under a logical point, with its ancestor
+    /// chain (`node` first, root excluded). A node is interactive when it
+    /// paints something: a panel with a visible fill or border, a label with
+    /// a paintable span, or an image. A transparent borderless panel passes
+    /// the pointer through to what is below it.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<UiHit> {
+        if !self.laid_out || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let path = self.find_path((x, y), true)?;
+        Some(UiHit {
+            node: path[0],
+            path,
+        })
+    }
+
+    /// Scroll the nearest scroll container under the point by `dx, dy`
+    /// logical pixels. The lookup walks the interactive hit's chain; a point
+    /// with no interactive node still reaches a container through the
+    /// topmost laid-out node, so a container's gaps scroll too. `Some` means
+    /// a container is there — the wheel is consumed even at an end — and
+    /// `None` means the pointer is not over one.
+    pub fn scroll_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> Option<ScrollOutcome> {
+        if !self.laid_out || !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite()
+        {
+            return None;
+        }
+        let point = (x, y);
+        let mut chain = self
+            .find_path(point, true)
+            .or_else(|| self.find_path(point, false))?;
+        let at = chain.iter().position(|id| {
+            self.by_id
+                .get(id)
+                .is_some_and(|index| self.nodes[*index].style.scrolls())
+        })?;
+        chain = chain.split_off(at);
+        let id = chain[0];
+        let index = self.by_id[&id];
+        let padding = padding_box(
+            self.nodes[index].rect,
+            self.nodes[index].style.border_width(),
+        );
+        let content = self.nodes[index].content_size;
+        let max = [
+            (content[0] - padding[2].max(0.0)).max(0.0),
+            (content[1] - padding[3].max(0.0)).max(0.0),
+        ];
+        let old = self.nodes[index].scroll;
+        let next = [
+            (old[0] + dx).clamp(0.0, max[0]),
+            (old[1] + dy).clamp(0.0, max[1]),
+        ];
+        let applied = [next[0] - old[0], next[1] - old[1]];
+        if applied != [0.0, 0.0] {
+            self.nodes[index].scroll = next;
+            self.collect_layouts();
+        }
+        Some(ScrollOutcome {
+            node: id,
+            path: chain,
+            applied,
+            offset: next,
+        })
+    }
+
+    /// The ancestor chain of the topmost node under the point; `interactive`
+    /// limits it to nodes that paint something. `path[0]` is the node itself,
+    /// the root excluded.
+    fn find_path(&self, point: (f32, f32), interactive: bool) -> Option<Vec<UiNode>> {
+        let root = self.root_rect;
+        let clip = [root[0], root[1], root[0] + root[2], root[1] + root[3]];
+        for &child in self.root_children.iter().rev() {
+            if let Some(path) = self.hit_in(child, point, clip, interactive) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn hit_in(
+        &self,
+        id: UiNode,
+        point: (f32, f32),
+        clip: [f32; 4],
+        interactive: bool,
+    ) -> Option<Vec<UiNode>> {
+        let index = self.by_id.get(&id).copied()?;
+        let node = &self.nodes[index];
+        if !node.visible || !node.laid_out {
+            return None;
+        }
+        // Children are clipped to the padding box, which lies inside the
+        // node's border box: a point outside either cannot land in the
+        // subtree.
+        if !rect_contains(node.rect, point) || !clip_contains(clip, point) {
+            return None;
+        }
+        let child_clip = if node.style.clips_children() {
+            intersect(clip, padding_clip(node.rect, node.style.border_width()))
+        } else {
+            clip
+        };
+        for &child in node.children.iter().rev() {
+            if let Some(mut path) = self.hit_in(child, point, child_clip, interactive) {
+                path.push(id);
+                return Some(path);
+            }
+        }
+        if !interactive || paints(node) {
+            return Some(vec![id]);
+        }
+        None
     }
 
     pub fn counts(&self) -> UiCounts {
@@ -608,16 +765,23 @@ impl UiTree {
         self.nodes[index].style = UiStylePatch::default();
         self.nodes[index].children = Vec::new();
         self.nodes[index].rect = [0.0; 4];
+        self.nodes[index].scroll = [0.0; 2];
+        self.nodes[index].content_size = [0.0; 2];
         self.nodes[index].visible = false;
         self.nodes[index].laid_out = false;
         self.nodes[index].text_failed = false;
     }
 
-    /// Read every laid-out node's absolute rectangle from taffy; return the
+    /// Read every laid-out node's screen rectangle from taffy, update the
+    /// scrollable extents, clamp scroll offsets against them, and read once
+    /// more when a clamp moved an offset. Labels are not measured again: this
+    /// runs on its own after a scroll, with the tree clean. Returns the
     /// deepest level.
     fn collect_layouts(&mut self) -> usize {
         let children = std::mem::take(&mut self.root_children);
-        let max_depth = {
+        let mut max_depth;
+        let clamped;
+        {
             let Self {
                 taffy,
                 nodes,
@@ -632,9 +796,28 @@ impl UiTree {
                 errors,
                 max_depth: 0,
             };
-            reader.visit(&children, true, (0.0, 0.0), 0);
-            reader.max_depth
-        };
+            reader.visit(None, &children, true, (0.0, 0.0), (0.0, 0.0), 0);
+            max_depth = reader.max_depth;
+            clamped = reader.clamp_scrolls();
+        }
+        if clamped {
+            let Self {
+                taffy,
+                nodes,
+                by_id,
+                errors,
+                ..
+            } = self;
+            let mut reader = LayoutRead {
+                taffy,
+                nodes,
+                by_id,
+                errors,
+                max_depth: 0,
+            };
+            reader.visit(None, &children, true, (0.0, 0.0), (0.0, 0.0), 0);
+            max_depth = reader.max_depth;
+        }
         self.root_children = children;
         max_depth
     }
@@ -663,7 +846,7 @@ impl UiTree {
     }
 }
 
-/// Visits every node under the root and stores its absolute rectangle.
+/// Visits every node under the root and stores its screen rectangle.
 struct LayoutRead<'a> {
     taffy: &'a TaffyTree<usize>,
     nodes: &'a mut [Node],
@@ -675,9 +858,11 @@ struct LayoutRead<'a> {
 impl LayoutRead<'_> {
     fn visit(
         &mut self,
+        parent: Option<usize>,
         children: &[UiNode],
         parent_visible: bool,
         parent_abs: (f32, f32),
+        parent_scroll: (f32, f32),
         parent_depth: usize,
     ) {
         for &child in children {
@@ -696,25 +881,80 @@ impl LayoutRead<'_> {
                 }
             };
             let abs = (
-                parent_abs.0 + layout.location.x,
-                parent_abs.1 + layout.location.y,
+                parent_abs.0 + layout.location.x - parent_scroll.0,
+                parent_abs.1 + layout.location.y - parent_scroll.1,
             );
             let visible = parent_visible && shown;
             let depth = parent_depth + 1;
-            {
+            let scroll = {
                 let node = &mut self.nodes[index];
                 node.rect = [abs.0, abs.1, layout.size.width, layout.size.height];
                 node.visible = visible;
                 node.laid_out = visible;
                 node.depth = depth;
-            }
+                (node.scroll[0], node.scroll[1])
+            };
             self.max_depth = self.max_depth.max(depth);
             let grandchildren = std::mem::take(&mut self.nodes[index].children);
             if !grandchildren.is_empty() {
-                self.visit(&grandchildren, visible, abs, depth);
+                self.visit(Some(index), &grandchildren, visible, abs, scroll, depth);
             }
             self.nodes[index].children = grandchildren;
         }
+        if let Some(index) = parent {
+            self.collect_content(index, children);
+        }
+    }
+
+    /// The scrollable extent of `index` from its direct children: their
+    /// laid-out right/bottom edges over the padding box origin, with the
+    /// node's own scroll added back so the value does not move when it
+    /// scrolls.
+    fn collect_content(&mut self, index: usize, children: &[UiNode]) {
+        let node = &self.nodes[index];
+        if !node.style.scrolls() {
+            return;
+        }
+        let border = node.style.border_width();
+        let origin = (node.rect[0] + border, node.rect[1] + border);
+        let scroll = node.scroll;
+        let mut extent = (0.0_f32, 0.0_f32);
+        for &child in children {
+            let Some(child_index) = self.by_id.get(&child).copied() else {
+                continue;
+            };
+            let rect = self.nodes[child_index].rect;
+            extent.0 = extent.0.max(rect[0] + rect[2] - origin.0 + scroll[0]);
+            extent.1 = extent.1.max(rect[1] + rect[3] - origin.1 + scroll[1]);
+        }
+        self.nodes[index].content_size = [extent.0.max(0.0), extent.1.max(0.0)];
+    }
+
+    /// Keep every scroll offset inside its content. Returns whether any
+    /// offset moved.
+    fn clamp_scrolls(&mut self) -> bool {
+        let mut clamped = false;
+        for node in self.nodes.iter_mut() {
+            if !node.style.scrolls() {
+                node.scroll = [0.0; 2];
+                node.content_size = [0.0; 2];
+                continue;
+            }
+            let padding = padding_box(node.rect, node.style.border_width());
+            let max = [
+                (node.content_size[0] - padding[2].max(0.0)).max(0.0),
+                (node.content_size[1] - padding[3].max(0.0)).max(0.0),
+            ];
+            let next = [
+                node.scroll[0].clamp(0.0, max[0]),
+                node.scroll[1].clamp(0.0, max[1]),
+            ];
+            if next != node.scroll {
+                node.scroll = next;
+                clamped = true;
+            }
+        }
+        clamped
     }
 }
 
@@ -1235,6 +1475,18 @@ fn padding_box(rect: [f32; 4], border_width: f32) -> [f32; 4] {
     ]
 }
 
+/// The padding box as an `x0, y0, x1, y1` clip — the format [`intersect`]
+/// and the hit test use.
+fn padding_clip(rect: [f32; 4], border_width: f32) -> [f32; 4] {
+    let padding = padding_box(rect, border_width);
+    [
+        padding[0],
+        padding[1],
+        padding[0] + padding[2],
+        padding[1] + padding[3],
+    ]
+}
+
 /// A border box reduced by the border width and the padding: the content box.
 fn content_box(rect: [f32; 4], border_width: f32, padding: UiEdges) -> [f32; 4] {
     let [top, right, bottom, left] = padding.0;
@@ -1244,6 +1496,36 @@ fn content_box(rect: [f32; 4], border_width: f32, padding: UiEdges) -> [f32; 4] 
         rect[2] - (border_width + left) - (border_width + right),
         rect[3] - (border_width + top) - (border_width + bottom),
     ]
+}
+
+/// A `x0, y0, x1, y1` clip contains the point.
+fn clip_contains(clip: [f32; 4], point: (f32, f32)) -> bool {
+    point.0 >= clip[0] && point.0 < clip[2] && point.1 >= clip[1] && point.1 < clip[3]
+}
+
+/// Whether a node paints anything: a panel with a visible fill or border, a
+/// label with a paintable span, or an image (which the host resolves).
+fn paints(node: &Node) -> bool {
+    match &node.content {
+        NodeContent::Panel => {
+            node.style.bg().0[3] > 0.0
+                || (node.style.border_color().0[3] > 0.0 && node.style.border_width() > 0.0)
+        }
+        NodeContent::Label(spans) => spans.iter().any(|span| match span {
+            UiSpan::Text { text, .. } => !text.is_empty(),
+            UiSpan::Icon { .. } => true,
+        }),
+        NodeContent::Image(_) => true,
+    }
+}
+
+/// A logical `x, y, width, height` box contains the point (top-left
+/// inclusive, bottom-right exclusive).
+fn rect_contains(rect: [f32; 4], point: (f32, f32)) -> bool {
+    point.0 >= rect[0]
+        && point.0 < rect[0] + rect[2]
+        && point.1 >= rect[1]
+        && point.1 < rect[1] + rect[3]
 }
 
 /// A logical `x, y, width, height` to rounded surface pixels.

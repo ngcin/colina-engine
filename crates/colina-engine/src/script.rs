@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
-use crate::ui::{UiCommands, UiEdit};
+use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
 /// Bounded sink for `engine.log(msg)`. Hosts without a stdout (the wasm build) <!-- libm-exempt: script API doc line, not a math call -->
@@ -164,6 +164,11 @@ pub trait ScriptApi {
     /// `engine.ui.<edit>(id, payloadJson) -> bool`: queue one edit of a node
     /// the script added; `false` when the command was refused.
     fn api_ui_edit(&mut self, edit: UiEdit, id: u32, payload: Option<&str>) -> bool;
+    /// `engine.ui.events() -> JSON text`: the pointer batch since the last
+    /// call — hover and scroll state differences for the taking tick, then
+    /// the queued down/up/click actions in order; an empty string when there
+    /// is nothing to report.
+    fn api_ui_events(&mut self) -> String;
     /// `engine.state.declare(defaults)`: replace the declared field schema and
     /// return the current values as a JSON object (`{name: value}`). A field
     /// that survives with the same kind keeps its value. Errors are English
@@ -239,6 +244,14 @@ impl ScriptApi for EngineWorld {
         self.world_mut()
             .get_resource_mut::<UiCommands>()
             .is_some_and(|mut ui| ui.edit(edit, id, payload))
+    }
+
+    fn api_ui_events(&mut self) -> String {
+        let tick = self.ui_tick();
+        self.world_mut()
+            .get_resource_mut::<UiEvents>()
+            .map(|mut events| events.report(tick))
+            .unwrap_or_default()
     }
 
     fn api_state_declare(&mut self, json: &str) -> Result<String, String> {

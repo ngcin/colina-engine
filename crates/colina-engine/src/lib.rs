@@ -89,5 +89,8 @@ pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
     GlobalTransform, LocalTransform, TransformError,
 };
-pub use ui::{UiCols, UiCommand, UiCommands, UiEdit, UiOp, UiQuad, UiTexture};
+pub use ui::{
+    UiCols, UiCommand, UiCommands, UiEdit, UiEvents, UiHover, UiOp, UiPointerEvent, UiPointerKind,
+    UiQuad, UiScroll, UiTexture,
+};
 pub use world::{EngineWorld, LocalIdAllocator, SpawnCounter};

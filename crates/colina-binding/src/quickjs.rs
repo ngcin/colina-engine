@@ -161,15 +161,19 @@ const EMIT_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.ui.*`: the public table over two natives that take JSON. The shim
+/// `engine.ui.*`: the public table over the natives that take JSON. The shim
 /// checks the shape of every argument — a wrong one is a script error, caught
 /// and counted like any other — and an add that the queue refused throws,
-/// because a script needs its handle the moment it asks.
+/// because a script needs its handle the moment it asks. `events()` takes the
+/// pointer batch since the last call; an empty batch answers one frozen array
+/// so a script polling every tick allocates nothing.
 const UI_SHIM: &str = r#"{
     const ui = engine.ui;
-    const add = ui._add, edit = ui._set;
+    const add = ui._add, edit = ui._set, takeEvents = ui._events;
     delete ui._add;
     delete ui._set;
+    delete ui._events;
+    const EMPTY = Object.freeze([]);
     const STYLE = 0, TEXT = 1, IMAGE = 2, REMOVE = 3;
     const id = (value, call, name) => {
         if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4294967295) {
@@ -201,6 +205,10 @@ const UI_SHIM: &str = r#"{
     ui.text = (node, content) => edit(TEXT, id(node, "text", "id"), JSON.stringify(text(content, "text")));
     ui.setImage = (node, image) => edit(IMAGE, id(node, "setImage", "id"), JSON.stringify(object(image, "setImage", "image")));
     ui.remove = (node) => edit(REMOVE, id(node, "remove", "id"), null);
+    ui.events = () => {
+        const json = takeEvents();
+        return json === "" ? EMPTY : JSON.parse(json);
+    };
 }
 "#;
 
@@ -613,9 +621,10 @@ impl QuickJsVm {
                 table.set("emit", f)?;
             }
 
-            // `engine.ui.*`: two natives that take a parent or node id and
-            // JSON; the shim installed below gives them their script-facing
-            // shapes and checks every argument.
+            // `engine.ui.*`: three natives — one takes a parent id and JSON,
+            // one takes a node id and JSON, one takes nothing and returns the
+            // input batch. The shim installed below gives them their
+            // script-facing shapes and checks every argument.
             let ui = Object::new(ctx.clone())?;
             {
                 let api = Rc::clone(&api);
@@ -658,6 +667,15 @@ impl QuickJsVm {
                     },
                 )?;
                 ui.set("_set", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move || -> String {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_ui_events()
+                })?;
+                ui.set("_events", f)?;
             }
             table.set("ui", ui)?;
 

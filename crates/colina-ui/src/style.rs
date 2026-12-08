@@ -272,14 +272,16 @@ pub enum UiAlign {
     Stretch,
 }
 
-/// Whether children that outgrow a node's padding box are cut off. JSON:
-/// `"visible"` or `"hidden"`.
+/// Whether children that outgrow a node's padding box are cut off, and
+/// whether the node scrolls them. JSON: `"visible"`, `"hidden"` or
+/// `"scroll"` (a panel only).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UiOverflow {
     #[default]
     Visible,
     Hidden,
+    Scroll,
 }
 
 /// One image: an asset the host resolves by name, and the rectangle of it to
@@ -578,6 +580,9 @@ impl UiStylePatch {
             || self.gap.is_some()
             || self.gapRow.is_some()
             || self.gapColumn.is_some();
+        if self.overflow == Some(UiOverflow::Scroll) && kind != UiKind::Panel {
+            return Err("overflow: scroll belongs to a panel".to_owned());
+        }
         match kind {
             UiKind::Panel => {
                 if has_text_fields {
@@ -615,7 +620,15 @@ impl UiStylePatch {
     }
 
     pub fn clips_children(&self) -> bool {
-        self.overflow.unwrap_or_default() == UiOverflow::Hidden
+        matches!(
+            self.overflow.unwrap_or_default(),
+            UiOverflow::Hidden | UiOverflow::Scroll
+        )
+    }
+
+    /// Whether a wheel over this node scrolls its children.
+    pub fn scrolls(&self) -> bool {
+        self.overflow.unwrap_or_default() == UiOverflow::Scroll
     }
 
     pub fn bg(&self) -> UiColor {

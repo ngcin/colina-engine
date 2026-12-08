@@ -212,3 +212,68 @@ fn a_new_script_context_never_reuses_an_id() {
         "the id space belongs to the world, not to the script"
     );
 }
+
+#[test]
+fn ui_events_cross_the_shim_once_with_state_diffs_then_actions() {
+    let mut sim = AppSim::boot("");
+    // An empty batch reuses one frozen array, so polling every tick allocates nothing.
+    assert_eq!(
+        sim.eval_script_f64("engine.ui.events() === engine.ui.events() ? 1 : 0")
+            .unwrap(),
+        1.0
+    );
+    sim.set_ui_hover(Some(colina_engine::UiHover {
+        node: 5,
+        path: vec![5, 2],
+        x: 1.0,
+        y: 2.0,
+    }));
+    sim.set_ui_scroll(colina_engine::UiScroll {
+        node: 9,
+        path: vec![9],
+        x: 0.0,
+        y: 0.0,
+        offset: [0.0, 30.0],
+    });
+    sim.push_ui_pointer(
+        colina_engine::UiPointerKind::Down,
+        5,
+        vec![5, 2],
+        1.0,
+        2.0,
+        0,
+    );
+    let checked = sim
+        .eval_script_f64(
+            "(() => {
+                const e = engine.ui.events();
+                return e.length === 3
+                    && e[0].type === 'enter' && e[0].node === 5 && e[0].path.join(',') === '5,2'
+                    && typeof e[0].tick === 'number'
+                    && e[1].type === 'scroll' && e[1].node === 9 && e[1].dy === 30
+                    && e[2].type === 'down' && e[2].node === 5 && e[2].button === 0
+                    ? 1 : 0;
+            })()",
+        )
+        .unwrap();
+    assert_eq!(checked, 1.0, "the batch carries state first, actions after");
+    // The batch was taken once; the same states do not echo.
+    assert_eq!(
+        sim.eval_script_f64("engine.ui.events().length").unwrap(),
+        0.0
+    );
+    assert_eq!(sim.ui_event_counts(), (0, 0));
+    sim.clear_ui_events();
+    sim.set_ui_hover(Some(colina_engine::UiHover {
+        node: 6,
+        path: vec![6],
+        x: 0.0,
+        y: 0.0,
+    }));
+    assert_eq!(
+        sim.eval_script_f64("engine.ui.events()[0].type === 'enter' ? 1 : 0")
+            .unwrap(),
+        1.0,
+        "clear forgets the reported state"
+    );
+}
