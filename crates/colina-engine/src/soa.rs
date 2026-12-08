@@ -22,8 +22,8 @@
 //! - A structural change while lent sets `rebuild_pending`; the borrower
 //!   detaches the old buffers and calls `rebuild` (generation already bumped).
 //! - `prev_x`/`prev_y` keep the previous tick for render interpolation. While
-//!   lent they stay at the last owned values (contract: lent steady frames only
-//!   refresh size/team/texture/uv/tint/linear/order/serial/global_y).
+//!   lent, `write_xy` moves them forward inside the same no-JS window: the old
+//!   buffer values become the previous tick before the new ones land.
 //!
 //! x/y are f64 (the Float64Array lending shape); the renderer shrinks to f32.
 
@@ -75,6 +75,11 @@ pub struct SpriteCols<'a> {
     pub tint: &'a [[f32; 4]],
     pub render_index: &'a [u32],
     pub generation: u64,
+    /// How far this frame draws between the previous tick and the current one:
+    /// `0` is the previous tick, `1` the current tick. The render host stamps
+    /// it from its accumulator; [`SpriteSoa::cols`] reports `1` (no
+    /// interpolation) for direct consumers.
+    pub alpha: f32,
 }
 
 /// Refresh result: steady (generation unchanged) / structural (generation was
@@ -198,6 +203,7 @@ impl SpriteSoa {
             tint: &self.tint,
             render_index: &self.render_index,
             generation: self.generation,
+            alpha: 1.0,
         }
     }
 
@@ -454,8 +460,12 @@ impl SpriteSoa {
     /// Lent-state x/y write: ECS values go into the borrower-provided slices by
     /// stable row (`row_of`), never by query order. Too-small slices or a row
     /// desync return `Err(needed)` (red text, no panic, no silent truncation).
+    ///
+    /// The buffer still holds the previous tick when the window opens, so its
+    /// old values move into `prev_x`/`prev_y` before the new ones land; that
+    /// is what keeps render interpolation continuous on the lent path.
     pub fn write_xy(
-        &self,
+        &mut self,
         world: &mut World,
         x: &mut [f64],
         y: &mut [f64],
@@ -463,6 +473,16 @@ impl SpriteSoa {
         let len = self.len();
         if x.len() < len || y.len() < len {
             return Err(len);
+        }
+        // Missing history (first window after a lend/shape change): start from
+        // the buffer's own values instead of drawing from zeros.
+        if self.prev_x.len() != len {
+            self.prev_x.clear();
+            self.prev_x.extend_from_slice(&x[..len]);
+        }
+        if self.prev_y.len() != len {
+            self.prev_y.clear();
+            self.prev_y.extend_from_slice(&y[..len]);
         }
         let mut query = world.query::<(
             Entity,
@@ -480,6 +500,8 @@ impl SpriteSoa {
             if row >= len {
                 return Err(len);
             }
+            self.prev_x[row] = x[row];
+            self.prev_y[row] = y[row];
             let translation = global.translation();
             x[row] = translation.x as f64;
             y[row] = translation.y as f64;

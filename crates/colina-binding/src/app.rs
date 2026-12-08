@@ -530,6 +530,9 @@ impl AppSim {
     /// red text, never a panic — the old code returned `cols()` directly, empty lent x/y
     /// panicked render out of bounds and wedged the wasm-bindgen object; found in review).
     pub fn with_sprite_columns<R>(&mut self, f: impl FnOnce(SpriteCols<'_>) -> R) -> R {
+        // Render interpolation rides on the fixed-step accumulator: the frame
+        // draws between the previous tick and the current one by this share.
+        let alpha = (self.accumulator / STEP).clamp(0.0, 1.0);
         let Some(vm) = &self.vm else {
             let mut engine = self.engine.borrow_mut();
             let soa = engine.sprites_mut();
@@ -547,12 +550,16 @@ impl AppSim {
                 tint: cols.tint,
                 render_index: cols.render_index,
                 generation: cols.generation,
+                alpha,
             });
         };
         let mut engine = self.engine.borrow_mut();
         let soa = engine.sprites_mut();
         if !soa.lent() {
-            return f(soa.cols());
+            return f(SpriteCols {
+                alpha,
+                ..soa.cols()
+            });
         }
         let generation = soa.generation();
         let (size, team, texture, uv, tint, linear, prev_x, prev_y, render_index) = {
@@ -572,11 +579,11 @@ impl AppSim {
         let result = vm.with_ctx(|js| -> R {
             let mut ab_x = match crate::soa::lent_ab(js, "x") {
                 Ok(ab) => ab,
-                Err(msg) => return degrade_frame(f, msg, generation),
+                Err(msg) => return degrade_frame(f, msg, generation, alpha),
             };
             let mut ab_y = match crate::soa::lent_ab(js, "y") {
                 Ok(ab) => ab,
-                Err(msg) => return degrade_frame(f, msg, generation),
+                Err(msg) => return degrade_frame(f, msg, generation, alpha),
             };
             // unsafe-reason: no-JS window protocol — no JS runs inside, the buffers are held by the
             // registry, same basis as soa::write_lent_xy (the length reconcile below guards desync)
@@ -596,11 +603,13 @@ impl AppSim {
                     tint,
                     render_index,
                     generation,
+                    alpha,
                 }),
                 _ => degrade_frame(
                     f,
                     "lent column length/shape does not match the engine columns (structural desync?)".into(),
                     generation,
+                    alpha,
                 ),
             }
         });
@@ -621,7 +630,12 @@ pub fn script_boot(seed: u64, ticks: u32) -> Result<StateDigest, StateHashError>
 }
 
 /// Degraded frame when the lent-column window fails (red text + empty columns, never a panic).
-fn degrade_frame<R>(f: impl FnOnce(SpriteCols<'_>) -> R, msg: String, generation: u64) -> R {
+fn degrade_frame<R>(
+    f: impl FnOnce(SpriteCols<'_>) -> R,
+    msg: String,
+    generation: u64,
+    alpha: f32,
+) -> R {
     log::error!("[colina] lent-column render window failed (degraded to an empty frame): {msg}");
     f(SpriteCols {
         x: &[],
@@ -636,5 +650,6 @@ fn degrade_frame<R>(f: impl FnOnce(SpriteCols<'_>) -> R, msg: String, generation
         tint: &[],
         render_index: &[],
         generation,
+        alpha,
     })
 }

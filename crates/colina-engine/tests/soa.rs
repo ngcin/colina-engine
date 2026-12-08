@@ -139,6 +139,31 @@ fn soa_refresh_budget_10k() {
     println!("10k budget: refresh={refresh_med:.3}ms tick={tick_med:.3}ms (median)");
 }
 
+/// One-off hardening measurement (run at close-out in release; the median goes
+/// into the batch file): the steady column refresh at 50k rows — the ECS
+/// query, the column write and the render sort in one per-tick pass.
+/// `cargo test -p colina-engine --release --test soa soa_steady_refresh_50k -- --ignored --nocapture`
+#[test]
+#[ignore = "one-off measurement; run in release and record the median"]
+fn soa_steady_refresh_50k() {
+    let mut w = EngineWorld::new();
+    spawn_lattice(&mut w, 50_000);
+    let _ = w.tick(1.0 / 60.0); // structural refresh, outside the steady budget
+    for _ in 0..10 {
+        let _ = w.tick(1.0 / 60.0); // warmup
+    }
+    assert_eq!(w.sprites().render_index().len(), 50_000);
+
+    let mut samples = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let t = Instant::now();
+        w.refresh_sprites();
+        samples.push(t.elapsed());
+    }
+    let median = median_ms(&mut samples);
+    println!("50k steady refresh (columns + render sort): {median:.3} ms (median)");
+}
+
 #[test]
 fn columns_stale_reports_an_edit_no_tick_has_published() {
     let mut w = EngineWorld::new();
@@ -247,4 +272,73 @@ fn columns_carry_the_global_linear_part_and_follow_edits() {
 fn assert_close_axes(got: Mat2, x_axis: Vec2, y_axis: Vec2) {
     assert!((got.x_axis - x_axis).length() < 1e-5, "x axis is {got:?}");
     assert!((got.y_axis - y_axis).length() < 1e-5, "y axis is {got:?}");
+}
+
+/// The owned steady path moves the previous tick into `prev` before the new
+/// values land, so a frame can interpolate between the two.
+#[test]
+fn prev_columns_hold_the_tick_before_the_current_one() {
+    let mut w = EngineWorld::new();
+    w.spawn_monster(10.0, 20.0);
+    let _ = w.tick(1.0 / 60.0);
+    let after_first = w.sprites().cols().x[0];
+    let _ = w.tick(1.0 / 60.0);
+    let cols = w.sprites().cols();
+    assert_eq!(
+        cols.prev_x[0], after_first,
+        "prev_x must be the position the previous tick published"
+    );
+    assert!(
+        cols.x[0] < cols.prev_x[0],
+        "the monster moves left between ticks"
+    );
+    assert_eq!(cols.prev_y.len(), cols.x.len());
+}
+
+/// The lent path carries no owned x/y, so the write window must keep the
+/// buffer's old values as the previous tick before overwriting them.
+#[test]
+fn the_lent_write_window_keeps_the_previous_tick() {
+    let mut w = EngineWorld::new();
+    let entity = w.spawn_monster(10.0, 20.0);
+    let _ = w.tick(1.0 / 60.0);
+    let _ = w.tick(1.0 / 60.0);
+
+    let (mut x, mut y) = w.sprites_mut().take_xy();
+    let before = (x[0], y[0]);
+    let _ = w.tick(1.0 / 60.0);
+    w.sprites_write_xy(&mut x, &mut y).unwrap();
+
+    let cols = w.sprites().cols();
+    assert_eq!(
+        (cols.prev_x[0], cols.prev_y[0]),
+        before,
+        "the buffer's old values must become the previous tick"
+    );
+    let current = w
+        .world()
+        .get::<GlobalTransform>(entity)
+        .unwrap()
+        .translation();
+    assert_eq!(x[0], current.x as f64);
+    assert_eq!(y[0], current.y as f64);
+    assert_ne!((x[0], y[0]), before, "the tick moved the monster");
+}
+
+/// A structural rebuild has no previous tick to lean on: it restarts with
+/// `prev = current` instead of interpolating across the change.
+#[test]
+fn a_structural_rebuild_restarts_the_previous_tick() {
+    let mut w = EngineWorld::new();
+    w.spawn_monster(10.0, 20.0);
+    let _ = w.tick(1.0 / 60.0);
+    let _ = w.sprites_mut().take_xy();
+
+    w.spawn_monster(-30.0, 40.0);
+    let _ = w.tick(1.0 / 60.0); // structural while lent: waits for the borrower
+    w.sprites_rebuild();
+
+    let cols = w.sprites().cols();
+    assert_eq!(cols.prev_x, cols.x, "a rebuild starts with prev = current");
+    assert_eq!(cols.prev_y, cols.y);
 }

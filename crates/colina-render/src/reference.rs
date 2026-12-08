@@ -4,8 +4,9 @@
 //! the clear colour in the letterbox margin, blue and red team sprites, a
 //! yellow selection ring, two sprites that overlap so draw order decides what
 //! is visible, two sprites that carry a transform (one turned 45 degrees, one
-//! stretched), and one sprite that samples a 2x2 texture whose quadrants are
-//! blue, red, yellow and transparent. It is built from the engine's render
+//! stretched), one sprite that samples a 2x2 texture whose quadrants are
+//! blue, red, yellow and transparent, and one mover that is drawn between its
+//! previous and current tick at [`ALPHA`]. It is built from the engine's render
 //! input types only (`SpriteCols` and `OverlayQuad`): no simulation and no
 //! script runs to produce it.
 //!
@@ -237,7 +238,7 @@ pub const RING: RefQuad = RefQuad {
 /// half as tall as its size. Each covers as many pixels as the upright quad of
 /// the same size would, so only their shape shows whether the transform was
 /// applied; [`PROBES`] are the points that tell the two apart.
-pub const SPRITES: [RefQuad; 7] = [
+pub const SPRITES: [RefQuad; 8] = [
     RefQuad {
         name: "blue-left",
         team: 0,
@@ -318,13 +319,38 @@ pub const SPRITES: [RefQuad; 7] = [
         texture: SPRITE_TEXTURE_SLOT,
         uv: [0.0, 0.0, 1.0, 1.0],
     },
+    // The moving sprite: its previous tick sits 48 px left of the current one
+    // and the frame draws it at [`ALPHA`], the midpoint — which is this
+    // entry's position. A renderer that ignores interpolation draws it at
+    // `MOVER_CURRENT` instead and fails the golden's two mover points.
+    RefQuad {
+        name: "blue-mover",
+        team: 0,
+        x: 456.0,
+        y: 260.0,
+        size: 40.0,
+        rotation: 0.0,
+        scale: [1.0, 1.0],
+        texture: 0,
+        uv: [0.0, 0.0, 1.0, 1.0],
+    },
 ];
+
+/// Index of the moving sprite in [`SPRITES`].
+pub const MOVER_SPRITE: usize = 7;
+/// Current-tick centre of the mover (what a renderer without interpolation
+/// would draw). It stays clear of the drawn quad, so the golden can probe it.
+pub const MOVER_CURRENT: [f32; 2] = [480.0, 260.0];
+/// Previous-tick centre of the mover; the drawn midpoint is `SPRITES[7]`.
+pub const MOVER_PREV: [f32; 2] = [432.0, 260.0];
+/// The interpolation factor every captured frame is drawn with.
+pub const ALPHA: f32 = 0.5;
 
 /// Storage row order, as draw positions: row `i` holds `SPRITES[ROW_ORDER[i]]`.
 /// It differs from the draw order on purpose, so a renderer that packs rows
 /// instead of following `render_index` puts the wrong sprite on top at the
 /// overlap.
-pub const ROW_ORDER: [usize; 7] = [4, 2, 0, 5, 1, 3, 6];
+pub const ROW_ORDER: [usize; 8] = [4, 2, 0, 5, 1, 3, 6, 7];
 
 /// One probe of a transformed sprite: a whole-pixel offset from the sprite's
 /// centre, and whether the sprite covers the pixel there. The pixel centre is
@@ -391,6 +417,8 @@ pub const PROBES: [Probe; 4] = [
 pub struct RefFrame {
     x: Vec<f64>,
     y: Vec<f64>,
+    prev_x: Vec<f64>,
+    prev_y: Vec<f64>,
     linear: Vec<Mat2>,
     size: Vec<f32>,
     team: Vec<u8>,
@@ -407,6 +435,8 @@ impl RefFrame {
     pub fn build() -> Self {
         let mut x = Vec::with_capacity(SPRITES.len());
         let mut y = Vec::with_capacity(SPRITES.len());
+        let mut prev_x = Vec::with_capacity(SPRITES.len());
+        let mut prev_y = Vec::with_capacity(SPRITES.len());
         let mut linear = Vec::with_capacity(SPRITES.len());
         let mut size = Vec::with_capacity(SPRITES.len());
         let mut team = Vec::with_capacity(SPRITES.len());
@@ -415,8 +445,17 @@ impl RefFrame {
         let mut tint = Vec::with_capacity(SPRITES.len());
         for &draw_position in &ROW_ORDER {
             let quad = &SPRITES[draw_position];
-            x.push(f64::from(quad.x));
-            y.push(f64::from(quad.y));
+            // Only the mover carries a previous tick that differs; every other
+            // row draws its current position at any alpha.
+            let (current, previous) = if draw_position == MOVER_SPRITE {
+                (MOVER_CURRENT, MOVER_PREV)
+            } else {
+                ([quad.x, quad.y], [quad.x, quad.y])
+            };
+            x.push(f64::from(current[0]));
+            y.push(f64::from(current[1]));
+            prev_x.push(f64::from(previous[0]));
+            prev_y.push(f64::from(previous[1]));
             linear.push(quad.linear());
             size.push(quad.size);
             team.push(quad.team);
@@ -434,6 +473,8 @@ impl RefFrame {
         Self {
             x,
             y,
+            prev_x,
+            prev_y,
             linear,
             size,
             team,
@@ -451,13 +492,14 @@ impl RefFrame {
         }
     }
 
-    /// The frame in the column-store shape the renderer reads.
+    /// The frame in the column-store shape the renderer reads. `alpha` is
+    /// [`ALPHA`], so the mover draws at the midpoint between its ticks.
     pub fn cols(&self) -> SpriteCols<'_> {
         SpriteCols {
             x: &self.x,
             y: &self.y,
-            prev_x: &[],
-            prev_y: &[],
+            prev_x: &self.prev_x,
+            prev_y: &self.prev_y,
             linear: &self.linear,
             size: &self.size,
             team: &self.team,
@@ -466,6 +508,7 @@ impl RefFrame {
             tint: &self.tint,
             render_index: &self.render_index,
             generation: 0,
+            alpha: ALPHA,
         }
     }
 }
@@ -473,6 +516,39 @@ impl RefFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mover must be drawn at the interpolation midpoint its geometry
+    /// promises: the drawn centre is on the sprite, the current-tick centre
+    /// is clear of it (a renderer without interpolation fails the second),
+    /// and the still sprites carry prev = current.
+    #[test]
+    fn the_mover_is_drawn_at_the_interpolation_midpoint() {
+        let drawn = &SPRITES[MOVER_SPRITE];
+        let mid_x = MOVER_PREV[0] + (MOVER_CURRENT[0] - MOVER_PREV[0]) * ALPHA;
+        let mid_y = MOVER_PREV[1] + (MOVER_CURRENT[1] - MOVER_PREV[1]) * ALPHA;
+        assert_eq!([drawn.x, drawn.y], [mid_x, mid_y]);
+        assert!(drawn.contains(Vec2::new(drawn.x, drawn.y)));
+        assert!(
+            !drawn.contains(Vec2::new(MOVER_CURRENT[0], MOVER_CURRENT[1])),
+            "a renderer that ignores interpolation would draw here; the pixel must stay clear"
+        );
+
+        let frame = RefFrame::build();
+        let cols = frame.cols();
+        let row = frame.render_index[MOVER_SPRITE] as usize;
+        assert_eq!(cols.x[row], f64::from(MOVER_CURRENT[0]));
+        assert_eq!(cols.prev_x[row], f64::from(MOVER_PREV[0]));
+        for (draw_position, &stored) in ROW_ORDER.iter().enumerate() {
+            if stored == MOVER_SPRITE {
+                continue;
+            }
+            assert_eq!(
+                cols.prev_x[draw_position], cols.x[draw_position],
+                "a still sprite carries prev = current"
+            );
+        }
+        assert_eq!(cols.alpha, ALPHA);
+    }
 
     /// The golden rests on these probes, so each one must separate the
     /// transformed sprite from the upright quad of the same size: a probe

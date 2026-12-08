@@ -131,6 +131,10 @@ pub struct Renderer {
     /// Text draw runs `(page, first instance)` of the last frame (persistent
     /// reuse: no per-frame alloc).
     text_runs: Vec<(u32, u32)>,
+    /// Visible-row scratch for the sprite pass: `render_index` minus the rows
+    /// culled against the frame's world rectangle, in draw order (persistent
+    /// reuse: no per-frame alloc).
+    cull: Vec<u32>,
     /// The UI pipeline, its screen uniform and its own instance buffer. UI
     /// quads are placed in surface pixels, not through the camera, so they
     /// cannot share the sprite instance buffer.
@@ -328,6 +332,7 @@ impl Renderer {
             pack: Vec::new(),
             runs: Vec::new(),
             text_runs: Vec::new(),
+            cull: Vec::new(),
             ui,
             view: None,
         })
@@ -521,10 +526,14 @@ impl Renderer {
     }
 
     /// Column-store rendering: pack `SpriteCols` in one pass into persistent scratch
-    /// (f64 -> f32); overlay at the bottom (selection ring: larger quad carried by the
+    /// (f64 -> f32, positions interpolated by `cols.alpha` between the previous and the
+    /// current tick); overlay at the bottom (selection ring: larger quad carried by the
     /// same placement as its sprite, covered by it, leaving the outline).
-    /// Rows come only from `render_index` (visible rows in draw order): an empty index draws
-    /// no sprites while the overlay still draws, and out-of-range rows are skipped.
+    /// Sprites come only from `render_index` (visible rows in draw order), filtered by
+    /// the frame's world rectangle before packing — culling never reorders, so the
+    /// visible set keeps the order the index gave it. Text and UI quads are not culled.
+    /// An empty index draws no sprites while the overlay still draws, and out-of-range
+    /// rows are skipped.
     ///
     /// Sprites with different textures are not re-sorted: the draw list is split
     /// into contiguous runs at each texture change, so overlapping sprites keep
@@ -555,6 +564,13 @@ impl Renderer {
             .min(cols.y.len())
             .min(cols.linear.len())
             .min(cols.team.len());
+        // Render interpolation: the frame draws this far between the previous
+        // tick and the current one. A missing or hostile value falls back to
+        // the current tick rather than blanking every sprite.
+        let alpha = frame_alpha(cols.alpha);
+        // Resolve the view before packing: culling filters rows against its
+        // world rectangle, and the draw below uses the same frame.
+        let frame = resolve_view(self.view, target.width, target.height);
         let text_quads = text.map_or(&[][..], |text| text.quads);
         let ui_quads = ui.map_or(&[][..], |ui| ui.quads);
         let upper = (n + usize::from(overlay.is_some())) as u64 + text_quads.len() as u64;
@@ -595,12 +611,12 @@ impl Renderer {
                     FULL_UV,
                 );
             }
-            for &packed in cols.render_index {
-                // Sort permutation maps pack position → SoA row; a bad index is skipped.
+            // Visible rows in draw order: `render_index` filtered by the
+            // frame's world rectangle (a subsequence, never a re-sort).
+            let mut cull = std::mem::take(&mut self.cull);
+            build_cull_index(&mut cull, &cols, n, alpha, frame.rect);
+            for &packed in &cull {
                 let row = packed as usize;
-                if row >= n {
-                    continue;
-                }
                 let texture = self.resolve_texture_slot(
                     cols.texture
                         .get(row)
@@ -619,16 +635,18 @@ impl Renderer {
                     Some((last, _)) if *last == texture => {}
                     _ => self.runs.push((texture, start)),
                 }
+                let (x, y) = row_position(&cols, row, alpha);
                 push_instance(
                     &mut self.pack,
-                    cols.x[row] as f32,
-                    cols.y[row] as f32,
+                    x,
+                    y,
                     cols.linear[row],
                     cols.size[row],
                     color,
                     uv,
                 );
             }
+            self.cull = cull;
             sprite_count = (self.pack.len() / INSTANCE_FLOATS) as u32;
             for quad in text_quads {
                 // A quad whose page is not uploaded is skipped; it must not
@@ -693,22 +711,7 @@ impl Renderer {
         }
 
         // top-left origin, y down; no view set keeps the fixed whole-arena ortho
-        let (proj, letterbox) = match self.view {
-            Some(View::Rect(view)) => (
-                rect_view_proj(view),
-                clamp_letterbox(view, target.width, target.height),
-            ),
-            Some(View::Camera { camera, fit }) => {
-                match camera_view(camera, fit, target.width, target.height) {
-                    Some((view, proj)) => {
-                        (proj, clamp_letterbox(view, target.width, target.height))
-                    }
-                    None => (whole_arena_view_proj(), None),
-                }
-            }
-            None => (whole_arena_view_proj(), None),
-        };
-        let cols = proj.to_cols_array();
+        let cols = frame.proj.to_cols_array();
         self.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(&cols[..]));
 
@@ -749,11 +752,11 @@ impl Renderer {
             // auto-deref applies; the other handles deref on their own.
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &*self.camera_bind_group, &[]);
-            if let Some((x, y, w, h)) = letterbox {
+            if let Some((x, y, w, h)) = frame.letterbox {
                 pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
                 pass.set_scissor_rect(x, y, w, h);
             }
-            if count > 0 && (self.view.is_none() || letterbox.is_some()) {
+            if count > 0 && (self.view.is_none() || frame.letterbox.is_some()) {
                 pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
                 for (index, &(texture, start)) in self.runs.iter().enumerate() {
                     // The last sprite run ends where the text instances start.
@@ -969,6 +972,145 @@ fn push_instance(
     ]);
 }
 
+/// The frame's interpolation factor: finite values clamp to the one-tick
+/// window; anything else draws the current tick.
+fn frame_alpha(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// This frame's position of one column row: the current tick at `alpha >= 1`
+/// or when the previous columns do not cover the row, otherwise the point
+/// `alpha` of the way from the previous tick to the current one.
+fn row_position(cols: &SpriteCols<'_>, row: usize, alpha: f32) -> (f32, f32) {
+    let x = cols.x[row] as f32;
+    let y = cols.y[row] as f32;
+    if alpha >= 1.0 {
+        return (x, y);
+    }
+    let (Some(&prev_x), Some(&prev_y)) = (cols.prev_x.get(row), cols.prev_y.get(row)) else {
+        return (x, y);
+    };
+    let prev_x = prev_x as f32;
+    let prev_y = prev_y as f32;
+    (prev_x + (x - prev_x) * alpha, prev_y + (y - prev_y) * alpha)
+}
+
+/// A world rectangle a frame shows; culling drops sprites wholly outside it.
+#[derive(Clone, Copy, Debug)]
+struct WorldRect {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+/// The fixed whole-arena frame used when no host view is set.
+const WHOLE_ARENA: WorldRect = WorldRect {
+    left: 0.0,
+    top: 0.0,
+    right: 1280.0,
+    bottom: 720.0,
+};
+
+/// One frame's resolved view: the projection, the letterbox (empty when the
+/// surface rectangle clips away) and the world rectangle culling filters
+/// against.
+struct FrameView {
+    proj: Mat4,
+    letterbox: Option<(u32, u32, u32, u32)>,
+    rect: WorldRect,
+}
+
+/// Resolve the host view into a frame. For a rotated camera the world
+/// rectangle is the unrotated frame, a conservative bound: a sprite outside
+/// it cannot reach the turned frame either.
+fn resolve_view(view: Option<View>, width: u32, height: u32) -> FrameView {
+    match view {
+        Some(View::Rect(view)) => FrameView {
+            proj: rect_view_proj(view),
+            letterbox: clamp_letterbox(view, width, height),
+            rect: WorldRect {
+                left: view.world_left,
+                top: view.world_top,
+                right: view.world_left + view.world_w,
+                bottom: view.world_top + view.world_h,
+            },
+        },
+        Some(View::Camera { camera, fit }) => match camera_view(camera, fit, width, height) {
+            Some((view, proj)) => FrameView {
+                proj,
+                letterbox: clamp_letterbox(view, width, height),
+                rect: WorldRect {
+                    left: view.world_left,
+                    top: view.world_top,
+                    right: view.world_left + view.world_w,
+                    bottom: view.world_top + view.world_h,
+                },
+            },
+            None => FrameView {
+                proj: whole_arena_view_proj(),
+                letterbox: None,
+                rect: WHOLE_ARENA,
+            },
+        },
+        None => FrameView {
+            proj: whole_arena_view_proj(),
+            letterbox: None,
+            rect: WHOLE_ARENA,
+        },
+    }
+}
+
+/// Filter `render_index` into the rows this frame draws: draw order is kept
+/// (the output is a subsequence of the index), out-of-range rows and rows
+/// whose interpolated quad is wholly outside `rect` are dropped.
+fn build_cull_index(
+    out: &mut Vec<u32>,
+    cols: &SpriteCols<'_>,
+    n: usize,
+    alpha: f32,
+    rect: WorldRect,
+) {
+    out.clear();
+    out.reserve(cols.render_index.len());
+    for &packed in cols.render_index {
+        let row = packed as usize;
+        if row >= n {
+            continue;
+        }
+        let (x, y) = row_position(cols, row, alpha);
+        if !sprite_culled(x, y, cols.linear[row], cols.size[row], rect) {
+            out.push(packed);
+        }
+    }
+}
+
+/// Whether the quad is wholly outside the rectangle. The bounds are the
+/// transformed quad's axis-aligned box (conservative for rotation, mirror and
+/// shear), so a quad that can touch the frame is never dropped; a transform
+/// that is not finite is drawn rather than silently lost.
+fn sprite_culled(x: f32, y: f32, linear: Mat2, size: f32, rect: WorldRect) -> bool {
+    if !(x.is_finite() && y.is_finite() && size.is_finite()) {
+        return false;
+    }
+    let x_axis = linear.x_axis;
+    let y_axis = linear.y_axis;
+    if !(x_axis.is_finite() && y_axis.is_finite()) {
+        return false;
+    }
+    let half = size.abs() * 0.5;
+    let extent_x = (x_axis.x.abs() + y_axis.x.abs()) * half;
+    let extent_y = (x_axis.y.abs() + y_axis.y.abs()) * half;
+    x + extent_x < rect.left
+        || x - extent_x > rect.right
+        || y + extent_y < rect.top
+        || y - extent_y > rect.bottom
+}
+
 /// The y-down orthographic projection over a world/letterbox pair.
 fn rect_view_proj(view: ViewSpec) -> Mat4 {
     orthographic(
@@ -1026,6 +1168,225 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() <= 1e-3
+    }
+
+    /// Columns for the interpolation and culling tests, without textures.
+    #[allow(clippy::too_many_arguments)]
+    fn lerp_cols<'a>(
+        x: &'a [f64],
+        y: &'a [f64],
+        prev_x: &'a [f64],
+        prev_y: &'a [f64],
+        linear: &'a [Mat2],
+        size: &'a [f32],
+        team: &'a [u8],
+        alpha: f32,
+    ) -> SpriteCols<'a> {
+        SpriteCols {
+            x,
+            y,
+            prev_x,
+            prev_y,
+            linear,
+            size,
+            team,
+            texture: &[],
+            uv: &[],
+            tint: &[],
+            render_index: &[],
+            generation: 0,
+            alpha,
+        }
+    }
+
+    #[test]
+    fn a_frame_draws_between_the_ticks() {
+        let linear = [Mat2::IDENTITY];
+        let size = [4.0];
+        let team = [0];
+        let cols = lerp_cols(
+            &[20.0],
+            &[20.0],
+            &[10.0],
+            &[10.0],
+            &linear,
+            &size,
+            &team,
+            0.5,
+        );
+        assert_eq!(
+            row_position(&cols, 0, frame_alpha(cols.alpha)),
+            (15.0, 15.0)
+        );
+
+        let cols = lerp_cols(
+            &[20.0],
+            &[20.0],
+            &[10.0],
+            &[10.0],
+            &linear,
+            &size,
+            &team,
+            0.0,
+        );
+        assert_eq!(
+            row_position(&cols, 0, frame_alpha(cols.alpha)),
+            (10.0, 10.0)
+        );
+
+        let cols = lerp_cols(
+            &[20.0],
+            &[20.0],
+            &[10.0],
+            &[10.0],
+            &linear,
+            &size,
+            &team,
+            1.0,
+        );
+        assert_eq!(
+            row_position(&cols, 0, frame_alpha(cols.alpha)),
+            (20.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn interpolation_without_previous_columns_draws_the_current_tick() {
+        let linear = [Mat2::IDENTITY];
+        let size = [4.0];
+        let team = [0];
+        let cols = lerp_cols(&[20.0], &[20.0], &[], &[], &linear, &size, &team, 0.5);
+        assert_eq!(
+            row_position(&cols, 0, frame_alpha(cols.alpha)),
+            (20.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn a_hostile_alpha_draws_the_current_tick() {
+        assert_eq!(frame_alpha(f32::NAN), 1.0);
+        assert_eq!(frame_alpha(f32::INFINITY), 1.0);
+        assert_eq!(frame_alpha(-2.0), 0.0);
+        assert_eq!(frame_alpha(3.0), 1.0);
+        assert_eq!(frame_alpha(0.25), 0.25);
+    }
+
+    fn arena() -> WorldRect {
+        WorldRect {
+            left: 0.0,
+            top: 0.0,
+            right: 100.0,
+            bottom: 100.0,
+        }
+    }
+
+    #[test]
+    fn culling_drops_only_quads_wholly_outside() {
+        let rect = arena();
+        assert!(
+            !sprite_culled(50.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            "a centred quad is visible"
+        );
+        assert!(
+            !sprite_culled(95.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            "touching the edge is visible"
+        );
+        assert!(
+            !sprite_culled(0.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            "straddling the edge is visible"
+        );
+        assert!(
+            sprite_culled(110.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            "wholly right is out"
+        );
+        assert!(
+            sprite_culled(50.0, -20.0, Mat2::IDENTITY, 10.0, rect),
+            "wholly above is out"
+        );
+    }
+
+    #[test]
+    fn culling_bounds_follow_the_transformed_quad() {
+        let rect = arena();
+        // A 20 px diamond turned 45 degrees reaches 14.1 px either way; the
+        // upright quad of the same size reaches 10 px and would be culled.
+        let turned = Mat2::from_angle(std::f32::consts::FRAC_PI_4);
+        assert!(
+            !sprite_culled(111.0, 50.0, turned, 20.0, rect),
+            "the turned corner reaches into the frame"
+        );
+        assert!(
+            sprite_culled(111.0, 50.0, Mat2::IDENTITY, 20.0, rect),
+            "the upright quad of the same size is outside"
+        );
+        // Twice as wide, half as tall: the width reaches the frame, the
+        // upright square of the same size does not.
+        let stretched = Mat2::from_diagonal(Vec2::new(2.0, 0.5));
+        assert!(
+            !sprite_culled(108.0, 50.0, stretched, 10.0, rect),
+            "the stretched arm reaches into the frame"
+        );
+        assert!(
+            sprite_culled(108.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            "the upright quad of the same size is outside"
+        );
+        assert!(
+            !sprite_culled(f32::NAN, 50.0, Mat2::IDENTITY, 10.0, rect),
+            "an unusable transform is drawn, never silently dropped"
+        );
+    }
+
+    #[test]
+    fn culling_is_a_filter_over_the_render_index() {
+        let rect = arena();
+        // Rows: 0 inside, 1 outside, 2 touching, 3 turned reach, 4 outside.
+        let x = [50.0, 200.0, 95.0, 111.0, -50.0];
+        let y = [50.0, 50.0, 50.0, 50.0, 50.0];
+        let prev_x = [50.0; 5];
+        let prev_y = [50.0; 5];
+        let linear = [
+            Mat2::IDENTITY,
+            Mat2::IDENTITY,
+            Mat2::IDENTITY,
+            Mat2::from_angle(std::f32::consts::FRAC_PI_4),
+            Mat2::IDENTITY,
+        ];
+        let size = [10.0, 10.0, 10.0, 20.0, 10.0];
+        let team = [0; 5];
+        let render_index = [4, 3, 1, 0, 2];
+        let cols = SpriteCols {
+            render_index: &render_index,
+            ..lerp_cols(&x, &y, &prev_x, &prev_y, &linear, &size, &team, 1.0)
+        };
+        let mut out = Vec::new();
+        build_cull_index(&mut out, &cols, 5, 1.0, rect);
+        assert_eq!(
+            out,
+            vec![3, 0, 2],
+            "visible rows keep the render_index order"
+        );
+    }
+
+    #[test]
+    fn culling_uses_the_interpolated_position() {
+        let rect = arena();
+        // The current tick is outside, but the frame draws the midpoint, which
+        // straddles the edge: culling on the current position would pop it.
+        let x = [130.0];
+        let y = [50.0];
+        let prev_x = [70.0];
+        let prev_y = [50.0];
+        let linear = [Mat2::IDENTITY];
+        let size = [10.0];
+        let team = [0];
+        let render_index = [0];
+        let cols = SpriteCols {
+            render_index: &render_index,
+            ..lerp_cols(&x, &y, &prev_x, &prev_y, &linear, &size, &team, 0.5)
+        };
+        let mut out = Vec::new();
+        build_cull_index(&mut out, &cols, 1, 0.5, rect);
+        assert_eq!(out, vec![0], "the interpolated midpoint is inside");
     }
 
     #[test]

@@ -25,7 +25,8 @@ use glam::{Mat2, Vec2};
 use colina_engine::{SpriteCols, TextCols, TextQuad, UiCols, UiQuad, UiTexture};
 use colina_render::palette::{team_color, unorm8, CLEAR_COLOR};
 use colina_render::reference::{
-    upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, PROBES, RING, SPRITES, VIEW,
+    upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, MOVER_CURRENT, MOVER_SPRITE,
+    PROBES, RING, SPRITES, VIEW,
 };
 use colina_render::{Renderer, Target};
 
@@ -236,6 +237,7 @@ fn native_end_texture_slots() {
         tint: &[[1.0, 1.0, 1.0, 1.0]],
         render_index: &[0],
         generation: 0,
+        alpha: 1.0,
     };
     let shot = renderer
         .capture(32, 32, cols, None, None)
@@ -312,6 +314,7 @@ fn native_end_text_draws_above_sprites() {
         tint: &[[1.0, 1.0, 1.0, 1.0]],
         render_index: &[0],
         generation: 0,
+        alpha: 1.0,
     };
     let quads = [TextQuad {
         x0: 8.0,
@@ -585,6 +588,7 @@ fn empty_cols() -> SpriteCols<'static> {
         tint: &[],
         render_index: &[],
         generation: 0,
+        alpha: 1.0,
     }
 }
 
@@ -957,6 +961,25 @@ fn key_points() -> Vec<(&'static str, (u32, u32), Paint)> {
         (
             "texture transparent quadrant",
             (texture.x0 + 48, texture.y0 + 48),
+            Paint::Clear,
+        ),
+        // The mover pins interpolation: it is drawn at the midpoint of its
+        // ticks (the entry's centre), while its current-tick centre stays
+        // clear — a renderer without interpolation shows it there instead.
+        (
+            "mover at its interpolated midpoint",
+            (
+                (SPRITES[MOVER_SPRITE].x + VIEW.surface[0]) as u32,
+                (SPRITES[MOVER_SPRITE].y + VIEW.surface[1]) as u32,
+            ),
+            Paint::Team(SPRITES[MOVER_SPRITE].team),
+        ),
+        (
+            "mover's current tick position stays clear",
+            (
+                (MOVER_CURRENT[0] + VIEW.surface[0]) as u32,
+                (MOVER_CURRENT[1] + VIEW.surface[1]) as u32,
+            ),
             Paint::Clear,
         ),
     ];
