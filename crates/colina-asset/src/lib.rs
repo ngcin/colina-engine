@@ -28,7 +28,10 @@ pub use meta::{
     TextureFilterSetting, TextureImportSettings, KIND_TEXTURE, MAX_PACK_NAME, META_FORMAT,
     META_SUFFIX, META_VERSION,
 };
-pub use pack::{pack_textures, PackError, PackSource, MAX_PACK_SOURCES, MAX_SOURCE_DIM, PADDING};
+pub use pack::{
+    bake_pack, pack_textures, PackError, PackPng, PackSource, MAX_PACK_SOURCES, MAX_SOURCE_DIM,
+    PADDING,
+};
 pub use project::{
     parse_project, write_project, ProjectError, ProjectManifest, PROJECT_FILE, PROJECT_FORMAT,
     PROJECT_VERSION,

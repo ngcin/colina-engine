@@ -20,9 +20,13 @@ use std::collections::BTreeSet;
 use colina_engine::AssetGuid;
 use guillotiere::{size2, AtlasAllocator};
 
-use crate::baked::{BakedTexture, TexturePart, TextureRegion, MAX_PACK_PARTS, MAX_REGIONS};
+use crate::baked::{
+    encode_baked, BakedTexture, TexturePart, TextureRegion, MAX_PACK_PARTS, MAX_REGIONS,
+};
 use crate::meta::{AtlasGrid, TextureFilterSetting};
-use crate::texture::{atlas_regions, TextureImage, MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS};
+use crate::texture::{
+    atlas_regions, import_png, TextureImage, MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS,
+};
 
 /// Sources one pack may hold (the parts table limit).
 pub const MAX_PACK_SOURCES: usize = MAX_PACK_PARTS;
@@ -42,6 +46,16 @@ pub struct PackSource {
     pub filter: TextureFilterSetting,
     pub image: TextureImage,
     /// Grid slicing; every cell becomes one region of this part.
+    pub grid: Option<AtlasGrid>,
+}
+
+/// One source of a pack as a host received it: still-encoded PNG bytes plus
+/// the identity and importer settings its sidecar declared. [`bake_pack`]
+/// decodes it; [`PackSource`] is the decoded form.
+pub struct PackPng<'a> {
+    pub guid: AssetGuid,
+    pub png: &'a [u8],
+    pub filter: TextureFilterSetting,
     pub grid: Option<AtlasGrid>,
 }
 
@@ -171,6 +185,38 @@ pub fn pack_textures(sources: &[PackSource]) -> Result<BakedTexture, PackError> 
     Err(PackError::DoesNotFit)
 }
 
+/// Decode and pack source PNGs into the bytes of one `<pack>.baked` file, in
+/// input order. Every decode counts the padded pixels of the image it just
+/// produced, so a list that exceeds the atlas budget stops decoding at that
+/// image instead of holding the whole set first. A PNG that does not decode
+/// is reported with the GUID of its source.
+pub fn bake_pack(sources: &[PackPng<'_>]) -> Result<Vec<u8>, String> {
+    if sources.is_empty() {
+        return Err(PackError::Empty.to_string());
+    }
+    let mut decoded = Vec::with_capacity(sources.len());
+    let mut padded_pixels = 0u64;
+    for source in sources {
+        let image =
+            import_png(source.png).map_err(|error| format!("source {}: {error}", source.guid))?;
+        padded_pixels += u64::from(image.width + PADDING) * u64::from(image.height + PADDING);
+        if padded_pixels > MAX_TEXTURE_PIXELS {
+            return Err(PackError::TooManyPixels {
+                pixels: padded_pixels,
+            }
+            .to_string());
+        }
+        decoded.push(PackSource {
+            guid: source.guid,
+            filter: source.filter,
+            image,
+            grid: source.grid,
+        });
+    }
+    let texture = pack_textures(&decoded).map_err(|error| error.to_string())?;
+    encode_baked(&texture).map_err(|error| error.to_string())
+}
+
 /// One atlas side. `None` when a source does not fit at this size; the caller
 /// then tries the next power of two.
 fn try_pack(
@@ -296,6 +342,21 @@ mod tests {
         )
     }
 
+    /// Encode one RGBA8 test PNG filled with `pixel`.
+    fn png(width: u32, height: u32, pixel: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("write header");
+            let data = pixel.repeat((width * height) as usize);
+            writer.write_image_data(&data).expect("write pixels");
+            writer.finish().expect("finish PNG");
+        }
+        out
+    }
+
     #[test]
     fn two_images_share_one_atlas_with_their_pixels_and_padding() {
         let mut other = four_colours();
@@ -392,6 +453,77 @@ mod tests {
         let second = encode_baked(&pack_textures(&sources).expect("pack")).expect("encode");
         assert_eq!(first, second);
         assert_eq!(decode_baked(&first).expect("decode").parts.len(), 2);
+    }
+
+    #[test]
+    fn bake_pack_decodes_pngs_into_one_loadable_atlas() {
+        use crate::loader::TextureLibrary;
+
+        let (a, b) = (AssetGuid::from_u128(20), AssetGuid::from_u128(21));
+        let red = png(2, 2, [255, 0, 0, 255]);
+        let green = png(2, 2, [0, 255, 0, 255]);
+        let sources = [
+            PackPng {
+                guid: a,
+                png: &red,
+                filter: TextureFilterSetting::Nearest,
+                grid: None,
+            },
+            PackPng {
+                guid: b,
+                png: &green,
+                filter: TextureFilterSetting::Nearest,
+                grid: Some(AtlasGrid {
+                    columns: 2,
+                    rows: 1,
+                }),
+            },
+        ];
+        let baked = bake_pack(&sources).expect("bake");
+        let texture = decode_baked(&baked).expect("decode");
+        assert_eq!(texture.parts.len(), 2);
+
+        let mut library = TextureLibrary::new();
+        library.begin_pack(&[a, b]).expect("begin");
+        let slot = library
+            .finish_pack(&[a, b], &baked, |_, _| Ok(()))
+            .expect("finish");
+        assert_eq!(library.slot(a), Some(slot));
+        assert_eq!(library.slot(b), Some(slot));
+        // Each member draws from its own rectangle of the shared atlas: the
+        // first source lands at the origin of the 16x16 page, the second
+        // keeps to its own grid cells away from it.
+        assert_eq!(
+            library.binding(a).map(|(_, regions)| regions.to_vec()),
+            Some(vec![[0.0, 0.0, 0.125, 0.125]])
+        );
+        let (_, cells) = library.binding(b).expect("b is bound");
+        assert_eq!(cells.len(), 2);
+        assert!(cells.iter().all(|cell| cell[0] >= 0.125), "{cells:?}");
+    }
+
+    #[test]
+    fn bake_pack_names_the_source_that_did_not_decode() {
+        assert_eq!(bake_pack(&[]), Err(PackError::Empty.to_string()));
+
+        let good = png(1, 1, [1, 2, 3, 255]);
+        let bad = AssetGuid::from_u128(33);
+        let sources = [
+            PackPng {
+                guid: AssetGuid::from_u128(32),
+                png: &good,
+                filter: TextureFilterSetting::Nearest,
+                grid: None,
+            },
+            PackPng {
+                guid: bad,
+                png: b"not a png",
+                filter: TextureFilterSetting::Nearest,
+                grid: None,
+            },
+        ];
+        let error = bake_pack(&sources).expect_err("a bad PNG is an error");
+        assert!(error.contains(&bad.to_string()), "{error}");
     }
 
     #[test]

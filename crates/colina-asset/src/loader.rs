@@ -11,7 +11,7 @@
 //! records the reason, so an editor watching a file does not blink to white
 //! while a half-written bake is on disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use colina_engine::AssetGuid;
 
@@ -56,6 +56,9 @@ struct Entry {
 pub struct TextureLibrary {
     entries: BTreeMap<AssetGuid, Entry>,
     next_slot: u32,
+    /// Slot numbers an unload or a refused upload handed back; the next first
+    /// load takes the smallest one before allocating a fresh number.
+    free_slots: BTreeSet<u32>,
 }
 
 impl Default for TextureLibrary {
@@ -69,6 +72,7 @@ impl TextureLibrary {
         Self {
             entries: BTreeMap::new(),
             next_slot: 1,
+            free_slots: BTreeSet::new(),
         }
     }
 
@@ -103,8 +107,8 @@ impl TextureLibrary {
     }
 
     /// Renderer slots currently holding a texture: a successful first upload
-    /// binds one, and only a failed first load or read gives it back. A pending
-    /// load holds none; a reload keeps its slot throughout. Only distinct
+    /// binds one; a failed first load or read, and an unload, give it back. A
+    /// pending load holds none; a reload keeps its slot throughout. Only distinct
     /// slots count: every GUID of a packed atlas shares one upload, so the
     /// number matches the GPU's texture count, which is what the host's play
     /// accounting shifts by.
@@ -389,6 +393,56 @@ impl TextureLibrary {
         self.fail_after(guid, previous_slot, reason.into());
     }
 
+    /// Unload one rendered texture: a single source, or every member of a
+    /// packed atlas, which shares one slot.
+    ///
+    /// The list must name every asset that draws from the slot: non-empty,
+    /// duplicate-free, every member ready on that one slot, and no entry
+    /// outside the list still bound to it. Any error leaves every entry
+    /// untouched. On success the members become `Unloaded` with no slot,
+    /// regions or error, the number returns to the free table, and the caller
+    /// releases it in the renderer before the next load can reuse it.
+    pub fn unload(&mut self, guids: &[AssetGuid]) -> Result<u32, String> {
+        check_pack(guids)?;
+        let mut slot = None;
+        for guid in guids {
+            if self.state(*guid) != LoadState::Ready {
+                return Err(format!(
+                    "texture {guid} is {}, load it before unloading",
+                    self.state(*guid).as_str()
+                ));
+            }
+            let member = self.entries.get(guid).and_then(|entry| entry.slot);
+            match (slot, member) {
+                (None, Some(member)) => slot = Some(member),
+                (Some(shared), Some(member)) if shared == member => {}
+                _ => {
+                    return Err(format!(
+                        "pack members are not bound to one texture slot ({guid})"
+                    ))
+                }
+            }
+        }
+        let slot =
+            slot.ok_or_else(|| format!("texture {} is ready but holds no slot", guids[0]))?;
+        for (other, entry) in &self.entries {
+            if entry.slot == Some(slot) && !guids.contains(other) {
+                return Err(format!(
+                    "texture {other} still draws from slot {slot}; unload it in the same call"
+                ));
+            }
+        }
+        for guid in guids {
+            let entry = self.entries.entry(*guid).or_default();
+            entry.state = LoadState::Unloaded;
+            entry.slot = None;
+            entry.regions.clear();
+            entry.error = None;
+        }
+        self.release_slot(slot);
+        Ok(slot)
+    }
+
     /// A failed refresh keeps the last good bake; a failed first load drops to
     /// `Failed` without a slot.
     fn fail_after(&mut self, guid: AssetGuid, previous_slot: Option<u32>, reason: String) {
@@ -408,6 +462,9 @@ impl TextureLibrary {
     }
 
     fn alloc_slot(&mut self) -> Result<u32, String> {
+        if let Some(slot) = self.free_slots.pop_first() {
+            return Ok(slot);
+        }
         if self.next_slot >= MAX_SLOTS {
             return Err(format!("texture slot table is full ({MAX_SLOTS} slots)"));
         }
@@ -416,12 +473,14 @@ impl TextureLibrary {
         Ok(slot)
     }
 
-    /// Return the most recently allocated slot after the upload refused it.
-    /// Allocation is sequential and single-threaded, so only the last number
-    /// can be free again; anything else would reopen a bound slot.
+    /// Hand a slot number back after its texture left the renderer. The tail
+    /// of the sequence shrinks so the next allocation can take it back
+    /// directly; any other number joins the free table.
     fn release_slot(&mut self, slot: u32) {
         if slot.checked_add(1) == Some(self.next_slot) {
             self.next_slot = slot;
+        } else {
+            self.free_slots.insert(slot);
         }
     }
 
@@ -823,6 +882,88 @@ mod tests {
         // The refused number is handed back; the next first load reuses it.
         library.begin(a).expect("retry as a single texture");
         assert_eq!(library.finish(a, &baked(), upload), Ok(1));
+    }
+
+    #[test]
+    fn unload_frees_a_slot_for_the_next_first_load() {
+        let mut library = TextureLibrary::new();
+        let (a, b, c) = (guid(1), guid(2), guid(3));
+        library.begin(a).expect("begin a");
+        library.begin(b).expect("begin b");
+        assert_eq!(library.finish(a, &baked(), upload), Ok(1));
+        assert_eq!(library.finish(b, &baked(), upload), Ok(2));
+
+        assert_eq!(library.unload(&[a]), Ok(1));
+        assert_eq!(library.state(a), LoadState::Unloaded);
+        assert_eq!(library.slot(a), None);
+        assert_eq!(library.error(a), None);
+        assert_eq!(library.bound_count(), 1);
+
+        // The freed number is reused before the next unused one, and the
+        // other texture keeps its slot.
+        library.begin(c).expect("begin c");
+        assert_eq!(library.finish(c, &baked(), upload), Ok(1));
+        assert_eq!(library.slot(b), Some(2));
+    }
+
+    #[test]
+    fn a_pack_unloads_whole_and_returns_its_one_slot() {
+        let mut library = TextureLibrary::new();
+        let (a, b) = (guid(1), guid(2));
+        library.begin_pack(&[a, b]).expect("begin");
+        library
+            .finish_pack(&[a, b], &pack_bake(a, b), upload)
+            .expect("finish");
+        assert_eq!(library.bound_count(), 1);
+
+        assert_eq!(library.unload(&[a, b]), Ok(1));
+        assert_eq!(library.state(a), LoadState::Unloaded);
+        assert_eq!(library.state(b), LoadState::Unloaded);
+        assert_eq!(library.slot(a), None);
+        assert_eq!(library.slot(b), None);
+        assert_eq!(library.region_count(a), 0);
+        assert_eq!(library.bound_count(), 0);
+
+        // A first load can take the freed number again.
+        library.begin(a).expect("begin a");
+        assert_eq!(library.finish(a, &baked(), upload), Ok(1));
+    }
+
+    #[test]
+    fn unload_refuses_a_partial_list_or_a_foreign_owner() {
+        let (a, b, c) = (guid(1), guid(2), guid(3));
+        let mut library = TextureLibrary::new();
+        library.begin_pack(&[a, b]).expect("begin pack");
+        library
+            .finish_pack(&[a, b], &pack_bake(a, b), upload)
+            .expect("finish pack");
+
+        // Naming one member leaves the other drawing from the slot.
+        let refused = library.unload(&[a]);
+        assert!(
+            matches!(&refused, Err(reason) if reason.contains("still draws from slot 1")),
+            "{refused:?}"
+        );
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(1));
+        assert_eq!(library.state(b), LoadState::Ready);
+        assert_eq!(library.slot(b), Some(1));
+
+        // A GUID that is not ready refuses too, and changes nothing.
+        let refused = library.unload(&[a, b, c]);
+        assert!(refused.is_err());
+        assert_eq!(library.state(c), LoadState::Unloaded);
+        assert_eq!(library.slot(a), Some(1));
+        assert_eq!(library.slot(b), Some(1));
+
+        // An unknown GUID is not ready, so it refuses before any change.
+        let d = guid(4);
+        let mut library = TextureLibrary::new();
+        library.begin(d).expect("begin d");
+        assert_eq!(library.finish(d, &baked(), upload), Ok(1));
+        assert!(library.unload(&[guid(5)]).is_err());
+        assert_eq!(library.slot(d), Some(1));
+        assert_eq!(library.bound_count(), 1);
     }
 
     #[test]

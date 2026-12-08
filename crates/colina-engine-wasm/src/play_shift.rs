@@ -13,9 +13,9 @@ use colina_engine::GpuCounts;
 /// assets the host bound during a play session.
 ///
 /// One bound texture is one texture, one view, one sampler and one bind group;
-/// every other category stays as it was. A negative net (no release path
-/// exists yet, but the host must not underflow or panic if one appears)
-/// saturates each shifted count at zero.
+/// every other category stays as it was. A negative net (the host can unload
+/// texture slots during a session, so it may end with fewer bound textures than
+/// it started) saturates each shifted count at zero.
 pub(crate) fn shift_for_uploads(enter: GpuCounts, net_textures: i64) -> GpuCounts {
     fn shift(count: u32, delta: i64) -> u32 {
         let shifted = i64::from(count).saturating_add(delta).max(0);

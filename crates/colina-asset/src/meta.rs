@@ -96,6 +96,8 @@ pub const MAX_PACK_NAME: usize = 64;
 /// Validate one pack group name: a file stem beside the sources, never a path.
 /// The importer builds `<directory>/<pack>.baked` from it, so separators and a
 /// leading dot (hidden file, `..`) are refused here, before any host joins it.
+/// A name ending in `.png` (in any case) is refused too: its bake path
+/// `<name>.baked` would collide with one source's whole-file bake.
 pub fn validate_pack_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > MAX_PACK_NAME {
         return Err(format!(
@@ -120,6 +122,9 @@ pub fn validate_pack_name(name: &str) -> Result<(), String> {
         return Err(format!(
             "pack name {name:?} must not start or end with whitespace"
         ));
+    }
+    if name.to_ascii_lowercase().ends_with(".png") {
+        return Err(format!("pack name {name:?} must not end with \".png\""));
     }
     Ok(())
 }
@@ -353,7 +358,16 @@ mod tests {
             Some("hud")
         );
 
-        for bad in ["", ".hidden", "a/b", "a\\b", "tab\tname", " hud "] {
+        for bad in [
+            "",
+            ".hidden",
+            "a/b",
+            "a\\b",
+            "tab\tname",
+            " hud ",
+            "hud.png",
+            "HUD.PNG",
+        ] {
             let mut meta = AssetMeta::texture(guid(11), TextureFilterSetting::Nearest);
             meta.import.as_mut().expect("import settings").pack = Some(bad.to_owned());
             assert!(
@@ -361,6 +375,10 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+        assert_eq!(
+            validate_pack_name("hud.png"),
+            Err("pack name \"hud.png\" must not end with \".png\"".to_owned())
+        );
         assert!(validate_pack_name(&"a".repeat(MAX_PACK_NAME)).is_ok());
         assert!(validate_pack_name(&"a".repeat(MAX_PACK_NAME + 1)).is_err());
     }

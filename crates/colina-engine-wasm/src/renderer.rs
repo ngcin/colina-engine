@@ -214,6 +214,13 @@ impl CanvasRenderer {
             .upload_texture(slot, width, height, rgba, filter)
     }
 
+    /// Drop a texture slot the loader unloaded. Sprites that still name the
+    /// slot draw the white texture until they are rebound (see
+    /// [`Renderer::release_texture`]).
+    pub fn release_texture(&mut self, slot: u32) {
+        self.renderer.release_texture(slot);
+    }
+
     /// Set the world rectangle the viewport shows and the surface-pixel rectangle
     /// it draws into (letterbox). See [`Renderer::set_view`].
     // Eight flat numbers on purpose: this is the wasm-bindgen surface the host

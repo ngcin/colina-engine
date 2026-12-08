@@ -19,8 +19,8 @@ use std::collections::VecDeque;
 
 use bevy_ecs::entity::Entity;
 use colina_asset::{
-    atlas_regions, encode_baked, import_png, new_guid, write_meta, AssetIndex, AssetMeta,
-    AtlasGrid, BakedTexture, TextureFilterSetting, TextureLibrary,
+    atlas_regions, bake_pack, encode_baked, import_png, new_guid, write_meta, AssetIndex,
+    AssetMeta, AtlasGrid, BakedTexture, PackPng, TextureFilterSetting, TextureLibrary,
 };
 use colina_engine::component::ComponentRegistry;
 use colina_engine::identity::{EntityHandle, EntityId};
@@ -326,6 +326,7 @@ struct AssetIndexRow<'a> {
     kind: &'a str,
     filter: Option<&'static str>,
     atlas: Option<AtlasGridReport>,
+    pack: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -334,10 +335,39 @@ struct AssetIndexReport<'a> {
     errors: Vec<String>,
 }
 
+/// One `import_texture_pack` setting row, in image order.
+#[derive(serde::Deserialize)]
+struct TexturePackSettingInput {
+    guid: String,
+    filter: String,
+    columns: Option<u32>,
+    rows: Option<u32>,
+}
+
 /// Parse a GUID string from the JS side with English error text.
 fn parse_guid(text: &str) -> Result<AssetGuid, JsValue> {
     AssetGuid::parse(text)
         .map_err(|error| JsValue::from_str(&format!("invalid asset GUID {text:?}: {error}")))
+}
+
+/// Parse a whole JS list of GUID strings before any loader state changes.
+fn parse_guids(guids: &[String]) -> Result<Vec<AssetGuid>, JsValue> {
+    guids.iter().map(|guid| parse_guid(guid)).collect()
+}
+
+/// Upload one decoded bake into the slot its loader entry assigned. The
+/// single-texture and pack finish calls share this closure body.
+fn upload_bake(view: &mut CanvasRenderer, texture: &BakedTexture, slot: u32) -> Result<(), String> {
+    view.upload_texture(
+        slot,
+        texture.width,
+        texture.height,
+        &texture.rgba,
+        match texture.filter {
+            TextureFilterSetting::Nearest => TextureFilter::Nearest,
+            TextureFilterSetting::Linear => TextureFilter::Linear,
+        },
+    )
 }
 
 /// Reduce a JS value to the shapes a field write can carry; every other JS
@@ -745,8 +775,8 @@ impl EngineHost {
 
     /// Rebuild the generated asset index from `[{path, meta}]` rows with the
     /// same Rust parser the rest of the pipeline trusts. Returns JSON text
-    /// `{assets:[{path,guid,kind,filter,atlas}],errors:[…]}`; malformed input
-    /// degrades to an error list, never a throw.
+    /// `{assets:[{path,guid,kind,filter,atlas,pack}],errors:[…]}`; malformed
+    /// input degrades to an error list, never a throw.
     pub fn rebuild_asset_index(&self, entries_json: &str) -> String {
         let entries: Vec<IndexEntryInput> = match serde_json::from_str(entries_json) {
             Ok(entries) => entries,
@@ -779,6 +809,7 @@ impl EngineHost {
                             columns: grid.columns,
                             rows: grid.rows,
                         }),
+                    pack: import.and_then(|import| import.pack.as_deref()),
                 }
             })
             .collect();
@@ -829,6 +860,56 @@ impl EngineHost {
         encode_baked(&texture).map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
+    /// Import several source PNGs into one baked atlas (the body of a
+    /// `<pack>.baked` file). `settings_json` is a JSON array of
+    /// `{guid, filter, columns?, rows?}` rows in the same order as `pngs`;
+    /// every source must agree on the filter, and `columns`/`rows` come both
+    /// or neither. A length mismatch, a bad setting, a PNG that does not
+    /// decode or a pack over the atlas budget is an English error, never a
+    /// panic.
+    pub fn import_texture_pack(
+        &self,
+        pngs: Vec<js_sys::Uint8Array>,
+        settings_json: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let settings: Vec<TexturePackSettingInput> =
+            serde_json::from_str(settings_json).map_err(|error| {
+                JsValue::from_str(&format!(
+                    "texture pack settings are not valid JSON: {error}"
+                ))
+            })?;
+        if pngs.len() != settings.len() {
+            return Err(JsValue::from_str(&format!(
+                "import_texture_pack got {} images and {} settings",
+                pngs.len(),
+                settings.len()
+            )));
+        }
+        let bytes: Vec<Vec<u8>> = pngs.iter().map(js_sys::Uint8Array::to_vec).collect();
+        let mut sources = Vec::with_capacity(settings.len());
+        for (setting, png) in settings.iter().zip(&bytes) {
+            let guid = parse_guid(&setting.guid)?;
+            let filter = TextureFilterSetting::parse(&setting.filter)
+                .map_err(|error| JsValue::from_str(&error))?;
+            let grid = match (setting.columns, setting.rows) {
+                (None, None) => None,
+                (Some(columns), Some(rows)) => Some(AtlasGrid { columns, rows }),
+                _ => {
+                    return Err(JsValue::from_str(
+                        "atlas slicing needs both columns and rows (or neither)",
+                    ))
+                }
+            };
+            sources.push(PackPng {
+                guid,
+                png: png.as_slice(),
+                filter,
+                grid,
+            });
+        }
+        bake_pack(&sources).map_err(|error| JsValue::from_str(&error))
+    }
+
     /// Mark one asset as loading. The host application owns the IO: it calls
     /// this before it starts reading the `.baked` bytes.
     pub fn begin_texture_load(&mut self, guid: &str) -> Result<(), JsValue> {
@@ -857,16 +938,7 @@ impl EngineHost {
         let guid = parse_guid(guid)?;
         let Self { textures, view, .. } = self;
         let outcome = textures.finish(guid, baked, |texture, slot| {
-            view.upload_texture(
-                slot,
-                texture.width,
-                texture.height,
-                &texture.rgba,
-                match texture.filter {
-                    TextureFilterSetting::Nearest => TextureFilter::Nearest,
-                    TextureFilterSetting::Linear => TextureFilter::Linear,
-                },
-            )
+            upload_bake(view, texture, slot)
         });
         match outcome {
             Ok(slot) => {
@@ -882,6 +954,75 @@ impl EngineHost {
         let guid = parse_guid(guid)?;
         self.textures.fail(guid, reason);
         Ok(())
+    }
+
+    /// Mark every source of one pack as loading (the first load). The host
+    /// application owns the IO and calls this before reading the `.baked`.
+    pub fn begin_texture_pack_load(&mut self, guids: Vec<String>) -> Result<(), JsValue> {
+        let guids = parse_guids(&guids)?;
+        self.textures
+            .begin_pack(&guids)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Mark a bound packed atlas for refresh (hot reload). The shared slot and
+    /// the previous pixels stay until `finish_texture_pack_load` succeeds; a
+    /// failed refresh keeps them and records the reason in the asset report.
+    pub fn reload_texture_pack_load(&mut self, guids: Vec<String>) -> Result<(), JsValue> {
+        let guids = parse_guids(&guids)?;
+        self.textures
+            .reload_pack(&guids)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Hand over the baked atlas a pending pack request produced: decode,
+    /// check that the parts match the named sources, upload once into the
+    /// shared slot and bind every GUID. A corrupt or mismatched bake throws
+    /// its reason; a failed first load lands every member in the failed list.
+    pub fn finish_texture_pack_load(
+        &mut self,
+        guids: Vec<String>,
+        baked: &[u8],
+    ) -> Result<u32, JsValue> {
+        let guids = parse_guids(&guids)?;
+        let Self { textures, view, .. } = self;
+        let outcome = textures.finish_pack(&guids, baked, |texture, slot| {
+            upload_bake(view, texture, slot)
+        });
+        match outcome {
+            Ok(slot) => {
+                self.apply_texture_slots();
+                Ok(slot)
+            }
+            Err(reason) => Err(JsValue::from_str(&reason)),
+        }
+    }
+
+    /// Report a read that will produce no bytes for a packed atlas.
+    pub fn fail_texture_pack_load(
+        &mut self,
+        guids: Vec<String>,
+        reason: &str,
+    ) -> Result<(), JsValue> {
+        let guids = parse_guids(&guids)?;
+        self.textures.fail_pack(&guids, reason);
+        Ok(())
+    }
+
+    /// Unload one rendered texture or a whole packed atlas: the loader drops
+    /// every named GUID from its shared slot, the renderer releases that slot
+    /// and the remaining table is rebound. A partial list, a member that is
+    /// not ready or a foreign asset on the slot throws, leaving the loader
+    /// and the renderer untouched.
+    pub fn unload_textures(&mut self, guids: Vec<String>) -> Result<u32, JsValue> {
+        let guids = parse_guids(&guids)?;
+        let slot = self
+            .textures
+            .unload(&guids)
+            .map_err(|error| JsValue::from_str(&error))?;
+        self.view.release_texture(slot);
+        self.apply_texture_slots();
+        Ok(slot)
     }
 
     /// Bind a texture asset (GUID + optional atlas region, default 0) to one
