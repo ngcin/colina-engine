@@ -31,10 +31,10 @@ use colina_engine::play::{
 };
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
-    engine_10k, entity_hashes, AssetGuid, Camera2d, EditError, EngineWorld, EntityHash,
-    EntitySnapshot, GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload, SpriteTexture,
-    StatsPayload, TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
-    WORLD_SAVE_VERSION,
+    engine_10k, entity_hashes, pack_save, script_digest, unpack_save, AssetGuid, Camera2d,
+    EditError, EngineWorld, EntityHash, EntitySnapshot, GpuCounts, NewNode, OverlayQuad,
+    ScriptEvent, SnapshotPayload, SpriteTexture, StateDigest, StatsPayload, TextureBinding,
+    TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED, WORLD_SAVE_VERSION,
 };
 use glam::Vec2;
 use serde::Serialize;
@@ -124,9 +124,11 @@ struct Parked {
 ///
 /// Captured from the play world before it is dropped and kept only when the
 /// exit reconciliation passes: a session that moved its own world is no seed
-/// for the next. Any authoring change that would make it stale clears it.
+/// for the next. The digest of the script source that built it travels with
+/// the body, so `enter_play` can discard a world saved under another script.
 struct RetainedPlay {
     body: Vec<u8>,
+    script: StateDigest,
 }
 
 /// Load one retained play body and count the audited entities it holds. A
@@ -152,10 +154,10 @@ pub struct EngineHost {
     script: ScriptSource,
     /// `Some` exactly while a play session runs: `sim` is then the session.
     parked: Option<Parked>,
-    /// The last cleanly exited play session's world body: the next session
-    /// resumes it instead of copying the authoring world. Host state, so it
-    /// outlives the swap; any authoring change that would make it stale
-    /// clears it.
+    /// The last cleanly exited play session's world body and script digest:
+    /// the next session resumes it instead of copying the authoring world.
+    /// Host state, so it outlives the swap; loading another document clears
+    /// it, and `enter_play` discards it when the script source differs.
     retained: Option<RetainedPlay>,
     /// Component registry shared by the component-info export and per-entity reads.
     registry: ComponentRegistry,
@@ -1509,9 +1511,9 @@ impl EngineHost {
         }
         match self.sim.reload_script(src) {
             Ok(()) => {
-                // A new script may declare another state schema; the retained
-                // world body belongs to the old one.
-                self.retained = None;
+                // The retained world keeps the digest of the script it was
+                // saved under; `enter_play` discards it when this source
+                // differs, so saving and reloading a script keeps the session.
                 self.script = ScriptSource::Project(src.to_owned());
                 self.script_applies += 1;
                 self.script_error = None;
@@ -1529,8 +1531,8 @@ impl EngineHost {
     /// Script state for the shell and the smoke gate, as JSON text:
     /// `{"source":"boot|none|project","bytes":n,"applies":n,"playing":bool,
     /// "retained":bool,"events":n,"dropped":n,"reload_error":string|null}`.
-    /// `retained` says a cleanly exited play session is waiting for the next
-    /// `enter_play` instead of a fresh snapshot.
+    /// `retained` says a cleanly exited play world is waiting for the next
+    /// `enter_play`.
     pub fn script_report(&self) -> String {
         let source = match &self.script {
             ScriptSource::Boot => "boot",
@@ -1599,17 +1601,21 @@ impl EngineHost {
     }
 
     /// Start a play session. The authoring simulation is parked whole; the
-    /// host then runs either the retained world body of the last cleanly
-    /// exited session or a snapshot of the authoring world, in a fresh script
-    /// context that evaluates the same script source without calling `init`
-    /// (the world was already composed). Per-entity digests of the authoring
-    /// world, the renderer's GPU counts and the number of texture assets
-    /// holding a slot are taken now, for `exit_play` to reconcile against.
-    /// Nothing is journaled here: a session is the host's transient state. The
-    /// host selection is cleared (it named an entity of the parked world).
+    /// host then runs either the retained world of the last cleanly exited
+    /// (or restored) session or a snapshot of the authoring world, in a fresh
+    /// script context that evaluates the same script source without calling
+    /// `init` (the world was already composed). Per-entity digests of the
+    /// authoring world, the renderer's GPU counts and the number of texture
+    /// assets holding a slot are taken now, for `exit_play` to reconcile
+    /// against. Nothing is journaled here: a session is the host's transient
+    /// state. The host selection is cleared (it named an entity of the parked
+    /// world).
     ///
-    /// A retained body that does not load is a soft warning and a fresh copy,
-    /// never a refused session; a failed load clears the retained body.
+    /// A retained world saved under another script source is discarded with a
+    /// soft warning and a fresh copy. A retained body that does not load is a
+    /// soft warning and a fresh copy too, never a refused session; a failed
+    /// load clears the retained body. A successful resume leaves it in place
+    /// for the next exit to replace.
     ///
     /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — the count and the
     /// ten-thousand-entity warning describe the world the session runs — or
@@ -1637,28 +1643,25 @@ impl EngineHost {
                 }
             }
         };
-        // A retained body resumes the last cleanly exited session; anything
-        // else starts from a fresh copy of the authoring world.
+        // A retained world resumes the last cleanly exited session only under
+        // the script source that saved it; anything else starts from a fresh
+        // copy of the authoring world.
         let mut warnings = Vec::new();
-        let (world, entities) = match self.retained.take() {
-            Some(retained) => match resume_retained(&retained) {
-                Ok((world, entities)) => (world, entities),
-                Err(error) => {
-                    warnings.push(format!(
-                        "the retained play world did not load ({error}); the session starts from a fresh copy"
-                    ));
-                    match self.sim.engine.borrow().snapshot_world() {
-                        Ok(world) => (world, entry.len()),
-                        Err(error) => {
-                            return play_failure_json(&PlayFailure {
-                                ok: false,
-                                error: format!("the authoring world does not copy: {error}"),
-                            })
-                        }
-                    }
-                }
-            },
-            None => match self.sim.engine.borrow().snapshot_world() {
+        if self
+            .retained
+            .as_ref()
+            .is_some_and(|retained| retained.script != script_digest(self.script.src()))
+        {
+            warnings.push(
+                "the retained play world was saved under another script; the session starts from a fresh copy"
+                    .to_owned(),
+            );
+            self.retained = None;
+        }
+        let resumed = self.retained.as_ref().map(resume_retained).transpose();
+        let (world, entities) = match resumed {
+            Ok(Some((world, entities))) => (world, entities),
+            Ok(None) => match self.sim.engine.borrow().snapshot_world() {
                 Ok(world) => (world, entry.len()),
                 Err(error) => {
                     return play_failure_json(&PlayFailure {
@@ -1667,6 +1670,21 @@ impl EngineHost {
                     })
                 }
             },
+            Err(error) => {
+                warnings.push(format!(
+                    "the retained play world did not load ({error}); the session starts from a fresh copy"
+                ));
+                self.retained = None;
+                match self.sim.engine.borrow().snapshot_world() {
+                    Ok(world) => (world, entry.len()),
+                    Err(error) => {
+                        return play_failure_json(&PlayFailure {
+                            ok: false,
+                            error: format!("the authoring world does not copy: {error}"),
+                        })
+                    }
+                }
+            }
         };
         // The audited count and the soft limit describe the world the session
         // actually runs, not the parked authoring world.
@@ -1715,7 +1733,8 @@ impl EngineHost {
     /// group per new asset reconcile while every other difference still fails.
     ///
     /// The play world is saved before it is dropped and kept for the next
-    /// session only when the reconciliation passes; a failed save or a failed
+    /// session only when the reconciliation passes; the digest of the script
+    /// source that built it is stored with the body. A failed save or a failed
     /// reconciliation leaves no retained body (a session that moved its own
     /// world is no seed for the next).
     ///
@@ -1762,7 +1781,10 @@ impl EngineHost {
         match reconciled {
             Ok(exit) => {
                 self.retained = match body {
-                    Ok(body) => Some(RetainedPlay { body }),
+                    Ok(body) => Some(RetainedPlay {
+                        body,
+                        script: script_digest(self.script.src()),
+                    }),
                     Err(error) => {
                         log::warn!("[colina] the play world was not retained: {error}");
                         None
@@ -1775,6 +1797,43 @@ impl EngineHost {
                 play_failure_json(&failure)
             }
         }
+    }
+
+    /// The retained play world as one save container (`Uint8Array`), empty
+    /// when no retained world waits. A pack failure is a warning and an empty
+    /// result; this never throws.
+    pub fn retained_save(&self) -> Vec<u8> {
+        match &self.retained {
+            Some(retained) => match pack_save(&retained.body, retained.script) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    log::warn!("[colina] the retained play world was not packed: {error}");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// Replace the retained play world with one save container read from
+    /// disk. Refused while a play session runs. Both the container and its
+    /// world body must decode; a failure leaves the previous retained world
+    /// untouched and returns the English error.
+    pub fn restore_retained(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        if self.parked.is_some() {
+            return Err(JsValue::from_str(
+                "a play session is running; restore the retained world after it stops",
+            ));
+        }
+        let container =
+            unpack_save(bytes).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        EngineWorld::load_body(container.version, &container.body)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        self.retained = Some(RetainedPlay {
+            body: container.body,
+            script: container.script,
+        });
+        Ok(())
     }
 
     /// The current world as scene-file text (pretty JSON plus a trailing

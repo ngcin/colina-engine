@@ -2,10 +2,11 @@
 //! body.
 //!
 //! The container (block framing, zstd, checksum) lives in `colina-save`; this
-//! module owns the wire schema and the restore rules. The body is external
-//! data: every length, parent link and allocator high-water mark is checked
-//! before it reaches the ECS, and a decoded world is re-hashed before it is
-//! returned.
+//! module owns the wire schema and the restore rules. A packed save carries
+//! two blocks: the world body and the digest of the script source that built
+//! it. The body is external data: every length, parent link and allocator
+//! high-water mark is checked before it reaches the ECS, and a decoded world
+//! is re-hashed before it is returned.
 //!
 //! The wire version is the container block version ([`WORLD_SAVE_VERSION`]);
 //! the body carries no duplicate version field. Field order is the v1 layout
@@ -14,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bevy_ecs::prelude::*;
+use colina_save::{block, decode_typed, decode_with_limit, encode, Block};
 use glam::{Affine2, Mat2, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -26,21 +28,31 @@ use crate::rng::{SimRng, SimTick};
 use crate::scene_runtime::SceneNodeMeta;
 use crate::script_state::{ScriptState, StateError, StateKind, StateValue};
 use crate::sim::SimTime;
-use crate::state_hash::{audited_rows, state_hash, AuditedRow, StateHashError};
+use crate::state_hash::{
+    audited_rows, state_hash, AuditedRow, StateDigest, StateHashError, StateHasher,
+};
 use crate::transform::{GlobalTransform, LocalTransform};
 use crate::world::{EngineWorld, LocalIdAllocator, SpawnCounter};
 
 /// Container block type for a whole-world save, `COLW` in file order.
 pub const WORLD_SAVE_BLOCK_TYPE: u32 = 0x574C_4F43;
+/// Container block type for the script digest, `COLS` in file order.
+pub const SCRIPT_DIGEST_BLOCK_TYPE: u32 = 0x534C_4F43;
 /// Current body version. The container skips newer versions; this decoder
 /// accepts only this one (older versions need a migration).
 pub const WORLD_SAVE_VERSION: u16 = 1;
+/// Script digest block version this build reads.
+pub const SCRIPT_DIGEST_VERSION: u16 = 1;
 /// Upper bound of one decoded save body: 32 MiB.
 pub const MAX_SAVE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Upper bound of entity rows in one save: 500,000.
 pub const MAX_SAVE_ENTITIES: usize = 500_000;
 /// Upper bound of a saved authoring name: 4 KiB.
 const MAX_SAVE_NAME_BYTES: usize = 4096;
+/// Compression level of a packed save; the container fixtures use the same.
+const SAVE_ZSTD_LEVEL: i32 = 3;
+/// Decompressed container cap: the body cap plus the fixed block framing.
+const MAX_SAVE_CONTAINER_BYTES: usize = MAX_SAVE_BODY_BYTES + 4096;
 
 /// Why a save could not be written or read. Every variant is user-facing
 /// text; decoding never panics on a damaged or hostile body.
@@ -67,6 +79,7 @@ pub enum SaveError {
     BadStateKind { index: usize, kind: u8 },
     State(StateError),
     DigestMismatch { expected: u128, actual: u128 },
+    Container(String),
 }
 
 impl std::fmt::Display for SaveError {
@@ -130,11 +143,111 @@ impl std::fmt::Display for SaveError {
                 f,
                 "restored world digest {actual:032x} does not match the saved digest {expected:032x}"
             ),
+            Self::Container(err) => write!(f, "save container error: {err}"),
         }
     }
 }
 
 impl std::error::Error for SaveError {}
+
+/// One decoded save container: a world body with the digest of the script
+/// source it was saved under. The world block version is carried out as it
+/// was read; [`EngineWorld::load_body`] decides whether this build runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveContainer {
+    pub version: u16,
+    pub body: Vec<u8>,
+    pub script: StateDigest,
+}
+
+/// Digest of one script source: the same [`StateHasher`] the world digest
+/// uses, so it is pure arithmetic and identical on native and wasm. A play
+/// world is only resumed under the source it was saved with.
+pub fn script_digest(src: &str) -> StateDigest {
+    let mut hasher = StateHasher::new();
+    hasher.write_str(src);
+    hasher.finish()
+}
+
+/// Pack one world body and its script digest into a save container: the world
+/// block first, the digest block second, at the shared compression level. The
+/// same body and digest always give the same bytes.
+pub fn pack_save(body: &[u8], script: StateDigest) -> Result<Vec<u8>, SaveError> {
+    let digest = block(SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, &script.0)
+        .map_err(|err| SaveError::Container(err.to_string()))?;
+    encode(
+        &[
+            Block {
+                block_type: WORLD_SAVE_BLOCK_TYPE,
+                version: WORLD_SAVE_VERSION,
+                body: body.to_vec(),
+            },
+            digest,
+        ],
+        SAVE_ZSTD_LEVEL,
+    )
+    .map_err(|err| SaveError::Container(err.to_string()))
+}
+
+/// Decode one save container.
+///
+/// Exactly one world block and exactly one digest block are required; a
+/// missing or duplicate block, a digest block of another version and any
+/// damaged container are errors, never a panic and never a silent accept.
+/// Unknown block types are skipped by the container framing. The world block
+/// version is returned unchanged for [`EngineWorld::load_body`] to judge.
+pub fn unpack_save(bytes: &[u8]) -> Result<SaveContainer, SaveError> {
+    // Both block types are returned at any version: the digest version is
+    // judged below, and the world version is the body decoder's call.
+    let blocks = decode_with_limit(bytes, MAX_SAVE_CONTAINER_BYTES, |block_type| {
+        (block_type == WORLD_SAVE_BLOCK_TYPE || block_type == SCRIPT_DIGEST_BLOCK_TYPE)
+            .then_some(u16::MAX)
+    })
+    .map_err(|err| SaveError::Container(err.to_string()))?;
+    let mut world = None;
+    let mut digest = None;
+    for block in blocks {
+        if block.block_type == WORLD_SAVE_BLOCK_TYPE {
+            if world.is_some() {
+                return Err(SaveError::Container(
+                    "the save container has more than one world block".to_owned(),
+                ));
+            }
+            world = Some(block);
+        } else if block.block_type == SCRIPT_DIGEST_BLOCK_TYPE {
+            if digest.is_some() {
+                return Err(SaveError::Container(
+                    "the save container has more than one script digest block".to_owned(),
+                ));
+            }
+            digest = Some(block);
+        }
+    }
+    let Some(world) = world else {
+        return Err(SaveError::Container(
+            "the save container has no world block".to_owned(),
+        ));
+    };
+    let Some(digest) = digest else {
+        return Err(SaveError::Container(
+            "the save container has no script digest block".to_owned(),
+        ));
+    };
+    if digest.version != SCRIPT_DIGEST_VERSION {
+        return Err(SaveError::Container(format!(
+            "unsupported script digest block version {} (expected {SCRIPT_DIGEST_VERSION})",
+            digest.version
+        )));
+    }
+    let script: u128 = decode_typed(&digest).map_err(|err| {
+        SaveError::Container(format!("the script digest block is malformed: {err}"))
+    })?;
+    Ok(SaveContainer {
+        version: world.version,
+        body: world.body,
+        script: StateDigest(script),
+    })
+}
 
 /// The v1 body. Field order is the wire layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1088,5 +1201,116 @@ mod tests {
             EngineWorld::load_body(WORLD_SAVE_VERSION, &tampered),
             Err(SaveError::DigestMismatch { .. })
         ));
+    }
+
+    fn saved_container() -> (Vec<u8>, StateDigest) {
+        let body = saved_world().save_body().expect("the world saves");
+        let script = script_digest("function update(dt) {}");
+        let bytes = pack_save(&body, script).expect("the container packs");
+        (bytes, script)
+    }
+
+    #[test]
+    fn a_saved_container_round_trips_its_body_and_digest() {
+        let body = saved_world().save_body().expect("the world saves");
+        let script = script_digest("function update(dt) {}");
+        let bytes = pack_save(&body, script).expect("the container packs");
+        assert_eq!(
+            pack_save(&body, script).expect("the container packs twice"),
+            bytes,
+            "two packs of one body are byte-identical"
+        );
+
+        let container = unpack_save(&bytes).expect("the container unpacks");
+        assert_eq!(container.version, WORLD_SAVE_VERSION);
+        assert_eq!(container.body, body);
+        assert_eq!(container.script, script);
+        assert!(
+            EngineWorld::load_body(container.version, &container.body).is_ok(),
+            "the decoded body still restores"
+        );
+    }
+
+    #[test]
+    fn a_damaged_truncated_or_empty_container_is_refused() {
+        let (bytes, _) = saved_container();
+        for index in [0, bytes.len() - 1] {
+            let mut flipped = bytes.clone();
+            flipped[index] ^= 1;
+            assert!(
+                matches!(unpack_save(&flipped), Err(SaveError::Container(_))),
+                "a flipped bit at byte {index} must be refused"
+            );
+        }
+        assert!(
+            matches!(
+                unpack_save(&bytes[..bytes.len() / 2]),
+                Err(SaveError::Container(_))
+            ),
+            "a truncated container must be refused"
+        );
+        assert!(
+            matches!(unpack_save(&[]), Err(SaveError::Container(_))),
+            "empty input must be refused"
+        );
+    }
+
+    #[test]
+    fn a_missing_duplicate_or_newer_digest_block_is_refused() {
+        let body = saved_world().save_body().expect("the world saves");
+        let script = script_digest("src");
+        let world = Block {
+            block_type: WORLD_SAVE_BLOCK_TYPE,
+            version: WORLD_SAVE_VERSION,
+            body,
+        };
+        let encoded =
+            |blocks: &[Block]| encode(blocks, SAVE_ZSTD_LEVEL).expect("the container encodes");
+
+        assert!(
+            matches!(
+                unpack_save(&encoded(std::slice::from_ref(&world))),
+                Err(SaveError::Container(_))
+            ),
+            "a container without a digest block must be refused"
+        );
+
+        let digest = block(SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, &script.0)
+            .expect("the digest block builds");
+        assert!(
+            matches!(
+                unpack_save(&encoded(&[world.clone(), digest.clone(), digest])),
+                Err(SaveError::Container(_))
+            ),
+            "two digest blocks must be refused"
+        );
+
+        let newer = block(
+            SCRIPT_DIGEST_BLOCK_TYPE,
+            SCRIPT_DIGEST_VERSION + 1,
+            &script.0,
+        )
+        .expect("the newer digest block builds");
+        assert!(
+            matches!(
+                unpack_save(&encoded(&[world, newer])),
+                Err(SaveError::Container(_))
+            ),
+            "a digest block of another version must be refused"
+        );
+    }
+
+    #[test]
+    fn the_script_digest_is_stable_and_follows_the_source() {
+        let src = "function update(dt) { engine.state.gold = 1; }";
+        let first = script_digest(src);
+        let second = script_digest(src);
+        assert_eq!(first, second, "one source keeps one digest");
+        assert_ne!(first, script_digest(""), "another source changes it");
+        assert_ne!(
+            script_digest("a b"),
+            script_digest("ab"),
+            "the digest covers the source bytes, not a concatenation"
+        );
     }
 }

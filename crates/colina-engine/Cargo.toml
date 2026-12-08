@@ -15,6 +15,7 @@ bevy_ecs = { workspace = true }
 bevy_app = { workspace = true }
 bevy_asset = { workspace = true }
 bevy_scene = { workspace = true }
+colina-save = { path = "../colina-save" }
 glam = { workspace = true }
 libm = { workspace = true }
 postcard = { workspace = true }

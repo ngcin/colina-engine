@@ -66,7 +66,9 @@ pub use rng::{
     DEFAULT_SEED, GAMMA,
 };
 pub use save::{
-    SaveError, MAX_SAVE_BODY_BYTES, MAX_SAVE_ENTITIES, WORLD_SAVE_BLOCK_TYPE, WORLD_SAVE_VERSION,
+    pack_save, script_digest, unpack_save, SaveContainer, SaveError, MAX_SAVE_BODY_BYTES,
+    MAX_SAVE_ENTITIES, SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, WORLD_SAVE_BLOCK_TYPE,
+    WORLD_SAVE_VERSION,
 };
 pub use scene::{
     PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,

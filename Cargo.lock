@@ -924,6 +924,7 @@ dependencies = [
  "bevy_asset",
  "bevy_ecs",
  "bevy_scene",
+ "colina-save",
  "glam 0.34.1",
  "libm",
  "postcard",
