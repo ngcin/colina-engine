@@ -14,6 +14,10 @@ use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
 pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
 pub const STEP: f32 = 1.0 / 60.0;
 
+/// Longest suspend gap settled in one `settle(seconds)` callback. A host can
+/// measure a machine asleep for days; the script gets one day at most.
+pub const MAX_SETTLE_SECONDS: f64 = 86_400.0;
+
 /// Script fuse threshold: user callbacks throwing this many times stop script callbacks while the
 /// engine keeps running (one update error per frame ≈ 0.27s). Pinned by the fail-soft shell port.
 pub const SCRIPT_FUSE_THRESHOLD: u32 = 16;
@@ -340,8 +344,8 @@ impl AppSim {
         }
     }
 
-    /// Call a user callback (init/update/exports): throw -> red text + count; no calls once fused.
-    fn call_callback(&mut self, name: &str, dt: f32) {
+    /// Call a user callback (init/update/exports/settle): throw -> red text + count; no calls once fused.
+    fn call_callback(&mut self, name: &str, seconds: f64) {
         if self.fuse.tripped() {
             return;
         }
@@ -352,7 +356,7 @@ impl AppSim {
         let result = self
             .vm
             .as_ref()
-            .map(|vm| vm.call(name, dt))
+            .map(|vm| vm.call(name, seconds))
             .unwrap_or(Ok(()));
         if let (Some(started), Some(ended)) = (started, self.now_ms()) {
             self.script_ms += (ended - started).max(0.0);
@@ -398,6 +402,22 @@ impl AppSim {
         self.call_callback(name, 0.0);
     }
 
+    /// Settle one host-measured suspend gap (window hidden, occluded tab,
+    /// system sleep) in a single script `settle(seconds)` callback. The gap is
+    /// not simulated tick by tick and the fixed-step ledger does not move:
+    /// no tick runs, so the accumulator, `SimTime` and `frames` stay put. A
+    /// non-finite or non-positive gap is refused; a longer one is clamped to
+    /// [`MAX_SETTLE_SECONDS`]. Returns true when the gap was accepted (a
+    /// script without `settle` is a no-op, and one whose callback throws still
+    /// returns true: the throw is the fuse's business).
+    pub fn settle_suspended(&mut self, seconds: f64) -> bool {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return false;
+        }
+        self.call_callback("settle", seconds.min(MAX_SETTLE_SECONDS));
+        true
+    }
+
     /// Advance wall-clock `dt`, stepping the engine at a fixed 60 Hz.
     pub fn advance(&mut self, dt: f32) {
         self.accumulator += dt;
@@ -410,7 +430,7 @@ impl AppSim {
     pub fn tick(&mut self, dt: f32) {
         let outcome = self.engine.borrow_mut().tick(dt);
         self.follow_lent(outcome);
-        self.call_callback("update", dt);
+        self.call_callback("update", f64::from(dt));
         self.accumulator = (self.accumulator - dt).max(0.0);
         self.frames += 1;
     }
@@ -652,4 +672,50 @@ fn degrade_frame<R>(
         generation,
         alpha,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTLE_JS: &str =
+        "globalThis.got = 0; function settle(seconds) { globalThis.got = seconds; }";
+
+    #[test]
+    fn settle_clamps_at_the_ceiling_and_leaves_the_fixed_step_ledger_alone() {
+        let mut sim = AppSim::boot(SETTLE_JS);
+        assert!(sim.settle_suspended(MAX_SETTLE_SECONDS + 1.0));
+        assert_eq!(
+            sim.eval_script_f64("got").expect("the callback ran"),
+            MAX_SETTLE_SECONDS
+        );
+        assert_eq!(sim.frames, 0, "settle must not count a frame");
+        assert_eq!(sim.accumulator, 0.0, "settle must not feed the accumulator");
+        assert_eq!(sim.elapsed(), 0.0, "settle must not advance SimTime");
+    }
+
+    #[test]
+    fn settle_refuses_non_finite_and_non_positive_gaps() {
+        let mut sim = AppSim::boot(SETTLE_JS);
+        for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!sim.settle_suspended(seconds), "{seconds} must be refused");
+        }
+        assert_eq!(
+            sim.eval_script_f64("got").expect("the callback never ran"),
+            0.0
+        );
+    }
+
+    #[test]
+    fn settle_passes_the_gap_as_f64_without_ticking() {
+        let mut sim = AppSim::boot(SETTLE_JS);
+        assert!(sim.settle_suspended(12.5));
+        assert_eq!(
+            sim.eval_script_f64("got")
+                .expect("the callback ran")
+                .to_bits(),
+            12.5f64.to_bits()
+        );
+        assert_eq!(sim.frames, 0);
+    }
 }

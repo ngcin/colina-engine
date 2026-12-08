@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Determinism cross-host check: the checked-in goldens must match
+# Determinism cross-host check: the four checked-in goldens must match
 # on every host profile below, bit for bit.
 #
 #   1. native (dev)      det_golden  — colina-engine/tests/det_golden.rs
 #   2. native (dev)      det_script  — colina-binding/tests/det_script.rs
-#   3. native (dev)      det_fuzz    — colina-binding/tests/det_fuzz.rs
-#   4. native (release)  det_golden
-#   5. wasm   (release)  det_golden  — wasm-bindgen-test under Node
-#   6. wasm   (release)  det_script  — QuickJS clock import staged on NODE_PATH
-#   7. wasm   (release)  det_fuzz    — same staging as det_script
+#   3. native (dev)      det_settle  — colina-binding/tests/det_settle.rs
+#   4. native (dev)      det_fuzz    — colina-binding/tests/det_fuzz.rs
+#   5. native (release)  det_golden
+#   6. wasm   (release)  det_golden  — wasm-bindgen-test under Node
+#   7. wasm   (release)  det_script  — QuickJS clock import staged on NODE_PATH
+#   8. wasm   (release)  det_settle  — QuickJS clock import staged on NODE_PATH
+#   9. wasm   (release)  det_fuzz    — same staging as det_script
 #
 # Dependencies: the wasm32-unknown-unknown target and `wasm-bindgen-test-runner`
 # on PATH. The runner wiring itself lives in the local, untracked
@@ -17,6 +19,7 @@
 # Regenerate the goldens (native only, never from wasm):
 #   cargo test -p colina-engine --test det_golden -- --ignored regenerate_golden
 #   cargo test -p colina-binding --test det_script -- --ignored regenerate_golden
+#   cargo test -p colina-binding --test det_settle -- --ignored regenerate_golden
 #   cargo test -p colina-binding --test det_fuzz -- --ignored regenerate_golden
 # Then rerun this script and state the reason in the commit body.
 #
@@ -27,6 +30,7 @@ cd "$(dirname "$0")/.."
 
 ENGINE_GOLDEN="crates/colina-engine/tests/fixtures/det_golden.txt"
 SCRIPT_GOLDEN="crates/colina-binding/tests/fixtures/det_script_golden.txt"
+SETTLE_GOLDEN="crates/colina-binding/tests/fixtures/det_settle_golden.txt"
 FUZZ_GOLDEN="crates/colina-binding/tests/fixtures/det_fuzz_golden.txt"
 LOG="$(mktemp -t colina-det-check.XXXXXX.log)"
 STAGE="$(mktemp -d -t colina-det-check-env.XXXXXX)"
@@ -48,6 +52,7 @@ fail() {
 # preflight ------------------------------------------------------------------
 [ -f "$ENGINE_GOLDEN" ] || fail "missing golden file $ENGINE_GOLDEN"
 [ -f "$SCRIPT_GOLDEN" ] || fail "missing golden file $SCRIPT_GOLDEN"
+[ -f "$SETTLE_GOLDEN" ] || fail "missing golden file $SETTLE_GOLDEN"
 [ -f "$FUZZ_GOLDEN" ] || fail "missing golden file $FUZZ_GOLDEN"
 if ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
   fail "the wasm32-unknown-unknown target is not installed (rustup target add wasm32-unknown-unknown)"
@@ -74,6 +79,8 @@ step "native-dev det_golden" \
   cargo test -p colina-engine --test det_golden
 step "native-dev det_script" \
   cargo test -p colina-binding --test det_script
+step "native-dev det_settle" \
+  cargo test -p colina-binding --test det_settle
 step "native-dev det_fuzz" \
   cargo test -p colina-binding --test det_fuzz
 step "native-release det_golden" \
@@ -82,7 +89,9 @@ step "wasm-node-release det_golden" \
   cargo test --release --target wasm32-unknown-unknown -p colina-engine --test det_golden
 step "wasm-node-release det_script" \
   env NODE_PATH="$STAGE" cargo test --release --target wasm32-unknown-unknown -p colina-binding --test det_script
+step "wasm-node-release det_settle" \
+  env NODE_PATH="$STAGE" cargo test --release --target wasm32-unknown-unknown -p colina-binding --test det_settle
 step "wasm-node-release det_fuzz" \
   env NODE_PATH="$STAGE" cargo test --release --target wasm32-unknown-unknown -p colina-binding --test det_fuzz
 
-echo "DET CHECK OK: native(dev) det_golden + det_script + det_fuzz, native(release) det_golden, wasm(Node) det_golden + det_script + det_fuzz == golden"
+echo "DET CHECK OK: native(dev) det_golden + det_script + det_settle + det_fuzz, native(release) det_golden, wasm(Node) det_golden + det_script + det_settle + det_fuzz == golden"

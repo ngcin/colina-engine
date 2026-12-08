@@ -814,13 +814,15 @@ impl QuickJsVm {
         })
     }
 
-    /// Call a global JS function `name(dt)` if it exists.
-    pub fn call(&self, name: &str, dt: f32) -> Result<(), ScriptError> {
+    /// Call a global JS function `name(seconds)` if it exists. The argument is
+    /// f64 end to end: a fixed-step dt arrives exact, and a host-measured
+    /// suspend gap keeps its bits.
+    pub fn call(&self, name: &str, seconds: f64) -> Result<(), ScriptError> {
         self.enter(|ctx| {
             let globals = ctx.globals();
             let func: Option<Function> = globals.get(name).ok();
             if let Some(func) = func {
-                if let Err(err) = func.call::<_, ()>((dt as f64,)) {
+                if let Err(err) = func.call::<_, ()>((seconds,)) {
                     return Err(self.failure(&ctx, err));
                 }
             }

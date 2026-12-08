@@ -220,8 +220,15 @@ impl ApplicationHandler for WindowApp {
                     return;
                 };
                 let now = Instant::now();
-                let dt = (now - self.last_frame).as_secs_f32().min(0.05);
+                let gap = (now - self.last_frame).as_secs_f64();
                 self.last_frame = now;
+                // A gap past one second is a host suspend (hidden window,
+                // sleep), not a slow frame: hand the raw gap to the script's
+                // `settle(seconds)` once, then advance by the usual clamped step.
+                if gap > 1.0 {
+                    self.sim.settle_suspended(gap);
+                }
+                let dt = (gap as f32).min(0.05);
 
                 self.sim.advance(dt);
                 // No panel layer in this shell: a script's UI commands are

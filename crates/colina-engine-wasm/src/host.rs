@@ -1800,6 +1800,17 @@ impl EngineHost {
         self.paused
     }
 
+    /// Settle one host-measured suspend gap in a single script `settle(seconds)`
+    /// callback (the same path for the authoring world and a Play session). A
+    /// paused host refuses: the document stands still, so the gap is not
+    /// offline time. Returns true when the gap was accepted.
+    pub fn settle_suspended(&mut self, seconds: f64) -> bool {
+        if self.paused {
+            return false;
+        }
+        self.sim.settle_suspended(seconds)
+    }
+
     /// Spawn `n` monsters on a deterministic lattice (host stress test).
     pub fn spawn_burst(&mut self, n: u32) {
         {

@@ -1,0 +1,4 @@
+# colina determinism golden, settle path (one host-measured suspend gap through settle(seconds)). State-hash format 3.
+# Regenerate (native only) after an intentional change to the settle path, the script API or the state hash:
+#   cargo test -p colina-binding --test det_settle -- --ignored regenerate_golden
+settle seed=0x5eedcafe seconds=7.25 bff58aa4754d3c4591a2fb01c8f14c21
