@@ -919,6 +919,53 @@ fn a_recycled_index_does_not_revive_a_stale_handle() {
 }
 
 #[test]
+fn snapshot_carries_the_drawn_sprite_quad() {
+    let mut world = EngineWorld::new();
+    let entity = still_sprite(&mut world, 100.0, 100.0, 20.0, RenderOrder::default());
+    // A foot anchor puts the quad's centre half a size above the position.
+    world
+        .world_mut()
+        .entity_mut(entity)
+        .insert(SpriteAnchor(Vec2::new(0.5, 1.0)));
+    let snap = world.snapshot(entity).expect("the sprite snapshots");
+    let quad = snap.quad.expect("a sized sprite has a quad");
+    assert!((quad.cx - 100.0).abs() < 1e-5);
+    assert!((quad.cy - 90.0).abs() < 1e-5);
+    assert!((quad.half_x - Vec2::new(10.0, 0.0)).length() < 1e-5);
+    assert!((quad.half_y - Vec2::new(0.0, 10.0)).length() < 1e-5);
+
+    // Rotation and scale ride the same linear part the renderer draws with.
+    world.world_mut().entity_mut(entity).insert(LocalTransform {
+        translation: Vec2::new(100.0, 100.0),
+        rotation: std::f32::consts::FRAC_PI_2,
+        scale: Vec2::new(2.0, 1.0),
+    });
+    propagate_transforms(world.world_mut());
+    let snap = world.snapshot(entity).expect("the sprite snapshots again");
+    let quad = snap.quad.expect("still sized");
+    assert!(
+        (quad.half_x - Vec2::new(0.0, 20.0)).length() < 1e-4,
+        "{quad:?}"
+    );
+    assert!(
+        (quad.half_y - Vec2::new(-10.0, 0.0)).length() < 1e-4,
+        "{quad:?}"
+    );
+    assert!(
+        (quad.cx - 110.0).abs() < 1e-4,
+        "the anchored centre turns: {quad:?}"
+    );
+    assert!(
+        (quad.cy - 100.0).abs() < 1e-4,
+        "the anchored centre turns: {quad:?}"
+    );
+
+    // No sprite size means nothing to frame.
+    world.world_mut().entity_mut(entity).remove::<SpriteSize>();
+    assert!(world.snapshot(entity).expect("still live").quad.is_none());
+}
+
+#[test]
 fn snapshot_reports_a_hitbox_child_without_a_transform() {
     let mut world = EngineWorld::new();
     let player = world.spawn_player(10.0, 10.0);

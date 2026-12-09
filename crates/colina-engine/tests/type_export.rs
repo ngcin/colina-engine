@@ -14,7 +14,7 @@ use std::path::Path;
 use colina_engine::component::{ComponentCategory, FieldKind, FieldValue};
 use colina_engine::inspect::{
     ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodeRow,
-    NodeTable, SnapshotPayload,
+    NodeTable, QuadPayload, SnapshotPayload,
 };
 use colina_engine::layers::{LayerDef, LAYERS};
 use colina_engine::play::{PlayEnter, PlayExit, PlayFailure};
@@ -38,6 +38,7 @@ fn typescript_artifacts() -> Vec<(&'static str, String)> {
         ("NodeTable.d.ts", export::<NodeTable>(&cfg)),
         ("LoadReport.d.ts", export::<LoadReport>(&cfg)),
         ("LoadError.d.ts", export::<LoadError>(&cfg)),
+        ("QuadPayload.d.ts", export::<QuadPayload>(&cfg)),
         ("SnapshotPayload.d.ts", export::<SnapshotPayload>(&cfg)),
         ("StatsPayload.d.ts", export::<StatsPayload>(&cfg)),
         ("GpuCounts.d.ts", export::<GpuCounts>(&cfg)),
@@ -84,6 +85,7 @@ fn schema_artifact() -> String {
     generator.subschema_for::<NodeTable>();
     generator.subschema_for::<LoadReport>();
     generator.subschema_for::<LoadError>();
+    generator.subschema_for::<QuadPayload>();
     generator.subschema_for::<SnapshotPayload>();
     generator.subschema_for::<StatsPayload>();
     generator.subschema_for::<GpuCounts>();
@@ -121,6 +123,7 @@ fn checked_in(name: &str) -> &'static str {
         "NodeTable.d.ts" => include_str!("../bindings/NodeTable.d.ts"),
         "LoadReport.d.ts" => include_str!("../bindings/LoadReport.d.ts"),
         "LoadError.d.ts" => include_str!("../bindings/LoadError.d.ts"),
+        "QuadPayload.d.ts" => include_str!("../bindings/QuadPayload.d.ts"),
         "SnapshotPayload.d.ts" => include_str!("../bindings/SnapshotPayload.d.ts"),
         "StatsPayload.d.ts" => include_str!("../bindings/StatsPayload.d.ts"),
         "GpuCounts.d.ts" => include_str!("../bindings/GpuCounts.d.ts"),

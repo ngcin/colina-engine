@@ -183,6 +183,10 @@ pub struct EngineHost {
     frames: u64,
     last_error: Option<String>,
     selected: Option<Entity>,
+    /// Draw the engine's selection ring under the selected sprite. On by
+    /// default for plain hosts; the editor turns it off and paints its own
+    /// selection chrome. Display state, never part of a world.
+    selection_ring: bool,
     /// Last frame's sim+render time (ms, Date clock — for host UI and smoke assertions).
     last_frame_ms: f64,
     /// `engine.emit` events drained from the engine after each frame, last 64.
@@ -281,6 +285,7 @@ async fn create_host_on(
         frames: 0,
         last_error: None,
         selected: None,
+        selection_ring: true,
         last_frame_ms: 0.0,
         script_events: VecDeque::new(),
         script_events_dropped: 0,
@@ -437,6 +442,7 @@ impl EngineHost {
         self.absorb_script_events();
 
         let sel = self.selected;
+        let selection_ring = self.selection_ring;
         let (overlay, selection_gone) = match sel {
             None => (None, false),
             Some(entity) => {
@@ -446,16 +452,22 @@ impl EngineHost {
                     // The ring is placed by the sprite's own global transform, so a rotated
                     // or scaled sprite gets a rotated or scaled ring. A hidden visibility-layer
                     // slot hides the ring too; the selection itself stays.
-                    Some(snap) if snap.size > 0.0 && engine.entity_layer_visible(entity) => (
-                        Some(OverlayQuad {
-                            x: snap.x,
-                            y: snap.y,
-                            linear: engine.global_linear(entity).unwrap_or_default(),
-                            size: snap.size * 1.9,
-                            team: SELECTION_TEAM,
-                        }),
-                        false,
-                    ),
+                    Some(snap)
+                        if selection_ring
+                            && snap.size > 0.0
+                            && engine.entity_layer_visible(entity) =>
+                    {
+                        (
+                            Some(OverlayQuad {
+                                x: snap.x,
+                                y: snap.y,
+                                linear: engine.global_linear(entity).unwrap_or_default(),
+                                size: snap.size * 1.9,
+                                team: SELECTION_TEAM,
+                            }),
+                            false,
+                        )
+                    }
                     // A node without a sprite has no ring to draw but stays selected.
                     Some(_) => (None, false),
                     None => (None, true),
@@ -564,6 +576,12 @@ impl EngineHost {
         self.selected = None;
     }
 
+    /// Turn the engine's selection ring on or off. Display state for hosts
+    /// that paint their own selection chrome; the selection itself stays.
+    pub fn set_selection_ring(&mut self, enabled: bool) {
+        self.selection_ring = enabled;
+    }
+
     /// Live snapshot of the current selection (position changes every tick).
     pub fn selection(&self) -> JsValue {
         let Some(entity) = self.selected else {
@@ -641,6 +659,27 @@ impl EngineHost {
                 .engine
                 .borrow_mut()
                 .set_field(&self.registry, handle, component, field, value);
+        self.after_edit(outcome)
+    }
+
+    /// Move the entity behind a handle so its world translation becomes
+    /// `(x, y)`. The engine computes the parent chain's inverse; a parent with
+    /// zero scale (or a missing entity) answers English text and leaves the
+    /// world untouched. Refused while a play session runs.
+    pub fn set_world_position(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        x: f32,
+        y: f32,
+    ) -> Result<(), JsValue> {
+        self.require_authoring("set_world_position")?;
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = self
+            .sim
+            .engine
+            .borrow_mut()
+            .set_world_position(handle, x, y);
         self.after_edit(outcome)
     }
 
