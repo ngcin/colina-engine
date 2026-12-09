@@ -1,7 +1,10 @@
 //! The fixed colours every colina viewport paints with.
 
 /// Framebuffer clear colour (`r`, `g`, `b`, `a`) as `wgpu::Color` takes it.
-pub const CLEAR_COLOR: (f64, f64, f64, f64) = (0.055, 0.063, 0.078, 1.0);
+/// The value is #19191B — the editor's canvas token — so the viewport stage
+/// matches the panels around it; the same bytes land on an unorm target and
+/// on an sRGB target (linearized here, encoded back by the hardware).
+pub const CLEAR_COLOR: (f64, f64, f64, f64) = (25.0 / 255.0, 25.0 / 255.0, 27.0 / 255.0, 1.0);
 
 /// `team` -> rgb. Team 0 is blue, team 1 red, and every other team is the
 /// yellow the selection ring uses.
