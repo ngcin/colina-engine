@@ -32,7 +32,7 @@ use crate::assets::SpriteTexture;
 use crate::components::{
     Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
 };
-use crate::identity::{OrderSerial, OrderSerialAllocator};
+use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
 use crate::rng::{SimRng, SimTick};
@@ -245,8 +245,15 @@ const TAGGED_BLOCKS: [TaggedEntry; 1] = [TaggedEntry {
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
 const ANIM_TAG: u8 = 0xA7;
 
+/// Opens the set binding after an animator block, for an animator that has
+/// one. Unlike the other tags it follows a block instead of the component
+/// table, so it also has to differ from `ANIM_TAG`.
+const SET_TAG: u8 = 0x5E;
+
 /// `[ANIM_TAG, clip low, clip high, speed, playing, phase]`: the animator's
-/// four fields, all of them simulation state.
+/// four fields, all of them simulation state. A bound set appends
+/// `[SET_TAG, set low, set high]`; an animator without one writes nothing
+/// more, so every digest taken before sets existed is still what this writes.
 fn hash_animator(entity: &EntityRef, hasher: &mut StateHasher) {
     let Some(animator) = entity.get::<Animator>() else {
         return;
@@ -258,6 +265,13 @@ fn hash_animator(entity: &EntityRef, hasher: &mut StateHasher) {
     hasher.write_u32(u32::from(animator.speed));
     hasher.write_bool(animator.playing);
     hasher.write_u64(animator.phase);
+    if animator.set == AssetGuid::nil() {
+        return;
+    }
+    let set = animator.set.0.as_u128();
+    hasher.write_u8(SET_TAG);
+    hasher.write_u64(set as u64);
+    hasher.write_u64((set >> 64) as u64);
 }
 
 /// Presence-only component: the marker carries no simulation state.

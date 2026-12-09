@@ -10,13 +10,14 @@ use colina_engine::component::ComponentRegistry;
 use colina_engine::pick::resolve_handle;
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
-    state_hash, Animator, AssetGuid, ClipDef, ClipTable, EngineWorld, EntityHandle, LoopMode,
-    OrderSerial, SpriteTexture, StateDigest, WORLD_SAVE_VERSION,
+    state_hash, AnimSetDef, AnimSetTable, Animator, AssetGuid, ClipDef, ClipTable, EngineWorld,
+    EntityHandle, LoopMode, OrderSerial, ScriptApi, SpriteTexture, StateDigest, WORLD_SAVE_VERSION,
 };
 
 const SHEET: u128 = 0x000A_11CE;
 const WALK: u128 = 0x0C11;
 const HIT: u128 = 0x0C12;
+const SET: u128 = 0x0A11;
 
 fn guid(value: u128) -> AssetGuid {
     AssetGuid::from_u128(value)
@@ -262,8 +263,9 @@ fn every_animator_field_moves_the_digest_and_the_snapshot_carries_the_component(
     );
     ticks(&mut world, 9);
     let original = state(&world, entity).0;
-    let edits: [fn(&mut Animator); 4] = [
+    let edits: [fn(&mut Animator); 5] = [
         |animator| animator.clip = guid(0xDEAD),
+        |animator| animator.set = guid(SET),
         |animator| animator.speed = 50,
         |animator| animator.playing = false,
         |animator| animator.phase += 1,
@@ -278,7 +280,7 @@ fn every_animator_field_moves_the_digest_and_the_snapshot_carries_the_component(
         let mut row = world.world_mut().entity_mut(entity);
         *row.get_mut::<Animator>().expect("the animator is there") = original;
     }
-    assert_eq!(digests.len(), 5, "each field moves the digest on its own");
+    assert_eq!(digests.len(), 6, "each field moves the digest on its own");
 
     // The clip table is host-owned: a copy starts without one, and its
     // animators only move once the host puts it back.
@@ -381,11 +383,120 @@ fn a_saved_world_carries_its_animators_and_resumes_them() {
     );
 }
 
+/// A role's set as a host installs it: `idle` names a clip the clip table
+/// does not hold, `walk` and `hit` name loaded ones.
+fn sets() -> AnimSetTable {
+    let mut sets = AnimSetTable::new();
+    sets.insert(
+        guid(SET),
+        "anims/hero.ani",
+        AnimSetDef {
+            segments: vec![
+                ("idle".to_owned(), guid(0xDEAD)),
+                ("walk".to_owned(), guid(WALK)),
+                ("hit".to_owned(), guid(HIT)),
+            ],
+        },
+    );
+    sets
+}
+
+#[test]
+fn a_bound_set_resolves_segment_names_before_clip_paths() {
+    let mut world = EngineWorld::new();
+    world.world_mut().insert_resource(table());
+    world.world_mut().insert_resource(sets());
+    let hero = walker(
+        &mut world,
+        Animator {
+            set: guid(SET),
+            ..Animator::start(guid(WALK))
+        },
+        SpriteTexture::default(),
+    );
+    let loner = walker(
+        &mut world,
+        Animator::start(guid(WALK)),
+        SpriteTexture::default(),
+    );
+    let (hero_id, loner_id) = (hero.to_bits() as i64, loner.to_bits() as i64);
+
+    // A bound entity answers its segment names, and a clip path still works.
+    assert!(
+        world.api_anim_play(hero_id, "hit"),
+        "a segment of the bound set plays"
+    );
+    assert_eq!(state(&world, hero).0.clip, guid(HIT));
+    assert!(world.api_anim_play(hero_id, "walk"));
+    assert_eq!(state(&world, hero).0.clip, guid(WALK));
+    assert!(
+        world.api_anim_play(hero_id, "anims/hit.clip"),
+        "a path is resolved when no segment is named"
+    );
+    assert_eq!(state(&world, hero).0.clip, guid(HIT));
+
+    // A segment whose clip is not loaded is refused whole — it does not fall
+    // through to the path — and a name that is neither leaves the clip alone.
+    assert!(
+        !world.api_anim_play(hero_id, "idle"),
+        "the segment names a clip the table does not hold"
+    );
+    assert!(!world.api_anim_play(hero_id, "run"));
+    assert_eq!(state(&world, hero).0.clip, guid(HIT));
+
+    // An entity without a set only knows paths.
+    assert!(!world.api_anim_play(loner_id, "walk"));
+    assert!(world.api_anim_play(loner_id, "anims/walk.clip"));
+
+    // `bind` moves the binding and nothing else: the clip it plays stays.
+    assert!(world.api_anim_bind(loner_id, "anims/hero.ani"));
+    assert_eq!(state(&world, loner).0.set, guid(SET));
+    assert_eq!(
+        state(&world, loner).0.clip,
+        guid(WALK),
+        "the clip it plays is left as it was"
+    );
+    assert!(world.api_anim_play(loner_id, "hit"));
+    assert!(!world.api_anim_bind(loner_id, "anims/none.ani"));
+    assert!(!world.api_anim_bind(-1, "anims/hero.ani"));
+    assert_eq!(
+        state(&world, loner).0.set,
+        guid(SET),
+        "a refused bind changes nothing"
+    );
+
+    // An entity without an animator gets one from `bind`; it plays nothing
+    // until a clip is asked for.
+    let bare = world.spawn_monster(40.0, 0.0);
+    let bare_id = bare.to_bits() as i64;
+    assert_eq!(world.api_anim_frame(bare_id), -1);
+    assert!(world.api_anim_bind(bare_id, "anims/hero.ani"));
+    assert_eq!(
+        state(&world, bare).0,
+        Animator {
+            set: guid(SET),
+            ..Animator::default()
+        }
+    );
+    assert_eq!(world.api_anim_frame(bare_id), -1);
+
+    // The binding is simulation state: unbinding moves the digest, and a
+    // world of animators without one hashes as it did before sets existed.
+    let bound = digest(&world);
+    world
+        .world_mut()
+        .entity_mut(loner)
+        .get_mut::<Animator>()
+        .expect("the animator")
+        .set = AssetGuid::nil();
+    assert_ne!(digest(&world), bound, "the binding is hashed");
+}
+
 const SCENE: &str = r#"{
   "format": "colina",
   "version": 1,
   "kind": "scene",
-  "next_local_id": 4,
+  "next_local_id": 5,
   "nodes": [
     {
       "id": 1,
@@ -396,6 +507,7 @@ const SCENE: &str = r#"{
         "Animator": {
           "clip": "00000000-0000-0000-0000-000000000c11",
           "playing": true,
+          "set": "00000000-0000-0000-0000-000000000a11",
           "speed": 100
         },
         "SpriteSize": 64,
@@ -448,6 +560,25 @@ const SCENE: &str = r#"{
           ]
         }
       }
+    },
+    {
+      "id": 4,
+      "parent": null,
+      "order": 3,
+      "name": "BrokenSet",
+      "components": {
+        "Animator": {
+          "clip": "00000000-0000-0000-0000-000000000c11",
+          "set": 7
+        },
+        "SpriteSize": 16,
+        "Transform": {
+          "translation": [
+            16,
+            0
+          ]
+        }
+      }
     }
   ]
 }"#;
@@ -478,18 +609,22 @@ fn a_scene_animator_round_trips_and_gets_its_sprite_texture() {
         .expect("the scene loads");
     assert_eq!(
         report.warnings.len(),
-        1,
-        "the malformed animator is reported: {:?}",
+        2,
+        "the two malformed animators are reported: {:?}",
         report.warnings
     );
     let (hero, ghost, broken) = (live(&world, 1), live(&world, 2), live(&world, 3));
+    let broken_set = live(&world, 4);
     assert_eq!(
         (
             component::<Animator>(&world, hero),
             component::<SpriteTexture>(&world, hero),
         ),
         (
-            Animator::start(guid(WALK)),
+            Animator {
+                set: guid(SET),
+                ..Animator::start(guid(WALK))
+            },
             SpriteTexture {
                 guid: guid(SHEET),
                 region: 0
@@ -505,6 +640,11 @@ fn a_scene_animator_round_trips_and_gets_its_sprite_texture() {
         component::<Animator>(&world, broken),
         Animator::default(),
         "a malformed animator degrades to its default"
+    );
+    assert_eq!(
+        component::<Animator>(&world, broken_set),
+        Animator::default(),
+        "a set that is not a UUID takes the whole animator down with it"
     );
     // Nothing was edited and the authoring world does not tick: the file
     // exports exactly as it was written, the nil binding included.

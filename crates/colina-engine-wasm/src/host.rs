@@ -888,16 +888,44 @@ impl EngineHost {
         self.clips.report()
     }
 
-    /// Put the host's clips into the active world. A world swap — scene load
-    /// or reset, play enter or exit — installs a world without them, exactly
-    /// as it does without the texture slots.
+    /// A fresh `.ani` sidecar text: format/version, a new UUID v7 and the
+    /// `ani` kind. The editor writes it beside a `.ani` that has no sidecar.
+    pub fn new_set_meta(&self) -> String {
+        write_meta(&AssetMeta::ani(new_guid()))
+    }
+
+    /// Load every animation set of the project at once, from the same
+    /// `[{path, guid, text}]` rows `load_clips` takes. Each set is parsed and
+    /// the set table is rebuilt from exactly this list and put into the active
+    /// world. A segment names a clip by GUID; whether that clip is loaded is
+    /// read off the clip table at every report, so this may run before or
+    /// after the clips change.
+    ///
+    /// Returns JSON text `{sets:[{path,guid,ok,segments:[{name,clip,ok,error}],error}],errors}`.
+    /// A set that does not parse is a refused row (`ok:false`) and leaves the
+    /// table; a segment whose clip is not loaded is `ok:false` on its own. A
+    /// payload that cannot be read at all is one error line, and the loaded
+    /// sets stay. Never throws.
+    pub fn load_sets(&mut self, entries_json: &str) -> String {
+        let report = self.clips.load_sets(entries_json);
+        self.apply_clip_table();
+        report
+    }
+
+    /// How every loaded set stands, in the shape of a `load_sets` answer.
+    pub fn set_report(&self) -> String {
+        self.clips.set_report()
+    }
+
+    /// Put the host's clips and animation sets into the active world. A world
+    /// swap — scene load or reset, play enter or exit — installs a world
+    /// without them, exactly as it does without the texture slots.
     fn apply_clip_table(&mut self) {
-        let table = self.clips.table();
-        self.sim
-            .engine
-            .borrow_mut()
-            .world_mut()
-            .insert_resource(table);
+        let (table, sets) = (self.clips.table(), self.clips.set_table());
+        let mut engine = self.sim.engine.borrow_mut();
+        let world = engine.world_mut();
+        world.insert_resource(table);
+        world.insert_resource(sets);
     }
 
     /// Import one PNG into baked bytes (the body of a `.baked` file). `filter`

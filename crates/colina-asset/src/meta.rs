@@ -21,6 +21,8 @@ pub const META_SUFFIX: &str = ".meta";
 pub const KIND_TEXTURE: &str = "texture";
 /// `kind` of an animation clip asset.
 pub const KIND_CLIP: &str = "clip";
+/// `kind` of an animation set asset.
+pub const KIND_ANI: &str = "ani";
 
 /// The sidecar path for one source file (`logo.png` -> `logo.png.meta`).
 pub fn meta_path(asset_path: &str) -> String {
@@ -122,6 +124,32 @@ impl AtlasSettings {
 /// Longest accepted region name, in bytes.
 pub const MAX_REGION_NAME: usize = 64;
 
+/// One name's rule, shared by atlas regions and animation-set segments so the
+/// two gates cannot drift: at most [`MAX_REGION_NAME`] bytes of UTF-8, no
+/// control characters, and no leading or trailing whitespace. `kind` is what a
+/// refusal calls the name (`region name`, `segment name`). An empty name is
+/// left to the caller: the atlas reads it as an unnamed cell, a segment
+/// refuses it.
+pub(crate) fn check_name(kind: &str, name: &str) -> Result<(), String> {
+    if name.len() > MAX_REGION_NAME {
+        return Err(format!(
+            "{kind} {name:?} is {} bytes (limit {MAX_REGION_NAME})",
+            name.len()
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "{kind} {name:?} must not contain control characters"
+        ));
+    }
+    if name.trim() != name {
+        return Err(format!(
+            "{kind} {name:?} must not start or end with whitespace"
+        ));
+    }
+    Ok(())
+}
+
 /// Region names are optional and exact-match: 1..=64 bytes of UTF-8, no
 /// control characters, no leading or trailing whitespace, unique inside one
 /// sheet, and never more of them than the grid has cells. An empty string
@@ -142,22 +170,7 @@ pub fn validate_region_names(names: &[String], grid: AtlasGrid) -> Result<(), St
         if name.is_empty() {
             continue;
         }
-        if name.len() > MAX_REGION_NAME {
-            return Err(format!(
-                "region name {name:?} is {} bytes (limit {MAX_REGION_NAME})",
-                name.len()
-            ));
-        }
-        if name.chars().any(char::is_control) {
-            return Err(format!(
-                "region name {name:?} must not contain control characters"
-            ));
-        }
-        if name.trim() != name {
-            return Err(format!(
-                "region name {name:?} must not start or end with whitespace"
-            ));
-        }
+        check_name("region name", name)?;
         if let Some(first) = first_of.insert(name.as_str(), index) {
             return Err(format!(
                 "region name {name:?} is used by cells {first} and {index}"
@@ -273,6 +286,18 @@ impl AssetMeta {
             version: META_VERSION,
             guid,
             kind: KIND_CLIP.to_owned(),
+            import: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// An animation set sidecar: identity only, no importer settings.
+    pub fn ani(guid: AssetGuid) -> Self {
+        Self {
+            format: META_FORMAT.to_owned(),
+            version: META_VERSION,
+            guid,
+            kind: KIND_ANI.to_owned(),
             import: None,
             extra: Map::new(),
         }
@@ -531,6 +556,19 @@ mod tests {
         assert_eq!(
             write_meta(&AssetMeta::clip(guid(15))),
             "{\n  \"format\": \"colina\",\n  \"version\": 1,\n  \"guid\": \"00000000-0000-0000-0000-00000000000f\",\n  \"kind\": \"clip\"\n}"
+        );
+    }
+
+    #[test]
+    fn an_ani_sidecar_carries_identity_only() {
+        let meta = AssetMeta::ani(guid(16));
+        let parsed = parse_meta(&write_meta(&meta)).expect("round trip parses");
+        assert_eq!(parsed, meta);
+        assert_eq!(parsed.kind, KIND_ANI);
+        assert_eq!(parsed.texture_filter(), None);
+        assert_eq!(
+            write_meta(&AssetMeta::ani(guid(16))),
+            "{\n  \"format\": \"colina\",\n  \"version\": 1,\n  \"guid\": \"00000000-0000-0000-0000-000000000010\",\n  \"kind\": \"ani\"\n}"
         );
     }
 

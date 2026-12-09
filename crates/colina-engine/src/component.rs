@@ -652,7 +652,8 @@ fn sprite_texture_descriptor() -> ComponentDescriptor {
     }
 }
 
-/// Animation: which clip the sprite plays, how fast and whether it rolls.
+/// Animation: which clip the sprite plays, how fast and whether it rolls, and
+/// the animation set whose segment names a script resolves against first.
 /// `frame` is derived from the phase through the clip table: the Inspector
 /// shows it and no file carries it.
 fn animator_descriptor() -> ComponentDescriptor {
@@ -662,6 +663,7 @@ fn animator_descriptor() -> ComponentDescriptor {
         default: || {
             serde_json::json!({
                 "clip": "00000000-0000-0000-0000-000000000000",
+                "set": "00000000-0000-0000-0000-000000000000",
                 "speed": 100,
                 "playing": true,
             })
@@ -670,6 +672,12 @@ fn animator_descriptor() -> ComponentDescriptor {
             static FIELDS: &[FieldSchema] = &[
                 FieldSchema {
                     name: "clip",
+                    kind: FieldKind::String,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "set",
                     kind: FieldKind::String,
                     required: true,
                     read_only: false,
@@ -873,6 +881,7 @@ fn read_animator(world: &World, entity: &EntityRef) -> Option<Vec<(&'static str,
         .map_or(-1, |def| animator.frame(def) as i32);
     Some(vec![
         ("clip", FieldValue::String(animator.clip.to_string())),
+        ("set", FieldValue::String(animator.set.to_string())),
         ("speed", FieldValue::I32(i32::from(animator.speed))),
         ("playing", FieldValue::Bool(animator.playing)),
         ("frame", FieldValue::I32(frame)),
@@ -1194,6 +1203,13 @@ fn write_animator(
             };
             animator.clip = AssetGuid::parse(&text)
                 .map_err(|err| format!("clip {text:?} is not a UUID: {err}"))?;
+        }
+        "set" => {
+            let FieldValue::String(text) = value else {
+                return Err(kind_mismatch("Animator", field, FieldKind::String, &value));
+            };
+            animator.set = AssetGuid::parse(&text)
+                .map_err(|err| format!("set {text:?} is not a UUID: {err}"))?;
         }
         "speed" => {
             let speed = expect_i32("Animator", field, value)?;

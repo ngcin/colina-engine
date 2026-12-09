@@ -266,22 +266,27 @@ const STATE_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.anim.*`: the public table over the five natives. A script id is
+/// `engine.anim.*`: the public table over the six natives. A script id is
 /// the number `engine.spawn` returned; a wrong-shaped id or a key that is no
 /// string answers `false` (`-1` for `frame`) instead of a throw, the same as
-/// an id that is no live entity or a key no loaded clip is keyed by.
+/// an id that is no live entity or a key no loaded clip or set is keyed by.
 const ANIM_SHIM: &str = r#"{
     const anim = engine.anim;
     const play = anim._play, pause = anim._pause, resume = anim._resume;
-    const frame = anim._frame, finished = anim._finished;
+    const frame = anim._frame, finished = anim._finished, bind = anim._bind;
     delete anim._play;
     delete anim._pause;
     delete anim._resume;
     delete anim._frame;
     delete anim._finished;
+    delete anim._bind;
     const entity = (id) => {
         if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 0) return null;
         return id;
+    };
+    anim.bind = (id, key) => {
+        const value = entity(id);
+        return value !== null && typeof key === "string" && bind(value, key);
     };
     anim.play = (id, key) => {
         const value = entity(id);
@@ -811,10 +816,24 @@ impl QuickJsVm {
             }
             table.set("state", state)?;
 
-            // `engine.anim.*`: five natives over the clip table. The shim
-            // installed below owns the public table; a state-changing call
-            // charges the same watchdog steps as a structural call.
+            // `engine.anim.*`: six natives over the clip and set tables. The
+            // shim installed below owns the public table; a state-changing
+            // call charges the same watchdog steps as a structural call.
             let anim = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |id: i64, key: String| -> bool {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        counters.entity_call();
+                        api.borrow_mut().api_anim_bind(id, &key)
+                    },
+                )?;
+                anim.set("_bind", f)?;
+            }
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);

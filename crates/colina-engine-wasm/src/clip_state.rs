@@ -1,24 +1,29 @@
-//! Host-side clip state: the asset index a host rebuilt, the clips it loaded
-//! and the reports both calls answer. It has no target dependency, so native
-//! tests pin it.
+//! Host-side clip state: the asset index a host rebuilt, the clips and the
+//! animation sets it loaded, and the reports the calls answer. It has no
+//! target dependency, so native tests pin it.
 //!
-//! Both are host-owned like the texture slots. A world body never carries
-//! them; after a world swap the host installs the clip table again. The index
-//! is kept because a clip's frames are named regions of its sheet: they are
-//! resolved when the clip loads, against the index as it stood then.
+//! All three are host-owned like the texture slots. A world body never
+//! carries them; after a world swap the host installs the clip table and the
+//! set table again. The index is kept because a clip's frames are named
+//! regions of its sheet: they are resolved when the clip loads, against the
+//! index as it stood then. A set's segments are not resolved at load: each
+//! names a clip, and whether that clip is loaded is read off the clip table
+//! whenever a set is reported or played, so a fixed clip turns its segment
+//! green without reloading the set.
 
-use colina_asset::{loop_as_str, AssetIndex, ClipEntry, ClipLibrary};
-use colina_engine::ClipTable;
+use colina_asset::{loop_as_str, AssetIndex, ClipEntry, ClipLibrary, SetEntry, SetLibrary};
+use colina_engine::{AnimSetTable, AssetGuid, ClipTable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Clips one `load` call may hand over.
-const MAX_CLIP_ENTRIES: usize = 4096;
+/// Rows one `load` call may hand over, for clips and for sets alike.
+const MAX_LOAD_ROWS: usize = 4096;
 /// Largest `load` payload, in bytes. A project of thousands of clips is far
 /// below it; the bound keeps a runaway payload from being parsed.
-const MAX_CLIPS_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LOAD_BYTES: usize = 32 * 1024 * 1024;
 /// What a report answers when serialization itself fails.
 const REPORT_FALLBACK: &str = r#"{"clips":[],"errors":["clip report failed to serialize"]}"#;
+const SET_REPORT_FALLBACK: &str = r#"{"sets":[],"errors":["set report failed to serialize"]}"#;
 const INDEX_FALLBACK: &str = r#"{"assets":[],"errors":["asset index report failed to serialize"]}"#;
 
 fn asset_index_text(report: &AssetIndexReport<'_>) -> String {
@@ -91,15 +96,141 @@ fn clip_rows(clips: &ClipLibrary) -> Vec<ClipReportRow> {
         .collect()
 }
 
+/// One segment of a set as a [`SetsReport`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SetSegmentRow {
+    pub name: String,
+    /// GUID of the clip the segment names, as the file wrote it.
+    pub clip: String,
+    /// The clip table holds that clip.
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// One set of a [`SetsReport`]: its segments, or why nothing loads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SetReportRow {
+    /// Project-relative path the set is keyed by.
+    pub path: String,
+    pub guid: String,
+    pub ok: bool,
+    /// In file order; empty for a refused set.
+    pub segments: Vec<SetSegmentRow>,
+    /// Why the set was refused, for a set the table does not hold.
+    pub error: Option<String>,
+}
+
+impl SetReportRow {
+    fn refused(path: impl Into<String>, error: String) -> Self {
+        Self {
+            path: path.into(),
+            guid: String::new(),
+            ok: false,
+            segments: Vec::new(),
+            error: Some(error),
+        }
+    }
+}
+
+/// What `load_sets` and `set_report` answer, in the shape of a [`ClipsReport`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SetsReport {
+    pub sets: Vec<SetReportRow>,
+    pub errors: Vec<String>,
+}
+
+fn set_report_text(report: &SetsReport) -> String {
+    serde_json::to_string(report).unwrap_or_else(|_| SET_REPORT_FALLBACK.to_owned())
+}
+
+/// Every loaded set as a report row, in path order. A segment is `ok` when
+/// the clip table holds the clip it names — read now, not when the set
+/// loaded — so a clip that was fixed since turns its segment green.
+fn set_rows(sets: &SetLibrary, clips: &ClipLibrary) -> Vec<SetReportRow> {
+    let table = sets.table();
+    sets.status()
+        .iter()
+        .map(|status| {
+            let segments = table
+                .get(status.guid)
+                .map(|def| {
+                    def.segments
+                        .iter()
+                        .map(|(name, clip)| {
+                            let ok = clips.table().get(*clip).is_some();
+                            SetSegmentRow {
+                                name: name.clone(),
+                                clip: clip.to_string(),
+                                ok,
+                                error: (!ok).then(|| format!("clip {clip} is not loaded")),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            SetReportRow {
+                path: status.path.clone(),
+                guid: status.guid.to_string(),
+                ok: status.ok,
+                segments,
+                error: status.error.clone(),
+            }
+        })
+        .collect()
+}
+
+/// One `load` row once its shape was checked.
+struct TextEntry {
+    path: String,
+    guid: AssetGuid,
+    text: String,
+}
+
+/// A `load` row: read, or refused with the reason.
+enum ParsedRow {
+    Entry(TextEntry),
+    /// Labelled by its path, or by its ordinal when even the path was unreadable.
+    Refused {
+        path: String,
+        error: String,
+    },
+}
+
+/// The rows of one `load` payload, or the one error line that leaves the
+/// loaded assets as they were. `kind` names them in that line.
+fn parse_rows(payload: &str, kind: &str) -> Result<Vec<ParsedRow>, String> {
+    if payload.len() > MAX_LOAD_BYTES {
+        return Err(format!(
+            "{kind} input is {} bytes (limit {MAX_LOAD_BYTES}); the loaded {kind} stay",
+            payload.len()
+        ));
+    }
+    let rows: Vec<Value> = serde_json::from_str(payload).map_err(|error| {
+        format!("{kind} input is not a JSON array: {error}; the loaded {kind} stay")
+    })?;
+    if rows.len() > MAX_LOAD_ROWS {
+        return Err(format!(
+            "{kind} input has {} rows (limit {MAX_LOAD_ROWS}); the loaded {kind} stay",
+            rows.len()
+        ));
+    }
+    Ok(rows
+        .iter()
+        .enumerate()
+        .map(|(ordinal, row)| text_entry(row, ordinal))
+        .collect())
+}
+
 /// One `load` row: `path`, `guid` and `text` as strings. A row of another
-/// shape is a refused report row, never a failed call.
-fn clip_entry(row: &Value, ordinal: usize) -> Result<ClipEntry, ClipReportRow> {
+/// shape is a refused row, never a failed call.
+fn text_entry(row: &Value, ordinal: usize) -> ParsedRow {
     let placeholder = format!("<row {ordinal}>");
+    let refused = |path: String, error: String| ParsedRow::Refused { path, error };
     let Some(object) = row.as_object() else {
-        return Err(ClipReportRow::refused(
+        return refused(
             placeholder,
             format!("row {ordinal} is not an object, got {}", kind_of(Some(row))),
-        ));
+        );
     };
     let field = |name: &str| -> Result<String, String> {
         let value = object.get(name);
@@ -108,16 +239,20 @@ fn clip_entry(row: &Value, ordinal: usize) -> Result<ClipEntry, ClipReportRow> {
             .map(str::to_owned)
             .ok_or_else(|| format!("{name} must be a string, got {}", kind_of(value)))
     };
-    let path = field("path")
-        .map_err(|error| ClipReportRow::refused(placeholder, format!("row {ordinal}: {error}")))?;
-    let guid = field("guid")
-        .and_then(|text| {
-            colina_engine::AssetGuid::parse(&text)
-                .map_err(|error| format!("guid {text:?} is not a UUID: {error}"))
-        })
-        .map_err(|error| ClipReportRow::refused(path.clone(), error))?;
-    let text = field("text").map_err(|error| ClipReportRow::refused(path.clone(), error))?;
-    Ok(ClipEntry { path, guid, text })
+    let path = match field("path") {
+        Ok(path) => path,
+        Err(error) => return refused(placeholder, format!("row {ordinal}: {error}")),
+    };
+    let guid = match field("guid").and_then(|text| {
+        AssetGuid::parse(&text).map_err(|error| format!("guid {text:?} is not a UUID: {error}"))
+    }) {
+        Ok(guid) => guid,
+        Err(error) => return refused(path, error),
+    };
+    match field("text") {
+        Ok(text) => ParsedRow::Entry(TextEntry { path, guid, text }),
+        Err(error) => refused(path, error),
+    }
 }
 
 /// The JSON kind of a value, for an error that names what arrived.
@@ -166,11 +301,13 @@ struct AssetIndexReport<'a> {
     errors: Vec<String>,
 }
 
-/// The asset index a host rebuilt and the clips it loaded.
+/// The asset index a host rebuilt, with the clips and the animation sets it
+/// loaded.
 #[derive(Clone, Debug, Default)]
 pub struct ClipState {
     index: AssetIndex,
     clips: ClipLibrary,
+    sets: SetLibrary,
 }
 
 impl ClipState {
@@ -236,47 +373,26 @@ impl ClipState {
             clips: clip_rows(&self.clips),
             errors: Vec::new(),
         };
-        if payload.len() > MAX_CLIPS_INPUT_BYTES {
-            let mut report = kept();
-            report.errors.push(format!(
-                "clips input is {} bytes (limit {MAX_CLIPS_INPUT_BYTES}); the loaded clips stay",
-                payload.len()
-            ));
-            return report_text(&report);
-        }
-        let rows: Vec<Value> = match serde_json::from_str(payload) {
+        let rows = match parse_rows(payload, "clips") {
             Ok(rows) => rows,
             Err(error) => {
                 let mut report = kept();
-                report.errors.push(format!(
-                    "clips input is not a JSON array: {error}; the loaded clips stay"
-                ));
+                report.errors.push(error);
                 return report_text(&report);
             }
         };
-        if rows.len() > MAX_CLIP_ENTRIES {
-            let mut report = kept();
-            report.errors.push(format!(
-                "clips input has {} rows (limit {MAX_CLIP_ENTRIES}); the loaded clips stay",
-                rows.len()
-            ));
-            return report_text(&report);
-        }
-        let mut refused = Vec::new();
-        let entries: Vec<ClipEntry> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, row)| match clip_entry(row, ordinal) {
-                Ok(entry) => Some(entry),
-                Err(row) => {
-                    refused.push(row);
-                    None
-                }
-            })
-            .collect();
+        let (entries, mut refused) = split_rows(
+            rows,
+            |entry| ClipEntry {
+                path: entry.path,
+                guid: entry.guid,
+                text: entry.text,
+            },
+            ClipReportRow::refused,
+        );
         self.clips.load(entries, &self.index);
         let mut clips = clip_rows(&self.clips);
-        clips.extend(refused);
+        clips.append(&mut refused);
         clips.sort_by(|a, b| a.path.cmp(&b.path));
         report_text(&ClipsReport {
             clips,
@@ -292,10 +408,83 @@ impl ClipState {
         })
     }
 
+    /// Load every animation set of the project at once, from the same
+    /// `{path, guid, text}` rows. A set is parsed on its own — its segments
+    /// name clips, which are looked up in the clip table when the set is
+    /// reported or played — and the table is rebuilt from exactly this list.
+    ///
+    /// Returns `{sets:[{path,guid,ok,segments:[{name,clip,ok,error}],error}],errors}`.
+    /// A set that does not parse is a refused row (`ok:false`) and leaves the
+    /// table; a segment whose clip is not loaded is reported on that segment.
+    /// A payload that cannot be read at all is one error line, and the loaded
+    /// sets stay.
+    pub fn load_sets(&mut self, payload: &str) -> String {
+        let kept = || SetsReport {
+            sets: set_rows(&self.sets, &self.clips),
+            errors: Vec::new(),
+        };
+        let rows = match parse_rows(payload, "sets") {
+            Ok(rows) => rows,
+            Err(error) => {
+                let mut report = kept();
+                report.errors.push(error);
+                return set_report_text(&report);
+            }
+        };
+        let (entries, mut refused) = split_rows(
+            rows,
+            |entry| SetEntry {
+                path: entry.path,
+                guid: entry.guid,
+                text: entry.text,
+            },
+            SetReportRow::refused,
+        );
+        self.sets.load(entries);
+        let mut sets = set_rows(&self.sets, &self.clips);
+        sets.append(&mut refused);
+        sets.sort_by(|a, b| a.path.cmp(&b.path));
+        set_report_text(&SetsReport {
+            sets,
+            errors: Vec::new(),
+        })
+    }
+
+    /// How every loaded set stands, in the shape of a `load_sets` answer.
+    pub fn set_report(&self) -> String {
+        set_report_text(&SetsReport {
+            sets: set_rows(&self.sets, &self.clips),
+            errors: Vec::new(),
+        })
+    }
+
     /// The table a world's animators read: a copy, to install into a world.
     pub fn table(&self) -> ClipTable {
         self.clips.table().clone()
     }
+
+    /// The set table a world's animators resolve segment names against: a
+    /// copy, to install into a world.
+    pub fn set_table(&self) -> AnimSetTable {
+        self.sets.table().clone()
+    }
+}
+
+/// Split checked rows into the entries a library takes and the refused rows
+/// the report answers.
+fn split_rows<E, R>(
+    rows: Vec<ParsedRow>,
+    entry: impl Fn(TextEntry) -> E,
+    refused: impl Fn(String, String) -> R,
+) -> (Vec<E>, Vec<R>) {
+    rows.into_iter()
+        .fold((Vec::new(), Vec::new()), |(mut entries, mut rows), row| {
+            match row {
+                ParsedRow::Entry(text) => entries.push(entry(text)),
+                ParsedRow::Refused { path, error } => rows.push(refused(path, error)),
+            }
+            (entries, rows)
+        })
 }
 
 #[cfg(test)]
@@ -498,8 +687,8 @@ mod tests {
         for payload in [
             "not json".to_owned(),
             json!({"path": "anims/walk.clip"}).to_string(),
-            " ".repeat(MAX_CLIPS_INPUT_BYTES + 1),
-            json!(vec![json!({}); MAX_CLIP_ENTRIES + 1]).to_string(),
+            " ".repeat(MAX_LOAD_BYTES + 1),
+            json!(vec![json!({}); MAX_LOAD_ROWS + 1]).to_string(),
         ] {
             let report: Value =
                 serde_json::from_str(&state.load(&payload)).expect("the report is JSON");
@@ -591,5 +780,154 @@ mod tests {
         let table = state.table();
         let sway_def = table.get(AssetGuid::from_u128(3)).expect("kept");
         assert_eq!(sway_def.r#loop, LoopMode::PingPong);
+    }
+
+    /// A one-frame `once` clip on the fixture's sheet.
+    fn one_frame() -> Value {
+        json!(format!(
+            r#"{{"format":"colina","version":1,"sheet":"{}","fps":60,"loop":"once","frames":[1]}}"#,
+            AssetGuid::from_u128(1)
+        ))
+    }
+
+    /// The text of `anims/hero.ani`: a `walk` segment naming clip 2 and a
+    /// `hit` segment naming clip 3.
+    fn hero_set() -> Value {
+        json!(format!(
+            r#"{{"format":"colina","version":1,"segments":[{{"name":"walk","clip":"{}"}},{{"name":"hit","clip":"{}"}}]}}"#,
+            AssetGuid::from_u128(2),
+            AssetGuid::from_u128(3)
+        ))
+    }
+
+    #[test]
+    fn sets_load_beside_the_clips_and_report_each_segment_against_the_clip_table() {
+        let mut state = named_sheet();
+        state.load(&json!([row("anims/walk.clip", 2, walk())]).to_string());
+
+        // `hit` is named but not loaded yet: the set loads all the same and
+        // that segment alone is refused.
+        let loaded = state.load_sets(&json!([row("anims/hero.ani", 9, hero_set())]).to_string());
+        let report: Value = serde_json::from_str(&loaded).expect("the report is JSON");
+        assert_eq!(report["errors"], json!([]));
+        assert_eq!(report["sets"][0]["path"], json!("anims/hero.ani"));
+        assert_eq!(report["sets"][0]["ok"], json!(true));
+        assert_eq!(
+            report["sets"][0]["segments"][0],
+            json!({
+                "name": "walk",
+                "clip": AssetGuid::from_u128(2).to_string(),
+                "ok": true,
+                "error": null,
+            })
+        );
+        let hit = &report["sets"][0]["segments"][1];
+        assert_eq!(hit["ok"], json!(false));
+        assert_eq!(
+            hit["error"],
+            json!(format!("clip {} is not loaded", AssetGuid::from_u128(3)))
+        );
+
+        // The clip arrives: the segment turns green on the next report and
+        // the set was never loaded again.
+        state.load(
+            &json!([
+                row("anims/walk.clip", 2, walk()),
+                row("anims/hit.clip", 3, one_frame())
+            ])
+            .to_string(),
+        );
+        let report = json_of(&state.set_report());
+        assert_eq!(report["sets"][0]["segments"][1]["ok"], json!(true));
+        assert_eq!(state.set_table().len(), 1);
+        assert_eq!(
+            state.set_table().guid_of("anims/hero.ani"),
+            Some(AssetGuid::from_u128(9))
+        );
+    }
+
+    #[test]
+    fn a_broken_set_is_refused_whole_and_an_unreadable_payload_keeps_the_sets() {
+        let mut state = named_sheet();
+        state.load(
+            &json!([
+                row("anims/walk.clip", 2, walk()),
+                row("anims/hit.clip", 3, one_frame())
+            ])
+            .to_string(),
+        );
+        let twins = format!(
+            r#"{{"format":"colina","version":1,"segments":[{{"name":"walk","clip":"{}"}},{{"name":"walk","clip":"{}"}}]}}"#,
+            AssetGuid::from_u128(2),
+            AssetGuid::from_u128(3)
+        );
+        let payload = json!([
+            row("anims/hero.ani", 9, hero_set()),
+            // one name for two segments
+            row("anims/twin.ani", 10, json!(twins)),
+            // not a set at all
+            row("anims/broken.ani", 11, json!("not json")),
+            {"path": 7, "guid": "x", "text": "y"},
+        ])
+        .to_string();
+        let report = json_of(&state.load_sets(&payload));
+        assert_eq!(report["errors"], json!([]));
+        let outline: Vec<(String, bool)> = report["sets"]
+            .as_array()
+            .expect("sets is an array")
+            .iter()
+            .map(|row| {
+                (
+                    row["path"].as_str().unwrap().to_owned(),
+                    row["ok"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                ("<row 3>".to_owned(), false),
+                ("anims/broken.ani".to_owned(), false),
+                ("anims/hero.ani".to_owned(), true),
+                ("anims/twin.ani".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            report["sets"][1]["segments"],
+            json!([]),
+            "a refused set reports no segments"
+        );
+        assert_eq!(
+            state.set_table().len(),
+            1,
+            "only the sound set is in the table"
+        );
+
+        for payload in [
+            "not json".to_owned(),
+            json!({"path": "anims/hero.ani"}).to_string(),
+            " ".repeat(MAX_LOAD_BYTES + 1),
+            json!(vec![json!({}); MAX_LOAD_ROWS + 1]).to_string(),
+        ] {
+            let report = json_of(&state.load_sets(&payload));
+            // The report keeps the last load's rows, refused ones included, so
+            // a panel can still count them; the sound set is among them.
+            let hero = report["sets"]
+                .as_array()
+                .expect("sets is an array")
+                .iter()
+                .find(|row| row["path"] == json!("anims/hero.ani"))
+                .unwrap_or_else(|| panic!("the loaded sets stay in the report: {payload:.40}"));
+            assert_eq!(hero["ok"], json!(true));
+            assert_eq!(report["errors"].as_array().map(Vec::len), Some(1));
+            assert!(
+                report["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("the loaded sets stay"),
+                "{report}"
+            );
+            assert_eq!(state.set_table().len(), 1, "the loaded sets stay");
+        }
     }
 }

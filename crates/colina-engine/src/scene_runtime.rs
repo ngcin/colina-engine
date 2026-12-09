@@ -632,6 +632,7 @@ fn animator_leaves(bundle: &NodeBundle) -> ComponentLeaves {
     match bundle.animator {
         Some(animator) => vec![
             ("clip", FieldValue::String(animator.clip.to_string())),
+            ("set", FieldValue::String(animator.set.to_string())),
             ("speed", FieldValue::I32(i32::from(animator.speed))),
             ("playing", FieldValue::Bool(animator.playing)),
         ],
@@ -861,7 +862,7 @@ fn write_animator_leaf(
     value: &FieldValue,
     _leaves: &LeafMap,
 ) -> bool {
-    if !matches!(path, "clip" | "speed" | "playing") {
+    if !matches!(path, "clip" | "set" | "speed" | "playing") {
         return false;
     }
     match target {
@@ -995,8 +996,9 @@ fn parse_visibility_layer(value: &Value) -> Result<VisibilityLayer, String> {
     Ok(VisibilityLayer(layer))
 }
 
-/// `{ "clip": "<uuid>", "speed"?: <percent>, "playing"?: <bool> }`. The phase
-/// is runtime state and has no authoring form.
+/// `{ "clip": "<uuid>", "set"?: "<uuid>", "speed"?: <percent>, "playing"?: <bool> }`.
+/// The phase is runtime state and has no authoring form; an absent `set` binds
+/// no animation set.
 pub(crate) fn parse_animator(value: &Value) -> Result<Animator, String> {
     let map = value
         .as_object()
@@ -1008,6 +1010,16 @@ pub(crate) fn parse_animator(value: &Value) -> Result<Animator, String> {
     let clip = AssetGuid::parse(clip_text)
         .map_err(|err| format!("clip {clip_text:?} is not a UUID: {err}"))?;
     let mut animator = Animator::start(clip);
+    match map.get("set") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            animator.set = AssetGuid::parse(text)
+                .map_err(|err| format!("set {text:?} is not a UUID: {err}"))?;
+        }
+        Some(other) => {
+            return Err(format!("set must be a uuid string, got {other}"));
+        }
+    }
     if let Some(speed) = map.get("speed") {
         let raw = speed
             .as_u64()

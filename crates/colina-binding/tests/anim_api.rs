@@ -1,15 +1,19 @@
 //! `engine.anim.*` through the real QuickJS binding: the first frame shows on
 //! the tick of `play`, pause and resume hold and continue, an `once` clip
-//! reports its end, and a wrong id or key is an answer, never a throw.
+//! reports its end, a bound set answers its segment names, and a wrong id or
+//! key is an answer, never a throw.
 
 use colina_binding::{AppSim, STEP};
 use colina_engine::{
-    AssetGuid, ClipDef, ClipTable, EngineWorld, LoopMode, TextureBinding, TextureSlots,
+    AnimSetDef, AnimSetTable, AssetGuid, ClipDef, ClipTable, EngineWorld, LoopMode, TextureBinding,
+    TextureSlots,
 };
 
 const SHEET: u128 = 0x000A_11CE;
 const WALK: u128 = 0x000A_11CE_0002;
 const HIT: u128 = 0x000A_11CE_0003;
+/// The set that names both clips, as `anims/hero.ani`.
+const SET: u128 = 0x000A_11CE_0004;
 /// The renderer slot the sheet holds in this fixture.
 const SLOT: u32 = 7;
 
@@ -17,8 +21,8 @@ fn guid(value: u128) -> AssetGuid {
     AssetGuid::from_u128(value)
 }
 
-/// An empty world with two clips loaded and its sheet bound to a slot: what a
-/// host hands a play session.
+/// An empty world with two clips and the set that names them loaded, and its
+/// sheet bound to a slot: what a host hands a play session.
 fn world() -> EngineWorld {
     let sheet = guid(SHEET);
     let mut world = EngineWorld::new();
@@ -44,6 +48,18 @@ fn world() -> EngineWorld {
         },
     );
     world.world_mut().insert_resource(table);
+    let mut sets = AnimSetTable::new();
+    sets.insert(
+        guid(SET),
+        "anims/hero.ani",
+        AnimSetDef {
+            segments: vec![
+                ("walk".to_owned(), guid(WALK)),
+                ("hit".to_owned(), guid(HIT)),
+            ],
+        },
+    );
+    world.world_mut().insert_resource(sets);
     let mut slots = TextureSlots::new();
     slots.set_binding(
         sheet,
@@ -222,6 +238,68 @@ function update(dt) {
         lines
             .iter()
             .any(|line| line.contains("engine.anim.play: 0 is not")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_bound_set_answers_its_segment_names() {
+    const SCRIPT: &str = r#"
+globalThis.buddy = engine.spawn("monster", 400, 300);
+globalThis.answers = [];
+function update(dt) {
+    const t = engine.tick();
+    if (t === 1) {
+        answers.push(engine.anim.bind(buddy, "anims/hero.ani"));
+        answers.push(engine.anim.play(buddy, "hit"));
+        answers.push(engine.anim.play(buddy, "walk"));
+        // a name that is neither a segment nor a clip path
+        answers.push(engine.anim.play(buddy, "idle"));
+        answers.push(engine.anim.bind(buddy, "anims/none.ani"));
+        // shapes the shim refuses before they reach the engine
+        answers.push(engine.anim.bind("x", "anims/hero.ani"));
+        answers.push(engine.anim.bind(1.5, "anims/hero.ani"));
+        answers.push(engine.anim.bind(buddy, 5));
+    }
+    if (t === 9) globalThis.frame = engine.anim.frame(buddy);
+}
+"#;
+    let mut sim = AppSim::resume(world(), SCRIPT);
+    tick(&mut sim);
+    // One digit per answer: 1 is `true`, 0 is `false`.
+    assert_eq!(
+        number(
+            &mut sim,
+            "answers.reduce((acc, v) => acc * 10 + (v === true ? 1 : 0), 1)"
+        ),
+        111_100_000.0,
+        "bind and two segment names answer, everything else is refused"
+    );
+    for _ in 0..8 {
+        tick(&mut sim);
+    }
+    assert_eq!(
+        number(&mut sim, "frame"),
+        1.0,
+        "the walk segment plays through the bound set: frame 1 from tick 9"
+    );
+    assert_eq!(
+        columns_of(&mut sim),
+        (SLOT, [0.1, 0.0, 0.2, 1.0]),
+        "and its frame reaches the sprite"
+    );
+    let lines = sim.drain_script_log();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("names no loaded clip: \"idle\"")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("names no loaded set: \"anims/none.ani\"")),
         "{lines:?}"
     );
 }
