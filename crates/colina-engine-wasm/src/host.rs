@@ -431,6 +431,10 @@ impl EngineHost {
         if !self.paused {
             self.sim.advance(dt.clamp(0.0, 0.1));
             self.frames += 1;
+        } else {
+            // A paused document stands still: draw the current tick, never a
+            // stale interpolation share. Authoring edits show up immediately.
+            self.sim.set_draw_current(true);
         }
 
         // The world can change with no tick to publish it (a scene switch or a
