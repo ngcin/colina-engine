@@ -1410,6 +1410,81 @@ fn export_is_pure_until_commit() {
 }
 
 #[test]
+fn set_world_position_lands_through_a_scaled_parent() {
+    let mut world = sample_world();
+    let handle = EntityHandle::Local(3);
+    world
+        .set_world_position(handle, 500.0, 400.0)
+        .expect("the turret moves to a world point");
+
+    let snapped = world
+        .snapshot(resolve_handle(world.world(), handle).expect("the turret is live"))
+        .expect("the turret snapshots");
+    assert!(
+        (snapped.x - 500.0).abs() <= 1e-4,
+        "world x is {0}",
+        snapped.x
+    );
+    assert!(
+        (snapped.y - 400.0).abs() <= 1e-4,
+        "world y is {0}",
+        snapped.y
+    );
+
+    // The parent's x scale is 2: the local x is the inverse-transformed world
+    // point, y is unchanged by that scale.
+    let registry = ComponentRegistry::with_builtins();
+    let values = inspect::entity_components(world.world(), &registry, handle).expect("values");
+    let transform = values
+        .iter()
+        .find(|value| value.id == "Transform")
+        .expect("the turret has a transform");
+    assert_eq!(
+        transform.fields["translation.x"],
+        Some(FieldValue::F32(-70.0))
+    );
+    assert_eq!(
+        transform.fields["translation.y"],
+        Some(FieldValue::F32(40.0))
+    );
+}
+
+#[test]
+fn set_world_position_refuses_a_zero_scale_parent_and_keeps_the_world() {
+    let mut world = sample_world();
+    let registry = ComponentRegistry::with_builtins();
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(2),
+            "Transform",
+            "scale.x",
+            FieldValue::F32(0.0),
+        )
+        .expect("the parent's scale is writable");
+    let before = inspect::entity_components(world.world(), &registry, EntityHandle::Local(3))
+        .expect("values");
+    let error = world
+        .set_world_position(EntityHandle::Local(3), 10.0, 10.0)
+        .expect_err("a zero-scale parent has no inverse");
+    assert!(
+        error.to_string().contains("zero scale"),
+        "the refusal names the reason: {error}"
+    );
+    let after = inspect::entity_components(world.world(), &registry, EntityHandle::Local(3))
+        .expect("values");
+    assert_eq!(before, after, "a refused write leaves the world untouched");
+    assert!(matches!(
+        world.set_world_position(EntityHandle::Local(999), 1.0, 1.0),
+        Err(EditError::NoLiveEntity(EntityHandle::Local(999)))
+    ));
+    assert!(matches!(
+        world.set_world_position(EntityHandle::Local(3), f32::NAN, 0.0),
+        Err(EditError::Write(_))
+    ));
+}
+
+#[test]
 fn a_bad_commit_keeps_the_old_export_base() {
     let mut world = sample_world();
     world

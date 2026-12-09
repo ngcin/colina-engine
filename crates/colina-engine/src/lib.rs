@@ -57,10 +57,10 @@ pub use identity::{
 };
 pub use inspect::{
     ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodeRow,
-    NodeTable, SnapshotPayload,
+    NodeTable, QuadPayload, SnapshotPayload,
 };
 pub use ordering::{build_render_index, RenderKey, RenderOrder};
-pub use pick::{handle_of, EntitySnapshot};
+pub use pick::{handle_of, EntitySnapshot, SpriteQuad};
 pub use play::{
     enter_warnings, play_enter_json, play_exit_json, play_failure_json, reconcile_play_exit,
     PlayEnter, PlayExit, PlayFailure, PLAY_ENTITY_SOFT_LIMIT,

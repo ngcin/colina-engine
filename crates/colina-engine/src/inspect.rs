@@ -350,6 +350,17 @@ pub enum HandleKind {
     Entity,
 }
 
+/// One sprite's world-space quad for a host overlay. `half_x` / `half_y` are
+/// the renderer's half axes, so a rotated, scaled or anchored sprite frames
+/// exactly the pixels it draws.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema, TS)]
+pub struct QuadPayload {
+    pub cx: f32,
+    pub cy: f32,
+    pub half_x: [f32; 2],
+    pub half_y: [f32; 2],
+}
+
 /// One entity's details in the shape a host details panel reads.
 ///
 /// `children` counts direct children; a generated entity has no `name`.
@@ -377,6 +388,8 @@ pub struct SnapshotPayload {
     pub children: u32,
     /// Scene-file node name; a generated entity reports `null`.
     pub name: Option<String>,
+    /// The drawn sprite quad; `null` for an entity without a sprite.
+    pub quad: Option<QuadPayload>,
 }
 
 impl From<&pick::EntitySnapshot> for SnapshotPayload {
@@ -398,6 +411,12 @@ impl From<&pick::EntitySnapshot> for SnapshotPayload {
             hp_max: snapshot.hp_max,
             children: u32::try_from(snapshot.children).unwrap_or(u32::MAX),
             name: snapshot.name.clone(),
+            quad: snapshot.quad.map(|quad| QuadPayload {
+                cx: quad.cx,
+                cy: quad.cy,
+                half_x: quad.half_x.to_array(),
+                half_y: quad.half_y.to_array(),
+            }),
         }
     }
 }

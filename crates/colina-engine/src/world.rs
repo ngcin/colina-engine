@@ -11,7 +11,7 @@ use bevy_asset::AssetPlugin;
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_scene::{prelude::*, ScenePlugin};
-use glam::Mat2;
+use glam::{Mat2, Vec2};
 
 use crate::anim::{animate, ClipTable};
 use crate::component::{ComponentRegistry, FieldValue};
@@ -449,6 +449,25 @@ impl EngineWorld {
         value: FieldValue,
     ) -> Result<(), EditError> {
         crate::edit::set_field(self.world_mut(), registry, handle, component, field, value)
+    }
+
+    /// Move one entity so its world translation becomes `(x, y)`: the parent
+    /// chain's inverse is computed in the engine, so a scaled or rotated
+    /// parent lands the entity where the caller asked. A missing entity or a
+    /// non-invertible parent answers an English error and leaves the world
+    /// untouched.
+    pub fn set_world_position(
+        &mut self,
+        handle: EntityHandle,
+        x: f32,
+        y: f32,
+    ) -> Result<(), EditError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(EditError::Write("world position must be finite".to_owned()));
+        }
+        let entity = resolve_handle(self.world(), handle).ok_or(EditError::NoLiveEntity(handle))?;
+        crate::transform::set_world_position(self.world_mut(), entity, Vec2::new(x, y))
+            .map_err(|error| EditError::Write(error.to_string()))
     }
 
     /// Add one attachable component from its registry default.

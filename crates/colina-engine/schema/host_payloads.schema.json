@@ -442,6 +442,44 @@
       ],
       "type": "object"
     },
+    "QuadPayload": {
+      "description": "One sprite's world-space quad for a host overlay. `half_x` / `half_y` are\nthe renderer's half axes, so a rotated, scaled or anchored sprite frames\nexactly the pixels it draws.",
+      "properties": {
+        "cx": {
+          "format": "float",
+          "type": "number"
+        },
+        "cy": {
+          "format": "float",
+          "type": "number"
+        },
+        "half_x": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "half_y": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "cx",
+        "cy",
+        "half_x",
+        "half_y"
+      ],
+      "type": "object"
+    },
     "SnapshotPayload": {
       "description": "One entity's details in the shape a host details panel reads.\n\n`children` counts direct children; a generated entity has no `name`.",
       "properties": {
@@ -492,6 +530,17 @@
             "string",
             "null"
           ]
+        },
+        "quad": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuadPayload"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The drawn sprite quad; `null` for an entity without a sprite."
         },
         "size": {
           "description": "Sprite edge length in pixels; `0` when the entity has no sprite.",

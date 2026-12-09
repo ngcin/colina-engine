@@ -87,6 +87,10 @@ pub struct AppSim {
     vm: Option<QuickJsVm>,
     fuse: ScriptFuse,
     accumulator: f32,
+    /// Draw the current tick instead of interpolating from the previous one.
+    /// An authoring edit and a paused host both mean "show the world as it is";
+    /// the next real tick resumes interpolation.
+    draw_current: bool,
     pub frames: u64,
     counters: Rc<ScriptCounters>,
     script_ms: f64,
@@ -145,6 +149,7 @@ impl AppSim {
             vm: None,
             fuse: ScriptFuse::default(),
             accumulator: 0.0,
+            draw_current: false,
             frames: 0,
             counters: Rc::clone(&counters),
             script_ms: 0.0,
@@ -428,6 +433,9 @@ impl AppSim {
 
     /// One deterministic engine tick + one script `update(dt)` callback.
     pub fn tick(&mut self, dt: f32) {
+        // A real tick opens a fresh interpolation window; an edit that lands
+        // inside the tick's script callback sets the flag again below.
+        self.draw_current = false;
         let outcome = self.engine.borrow_mut().tick(dt);
         self.follow_lent(outcome);
         self.call_callback("update", f64::from(dt));
@@ -470,6 +478,17 @@ impl AppSim {
     pub fn sync_after_edit(&mut self) {
         let outcome = self.engine.borrow_mut().refresh_sprites();
         self.follow_lent(outcome);
+        // An edit is a discontinuity, not motion: draw it exactly rather than
+        // interpolating from the pre-edit tick (which would leave the sprite
+        // one edit behind the selection frame until the next tick).
+        self.draw_current = true;
+    }
+
+    /// Force the column view's alpha to 1 (the current tick) or resume the
+    /// accumulator share. The paused host sets this every frame so a still
+    /// document never draws the previous tick's pose.
+    pub fn set_draw_current(&mut self, current: bool) {
+        self.draw_current = current;
     }
 
     /// Bring the column store up to date after the ECS changed outside
@@ -557,7 +576,12 @@ impl AppSim {
     pub fn with_sprite_columns<R>(&mut self, f: impl FnOnce(SpriteCols<'_>) -> R) -> R {
         // Render interpolation rides on the fixed-step accumulator: the frame
         // draws between the previous tick and the current one by this share.
-        let alpha = (self.accumulator / STEP).clamp(0.0, 1.0);
+        // An edit / paused host draws the current tick exactly instead.
+        let alpha = if self.draw_current {
+            1.0
+        } else {
+            (self.accumulator / STEP).clamp(0.0, 1.0)
+        };
         let Some(vm) = &self.vm else {
             let mut engine = self.engine.borrow_mut();
             let soa = engine.sprites_mut();

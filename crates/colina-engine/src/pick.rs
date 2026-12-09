@@ -18,6 +18,17 @@ use crate::ordering::{RenderKey, RenderOrder};
 use crate::scene_runtime::SceneNodeMeta;
 use crate::transform::{self, GlobalTransform, LocalTransform};
 
+/// The world-space quad of one sprite, in the shape a host overlay draws with:
+/// the centre and the two half-axis vectors (the `size` x `size` quad carried
+/// by the global transform's linear part, anchored like the renderer draws it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteQuad {
+    pub cx: f32,
+    pub cy: f32,
+    pub half_x: Vec2,
+    pub half_y: Vec2,
+}
+
 /// Everything a host details panel shows for one entity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntitySnapshot {
@@ -32,6 +43,9 @@ pub struct EntitySnapshot {
     pub hp: f32,
     pub hp_max: f32,
     pub children: usize,
+    /// The drawn sprite quad, anchor and transform included; `None` for an
+    /// entity without a positive, finite sprite size.
+    pub quad: Option<SpriteQuad>,
 }
 
 /// The sprite drawn on top at a world-space point.
@@ -152,6 +166,7 @@ pub fn snapshot(world: &World, entity: Entity) -> Option<EntitySnapshot> {
         })
         .unwrap_or_default();
     let size = world.get::<SpriteSize>(entity).map(|s| s.0).unwrap_or(0.0);
+    let quad = sprite_quad(world, entity, size);
     let team = world.get::<Team>(entity).map(|t| t.0).unwrap_or(0);
     let (hp, hp_max) = world
         .get::<Health>(entity)
@@ -176,6 +191,37 @@ pub fn snapshot(world: &World, entity: Entity) -> Option<EntitySnapshot> {
         hp,
         hp_max,
         children,
+        quad,
+    })
+}
+
+/// World-space quad of one sprite, placed like the renderer places it:
+/// `centre = position + linear * ((0.5 - anchor) * size)` and each half axis is
+/// the corresponding linear column scaled by `size / 2`. A missing global
+/// transform falls back to the local one, the same rule [`snapshot`] uses. A
+/// zero, negative or non-finite size has no drawable quad.
+fn sprite_quad(world: &World, entity: Entity, size: f32) -> Option<SpriteQuad> {
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let global = world.get::<GlobalTransform>(entity).copied().or_else(|| {
+        world
+            .get::<LocalTransform>(entity)
+            .map(|local| GlobalTransform::from_local(*local))
+    })?;
+    let linear = global.linear();
+    let anchor = world
+        .get::<SpriteAnchor>(entity)
+        .copied()
+        .unwrap_or_default()
+        .0;
+    let offset = linear * ((Vec2::splat(0.5) - anchor) * size);
+    let translation = global.translation();
+    Some(SpriteQuad {
+        cx: translation.x + offset.x,
+        cy: translation.y + offset.y,
+        half_x: linear.x_axis * (size * 0.5),
+        half_y: linear.y_axis * (size * 0.5),
     })
 }
 
