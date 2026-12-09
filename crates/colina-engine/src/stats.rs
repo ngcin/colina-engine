@@ -33,6 +33,9 @@ pub struct StatsPayload {
     pub monsters: f64,
     pub players: f64,
     pub sprites: f64,
+    /// Sprites the last drawn frame kept after view culling (display data; not
+    /// part of the world hash).
+    pub visible: f64,
     pub structure: f64,
     pub script_available: bool,
     pub elapsed: f32,

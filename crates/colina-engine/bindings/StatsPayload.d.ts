@@ -4,7 +4,12 @@ import type { GpuCounts } from "./GpuCounts";
 /**
  * One host statistics snapshot.
  */
-export type StatsPayload = { entities: number, monsters: number, players: number, sprites: number, structure: number, script_available: boolean, elapsed: number, frames: number, paused: boolean, 
+export type StatsPayload = { entities: number, monsters: number, players: number, sprites: number, 
+/**
+ * Sprites the last drawn frame kept after view culling (display data; not
+ * part of the world hash).
+ */
+visible: number, structure: number, script_available: boolean, elapsed: number, frames: number, paused: boolean, 
 /**
  * Whether the world is a play-session snapshot rather than authored state.
  */

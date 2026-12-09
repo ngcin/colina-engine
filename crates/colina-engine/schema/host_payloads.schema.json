@@ -610,6 +610,11 @@
         "structure": {
           "format": "double",
           "type": "number"
+        },
+        "visible": {
+          "description": "Sprites the last drawn frame kept after view culling (display data; not\npart of the world hash).",
+          "format": "double",
+          "type": "number"
         }
       },
       "required": [
@@ -617,6 +622,7 @@
         "monsters",
         "players",
         "sprites",
+        "visible",
         "structure",
         "script_available",
         "elapsed",

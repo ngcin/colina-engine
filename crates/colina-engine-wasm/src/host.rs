@@ -2141,6 +2141,7 @@ impl EngineHost {
             monsters: engine.count_monsters() as f64,
             players: engine.count_players() as f64,
             sprites: engine.sprites().len() as f64,
+            visible: self.view.visible_sprites() as f64,
             structure: engine.structure_rev() as f64,
             script_available: self.sim.script_available(),
             elapsed: engine.elapsed(),

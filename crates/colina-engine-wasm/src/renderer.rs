@@ -199,6 +199,11 @@ impl CanvasRenderer {
         self.renderer.gpu_counts()
     }
 
+    /// Sprites the last drawn frame kept after view culling.
+    pub fn visible_sprites(&self) -> u32 {
+        self.renderer.visible_sprites()
+    }
+
     /// Upload RGBA8 sRGB pixels into a texture slot; the asset loader calls
     /// this once per finished bake. Every rule (slot bounds, size, row stride)
     /// stays in the shared renderer.

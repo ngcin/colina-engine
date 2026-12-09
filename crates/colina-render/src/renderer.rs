@@ -349,6 +349,14 @@ impl Renderer {
         self.ledger.counts()
     }
 
+    /// Sprites the last `render` call kept after view culling — the visible
+    /// set of the frame that was drawn. Zero before the first frame and for an
+    /// empty world (the empty branch clears the buffer instead of keeping the
+    /// previous frame's rows).
+    pub fn visible_sprites(&self) -> u32 {
+        self.cull.len() as u32
+    }
+
     /// Upload RGBA8 sRGB pixels into a texture slot. Slot 0 is the built-in
     /// white texture and cannot be replaced. A bad size or a short buffer is
     /// an error that leaves the previous texture in place.
@@ -687,6 +695,10 @@ impl Renderer {
                 self.queue
                     .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&self.pack));
             }
+        } else {
+            // An empty frame draws nothing: drop the previous frame's visible
+            // rows so `visible_sprites` reports zero, not stale data.
+            self.cull.clear();
         }
 
         // UI quads are packed into their own instance buffer: their rects are
