@@ -212,6 +212,7 @@ pub fn engine_anim(seed: u64, ticks: u32) -> Result<Vec<Checkpoint>, StateHashEr
         let playing = world.rand_f32(held, index) < 0.5;
         world.world_mut().entity_mut(entity).insert((
             Animator {
+                set: AssetGuid::nil(),
                 clip: picked,
                 speed,
                 playing,

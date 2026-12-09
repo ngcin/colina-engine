@@ -10,8 +10,9 @@ use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::Resource;
 use serde::Serialize;
 
-use crate::anim::{Animator, ClipDef, ClipTable};
+use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
+use crate::identity::AssetGuid;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
 use crate::soa::BindingsDirty;
@@ -183,10 +184,16 @@ pub trait ScriptApi {
     /// Write one declared field; the kind must match the declaration.
     fn api_state_write(&mut self, name: &str, value: StateValue) -> Result<(), String>;
     /// `engine.anim.play(id, key) -> bool`: switch the entity to the clip the
-    /// project-relative `key` names, from its first frame, playing; the first
-    /// frame shows at once. An entity without an animator gets one, and the
-    /// clip's first frame becomes the sprite's binding.
+    /// `key` names, from its first frame, playing; the first frame shows at
+    /// once. The key names a segment of the entity's bound set first and a
+    /// project-relative clip path second. An entity without an animator gets
+    /// one, and the clip's first frame becomes the sprite's binding.
     fn api_anim_play(&mut self, id: i64, key: &str) -> bool;
+    /// `engine.anim.bind(id, key) -> bool`: bind the animation set the
+    /// project-relative `key` names to the entity, so a later play key names
+    /// one of its segments first. An entity without an animator gets one; the
+    /// clip it plays is left as it is.
+    fn api_anim_bind(&mut self, id: i64, key: &str) -> bool;
     /// `engine.anim.pause(id) -> bool`: stand still on the current frame.
     fn api_anim_pause(&mut self, id: i64) -> bool;
     /// `engine.anim.resume(id) -> bool`: walk on from the current frame.
@@ -322,9 +329,17 @@ impl ScriptApi for EngineWorld {
         if self.world().get_entity(entity).is_err() {
             return anim_refused(self, "play", id, "is not a live entity");
         }
-        // The clip, its sheet and the region of its first frame.
-        let loaded = self.world().get_resource::<ClipTable>().and_then(|table| {
-            let clip = table.guid_of(key)?;
+        // The clip, its sheet and the region of its first frame. The key names
+        // a segment of the entity's bound set before it names a clip path; a
+        // segment whose clip is not loaded is refused, not resolved further.
+        let world = self.world();
+        let bound = world
+            .get::<Animator>(entity)
+            .filter(|animator| animator.set != AssetGuid::nil())
+            .and_then(|animator| world.get_resource::<AnimSetTable>()?.get(animator.set))
+            .and_then(|set| set.clip_of(key));
+        let loaded = world.get_resource::<ClipTable>().and_then(|table| {
+            let clip = bound.or_else(|| table.guid_of(key))?;
             let def = table.get(clip)?;
             Some((clip, def.sheet, *def.frames.first()?))
         });
@@ -354,6 +369,34 @@ impl ScriptApi for EngineWorld {
         // The tick's column refresh already ran: ask for one more read so
         // the first frame reaches the columns now and not next tick.
         world.insert_resource(BindingsDirty);
+        true
+    }
+
+    fn api_anim_bind(&mut self, id: i64, key: &str) -> bool {
+        let Some(entity) = script_entity(id) else {
+            return anim_refused(self, "bind", id, "is not an entity id");
+        };
+        if self.world().get_entity(entity).is_err() {
+            return anim_refused(self, "bind", id, "is not a live entity");
+        }
+        let Some(set) = self
+            .world()
+            .get_resource::<AnimSetTable>()
+            .and_then(|table| table.guid_of(key))
+        else {
+            return anim_refused(self, "bind", id, &format!("names no loaded set: {key:?}"));
+        };
+        // Only the binding moves: the clip, the phase and the playing flag are
+        // the entity's own, so a rebound entity keeps the frame it shows.
+        let world = self.world_mut();
+        let animator = world.get::<Animator>(entity).map_or_else(
+            || Animator {
+                set,
+                ..Animator::default()
+            },
+            |animator| Animator { set, ..*animator },
+        );
+        world.entity_mut(entity).insert(animator);
         true
     }
 

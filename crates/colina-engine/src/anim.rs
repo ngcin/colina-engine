@@ -10,11 +10,14 @@
 //! float, no platform libm, no accumulated error, so one phase is one frame on
 //! every host and after every save.
 //!
-//! [`ClipTable`] is host-owned like the texture slots. It is asset data: it
-//! enters no digest, snapshot or save, and the host reinstalls it into
-//! whichever world is active. [`Animator`] is simulation state: it is hashed
-//! as a tagged block after the component table, copied into a play snapshot
-//! and saved.
+//! A `.ani` set names the segments of one role (`idle`, `walk`) and the clip
+//! each plays; an entity binds a set and a script names its segments.
+//!
+//! [`ClipTable`] and [`AnimSetTable`] are host-owned like the texture slots.
+//! They are asset data: they enter no digest, snapshot or save, and the host
+//! reinstalls them into whichever world is active. [`Animator`] is simulation
+//! state: it is hashed as a tagged block after the component table, copied
+//! into a play snapshot and saved.
 
 use bevy_ecs::prelude::*;
 
@@ -31,10 +34,13 @@ const NORMAL_SPEED: u16 = 100;
 /// Fastest playback, ten times real time.
 pub const MAX_ANIM_SPEED: u16 = 1000;
 
-/// Which clip an entity plays and how far it got. The four fields are the
+/// Which clip an entity plays and how far it got. The five fields are the
 /// whole state; the frame is derived from the phase.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Animator {
+    /// The animation set whose segment names a play key is resolved against
+    /// first; the nil GUID binds none, so every key is a clip path.
+    pub set: AssetGuid,
     /// The clip asset; the nil GUID plays nothing.
     pub clip: AssetGuid,
     /// Playback speed in percent of real time, `0..=MAX_ANIM_SPEED`; 0 freezes.
@@ -48,6 +54,7 @@ pub struct Animator {
 impl Default for Animator {
     fn default() -> Self {
         Self {
+            set: AssetGuid::nil(),
             clip: AssetGuid::nil(),
             speed: NORMAL_SPEED,
             playing: true,
@@ -142,26 +149,48 @@ pub fn sample(frames: &[u32], mode: LoopMode, slots: u128) -> (usize, bool) {
     }
 }
 
-/// Runtime clip table: clip GUID -> resolved clip, plus the project-relative
-/// path each clip is keyed by for scripts.
-///
-/// The host registers every clip it loaded and reinstalls the table into
-/// whichever world is active, the same way it reinstalls the texture slots.
-#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ClipTable {
-    /// Sorted by GUID: lookups are binary searches.
-    clips: Vec<(AssetGuid, ClipDef)>,
-    /// The same clips sorted by path: `(path, GUID)`.
+/// One animation set in the engine's form: the segments of a role, each with
+/// the clip it plays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimSetDef {
+    /// `(segment name, clip)`, in the order the file lists them.
+    pub segments: Vec<(String, AssetGuid)>,
+}
+
+impl AnimSetDef {
+    /// The clip of the segment called `name`; `None` when the set has no such
+    /// segment. A set holds at most a few hundred segments and a script plays
+    /// a few times a tick, so the scan is cheaper than a second index.
+    pub fn clip_of(&self, name: &str) -> Option<AssetGuid> {
+        self.segments
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, clip)| *clip)
+    }
+}
+
+/// Animation assets keyed two ways: by GUID, sorted for lookups, and by the
+/// project-relative path a script names an asset by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyedTable<T> {
+    entries: Vec<(AssetGuid, T)>,
+    /// `(path, GUID)`, sorted by path.
     paths: Vec<(String, AssetGuid)>,
 }
 
-impl ClipTable {
-    pub fn new() -> Self {
-        Self::default()
+impl<T> Default for KeyedTable<T> {
+    /// Hand-written: the derived one would ask the asset type for a default.
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            paths: Vec::new(),
+        }
     }
+}
 
-    fn clip_index(&self, guid: AssetGuid) -> Result<usize, usize> {
-        self.clips.binary_search_by(|(known, _)| known.cmp(&guid))
+impl<T> KeyedTable<T> {
+    fn guid_index(&self, guid: AssetGuid) -> Result<usize, usize> {
+        self.entries.binary_search_by(|(known, _)| known.cmp(&guid))
     }
 
     fn path_index(&self, path: &str) -> Result<usize, usize> {
@@ -169,12 +198,12 @@ impl ClipTable {
             .binary_search_by(|(known, _)| known.as_str().cmp(path))
     }
 
-    /// Add or replace one clip, keyed by its project-relative `path`. The
-    /// clip and the path each lose the partner they had: a clip re-keyed
+    /// Add or replace one asset, keyed by its project-relative `path`. The
+    /// asset and the path each lose the partner they had: an asset re-keyed
     /// under a new path is no longer found by the old one, and a path that
-    /// names another clip drops that clip from the table. Every clip in the
-    /// table is therefore keyed by exactly one path.
-    pub fn insert(&mut self, guid: AssetGuid, path: impl Into<String>, def: ClipDef) {
+    /// names another asset drops that asset from the table. Every asset in
+    /// the table is therefore keyed by exactly one path.
+    fn insert(&mut self, guid: AssetGuid, path: impl Into<String>, value: T) {
         let path = path.into();
         if let Ok(index) = self.path_index(&path) {
             let displaced = self.paths[index].1;
@@ -187,62 +216,178 @@ impl ClipTable {
             Ok(index) => self.paths[index].1 = guid,
             Err(index) => self.paths.insert(index, (path, guid)),
         }
-        match self.clip_index(guid) {
-            Ok(index) => self.clips[index].1 = def,
-            Err(index) => self.clips.insert(index, (guid, def)),
+        match self.guid_index(guid) {
+            Ok(index) => self.entries[index].1 = value,
+            Err(index) => self.entries.insert(index, (guid, value)),
         }
     }
 
-    /// Drop one clip and its path key; `false` when the table did not have it.
-    pub fn remove(&mut self, guid: AssetGuid) -> bool {
+    /// Drop one asset and its path key; `false` when the table did not have it.
+    fn remove(&mut self, guid: AssetGuid) -> bool {
         self.paths.retain(|(_, keyed)| *keyed != guid);
-        match self.clip_index(guid) {
+        match self.guid_index(guid) {
             Ok(index) => {
-                self.clips.remove(index);
+                self.entries.remove(index);
                 true
             }
             Err(_) => false,
         }
     }
 
-    pub fn get(&self, guid: AssetGuid) -> Option<&ClipDef> {
-        self.clip_index(guid).ok().map(|index| &self.clips[index].1)
+    fn get(&self, guid: AssetGuid) -> Option<&T> {
+        self.guid_index(guid)
+            .ok()
+            .map(|index| &self.entries[index].1)
     }
 
-    /// The path a clip is keyed by.
-    pub fn path_of(&self, guid: AssetGuid) -> Option<&str> {
+    /// The path an asset is keyed by.
+    fn path_of(&self, guid: AssetGuid) -> Option<&str> {
         self.paths
             .iter()
             .find(|(_, keyed)| *keyed == guid)
             .map(|(path, _)| path.as_str())
     }
 
+    /// The asset a project-relative path keys.
+    fn guid_of(&self, path: &str) -> Option<AssetGuid> {
+        self.path_index(path).ok().map(|index| self.paths[index].1)
+    }
+
+    /// Every asset in path order: `(GUID, path, asset)`.
+    fn iter(&self) -> impl Iterator<Item = (AssetGuid, &str, &T)> + '_ {
+        self.paths.iter().map(|(path, guid)| {
+            let value = self
+                .get(*guid)
+                .expect("a path key always names an asset in the table");
+            (*guid, path.as_str(), value)
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.paths.clear();
+    }
+}
+
+/// Runtime clip table: clip GUID -> resolved clip, plus the project-relative
+/// path each clip is keyed by for scripts.
+///
+/// The host registers every clip it loaded and reinstalls the table into
+/// whichever world is active, the same way it reinstalls the texture slots.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipTable(KeyedTable<ClipDef>);
+
+impl ClipTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add or replace one clip, keyed by its project-relative `path`. The
+    /// clip and the path each lose the partner they had: a clip re-keyed
+    /// under a new path is no longer found by the old one, and a path that
+    /// names another clip drops that clip from the table.
+    pub fn insert(&mut self, guid: AssetGuid, path: impl Into<String>, def: ClipDef) {
+        self.0.insert(guid, path, def);
+    }
+
+    /// Drop one clip and its path key; `false` when the table did not have it.
+    pub fn remove(&mut self, guid: AssetGuid) -> bool {
+        self.0.remove(guid)
+    }
+
+    pub fn get(&self, guid: AssetGuid) -> Option<&ClipDef> {
+        self.0.get(guid)
+    }
+
+    /// The path a clip is keyed by.
+    pub fn path_of(&self, guid: AssetGuid) -> Option<&str> {
+        self.0.path_of(guid)
+    }
+
     /// The clip a project-relative path keys.
     pub fn guid_of(&self, path: &str) -> Option<AssetGuid> {
-        self.path_index(path).ok().map(|index| self.paths[index].1)
+        self.0.guid_of(path)
     }
 
     /// Every clip in path order: `(GUID, path, clip)`.
     pub fn iter(&self) -> impl Iterator<Item = (AssetGuid, &str, &ClipDef)> + '_ {
-        self.paths.iter().map(|(path, guid)| {
-            let def = self
-                .get(*guid)
-                .expect("a path key always names a clip in the table");
-            (*guid, path.as_str(), def)
-        })
+        self.0.iter()
     }
 
     pub fn len(&self) -> usize {
-        self.clips.len()
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clips.is_empty()
+        self.0.is_empty()
     }
 
     pub fn clear(&mut self) {
-        self.clips.clear();
-        self.paths.clear();
+        self.0.clear();
+    }
+}
+
+/// Runtime set table: set GUID -> the segments of a role, plus the
+/// project-relative path each set is keyed by for scripts. Host-owned and
+/// reinstalled after a world swap exactly like [`ClipTable`]; a segment may
+/// name a clip the clip table does not hold, which only makes that segment
+/// unplayable (see [`crate::script::ScriptApi::api_anim_play`]).
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnimSetTable(KeyedTable<AnimSetDef>);
+
+impl AnimSetTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add or replace one set, keyed by its project-relative `path`, under the
+    /// same one-partner rule as [`ClipTable::insert`].
+    pub fn insert(&mut self, guid: AssetGuid, path: impl Into<String>, def: AnimSetDef) {
+        self.0.insert(guid, path, def);
+    }
+
+    /// Drop one set and its path key; `false` when the table did not have it.
+    pub fn remove(&mut self, guid: AssetGuid) -> bool {
+        self.0.remove(guid)
+    }
+
+    pub fn get(&self, guid: AssetGuid) -> Option<&AnimSetDef> {
+        self.0.get(guid)
+    }
+
+    /// The path a set is keyed by.
+    pub fn path_of(&self, guid: AssetGuid) -> Option<&str> {
+        self.0.path_of(guid)
+    }
+
+    /// The set a project-relative path keys.
+    pub fn guid_of(&self, path: &str) -> Option<AssetGuid> {
+        self.0.guid_of(path)
+    }
+
+    /// Every set in path order: `(GUID, path, set)`.
+    pub fn iter(&self) -> impl Iterator<Item = (AssetGuid, &str, &AnimSetDef)> + '_ {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 }
 

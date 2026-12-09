@@ -496,13 +496,15 @@ fn builtin_reads_match_their_field_tables() {
         (team.read)(world.world(), &player_ref),
         Some(vec![("value", FieldValue::U8(0))])
     );
-    // An animator without a loaded clip shows no frame.
+    // An animator without a loaded clip shows no frame, and without a set
+    // reads the nil binding.
     let monster_ref = world.world().get_entity(monster).expect("monster is alive");
     let animator = registry.get("Animator").expect("Animator is registered");
     assert_eq!(
         (animator.read)(world.world(), &monster_ref),
         Some(vec![
             ("clip", FieldValue::String(AssetGuid::nil().to_string())),
+            ("set", FieldValue::String(AssetGuid::nil().to_string())),
             ("speed", FieldValue::I32(100)),
             ("playing", FieldValue::Bool(true)),
             ("frame", FieldValue::I32(-1)),

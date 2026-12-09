@@ -135,6 +135,10 @@ pub enum SaveError {
     BadAnimator {
         row: u32,
     },
+    /// A set record names no set, or rides on a row without an animator.
+    BadAnimSet {
+        row: u32,
+    },
     BadStateKind {
         index: usize,
         kind: u8,
@@ -209,6 +213,10 @@ impl std::fmt::Display for SaveError {
             Self::BadAnimator { row } => write!(
                 f,
                 "save row {row} has an animator faster than {MAX_ANIM_SPEED}"
+            ),
+            Self::BadAnimSet { row } => write!(
+                f,
+                "save row {row} has a set record without a bound set and an animator"
             ),
             Self::BadStateKind { index, kind } => write!(
                 f,
@@ -429,6 +437,9 @@ struct EntityParts {
 enum SavedExtension {
     Animator(SavedAnimator),
     SpriteAnchor(SavedAnchor),
+    /// The animator's set binding; written only for a bound set, and only
+    /// ever beside a [`SavedExtension::Animator`] record of the same row.
+    AnimSet(SavedAnimSet),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -437,6 +448,14 @@ struct SavedAnimator {
     speed: u16,
     playing: bool,
     phase: u64,
+}
+
+/// The animation set an animator resolves segment names against. It rides in
+/// its own record because `SavedAnimator` is a frozen postcard layout: a
+/// field added there would leave every body written before it unreadable.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedAnimSet {
+    set: AssetGuid,
 }
 
 /// Normalized anchor of the sprite quad; validated finite before it reaches
@@ -1072,6 +1091,12 @@ impl SavedEntity {
                     anchor: anchor.0.to_array(),
                 })
             }))
+            // The binding rides in its own record, and only when one is bound:
+            // a row without it is written exactly as it was before sets existed.
+            .chain(world.get::<Animator>(entity).and_then(|animator| {
+                (animator.set != AssetGuid::nil())
+                    .then_some(SavedExtension::AnimSet(SavedAnimSet { set: animator.set }))
+            }))
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1104,6 +1129,19 @@ impl SavedEntity {
                         });
                     }
                 }
+                // A record with nothing to bind is a damaged body, and the
+                // binding lands on an animator's field: with no animator
+                // record in the same row there is nowhere for it to go.
+                SavedExtension::AnimSet(saved) => {
+                    let bound = saved.set != AssetGuid::nil()
+                        && self
+                            .extensions
+                            .iter()
+                            .any(|other| matches!(other, SavedExtension::Animator(_)));
+                    if !bound {
+                        return Err(SaveError::BadAnimSet { row });
+                    }
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1119,6 +1157,7 @@ impl SavedEntity {
             match extension {
                 SavedExtension::Animator(saved) => {
                     entity.insert(Animator {
+                        set: AssetGuid::nil(),
                         clip: saved.clip,
                         speed: saved.speed,
                         playing: saved.playing,
@@ -1128,6 +1167,18 @@ impl SavedEntity {
                 SavedExtension::SpriteAnchor(saved) => {
                     entity.insert(SpriteAnchor(Vec2::from(saved.anchor)));
                 }
+                SavedExtension::AnimSet(_) => {}
+            }
+        }
+        // The binding lands on the animator whatever order the records came
+        // in; `validate` has seen to it that the row carries one.
+        if let Some(SavedExtension::AnimSet(saved)) = self
+            .extensions
+            .iter()
+            .find(|extension| matches!(extension, SavedExtension::AnimSet(_)))
+        {
+            if let Some(mut animator) = entity.get_mut::<Animator>() {
+                animator.set = saved.set;
             }
         }
     }
@@ -1483,6 +1534,11 @@ mod tests {
                 phase: 7,
             })
         };
+        let set_record = |set: u128| {
+            SavedExtension::AnimSet(SavedAnimSet {
+                set: AssetGuid::from_u128(set),
+            })
+        };
 
         let mut save = empty_save();
         save.entities = vec![row(Some(0), vec![])];
@@ -1510,7 +1566,8 @@ mod tests {
         assert_eq!(save.validate(), Err(SaveError::BadAnimator { row: 0 }));
 
         // A variant index this build does not know is a decode error, never a
-        // skipped record. The animator is 0, the anchor 1, so 2 is unknown.
+        // skipped record. The animator is 0, the anchor 1 and the set 2, so 3
+        // is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -1518,7 +1575,26 @@ mod tests {
         }))
         .expect("an anchor record serializes");
         assert_eq!(anchor[0], 1, "the anchor is the appended variant 1");
-        assert!(postcard::from_bytes::<SavedExtension>(&[2, 0]).is_err());
+        let set = postcard::to_stdvec(&set_record(9)).expect("a set record serializes");
+        assert_eq!(set[0], 2, "the set is the appended variant 2");
+        assert!(postcard::from_bytes::<SavedExtension>(&[3, 0]).is_err());
+
+        // A set record must have something to bind and an animator to land on,
+        // whichever order the two records come in.
+        save.entities[0].extensions = vec![record(100), set_record(0)];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadAnimSet { row: 0 }),
+            "the nil UUID binds nothing"
+        );
+        save.entities[0].extensions = vec![set_record(9)];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadAnimSet { row: 0 }),
+            "no animator record in the row"
+        );
+        save.entities[0].extensions = vec![set_record(9), record(100)];
+        assert!(save.validate().is_ok(), "the set may precede its animator");
 
         let mut save = empty_save();
         save.entities = vec![row(Some(0), vec![])];
@@ -1568,6 +1644,63 @@ mod tests {
             restored.save_body().expect("the restored world saves"),
             body,
             "save -> load -> save keeps the extension record"
+        );
+    }
+
+    #[test]
+    fn a_set_binding_rides_in_its_own_record() {
+        let clip = AssetGuid::from_u128(4);
+        let set = AssetGuid::from_u128(0x5E7);
+        let mut source = saved_world();
+        let entity = source.spawn_monster(70.0, 80.0);
+        source
+            .world_mut()
+            .entity_mut(entity)
+            .insert(Animator::start(clip));
+
+        // Unbound, the row carries the animator record and nothing beside it:
+        // a body written before sets existed has exactly this shape.
+        let capture = WorldSave::capture(&source).expect("the world captures");
+        let row = capture
+            .entities
+            .iter()
+            .find(|row| {
+                row.extensions
+                    .iter()
+                    .any(|e| matches!(e, SavedExtension::Animator(_)))
+            })
+            .expect("the animator's row");
+        assert_eq!(row.extensions.len(), 1, "no binding, no set record");
+
+        source
+            .world_mut()
+            .entity_mut(entity)
+            .get_mut::<Animator>()
+            .expect("the animator")
+            .set = set;
+        let body = source.save_body().expect("the world saves");
+        let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        let animators: Vec<Animator> = {
+            let mut query = restored.world_mut().query::<&Animator>();
+            query.iter(restored.world()).copied().collect()
+        };
+        assert_eq!(
+            animators,
+            vec![Animator {
+                set,
+                ..Animator::start(clip)
+            }],
+            "the binding lands on the animator it was saved with"
+        );
+        assert_eq!(
+            state_hash(restored.world()).expect("the restored world hashes"),
+            state_hash(source.world()).expect("the source hashes"),
+            "the binding is hashed on both sides"
+        );
+        assert_eq!(
+            restored.save_body().expect("the restored world saves"),
+            body,
+            "save -> load -> save keeps the record"
         );
     }
 
