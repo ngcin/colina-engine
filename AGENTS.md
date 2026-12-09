@@ -7,7 +7,7 @@ This repository holds the engine only: `colina-engine` (core: bevy ECS, BSN pref
 **Data identity**: scene `.scene`, prefab `.prefab`, data asset `.asset`, bake `.baked`, clip `.clip` / set `.ani`; data files carry a required root field `"format": "colina"`; project manifest `project.cln`; GUID = UUID v7; license MIT.
 
 ## How work is done
-- **A batch is one capability that runs.** It starts from a batch file of at most 60 lines: the goal, one exit criterion a command can verify, and the risks checked against the source before starting. Work is not split by line count and has no time cap.
+- **A batch is one capability that runs.** It starts from a batch file: the goal, one exit criterion a command can verify, and the risks checked against the source before starting. Sixty lines is a reference size, not a cap: a complex batch may run longer, and context is never dropped to fit a line count. Work is not split by line count and has no time cap.
 - **The coordinating session writes the code.** An implementing agent is used only for a large piece that can run in parallel, with a brief of at most 20 lines: goal, file scope, exit criteria.
 - **One gate per batch, at close-out**: `bash tools/gate.sh`. Green means commit. It is not re-run, and not run a second time by another party. While developing, `bash tools/l0.sh <crate>…` on the crates you touched is enough.
 - **One review: read your own diff.** For code that reads external data (scenes, saves, user scripts, text a host hands in) ask one more question: can corrupt or hostile input panic, or be silently accepted? A defect found in review is fixed together with one regression test. There are no mutation proofs.
