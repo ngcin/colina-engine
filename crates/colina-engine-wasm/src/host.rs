@@ -33,9 +33,9 @@ use colina_engine::play::{
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, engine_anim, entity_hashes, AssetGuid, Camera2d, EditError, EntityHash,
-    EntitySnapshot, GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload, SpriteTexture,
-    StatsPayload, StructureRev, TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll,
-    DEFAULT_SEED,
+    EntitySnapshot, Fit, GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload,
+    SpriteTexture, StatsPayload, StructureRev, TextureBinding, TextureSlots, UiHover,
+    UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 use glam::Vec2;
 use serde::Serialize;
@@ -119,6 +119,10 @@ struct Parked {
     /// The authoring script's panel layer, node handles included: the
     /// session builds its own, and this one comes back whole on exit.
     ui: UiState,
+    /// The camera the host showed as the session started: a script camera is
+    /// session display state, so Stop puts this one back and pushes it to the
+    /// renderer.
+    camera: Option<(Camera2d, Fit)>,
 }
 
 #[wasm_bindgen(start)]
@@ -414,6 +418,9 @@ impl EngineHost {
         // script callback that spawns after its tick's refresh); bring the
         // columns up to date so this frame draws the world as it is now.
         self.sim.refresh_columns();
+        // A script camera target is display data too: apply the last one the
+        // step queued before anything reads the camera or draws.
+        self.apply_script_camera();
         // Host events are display data: take them after the sim step, before
         // the draw, so a future UI consumer sees one batch per frame.
         self.absorb_script_events();
@@ -1518,6 +1525,19 @@ impl EngineHost {
         self.sim.engine.borrow_mut().set_layer_mask(mask);
     }
 
+    /// Apply the camera target the running script queued, if any. The stored
+    /// camera and the renderer move together, so the pointer inverse and the
+    /// picture never disagree; a target with no stored camera is dropped
+    /// (a host always sets one before a session).
+    fn apply_script_camera(&mut self) {
+        let Some(target) = self.sim.engine.borrow_mut().take_camera_target() else {
+            return;
+        };
+        if let Some((camera, fit)) = self.camera.retarget(target.center, target.zoom) {
+            self.view.set_camera(camera, fit);
+        }
+    }
+
     /// Replace the running world with the nodes of one scene file (prefabs
     /// resolve against an empty library, so a prefab node loads as an empty
     /// node with a warning). The new world is built first and swapped in only
@@ -1720,6 +1740,11 @@ impl EngineHost {
                 error: "a play session is already running".to_owned(),
             });
         }
+        // The session starts from the authoring view and restores it on exit;
+        // a camera target the authoring script queued but the host had not
+        // applied belongs to the authoring world, not the session.
+        let camera = self.camera.current();
+        self.sim.engine.borrow_mut().take_camera_target();
         // The authoring digests are taken for every session: exit reconciles
         // the parked world against them whether this session resumed or copied.
         let entry = {
@@ -1776,6 +1801,7 @@ impl EngineHost {
             textures,
             text_atlas,
             ui,
+            camera,
         });
         self.reset_ui_input();
         self.selected = None;
@@ -1825,6 +1851,13 @@ impl EngineHost {
         self.selected = None;
         self.apply_texture_slots();
         self.apply_clip_table();
+        // The session owned the camera while it ran; the authoring view comes
+        // back exactly as it was, renderer included (the editor's doc-camera
+        // push cache still holds this value, so it will not re-push).
+        self.camera.restore(parked.camera);
+        if let Some((camera, fit)) = parked.camera {
+            self.view.set_camera(camera, fit);
+        }
         // The exit reading is taken once the play simulation is gone.
         let exit_gpu = self.view.gpu_counts();
         // No release path exists yet, so the net can only grow today; the

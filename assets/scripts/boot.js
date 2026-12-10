@@ -37,6 +37,12 @@
 //   engine.anim.finished(id) -> bool       // true once an `once` clip ended
 //
 // A wrong id or an unknown key answers false and is logged; nothing throws.
+//
+// Camera (display only; the host applies the last target of a frame):
+//
+//   engine.camera.set(x, y, zoom?) -> bool   // centre, optional zoom
+//
+// A bad centre or zoom answers false and is logged; the camera is unchanged.
 
 let tick = 0;
 const state = engine.state.declare({ ticks: 0, spawned: 0 });

@@ -3,7 +3,7 @@
 //! same question as the renderer's matrix, the host's picking and the
 //! editor's pan/zoom, so these tests pin both directions.
 
-use colina_engine::{Camera2d, Fit};
+use colina_engine::{Camera2d, CameraTarget, EngineWorld, Fit, ScriptApi};
 use glam::Vec2;
 
 const VIEWPORT: Vec2 = Vec2::new(1280.0, 720.0);
@@ -195,4 +195,47 @@ fn invalid_inputs_are_rejected() {
     assert!(camera
         .world_to_screen(Vec2::new(-10.0, -10.0), surface, Fit::Contain)
         .is_none());
+}
+
+#[test]
+fn a_script_camera_target_coalesces_to_the_last_valid_call() {
+    let mut world = EngineWorld::new();
+    assert!(world.api_camera_set(10.0, 20.0, None));
+    assert!(world.api_camera_set(30.0, 40.0, Some(2.0)));
+    assert_eq!(
+        world.take_camera_target(),
+        Some(CameraTarget {
+            center: Vec2::new(30.0, 40.0),
+            zoom: Some(2.0),
+        })
+    );
+    assert_eq!(world.take_camera_target(), None, "a target is taken once");
+}
+
+#[test]
+fn a_refused_script_camera_target_is_logged_and_queues_nothing() {
+    let mut world = EngineWorld::new();
+    assert!(world.api_camera_set(1.0, 2.0, Some(3.0)));
+    for (x, y, zoom) in [
+        (f32::NAN, 0.0, None),
+        (0.0, f32::INFINITY, None),
+        (0.0, 0.0, Some(0.0)),
+        (0.0, 0.0, Some(-1.0)),
+        (0.0, 0.0, Some(f32::INFINITY)),
+    ] {
+        assert!(!world.api_camera_set(x, y, zoom), "{x}, {y}, {zoom:?}");
+    }
+    assert_eq!(
+        world.take_camera_target(),
+        Some(CameraTarget {
+            center: Vec2::new(1.0, 2.0),
+            zoom: Some(3.0),
+        }),
+        "a refused target leaves the pending one alone"
+    );
+    let lines = world.drain_script_log();
+    assert_eq!(lines.len(), 5);
+    assert!(lines
+        .iter()
+        .all(|line| line.starts_with("engine.camera.set: requires")));
 }
