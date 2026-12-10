@@ -639,7 +639,15 @@ impl EngineWorld {
     /// path. Change trackers are cleared and the sprite columns refreshed
     /// afterwards. When the schedule audit failed, the simulation is skipped and
     /// only the refresh runs (report, never panic).
+    ///
+    /// A non-finite or non-positive `dt` skips the whole tick and returns a
+    /// steady refresh: the first-party caller always passes the fixed `STEP`,
+    /// but this is public API and a bad `dt` must not poison `elapsed` or run
+    /// the simulation backwards.
     pub fn tick(&mut self, dt: f32) -> crate::soa::Refresh {
+        if !dt.is_finite() || dt <= 0.0 {
+            return crate::soa::Refresh::Steady(self.sprites().generation());
+        }
         self.world_mut().resource_mut::<SimTick>().advance();
         {
             let mut time = self.world_mut().resource_mut::<SimTime>();

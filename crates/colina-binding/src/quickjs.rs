@@ -67,7 +67,7 @@ fn safe_integer_key(ctx: &Ctx<'_>, key: Value<'_>) -> Result<i64, JsError> {
 /// checks the shape; this keeps a value that reaches the native another way
 /// from wrapping onto another node.
 fn node_id(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<u32, JsError> {
-    if (0.0..=f64::from(u32::MAX)).contains(&value) {
+    if (0.0..=f64::from(u32::MAX)).contains(&value) && value.fract() == 0.0 {
         Ok(value as u32)
     } else {
         Err(Exception::throw_message(
@@ -574,6 +574,10 @@ pub struct QuickJsVm {
     /// Steps charged since the current entry began, and how many it may take.
     steps_used: Rc<Cell<u64>>,
     step_budget: Rc<Cell<u64>>,
+    /// The interrupt handler answered "cut" in the current entry. A throw that
+    /// happens while the step counter merely sits over the budget (charged
+    /// native calls past a small budget, no poll since) is not a cut.
+    interrupted: Rc<Cell<bool>>,
     counters: Rc<ScriptCounters>,
 }
 
@@ -588,12 +592,18 @@ impl QuickJsVm {
         let ctx = Context::full(&rt)?;
         let steps_used = Rc::new(Cell::new(0u64));
         let step_budget = Rc::new(Cell::new(DEFAULT_STEP_BUDGET));
+        let interrupted = Rc::new(Cell::new(false));
         {
             let used = Rc::clone(&steps_used);
             let budget = Rc::clone(&step_budget);
+            let interrupted = Rc::clone(&interrupted);
             rt.set_interrupt_handler(Some(Box::new(move || {
                 used.set(used.get() + POLL_STEPS);
-                used.get() > budget.get()
+                let cut = used.get() > budget.get();
+                if cut {
+                    interrupted.set(true);
+                }
+                cut
             })));
         }
         let vm = Self {
@@ -601,6 +611,7 @@ impl QuickJsVm {
             ctx,
             steps_used,
             step_budget,
+            interrupted,
             counters,
         };
         // Fail-soft: a failed guard eval only disables this VM (the caller
@@ -610,14 +621,15 @@ impl QuickJsVm {
         Ok(vm)
     }
 
-    /// Run `f` inside the context on a fresh step budget. Every entry into JS
-    /// goes through here, engine-owned snippets included: a budget left spent
-    /// by a cut would otherwise leak into the next internal eval. A running
-    /// script cannot renew its own budget — nothing reachable from script code
-    /// holds this wrapper, the bound natives carry the world and the step
-    /// counter, never the VM.
+    /// Run `f` inside the context on a fresh step budget and a cleared cut
+    /// flag. Every entry into JS goes through here, engine-owned snippets
+    /// included: a budget left spent by a cut would otherwise leak into the
+    /// next internal eval. A running script cannot renew its own budget —
+    /// nothing reachable from script code holds this wrapper, the bound
+    /// natives carry the world and the step counter, never the VM.
     fn enter<R>(&self, f: impl FnOnce(Ctx<'_>) -> R) -> R {
         self.steps_used.set(0);
+        self.interrupted.set(false);
         self.ctx.with(f)
     }
 
@@ -626,11 +638,16 @@ impl QuickJsVm {
         self.step_budget.set(steps);
     }
 
-    /// Describe a failed entry. A cut is reported from the watchdog's own
-    /// state: `describe_exception` is a script eval, which a spent budget
-    /// would cut again, so its pending exception is only taken and dropped.
+    /// Describe a failed entry. Only the interrupt handler's own flag marks a
+    /// cut: charged native calls can push the step counter past a small budget
+    /// without any poll, and an ordinary throw that then happens must not be
+    /// reported (and fused) as a watchdog cut.
+    ///
+    /// `describe_exception` is a script eval, which a spent budget would cut
+    /// again, so the description runs on a widened budget; the real budget is
+    /// restored so the next entry keeps its watchdog.
     fn failure(&self, ctx: &Ctx<'_>, err: JsError) -> ScriptError {
-        if self.over_budget() {
+        if self.interrupted.get() {
             let _ = ctx.catch();
             return ScriptError {
                 message: format!(
@@ -640,16 +657,13 @@ impl QuickJsVm {
                 watchdog: true,
             };
         }
+        let budget = self.step_budget.replace(u64::MAX);
+        let message = describe_err(ctx, err);
+        self.step_budget.set(budget);
         ScriptError {
-            message: describe_err(ctx, err),
+            message,
             watchdog: false,
         }
-    }
-
-    /// The handler has been answering "interrupt" since the budget ran out in
-    /// the current entry, so what unwound was the watchdog's cut.
-    fn over_budget(&self) -> bool {
-        self.steps_used.get() > self.step_budget.get()
     }
 
     /// Install the global `engine` table bound to a shared native API.
@@ -690,11 +704,23 @@ impl QuickJsVm {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
                 let counters = Rc::clone(&self.counters);
-                let f = Function::new(ctx.clone(), move |id: i64| {
-                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
-                    counters.entity_call();
-                    api.borrow_mut().api_kill(id)
-                })?;
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64| -> Result<(), JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        counters.entity_call();
+                        if id.fract() != 0.0 {
+                            return Err(Exception::throw_message(
+                                &ctx,
+                                "engine.kill: id must be an integer",
+                            ));
+                        }
+                        // f64 -> i64 saturates; entity bits are exact for the
+                        // lifetime of a real session.
+                        api.borrow_mut().api_kill(id as i64);
+                        Ok(())
+                    },
+                )?;
                 table.set("kill", f)?;
             }
             {
@@ -1254,4 +1280,29 @@ fn describe_exception(js: &Ctx<'_>) -> String {
         let _ = js.catch();
     }
     described.unwrap_or_else(|_| "<exception not printable>".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The range check alone admits fractions while the error text promises an
+    /// integer; the native rejects them even when the shim is bypassed.
+    #[test]
+    fn node_id_rejects_fractional_values() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            assert_eq!(node_id(&ctx, 0.0, "parent").unwrap(), 0);
+            assert_eq!(node_id(&ctx, 7.0, "parent").unwrap(), 7);
+            assert_eq!(node_id(&ctx, f64::from(u32::MAX), "id").unwrap(), u32::MAX);
+            for value in [1.5, -0.5, f64::NAN, f64::INFINITY, -1.0, 4_294_967_296.0] {
+                assert!(
+                    node_id(&ctx, value, "id").is_err(),
+                    "{value} must be refused"
+                );
+                let _ = ctx.catch();
+            }
+        });
+    }
 }

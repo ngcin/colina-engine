@@ -97,7 +97,7 @@ pub use state_hash::{
     STATE_HASH_FORMAT,
 };
 pub use stats::{GpuCounts, StatsPayload};
-pub use text::{TextCols, TextQuad};
+pub use text::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
 pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
     GlobalTransform, LocalTransform, TransformError,

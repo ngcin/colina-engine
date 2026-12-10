@@ -13,6 +13,10 @@ pub const PROJECT_FILE: &str = "project.cln";
 pub const PROJECT_FORMAT: &str = "colina";
 /// Manifest schema version.
 pub const PROJECT_VERSION: u32 = 1;
+/// Largest `project.cln` text a host may hand over, in bytes. The manifest is
+/// a small root record; the bound keeps a hostile file from turning into a
+/// large JSON tree.
+pub const MAX_PROJECT_TEXT_BYTES: usize = 256 * 1024;
 
 /// One parsed `project.cln`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,6 +70,12 @@ impl std::error::Error for ProjectError {}
 /// Parse one manifest. Like the `.meta` reader, the format and version gates
 /// run on the raw JSON so a foreign file is named before any typed decode.
 pub fn parse_project(text: &str) -> Result<ProjectManifest, ProjectError> {
+    if text.len() > MAX_PROJECT_TEXT_BYTES {
+        return Err(ProjectError::Json(format!(
+            "the file is {} bytes (limit {MAX_PROJECT_TEXT_BYTES})",
+            text.len()
+        )));
+    }
     let value: Value =
         serde_json::from_str(text).map_err(|err| ProjectError::Json(err.to_string()))?;
     match value.get("format").and_then(Value::as_str) {
@@ -112,6 +122,26 @@ mod tests {
             .insert("asset_roots".to_owned(), json!(["assets"]));
         let text = write_project(&manifest);
         assert_eq!(parse_project(&text), Ok(manifest));
+    }
+
+    #[test]
+    fn a_project_text_over_the_byte_cap_is_refused() {
+        let over = " ".repeat(MAX_PROJECT_TEXT_BYTES + 1);
+        let err = parse_project(&over).expect_err("an oversized manifest is refused");
+        assert!(matches!(err, ProjectError::Json(_)), "{err:?}");
+        assert!(
+            err.to_string().contains(&format!(
+                "the file is {} bytes (limit {MAX_PROJECT_TEXT_BYTES})",
+                over.len()
+            )),
+            "{err}"
+        );
+
+        // The cap itself reaches the JSON reader: garbage at the limit is a
+        // decode error, not the size gate.
+        let at_limit = " ".repeat(MAX_PROJECT_TEXT_BYTES);
+        let err = parse_project(&at_limit).expect_err("whitespace is not JSON");
+        assert!(!err.to_string().contains("bytes (limit"), "{err}");
     }
 
     #[test]

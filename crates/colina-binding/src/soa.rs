@@ -36,6 +36,9 @@ unsafe impl ArrayBufferSource for F64Source {
 
 /// SoA shim (lending-channel prototype port; read-only views): registry + generation check + tombstone.
 /// Threat model: user script can tamper with the registry — all outcomes are red text/engine errors, never UB.
+/// The Proxy is the only read-only boundary: a direct write through `ta` bypasses it, reaches the
+/// renderer as-is for that frame, and the next tick's write window overwrites it from the ECS
+/// (self-healing) — "read-only" holds only at the Proxy level.
 pub(crate) const SOA_SHIM_SRC: &str = r#"
 globalThis.__colina_soa = {};
 // View check: generation mismatch / buffer replaced / detached (byteLength==0) -> throw (red text)

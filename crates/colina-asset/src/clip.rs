@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use colina_engine::{AssetGuid, ClipDef, ClipTable, LoopMode};
 
 use crate::index::{AssetIndex, IndexedAsset};
-use crate::meta::{AtlasSettings, KIND_TEXTURE};
+use crate::meta::{check_name, AtlasSettings, KIND_TEXTURE};
 
 /// Root `format` field of a clip file.
 pub const CLIP_FORMAT: &str = "colina";
@@ -206,8 +206,13 @@ pub fn parse_clip(text: &str) -> Result<Clip, ClipError> {
     }
     let frames = frame_values
         .iter()
-        .map(|value| match value {
-            Value::String(name) if !name.is_empty() => Ok(ClipFrame::Name(name.clone())),
+        .enumerate()
+        .map(|(frame, value)| match value {
+            Value::String(name) if !name.is_empty() => {
+                check_name("frame name", name)
+                    .map_err(|message| field(format!("frame {frame}: {message}")))?;
+                Ok(ClipFrame::Name(name.clone()))
+            }
             Value::Number(number) => number
                 .as_u64()
                 .and_then(|region| u32::try_from(region).ok())
@@ -301,12 +306,15 @@ pub fn resolve_clip(clip: &Clip, index: &AssetIndex) -> Result<ClipDef, ClipErro
                         ))
                     })
                 }
-                ClipFrame::Name(name) => sheet
-                    .atlas
-                    .and_then(|atlas| atlas.region_of(name))
-                    .ok_or_else(|| {
-                        missing(format!("sheet {} has no region named {}", sheet.guid, name))
-                    }),
+                ClipFrame::Name(name) => {
+                    check_name("frame name", name).map_err(missing)?;
+                    sheet
+                        .atlas
+                        .and_then(|atlas| atlas.region_of(name))
+                        .ok_or_else(|| {
+                            missing(format!("sheet {} has no region named {}", sheet.guid, name))
+                        })
+                }
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -459,10 +467,10 @@ impl ClipLibrary {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{json, Map};
 
     use super::*;
-    use crate::meta::{write_meta, AssetMeta, AtlasGrid, TextureFilterSetting};
+    use crate::meta::{write_meta, AssetMeta, AtlasGrid, TextureFilterSetting, MAX_REGION_NAME};
 
     const SHEET: u128 = 0x5001;
 
@@ -614,6 +622,41 @@ mod tests {
             refusal(&many).contains(&format!("got {}", MAX_CLIP_FRAMES + 1)),
             "the frame cap is named"
         );
+    }
+
+    #[test]
+    fn frame_names_are_checked_like_region_names() {
+        let sheet = guid(SHEET);
+        for (frames, needle) in [
+            (json!(["a".repeat(MAX_REGION_NAME + 1)]), "bytes (limit 64)"),
+            (json!(["walk\tname"]), "control characters"),
+            (json!([" walk"]), "whitespace"),
+        ] {
+            let text = refusal(&clip_text(&sheet, frames));
+            assert!(text.contains(needle), "{needle:?} not in {text:?}");
+        }
+
+        // A name of exactly the limit parses; whether the sheet names it is
+        // the resolver's question.
+        let longest = "a".repeat(MAX_REGION_NAME);
+        let clip = parse_clip(&clip_text(&sheet, json!([longest.clone()])))
+            .expect("a frame name at the limit parses");
+        assert_eq!(clip.frames, [ClipFrame::Name(longest)]);
+    }
+
+    #[test]
+    fn resolve_refuses_a_malformed_frame_name() {
+        let index = index();
+        let clip = Clip {
+            sheet: AssetGuid::from_u128(SHEET),
+            fps: 8,
+            r#loop: LoopMode::Loop,
+            frames: vec![ClipFrame::Name("bad\tname".to_owned())],
+            extra: Map::new(),
+        };
+        let err = resolve_clip(&clip, &index).expect_err("a malformed name is never looked up");
+        assert!(matches!(&err, ClipError::Frame { frame: 0, .. }), "{err:?}");
+        assert!(err.to_string().contains("control characters"), "{err}");
     }
 
     #[test]

@@ -41,13 +41,14 @@ use glam::Vec2;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS, STEP};
+use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS};
 use colina_render::TextureFilter;
 use colina_ui::{UiImage, UiImageRef};
 
 use crate::camera_state::{fit_from_code, CameraState};
 use crate::clip_state::ClipState;
 use crate::field_value::{to_field_value, LeafInput};
+use crate::limits;
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
 use crate::text_state::TextState;
@@ -60,9 +61,6 @@ const SELECTION_TEAM: u8 = 2;
 /// The probe runs synchronously on the page's main thread, so the caller-supplied
 /// tick count must be bounded.
 const MAX_PROBE_TICKS: u32 = 4_096;
-/// Project script source cap (the built JS text). Well above a single-file
-/// script and the UI library's first cut, well below a runaway paste.
-const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 /// Host-side ring of events drained from the engine after each frame. The UI
 /// batch will consume them here; today they are a tooling/report witness.
 const SCRIPT_EVENT_RING: usize = 64;
@@ -1710,11 +1708,7 @@ impl EngineHost {
     /// runs — the editor re-applies after Stop Play.
     pub fn set_script(&mut self, src: &str) -> Result<(), JsValue> {
         self.require_authoring("set_script")?;
-        if src.len() > MAX_SCRIPT_BYTES {
-            let error = format!(
-                "script source is {} bytes (limit {MAX_SCRIPT_BYTES})",
-                src.len()
-            );
+        if let Err(error) = limits::check_script_source(src) {
             self.script_error = Some(error.clone());
             return Err(JsValue::from_str(&error));
         }
@@ -2132,17 +2126,10 @@ impl EngineHost {
     }
 
     /// Spawn `n` monsters on a deterministic lattice (host stress test).
+    /// `n` is clamped to [`colina_engine::PLAY_ENTITY_SOFT_LIMIT`] (10_000):
+    /// this is a host debugging helper, not the simulation surface.
     pub fn spawn_burst(&mut self, n: u32) {
-        {
-            let mut engine = self.sim.engine.borrow_mut();
-            for i in 0..n {
-                let x = ((i.wrapping_mul(71)) % 1280) as f32;
-                let y = ((i.wrapping_mul(113)) % 720) as f32;
-                engine.spawn_monster(x, y);
-            }
-        }
-        // the columns follow now, not only on the next tick
-        self.sim.refresh_columns();
+        limits::spawn_burst(&mut self.sim, n);
     }
 
     pub fn clear_monsters(&mut self) {
@@ -2150,12 +2137,11 @@ impl EngineHost {
         self.sim.refresh_columns();
     }
 
-    /// Deterministic stepping for tests / step-debugging.
+    /// Deterministic stepping for tests / step-debugging. `n` is clamped to
+    /// 100_000 frames: this is a host debugging helper, not the simulation
+    /// surface.
     pub fn tick_n(&mut self, n: u32) {
-        for _ in 0..n {
-            self.sim.tick(STEP);
-            self.frames += 1;
-        }
+        self.frames += u64::from(limits::tick_n(&mut self.sim, n));
     }
 
     /// Determinism probe for the smoke test: runs `scenario` on a private
@@ -2236,11 +2222,10 @@ impl EngineHost {
 
     /// Evaluate a snippet in the running QuickJS context (`engine.*` available).
     /// Tooling surface: errors surface to the caller but do not count toward
-    /// the script fuse; success resets it (hot-swap recovery).
+    /// the script fuse; success resets it (hot-swap recovery). A source over
+    /// the `set_script` cap is refused and leaves the context untouched.
     pub fn eval(&mut self, src: &str) -> Result<(), JsValue> {
-        self.sim
-            .eval_script(src)
-            .map_err(|msg: String| JsValue::from_str(&msg))
+        limits::eval_script(&mut self.sim, src).map_err(|msg: String| JsValue::from_str(&msg))
     }
 
     /// Call a script function defined in the running context (e.g. "report").

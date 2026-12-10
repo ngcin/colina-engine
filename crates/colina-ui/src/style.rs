@@ -36,6 +36,13 @@ pub const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 pub const MAX_RADIUS: f32 = 256.0;
 /// Largest border width, in logical pixels.
 pub const MAX_BORDER_WIDTH: f32 = 64.0;
+/// Largest pixel length a style may name, in logical pixels (2^20).
+///
+/// A larger length is refused: summed with a sibling or folded into a
+/// scroll maximum it turns into infinity, an infinite or NaN rectangle
+/// reaches a paint quad, and the hit test's range comparisons then
+/// silently answer false for everything under it.
+pub const MAX_LAYOUT_PX: f32 = 1_048_576.0;
 
 /// A length: logical pixels, a percentage of the parent's content box, or the
 /// automatic size. JSON: a number (pixels), `"auto"`, or `"50%"`.
@@ -472,7 +479,7 @@ impl UiStylePatch {
         fn check_val(value: UiVal, field: &str) -> Result<(), String> {
             match value {
                 UiVal::Auto => Ok(()),
-                UiVal::Px(px) => check_non_negative(px, field),
+                UiVal::Px(px) => check_at_most(px, MAX_LAYOUT_PX, field),
                 UiVal::Percent(percent) => {
                     check_finite(percent, field)?;
                     if !(0.0..=1000.0).contains(&percent) {

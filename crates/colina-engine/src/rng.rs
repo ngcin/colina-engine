@@ -15,7 +15,8 @@
 
 use bevy_ecs::prelude::*;
 
-/// Default master seed (`"colina01"` as ASCII bytes).
+/// Default master seed: a historical fixed value; changing it re-pins every
+/// golden, so treat it as frozen.
 pub const DEFAULT_SEED: u64 = 0x6D6F_7265_616C_3031;
 /// Golden-gamma odd multiplier: `counter -> counter * GAMMA` is injective on u64.
 pub const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;

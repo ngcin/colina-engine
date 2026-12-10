@@ -23,6 +23,10 @@ pub const KIND_TEXTURE: &str = "texture";
 pub const KIND_CLIP: &str = "clip";
 /// `kind` of an animation set asset.
 pub const KIND_ANI: &str = "ani";
+/// Largest `.meta` text a host may hand over, in bytes. A sidecar carries
+/// identity and small importer settings; the bound keeps a hostile file from
+/// turning into a large JSON tree.
+pub const MAX_META_TEXT_BYTES: usize = 256 * 1024;
 
 /// The sidecar path for one source file (`logo.png` -> `logo.png.meta`).
 pub fn meta_path(asset_path: &str) -> String {
@@ -349,6 +353,12 @@ impl std::error::Error for MetaError {}
 /// the typed decode, so a foreign file (say a Lemon `.meta`) is named as such
 /// even when its guid is not a UUID.
 pub fn parse_meta(text: &str) -> Result<AssetMeta, MetaError> {
+    if text.len() > MAX_META_TEXT_BYTES {
+        return Err(MetaError::Json(format!(
+            "the file is {} bytes (limit {MAX_META_TEXT_BYTES})",
+            text.len()
+        )));
+    }
     let value: Value =
         serde_json::from_str(text).map_err(|err| MetaError::Json(err.to_string()))?;
     match value.get("format").and_then(Value::as_str) {
@@ -645,6 +655,26 @@ mod tests {
             parse_meta(&foreign_with_bad_guid.to_string()),
             Err(MetaError::WrongFormat(_))
         ));
+    }
+
+    #[test]
+    fn a_meta_text_over_the_byte_cap_is_refused() {
+        let over = " ".repeat(MAX_META_TEXT_BYTES + 1);
+        let err = parse_meta(&over).expect_err("an oversized sidecar is refused");
+        assert!(matches!(err, MetaError::Json(_)), "{err:?}");
+        assert!(
+            err.to_string().contains(&format!(
+                "the file is {} bytes (limit {MAX_META_TEXT_BYTES})",
+                over.len()
+            )),
+            "{err}"
+        );
+
+        // The cap itself reaches the JSON reader: garbage at the limit is a
+        // decode error, not the size gate.
+        let at_limit = " ".repeat(MAX_META_TEXT_BYTES);
+        let err = parse_meta(&at_limit).expect_err("whitespace is not JSON");
+        assert!(!err.to_string().contains("bytes (limit"), "{err}");
     }
 
     #[test]

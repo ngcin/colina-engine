@@ -942,6 +942,11 @@ fn make_texture(
         texture.create_view(&wgpu::TextureViewDescriptor::default()),
     );
     let filter = filter.mode();
+    // Nearest is the asset filter setting's default and the safe choice:
+    // `TextureBinding::uv` in colina-engine's assets.rs notes that region UVs
+    // carry no half-texel inset, so a Linear sampler bleeds neighbouring
+    // cells across a packed atlas' seams. A host that opts into Linear owns
+    // that artifact.
     let sampler = ledger.clone().track(
         GpuKind::Sampler,
         device.create_sampler(&wgpu::SamplerDescriptor {

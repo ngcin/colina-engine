@@ -16,7 +16,7 @@
 
 use std::ops::Range;
 
-use colina_engine::TextQuad;
+use colina_engine::{TextQuad, MAX_LABEL_TEXT_BYTES};
 use cosmic_text::{
     Align as CosmicAlign, Attrs, Buffer, Color as CosmicColor, Family, Metrics, Shaping, Stretch,
     Style, Weight, Wrap,
@@ -156,13 +156,15 @@ fn check_label(
     }
     let mut icons = 0usize;
     let mut largest = 0.0_f32;
+    let mut text_bytes = 0usize;
     for (index, span) in spans.iter().enumerate() {
         match *span {
-            RichSpan::Text { px, color, .. } => {
+            RichSpan::Text { text, px, color } => {
                 check_size(px, &format!("span {index} text size"))?;
                 if color.iter().any(|channel| !channel.is_finite()) {
                     return Err(format!("span {index} color must be finite"));
                 }
+                text_bytes = text_bytes.saturating_add(text.len());
                 largest = largest.max(px);
             }
             RichSpan::Icon { size } => {
@@ -171,6 +173,11 @@ fn check_label(
                 largest = largest.max(size);
             }
         }
+    }
+    if text_bytes > MAX_LABEL_TEXT_BYTES {
+        return Err(format!(
+            "a rich label holds at most {MAX_LABEL_TEXT_BYTES} bytes of text, got {text_bytes}"
+        ));
     }
     if icons > MAX_INLINE_ICONS {
         return Err(format!(
@@ -394,9 +401,9 @@ fn shape_label(
 ///
 /// A label is one paragraph: a paragraph separator in a span is a space.
 /// Errors are the caller's arguments (an unknown face, a size outside
-/// 1..=512, a non-finite number, more icons than [`MAX_INLINE_ICONS`], no
-/// span at all); a well-formed request with missing glyphs still measures
-/// and counts the skips on layout.
+/// 1..=512, a non-finite number, more icons than [`MAX_INLINE_ICONS`], more
+/// text than [`MAX_LABEL_TEXT_BYTES`], no span at all); a well-formed request
+/// with missing glyphs still measures and counts the skips on layout.
 pub fn measure_rich(
     faces: &mut Faces,
     face: FaceId,

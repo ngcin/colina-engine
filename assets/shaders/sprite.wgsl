@@ -71,5 +71,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(sprite_texture, sprite_sampler, in.uv) * in.color;
+    // A non-sRGB target (the capture attachment) gets display-encoded bytes,
+    // so the hardware blends them in gamma space; an sRGB target blends
+    // linear values instead. Semi-transparent sprites therefore differ
+    // between the two paths, an offset the opaque golden captures never show.
     return vec4<f32>(encode_srgb(sampled.rgb), sampled.a);
 }

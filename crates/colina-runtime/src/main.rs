@@ -129,12 +129,37 @@ impl Viewport {
     }
 }
 
+/// Render errors repeat every frame while the surface stays bad; the log
+/// keeps one line per state change instead of one line per frame.
+#[derive(Default)]
+struct RenderErrorLog {
+    last: Option<String>,
+}
+
+impl RenderErrorLog {
+    /// True when `error` differs from the last logged one, i.e. when it is
+    /// worth a line; a repeated identical error stays quiet.
+    fn is_new(&mut self, error: &str) -> bool {
+        if self.last.as_deref() == Some(error) {
+            return false;
+        }
+        self.last = Some(error.to_owned());
+        true
+    }
+
+    /// A clean frame ends the streak, so a later failure logs again.
+    fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 struct WindowApp {
     window: Option<&'static Window>,
     viewport: Option<Viewport>,
     sim: AppSim,
     last_frame: Instant,
     frame: u64,
+    render_errors: RenderErrorLog,
     /// Rendering setup failure; the event loop stops and `main` exits non-zero.
     fatal: Option<String>,
 }
@@ -152,6 +177,7 @@ impl WindowApp {
             sim,
             last_frame: Instant::now(),
             frame: 0,
+            render_errors: RenderErrorLog::default(),
             fatal: None,
         }
     }
@@ -195,6 +221,10 @@ impl ApplicationHandler for WindowApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
+                // These keys are shell shortcuts only: this skeleton never
+                // feeds InputState or the pointer, so a script's input API
+                // answers false/null here. The wasm host is the complete
+                // input surface.
                 if event.state == ElementState::Pressed {
                     match event.physical_key {
                         PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
@@ -246,8 +276,14 @@ impl ApplicationHandler for WindowApp {
                 }
 
                 if let Err(error) = self.sim.with_sprite_columns(|cols| viewport.render(cols)) {
-                    eprintln!("render error: {error}");
+                    if self.render_errors.is_new(&error) {
+                        eprintln!("render error: {error}");
+                    }
+                } else {
+                    self.render_errors.clear();
                 }
+                // A failed frame is retried on the next redraw; AutoVsync
+                // paces acquisition, so this is not a hot spin.
                 window.request_redraw();
             }
             _ => {}
@@ -265,5 +301,26 @@ fn run_window() -> Result<(), String> {
     match app.fatal {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RenderErrorLog;
+
+    #[test]
+    fn render_errors_log_once_per_state_change() {
+        let mut log = RenderErrorLog::default();
+        assert!(log.is_new("device lost"));
+        assert!(
+            !log.is_new("device lost"),
+            "an unchanged error stays silent"
+        );
+        assert!(log.is_new("surface lost"), "a changed error logs again");
+        log.clear();
+        assert!(
+            log.is_new("device lost"),
+            "a clean frame makes the next failure new"
+        );
     }
 }

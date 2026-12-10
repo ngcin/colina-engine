@@ -125,6 +125,30 @@ fn a_wrong_argument_is_a_script_error_with_an_english_message() {
 }
 
 #[test]
+fn a_fractional_node_id_throws_before_any_command_is_queued() {
+    let mut sim = AppSim::boot("");
+    for (call, expected) in [
+        (
+            "engine.ui.panel(1.5, {})",
+            "engine.ui.panel: parent must be an integer node id",
+        ),
+        (
+            "engine.ui.patch(2.5, {})",
+            "engine.ui.patch: id must be an integer node id",
+        ),
+        (
+            "engine.ui.remove(3.5)",
+            "engine.ui.remove: id must be an integer node id",
+        ),
+    ] {
+        let error = sim.eval_script(call).expect_err(call);
+        assert!(error.contains(expected), "{call}: {error}");
+    }
+    assert_eq!(sim.script_error_count(), 0, "REPL errors do not count");
+    assert!(queued(&mut sim).0.is_empty(), "no command was queued");
+}
+
+#[test]
 fn a_refused_command_throws_and_spends_no_id() {
     let mut sim = AppSim::boot(
         "var message = '';\n\
