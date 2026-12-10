@@ -39,7 +39,7 @@ mod faces;
 mod layout;
 mod rich;
 
-pub use atlas::{GlyphAtlas, GlyphDraw, MAX_GLYPH_PX, MAX_PAGE, MAX_PAGES};
+pub use atlas::{GlyphAtlas, GlyphDraw, MAX_GLYPH_PX, MAX_PAGE, MAX_PAGES, MAX_SLOT_ENTRIES};
 pub use faces::{FaceId, Faces};
 pub use layout::{layout_line, LineLayout};
 pub use rich::{
