@@ -1,6 +1,8 @@
 //! Text stack behaviour on real font bytes, without a GPU.
 
-use colina_text::{layout_line, FaceId, Faces, GlyphAtlas, MAX_PAGE};
+use colina_text::fontdb;
+use colina_text::{layout_line, FaceId, Faces, GlyphAtlas, GlyphDraw, MAX_PAGE};
+use cosmic_text::{CacheKey, CacheKeyFlags};
 
 const FONT: &[u8] = include_bytes!("fonts/Latin-subset.ttf");
 
@@ -565,4 +567,35 @@ fn a_page_cap_rounds_down_to_a_power_of_two() {
         width <= 16 && height <= 16,
         "a cap of 20 never yields a 32x32 page: {width}x{height}"
     );
+}
+
+#[test]
+fn an_oversized_glyph_key_is_refused_before_rasterizing() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::new();
+    let pages = atlas.page_count();
+    let page_size = atlas.size();
+    let font_id = faces
+        .face(face)
+        .expect("the fixture face is loaded")
+        .font_id;
+    // Any glyph at this size would overflow the rasterizer's arithmetic; the
+    // capacity check must stop the key before it reaches the rasterizer.
+    let (key, _, _) = CacheKey::new(
+        font_id,
+        1,
+        1e9,
+        (0.0, 0.0),
+        fontdb::Weight::NORMAL,
+        CacheKeyFlags::empty(),
+    );
+    assert_eq!(atlas.glyph(&mut faces, key), GlyphDraw::Skipped);
+    assert_eq!(atlas.rasterized(), 0, "nothing reaches the rasterizer");
+    assert_eq!(atlas.skipped(), 1);
+    assert_eq!(atlas.page_count(), pages, "no page was opened");
+    assert_eq!(atlas.size(), page_size, "no page grew");
+    // The refusal is cached: asking again skips without rasterizing.
+    assert_eq!(atlas.glyph(&mut faces, key), GlyphDraw::Skipped);
+    assert_eq!(atlas.rasterized(), 0);
+    assert_eq!(atlas.skipped(), 1);
 }

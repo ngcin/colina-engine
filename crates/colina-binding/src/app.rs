@@ -423,8 +423,15 @@ impl AppSim {
         true
     }
 
-    /// Advance wall-clock `dt`, stepping the engine at a fixed 60 Hz.
+    /// Advance wall-clock `dt`, stepping the engine at a fixed 60 Hz. A
+    /// non-finite or non-positive `dt` is refused before it reaches the
+    /// accumulator: a host-side `f32::clamp(0.0, 0.1)` passes NaN through, so
+    /// the guard is sealed here, at the single entry, and a poisoned `dt` can
+    /// never freeze the fixed-step loop for good.
     pub fn advance(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         self.accumulator += dt;
         while self.accumulator >= STEP {
             self.tick(STEP);
@@ -754,5 +761,29 @@ mod tests {
             12.5f64.to_bits()
         );
         assert_eq!(sim.frames, 0);
+    }
+
+    const UPDATE_JS: &str = "globalThis.ticks = 0; function update(dt) { globalThis.ticks += 1; }";
+
+    #[test]
+    fn advance_refuses_non_finite_and_non_positive_dt() {
+        let mut sim = AppSim::boot(UPDATE_JS);
+        for dt in [f32::NAN, f32::INFINITY, -1e9] {
+            let before = sim.frames;
+            sim.advance(dt);
+            assert_eq!(sim.frames, before, "{dt} must not step the simulation");
+            assert_eq!(sim.accumulator, 0.0, "{dt} must not poison the accumulator");
+            sim.advance(STEP);
+            assert_eq!(sim.frames, before + 1, "a valid step after {dt} must land");
+            assert_eq!(
+                sim.accumulator, 0.0,
+                "a valid step after {dt} must not leave residue"
+            );
+        }
+        assert_eq!(
+            sim.eval_script_f64("ticks").expect("the callback ran"),
+            sim.frames as f64,
+            "one script update per accepted tick"
+        );
     }
 }

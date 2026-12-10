@@ -475,6 +475,79 @@ fn scale_multiplies_every_size_from_the_origin() {
 }
 
 #[test]
+fn a_scaled_size_past_the_glyph_cap_is_refused() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::new();
+    let pages = atlas.page_count();
+    let mut out = RichLayout::default();
+    let spans = [text("Hi", 512.0, [1.0; 4])];
+    let error = layout_rich(
+        &mut faces,
+        &mut atlas,
+        face,
+        &spans,
+        &style(),
+        None,
+        (0.0, 0.0),
+        1e9,
+        &mut out,
+    )
+    .expect_err("a scaled size past the glyph cap is refused");
+    assert!(error.is_ascii(), "English error: {error}");
+    assert!(
+        error.contains("out of range"),
+        "the error names the range: {error}"
+    );
+    assert_eq!(atlas.page_count(), pages, "the refused label opens no page");
+    assert_eq!(
+        atlas.rasterized(),
+        0,
+        "the refused label rasterizes nothing"
+    );
+    assert_eq!(atlas.skipped(), 0);
+    assert_eq!(
+        out,
+        RichLayout::default(),
+        "a failed call leaves an empty layout"
+    );
+
+    let error = layout_rich(
+        &mut faces,
+        &mut atlas,
+        face,
+        &[RichSpan::Icon { size: 16.0 }],
+        &style(),
+        None,
+        (0.0, 0.0),
+        1e9,
+        &mut out,
+    )
+    .expect_err("a scaled icon past the glyph cap is refused");
+    assert!(error.is_ascii(), "English error: {error}");
+    assert!(
+        error.contains("out of range"),
+        "the error names the range: {error}"
+    );
+
+    // A legal size at a legal scale still lays out as before.
+    layout_rich(
+        &mut faces,
+        &mut atlas,
+        face,
+        &[text("Hi", 16.0, [1.0; 4])],
+        &style(),
+        None,
+        (0.0, 0.0),
+        2.0,
+        &mut out,
+    )
+    .expect("16 px at scale 2 still lays out");
+    assert_eq!(out.glyphs.len(), 2);
+    assert_eq!(out.skipped, 0);
+    assert_eq!(atlas.rasterized(), 2);
+}
+
+#[test]
 fn alignment_positions_lines_inside_the_given_width() {
     let (mut faces, face) = loaded();
     let spans = [text("Hi", 16.0, [1.0; 4])];

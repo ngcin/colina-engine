@@ -9,6 +9,7 @@
 //   engine.log(msg)
 //   engine.rand(domain, key) -> number in [0, 1)
 //   engine.tick() -> number
+//   Date is disabled (constructor and now); use engine.tick() for simulation time.
 //
 // Declarative game state (stored by the engine, part of the state digest;
 // a hot reload keeps a field's value while its name and type survive):

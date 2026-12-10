@@ -20,6 +20,11 @@ use crate::faces::Faces;
 
 /// Largest page edge. WebGL2 guarantees 2048 for a 2D texture.
 pub const MAX_PAGE: u32 = 2048;
+/// Largest glyph edge in pixels: the page edge. A larger glyph can never fit
+/// a page (`TooLarge`), and its size would overflow the rasterizer's
+/// fixed-point arithmetic long before placement refused it, so glyphs past
+/// this cap are refused before they are rasterized.
+pub const MAX_GLYPH_PX: f32 = 2048.0;
 /// Most pages one atlas may hold. At 2048x2048 RGBA8 this bounds the page
 /// pixels at 64 MiB.
 pub const MAX_PAGES: usize = 4;
@@ -354,6 +359,11 @@ impl GlyphAtlas {
     fn rasterize(&mut self, faces: &mut Faces, key: CacheKey) -> Rasterized {
         let size = f32::from_bits(key.font_size_bits);
         if !(size.is_finite() && size > 0.0) {
+            return Rasterized::Permanent;
+        }
+        // No page can hold it, and rasterizing first would overflow the
+        // rasterizer's arithmetic: refuse the key before the render.
+        if size > MAX_GLYPH_PX {
             return Rasterized::Permanent;
         }
         let Some(image) = self.rasterizer.get_image_uncached(faces.system_mut(), key) else {

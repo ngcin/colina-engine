@@ -11,8 +11,8 @@
 use serde_json::{json, Map, Value};
 
 use colina_engine::scene::{
-    PrefabLibrary, PrefabRef, PropertyOverride, SceneError, SceneFile, SceneKind, SceneWarning,
-    SCENE_FORMAT, SCENE_VERSION,
+    PrefabLibrary, PrefabRef, PropertyOverride, SceneError, SceneFile, SceneKind, SceneNode,
+    SceneWarning, MAX_RESOLVED_DEPTH, MAX_SCENE_DEPTH, SCENE_FORMAT, SCENE_VERSION,
 };
 
 const SCENE_GUID: &str = "018f0000-0000-7000-8000-000000000001";
@@ -452,4 +452,160 @@ fn resolve_is_deterministic() {
     assert_eq!(first.nodes, second.nodes);
     assert_eq!(first.roots, second.roots);
     assert_eq!(first.warnings, second.warnings);
+}
+
+/// A scene whose nodes form one parent chain `1 -> 2 -> ... -> depth`, built
+/// directly because `add_child` counts siblings and would itself be quadratic.
+fn deep_chain_scene(depth: usize) -> SceneFile {
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    scene.nodes = (1..=depth as u32)
+        .map(|id| SceneNode {
+            id,
+            parent: (id > 1).then_some(id - 1),
+            order: 0,
+            name: format!("n{id}"),
+            visible: true,
+            locked: false,
+            components: Map::new(),
+            prefab: None,
+            extra: Map::new(),
+        })
+        .collect();
+    scene.next_local_id = depth as u32 + 1;
+    scene
+}
+
+#[test]
+fn deep_scene_chain_is_rejected_without_hanging() {
+    let started = std::time::Instant::now();
+    let chain = deep_chain_scene(50_000);
+    let errors = chain.validate().expect_err("a 50k-deep chain is rejected");
+    assert!(
+        matches!(
+            errors.first(),
+            Some(SceneError::MaxDepthExceeded { depth, .. }) if *depth > MAX_SCENE_DEPTH
+        ),
+        "expected a depth error first, got {:?}",
+        errors.first()
+    );
+
+    let json = chain.to_json_string().expect("deep chain serializes");
+    assert!(
+        matches!(
+            SceneFile::from_json_str(&json),
+            Err(SceneError::MaxDepthExceeded { .. })
+        ),
+        "from_json_str must reject a deep chain with a depth error"
+    );
+
+    // A ring longer than the cap is rejected by the same limit instead of
+    // walking forever.
+    let mut ring = deep_chain_scene(50_000);
+    ring.nodes[0].parent = Some(50_000);
+    let ring_errors = ring.validate().expect_err("a long parent ring is rejected");
+    assert!(
+        matches!(
+            ring_errors.first(),
+            Some(SceneError::MaxDepthExceeded { .. })
+        ),
+        "expected a depth error for a long ring, got {:?}",
+        ring_errors.first()
+    );
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "deep chains must fail in bounded time, not walk quadratically: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn shallow_scenes_and_prefabs_still_resolve() {
+    // A legal ten-level declared scene chain is untouched by the cap.
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    let root = scene.add_root("root");
+    let mut parent = root;
+    for level in 1..10 {
+        parent = scene.add_child(parent, format!("level{level}"));
+    }
+    assert!(scene.validate().is_ok(), "ten levels stay under the cap");
+    let resolved = scene
+        .resolve(scene_guid(), &PrefabLibrary::new())
+        .expect("a ten-level scene resolves");
+    assert_eq!(resolved.nodes.len(), 10);
+    assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+
+    // Ten nested prefabs: each root's child instances the next file.
+    const LEVELS: usize = 10;
+    let guids: Vec<colina_engine::AssetGuid> = (0..LEVELS).map(generated_guid).collect();
+    let mut library = PrefabLibrary::new();
+    for (index, &asset) in guids.iter().enumerate() {
+        let mut prefab = SceneFile::new(SceneKind::Prefab);
+        let prefab_root = prefab.add_root(format!("P{index}"));
+        if index + 1 < LEVELS {
+            let child = prefab.add_child(prefab_root, format!("P{index}Child"));
+            prefab.node_mut(child).expect("child").prefab =
+                Some(prefab_ref(&guids[index + 1].to_string(), vec![]));
+        }
+        library
+            .insert(asset, prefab)
+            .expect("shallow prefab inserts");
+    }
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    let root = scene.add_root("Root");
+    let instance = scene.add_child(root, "DeepInstance");
+    scene.node_mut(instance).expect("instance").prefab =
+        Some(prefab_ref(&guids[0].to_string(), vec![]));
+    let resolved = scene
+        .resolve(scene_guid(), &library)
+        .expect("ten nested prefabs resolve");
+    assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+    assert_eq!(
+        resolved.nodes.len(),
+        2 + (LEVELS - 1),
+        "scene root + instance + one node per nested prefab below the first"
+    );
+}
+
+fn generated_guid(index: usize) -> colina_engine::AssetGuid {
+    colina_engine::AssetGuid::from_u128(0x018f_0000_0000_7000_8000_0000_0000_0000 + index as u128)
+}
+
+#[test]
+fn deep_prefab_nesting_degrades_to_bounded_placeholder() {
+    const LEVELS: usize = 600;
+    let guids: Vec<colina_engine::AssetGuid> = (0..LEVELS).map(generated_guid).collect();
+    let mut library = PrefabLibrary::new();
+    for (index, &asset) in guids.iter().enumerate() {
+        let mut prefab = SceneFile::new(SceneKind::Prefab);
+        let prefab_root = prefab.add_root(format!("P{index}"));
+        if index + 1 < LEVELS {
+            let child = prefab.add_child(prefab_root, format!("P{index}Child"));
+            prefab.node_mut(child).expect("child").prefab =
+                Some(prefab_ref(&guids[index + 1].to_string(), vec![]));
+        }
+        library.insert(asset, prefab).expect("prefab inserts");
+    }
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    let root = scene.add_root("Root");
+    let instance = scene.add_child(root, "DeepInstance");
+    scene.node_mut(instance).expect("instance").prefab =
+        Some(prefab_ref(&guids[0].to_string(), vec![]));
+
+    let resolved = scene
+        .resolve(scene_guid(), &library)
+        .expect("deep prefab nesting degrades, never aborts");
+    assert!(
+        resolved.warnings.iter().any(|warning| matches!(
+            warning,
+            SceneWarning::ResolveDepthExceeded { depth, .. } if *depth >= MAX_RESOLVED_DEPTH
+        )),
+        "expected a depth warning, got {:?}",
+        resolved.warnings
+    );
+    assert!(
+        resolved.nodes.len() <= MAX_RESOLVED_DEPTH / 2 + 4,
+        "depth degradation must keep the node count bounded, got {}",
+        resolved.nodes.len()
+    );
 }
