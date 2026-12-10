@@ -8,10 +8,12 @@ use std::collections::VecDeque;
 
 use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::Resource;
+use glam::Vec2;
 use serde::Serialize;
 
 use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
+use crate::camera::ScriptCamera;
 use crate::identity::AssetGuid;
 use crate::input::InputState;
 use crate::rng::RngDomain;
@@ -220,6 +222,12 @@ pub trait ScriptApi {
     /// `engine.velocity(ids, vxs, vys) -> count`: replace or attach `Velocity`
     /// on a validated batch of entities.
     fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String>;
+    /// `engine.camera.set(x, y, zoom) -> bool`: queue an explicit camera
+    /// centre and (when given) zoom for the host's next frame. Only the
+    /// centre and zoom move; rotation, viewport and fit stay the host's. A
+    /// non-finite centre or a zoom that is not finite and positive is refused
+    /// with one log line; the previous target stays.
+    fn api_camera_set(&mut self, x: f32, y: f32, zoom: Option<f32>) -> bool;
 }
 
 /// The entity a script id names: the bits `engine.spawn` returned. Anything
@@ -466,6 +474,17 @@ impl ScriptApi for EngineWorld {
 
     fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String> {
         self.set_velocities(ids, vxs, vys)
+    }
+
+    fn api_camera_set(&mut self, x: f32, y: f32, zoom: Option<f32>) -> bool {
+        let accepted = self
+            .world_mut()
+            .get_resource_mut::<ScriptCamera>()
+            .is_some_and(|mut camera| camera.request(Vec2::new(x, y), zoom));
+        if !accepted {
+            self.api_log("engine.camera.set: requires a finite centre and a positive finite zoom");
+        }
+        accepted
     }
 }
 

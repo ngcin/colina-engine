@@ -43,7 +43,7 @@ pub use anim::{
     MAX_ANIM_SPEED, TICK_HZ,
 };
 pub use assets::{SpriteKeyTable, SpriteTexture, TextureBinding, TextureSlots};
-pub use camera::{Camera2d, Fit, Framing, Rect};
+pub use camera::{Camera2d, CameraTarget, Fit, Framing, Rect};
 pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,

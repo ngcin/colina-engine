@@ -12,7 +12,10 @@
 //! uses [`Camera2d::framing`] and the screen/world conversions here for its
 //! own input and picking, so every path shares one inverse.
 
+use bevy_ecs::prelude::Resource;
 use glam::{Mat4, Vec2};
+
+use crate::world::EngineWorld;
 
 /// A world or pixel rectangle, `x`/`y` top-left, `w`/`h` positive.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,6 +231,53 @@ impl Camera2d {
                 cos * delta.x + sin * delta.y,
                 -sin * delta.x + cos * delta.y,
             )
+    }
+}
+
+/// A camera the running script asked the host to show: a centre and,
+/// optionally, a zoom. Display only — the host applies it to the renderer and
+/// to its screen -> world inverse; it never enters a world body or a digest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraTarget {
+    pub center: Vec2,
+    /// `None` keeps the zoom the host already shows.
+    pub zoom: Option<f32>,
+}
+
+/// The one camera target a script queued and the host has not taken yet.
+///
+/// Coalescing is deliberate: a script that sets the camera on every tick (a
+/// follow built from `engine.camera.set`) leaves exactly one target per frame,
+/// and the host applies the last one written. A rejected target leaves an
+/// earlier pending one alone.
+#[derive(Resource, Default)]
+pub(crate) struct ScriptCamera {
+    pending: Option<CameraTarget>,
+}
+
+impl ScriptCamera {
+    /// Queue a target; `false` (and nothing queued) for a non-finite centre
+    /// or a zoom that is not finite and positive.
+    pub(crate) fn request(&mut self, center: Vec2, zoom: Option<f32>) -> bool {
+        if !center.is_finite() || zoom.is_some_and(|zoom| !zoom.is_finite() || zoom <= 0.0) {
+            return false;
+        }
+        self.pending = Some(CameraTarget { center, zoom });
+        true
+    }
+
+    /// The queued target, if any; taking empties the queue.
+    pub(crate) fn take(&mut self) -> Option<CameraTarget> {
+        self.pending.take()
+    }
+}
+
+impl EngineWorld {
+    /// Take the camera target the running script queued, for a host to apply.
+    pub fn take_camera_target(&mut self) -> Option<CameraTarget> {
+        self.world_mut()
+            .get_resource_mut::<ScriptCamera>()
+            .and_then(|mut camera| camera.take())
     }
 }
 

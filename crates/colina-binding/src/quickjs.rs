@@ -20,6 +20,7 @@ use std::rc::Rc;
 use colina_engine::{EngineWorld, ScriptApi, ScriptEvents, StateValue, UiEdit};
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
+    prelude::Opt,
     Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, Object, Runtime, Type,
     Value,
 };
@@ -307,6 +308,22 @@ const ANIM_SHIM: &str = r#"{
     anim.finished = (id) => {
         const value = entity(id);
         return value !== null && finished(value);
+    };
+}
+"#;
+
+/// `engine.camera.set(x, y, zoom?)`: the public shape over the native. Wrong
+/// argument types are English throws; a value the engine refuses answers
+/// `false` with one log line instead of a throw.
+const CAMERA_SHIM: &str = r#"{
+    const camera = engine.camera;
+    const set = camera._set;
+    delete camera._set;
+    camera.set = (x, y, zoom) => {
+        if (typeof x !== "number") throw new Error("engine.camera.set: x must be a number");
+        if (typeof y !== "number") throw new Error("engine.camera.set: y must be a number");
+        if (zoom !== undefined && typeof zoom !== "number") throw new Error("engine.camera.set: zoom must be a number");
+        return zoom === undefined ? set(x, y) : set(x, y, zoom);
     };
 }
 "#;
@@ -949,6 +966,26 @@ impl QuickJsVm {
             }
             table.set("anim", anim)?;
 
+            // `engine.camera.*`: one display write. The host applies the last
+            // target a frame queued; the call never enters the simulation
+            // digest, a snapshot or a save.
+            let camera = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |x: f64, y: f64, zoom: Opt<f64>| -> bool {
+                        api.borrow_mut().api_camera_set(
+                            x as f32,
+                            y as f32,
+                            zoom.0.map(|zoom| zoom as f32),
+                        )
+                    },
+                )?;
+                camera.set("_set", f)?;
+            }
+            table.set("camera", camera)?;
+
             // `engine.input.*`: key state and the pointer's world point. Both
             // read host data; neither enters the simulation digest.
             let input = Object::new(ctx.clone())?;
@@ -1048,6 +1085,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(UI_SHIM)?;
             ctx.eval::<(), _>(STATE_SHIM)?;
             ctx.eval::<(), _>(ANIM_SHIM)?;
+            ctx.eval::<(), _>(CAMERA_SHIM)?;
             ctx.eval::<(), _>(INPUT_SHIM)?;
             ctx.eval::<(), _>(SPRITE_SHIM)?;
             Ok(())
