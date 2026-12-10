@@ -160,6 +160,36 @@ fn user_code_cannot_swallow_or_delay_the_cut() {
     }
 }
 
+/// Charged native calls can push the step counter past a small budget before
+/// the interrupt handler ever polls; a throw that follows is then still an
+/// ordinary throw. Attribution follows the handler's own flag, not the
+/// counter: the old check fused the script on one throw.
+#[test]
+fn a_throw_after_charged_calls_is_not_a_watchdog_cut() {
+    // Twelve counted calls charge 120 steps against a budget of 100, with no
+    // interrupt poll in between, and the throw follows at once.
+    let mut sim = watchdog_sim(
+        "function update(dt) {
+            for (let i = 0; i < 12; i++) engine.count('monster');
+            throw new Error('boom');
+        }",
+    );
+    sim.set_script_step_budget(100);
+    sim.tick(STEP);
+    let line = sim.last_script_error().expect("the throw is red text");
+    assert!(line.contains("boom"), "{line}");
+    assert!(
+        !line.contains("step budget"),
+        "an ordinary throw reported as a cut: {line}"
+    );
+    assert_eq!(
+        sim.script_error_count(),
+        1,
+        "one throw is one strike, not an immediate fuse"
+    );
+    assert!(!sim.fuse_tripped(), "one throw must not burn the fuse");
+}
+
 #[test]
 fn loops_in_repl_and_boot_evaluations_return() {
     // REPL (the editor console): the error goes back to the caller and, like
