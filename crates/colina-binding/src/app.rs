@@ -78,6 +78,13 @@ pub struct ScriptMetrics {
     pub frame_ms: f64,
     /// QuickJS allocator calls (malloc/calloc/realloc) in the window.
     pub allocs: u64,
+    /// Accepted `engine.overlaps*` calls in the window.
+    pub collision_queries: u64,
+    /// Narrow-phase collision tests the queries ran (deterministic count).
+    pub collision_pair_tests: u64,
+    /// Host-measured wall time inside the collision queries, in milliseconds;
+    /// zero when the host installed no clock.
+    pub collision_ms: f64,
 }
 
 pub struct AppSim {
@@ -94,7 +101,6 @@ pub struct AppSim {
     pub frames: u64,
     counters: Rc<ScriptCounters>,
     script_ms: f64,
-    clock: Option<Box<dyn FnMut() -> f64>>,
 }
 
 impl Default for AppSim {
@@ -153,7 +159,6 @@ impl AppSim {
             frames: 0,
             counters: Rc::clone(&counters),
             script_ms: 0.0,
-            clock: None,
         };
         if let Some(violation) = sim.engine.borrow().sim_order_violation() {
             let line =
@@ -378,27 +383,32 @@ impl AppSim {
     /// installed. Binding code never reads the wall clock itself (the
     /// deterministic simulation redline); each host installs its own clock.
     fn now_ms(&mut self) -> Option<f64> {
-        self.clock.as_mut().map(|clock| clock())
+        self.counters.now_ms()
     }
 
-    /// Install the host's wall clock for `script_frame_ms`. The wasm host
-    /// passes `performance.now`; a native shell passes `Instant`.
+    /// Install the host's wall clock for `script_frame_ms` and the collision
+    /// meters. The wasm host passes `performance.now`; a native shell passes
+    /// `Instant`.
     pub fn set_clock(&mut self, clock: Box<dyn FnMut() -> f64>) {
-        self.clock = Some(clock);
+        self.counters.set_clock(clock);
     }
 
     pub fn has_clock(&self) -> bool {
-        self.clock.is_some()
+        self.counters.has_clock()
     }
 
     /// Take the script cost since the last take and reset the window. A host
     /// calls this once per frame, after advancing the simulation.
     pub fn take_script_metrics(&mut self) -> ScriptMetrics {
         let (entity_calls, allocs) = self.counters.take();
+        let meters = self.engine.borrow_mut().take_collision_meters();
         ScriptMetrics {
             entity_calls,
             frame_ms: std::mem::take(&mut self.script_ms),
             allocs,
+            collision_queries: meters.queries,
+            collision_pair_tests: meters.pair_tests,
+            collision_ms: meters.query_ms,
         }
     }
 

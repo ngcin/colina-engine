@@ -17,7 +17,8 @@ use colina_binding::{script_boot, AppSim, BOOT_JS, SCRIPT_FUSE_THRESHOLD, STEP};
 #[cfg(not(target_arch = "wasm32"))]
 use colina_engine::STATE_HASH_FORMAT;
 use colina_engine::{
-    mix, state_hash, to_unit_f64, AssetGuid, EngineWorld, RngDomain, SpriteKeyTable, DET_SEED,
+    mix, state_hash, to_unit_f64, AssetGuid, EngineWorld, RngDomain, ScriptState, SpriteKeyTable,
+    StateValue, DET_SEED,
 };
 
 /// Compile-time copy: the tests do no file IO, only regeneration writes.
@@ -210,6 +211,101 @@ fn sprite_spawn_matches_golden() {
         actual, golden.digest,
         "the sprite probe diverges from tests/fixtures/det_script_golden.txt"
     );
+}
+
+/// The collision query scenario: a fixed grid of box colliders generated in
+/// one row-major order, one `overlaps` and one `overlaps_with` per cell each
+/// tick, the pair count and the flattened list rewritten into `ScriptState`
+/// (so they enter the digest), and velocities driven by the partner counts.
+///
+/// The list holds generation ordinals, never raw entity ids: `overlaps`
+/// answers entity bits, and those differ between native and wasm (the engine
+/// test in `collision.rs` is where the canonical ordering itself is pinned).
+const COLLISION_TICKS: u32 = 240;
+const COLLISION_SCRIPT: &str = r#"
+const cells = [];
+const ordinals = new Map();
+const S = engine.state.declare({ pairs: "" });
+
+function init() {
+  // 8 x 5 grid, row-major: the ordinal is the generation rank.
+  for (let row = 0; row < 5; row++) {
+    for (let col = 0; col < 8; col++) {
+      const id = engine.spawn("monster", 120 + col * 15, 120 + row * 15);
+      engine.collider(id, "box", 16, 16);
+      ordinals.set(id, cells.length);
+      cells.push(id);
+    }
+  }
+}
+
+function update(dt) {
+  const flat = engine.overlaps();
+  let list = "";
+  for (let i = 0; i < flat.length; i++) {
+    if (i > 0) list += ",";
+    list += ordinals.get(flat[i]);
+  }
+  S.pairs = (flat.length / 2) + "|" + list;
+  const vx = [], vy = [];
+  for (let i = 0; i < cells.length; i++) {
+    const partners = engine.overlaps_with(cells[i]).length;
+    vx.push(partners === 0 ? 0 : ((i % 3) - 1) * 60);
+    vy.push(partners === 0 ? 0 : ((i % 5) - 2) * 30);
+  }
+  engine.velocity(cells, vx, vy);
+}
+"#;
+
+fn collision_probe(seed: u64, ticks: u32) -> String {
+    let mut sim = AppSim::boot_with_seed(COLLISION_SCRIPT, seed);
+    for _ in 0..ticks {
+        sim.tick(STEP);
+    }
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "the collision probe must not throw: {:?}",
+        sim.last_script_error()
+    );
+    let engine = sim.engine.borrow();
+    state_hash(engine.world())
+        .expect("the collision world must hash cleanly")
+        .to_hex()
+}
+
+#[test]
+fn collision_pairs_match_golden() {
+    let golden = parse_record(GOLDEN, "collision_pairs");
+    assert_eq!(golden.seed, DET_SEED, "the collision fixture uses DET_SEED");
+    assert_eq!(
+        golden.ticks, COLLISION_TICKS,
+        "the collision fixture pins {COLLISION_TICKS} ticks"
+    );
+    // The 8 x 5 grid starts in contact: one tick must record 123 pairs, and
+    // the list must hold generation ordinals ("0,1", ...), not raw ids.
+    let mut one_tick = AppSim::boot_with_seed(COLLISION_SCRIPT, DET_SEED);
+    one_tick.tick(STEP);
+    let text = {
+        let engine = one_tick.engine.borrow();
+        let state = engine.world().resource::<ScriptState>();
+        match state.read("pairs").expect("the field is declared") {
+            StateValue::String(text) => text.clone(),
+            other => panic!("pairs must be a string field, got {other:?}"),
+        }
+    };
+    assert!(
+        text.starts_with("123|0,1,"),
+        "the first tick must flatten the 123 pairs by generation ordinal, got: {text}"
+    );
+
+    let actual = collision_probe(DET_SEED, COLLISION_TICKS);
+    assert_eq!(
+        actual, golden.digest,
+        "the collision probe diverges from tests/fixtures/det_script_golden.txt"
+    );
+    let again = collision_probe(DET_SEED, COLLISION_TICKS);
+    assert_eq!(again, actual, "two collision probes must be reproducible");
 }
 
 #[test]
@@ -524,6 +620,10 @@ fn regenerate_golden() {
     text.push_str(&format!(
         "sprite_spawn seed=0x{DET_SEED:x} ticks={SPRITE_SPAWN_TICKS} {}\n",
         sprite_probe(DET_SEED, SPRITE_SPAWN_TICKS)
+    ));
+    text.push_str(&format!(
+        "collision_pairs seed=0x{DET_SEED:x} ticks={COLLISION_TICKS} {}\n",
+        collision_probe(DET_SEED, COLLISION_TICKS)
     ));
     let path = fixture_path();
     std::fs::write(&path, text).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));

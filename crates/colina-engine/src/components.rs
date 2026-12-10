@@ -74,6 +74,78 @@ impl Default for SpriteAnchor {
     }
 }
 
+/// Collision shape of one simulation entity, with the centre offset from the
+/// entity's world position.
+///
+/// A shape is axis-aligned and absolute: it does not scale with
+/// `Transform.scale` and does not rotate with `Transform.rotation`. It exists
+/// for the simulation's own overlap queries; the renderer and the pick keep
+/// their sprite rectangles ([`SpriteRect`] / [`SpriteAnchor`]).
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct Collider {
+    pub shape: ColliderShape,
+    /// Centre relative to the entity's world position, in world units; never
+    /// rotated.
+    pub offset: Vec2,
+}
+
+impl Collider {
+    /// The default 16 x 16 box, the same fallback square an untextured sprite
+    /// draws at scale 1.
+    pub const DEFAULT: Self = Self {
+        shape: ColliderShape::Aabb {
+            half: Vec2::new(8.0, 8.0),
+        },
+        offset: Vec2::ZERO,
+    };
+
+    /// Whether the geometry is usable for a query: positive finite extents and
+    /// a finite offset.
+    pub fn is_valid(&self) -> bool {
+        self.shape.is_valid() && self.offset.is_finite()
+    }
+}
+
+impl Default for Collider {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The two narrow-phase shapes. `Aabb` is deliberately named after the
+/// axis-aligned box it is; the authoring word is `"box"`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColliderShape {
+    /// Half extents of an axis-aligned box; the authoring form is a full
+    /// width and height.
+    Aabb {
+        half: Vec2,
+    },
+    Circle {
+        radius: f32,
+    },
+}
+
+impl ColliderShape {
+    /// Positive finite extents, the invariant every loader and writer keeps.
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Aabb { half } => {
+                half.x.is_finite() && half.y.is_finite() && half.x > 0.0 && half.y > 0.0
+            }
+            Self::Circle { radius } => radius.is_finite() && radius > 0.0,
+        }
+    }
+
+    /// Half extents of the broad-phase box around the shape.
+    pub fn half_extents(self) -> Vec2 {
+        match self {
+            Self::Aabb { half } => half,
+            Self::Circle { radius } => Vec2::splat(radius),
+        }
+    }
+}
+
 /// 0 = player side, 1 = monster side. Renderer maps this to colors.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct Team(pub u8);

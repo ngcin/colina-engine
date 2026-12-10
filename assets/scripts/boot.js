@@ -44,6 +44,15 @@
 //   engine.camera.set(x, y, zoom?) -> bool   // centre, optional zoom
 //
 // A bad centre or zoom answers false and is logged; the camera is unchanged.
+//
+// Collision (queries read the world; they never change it):
+//
+//   engine.collider(id, shape, a?, b?) -> bool   // "box": width, height; "circle": radius; "none"
+//   engine.overlaps() -> number[]               // flat pairs of entity ids, two per pair
+//   engine.overlaps_with(id) -> number[]        // overlapping ids, ascending order
+//
+// A value a collider cannot take answers false and is logged; wrong argument
+// types throw, and a query past the 4096-pair cap throws.
 
 let tick = 0;
 const state = engine.state.declare({ ticks: 0, spawned: 0 });

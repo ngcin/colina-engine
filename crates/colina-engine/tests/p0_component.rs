@@ -14,7 +14,9 @@ use colina_engine::component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue,
 };
-use colina_engine::components::{Health, Hitbox, Player, SpriteAnchor, Team, Velocity};
+use colina_engine::components::{
+    Collider, ColliderShape, Health, Hitbox, Player, SpriteAnchor, Team, Velocity,
+};
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
 use colina_engine::scene::{PrefabLibrary, SceneError, SceneFile, SceneKind};
@@ -155,6 +157,19 @@ fn read_leaves(
     (descriptor.read)(world.world(), &entity_ref)
 }
 
+fn write_leaf(
+    world: &mut EngineWorld,
+    registry: &ComponentRegistry,
+    id: &str,
+    entity: Entity,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    let descriptor = registry.get(id).expect("descriptor is registered");
+    let mut entity_mut = world.world_mut().entity_mut(entity);
+    (descriptor.write)(&mut entity_mut, field, value)
+}
+
 /// Every registered component's leaves on one entity, in registry order.
 fn entity_snapshot(
     world: &EngineWorld,
@@ -233,6 +248,14 @@ fn builtin_defaults_are_stable() {
     assert_eq!(registry.default_value("Health"), Some(json!([10.0, 10.0])));
     assert_eq!(registry.default_value("Velocity"), Some(json!([0.0, 0.0])));
     assert_eq!(
+        registry.default_value("Collider"),
+        Some(json!({
+            "shape": "box",
+            "half": [8.0, 8.0],
+            "offset": [0.0, 0.0],
+        }))
+    );
+    assert_eq!(
         registry.default_value("SpriteTexture"),
         Some(json!({
             "guid": "00000000-0000-0000-0000-000000000000",
@@ -257,6 +280,7 @@ fn builtin_defaults_are_stable() {
         "Team",
         "Health",
         "Velocity",
+        "Collider",
         "Player",
         "Monster",
         "Hitbox",
@@ -366,6 +390,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("render", "SpriteAnchor"),
             ("render", "SpriteTexture"),
             ("render", "VisibilityLayer"),
+            ("physics", "Collider"),
             ("gameplay", "Health"),
             ("gameplay", "Hitbox"),
             ("gameplay", "Monster"),
@@ -443,9 +468,10 @@ fn builtin_reads_match_their_field_tables() {
         },
         Animator::default(),
         SpriteAnchor(Vec2::new(0.5, 1.0)),
+        Collider::default(),
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 13, "all builtins take part");
+    assert_eq!(descriptors.len(), 14, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -461,9 +487,14 @@ fn builtin_reads_match_their_field_tables() {
             .iter()
             .map(|(path, value)| ((*path).to_owned(), value_kind(value)))
             .collect();
+        let mut expected = expected_leaves((descriptor.schema)());
+        if descriptor.id == "Collider" {
+            // Only the active shape's geometry is read; the probe is a box,
+            // so `radius` is absent and the Inspector shows "—".
+            expected.retain(|(path, _)| path != "radius");
+        }
         assert_eq!(
-            actual,
-            expected_leaves((descriptor.schema)()),
+            actual, expected,
             "{} reads exactly its field table",
             descriptor.id
         );
@@ -803,6 +834,16 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
                 ("region", FieldValue::I32(0)),
             ],
         ),
+        (
+            "Collider",
+            vec![
+                ("shape", FieldValue::String("box".to_owned())),
+                ("half.x", FieldValue::F32(8.0)),
+                ("half.y", FieldValue::F32(8.0)),
+                ("offset.x", FieldValue::F32(0.0)),
+                ("offset.y", FieldValue::F32(0.0)),
+            ],
+        ),
         ("Player", Vec::new()),
         ("Monster", Vec::new()),
         ("Hitbox", Vec::new()),
@@ -859,6 +900,7 @@ fn builtin_descriptors_agree_on_attachable() {
         ("Player", true),
         ("Team", true),
         ("Velocity", true),
+        ("Collider", true),
         ("SpriteTexture", true),
         ("SceneNode", false),
     ];
@@ -943,6 +985,12 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Health", "max", FieldKind::F32),
         ("Velocity", "value.x", FieldKind::F32),
         ("Velocity", "value.y", FieldKind::F32),
+        ("Collider", "shape", FieldKind::String),
+        ("Collider", "half.x", FieldKind::F32),
+        ("Collider", "half.y", FieldKind::F32),
+        ("Collider", "radius", FieldKind::F32),
+        ("Collider", "offset.x", FieldKind::F32),
+        ("Collider", "offset.y", FieldKind::F32),
         ("SpriteTexture", "guid", FieldKind::String),
         ("SpriteTexture", "region", FieldKind::I32),
         ("SceneNode", "name", FieldKind::String),
@@ -1153,6 +1201,175 @@ fn write_changes_only_the_targeted_leaf() {
         leaf.1 = value;
         assert_eq!(after, expected, "{id}.{field} changes exactly one leaf");
     }
+}
+
+#[test]
+fn collider_writes_convert_shapes_and_reject_inactive_or_bad_values() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = world.world_mut().spawn_empty().id();
+    {
+        let insert = registry
+            .get("Collider")
+            .expect("Collider is registered")
+            .insert
+            .expect("Collider is attachable");
+        insert(&mut world.world_mut().entity_mut(entity)).expect("the default inserts");
+    }
+    assert_eq!(
+        read_leaves(&world, &registry, "Collider", entity),
+        Some(vec![
+            ("shape", FieldValue::String("box".to_owned())),
+            ("half.x", FieldValue::F32(8.0)),
+            ("half.y", FieldValue::F32(8.0)),
+            ("offset.x", FieldValue::F32(0.0)),
+            ("offset.y", FieldValue::F32(0.0)),
+        ])
+    );
+
+    write_leaf(
+        &mut world,
+        &registry,
+        "Collider",
+        entity,
+        "half.x",
+        FieldValue::F32(4.0),
+    )
+    .expect("a positive half extent writes");
+    write_leaf(
+        &mut world,
+        &registry,
+        "Collider",
+        entity,
+        "half.y",
+        FieldValue::F32(6.0),
+    )
+    .expect("a positive half extent writes");
+    write_leaf(
+        &mut world,
+        &registry,
+        "Collider",
+        entity,
+        "shape",
+        FieldValue::String("circle".to_owned()),
+    )
+    .expect("box converts to circle");
+    assert_eq!(
+        read_leaves(&world, &registry, "Collider", entity),
+        Some(vec![
+            ("shape", FieldValue::String("circle".to_owned())),
+            ("radius", FieldValue::F32(4.0)),
+            ("offset.x", FieldValue::F32(0.0)),
+            ("offset.y", FieldValue::F32(0.0)),
+        ]),
+        "the circle takes min(half) and hides the box geometry"
+    );
+
+    // A circle has no half extent, a box has no radius: the inactive leaf is
+    // refused without touching the shape.
+    let before = read_leaves(&world, &registry, "Collider", entity);
+    assert!(
+        write_leaf(
+            &mut world,
+            &registry,
+            "Collider",
+            entity,
+            "half.x",
+            FieldValue::F32(1.0),
+        )
+        .is_err(),
+        "a circle has no half extent"
+    );
+    assert_eq!(read_leaves(&world, &registry, "Collider", entity), before);
+
+    write_leaf(
+        &mut world,
+        &registry,
+        "Collider",
+        entity,
+        "radius",
+        FieldValue::F32(2.5),
+    )
+    .expect("a circle radius writes");
+    write_leaf(
+        &mut world,
+        &registry,
+        "Collider",
+        entity,
+        "offset.x",
+        FieldValue::F32(-3.0),
+    )
+    .expect("a finite offset writes");
+    write_leaf(
+        &mut world,
+        &registry,
+        "Collider",
+        entity,
+        "shape",
+        FieldValue::String("box".to_owned()),
+    )
+    .expect("circle converts to box");
+    assert_eq!(
+        read_leaves(&world, &registry, "Collider", entity),
+        Some(vec![
+            ("shape", FieldValue::String("box".to_owned())),
+            ("half.x", FieldValue::F32(2.5)),
+            ("half.y", FieldValue::F32(2.5)),
+            ("offset.x", FieldValue::F32(-3.0)),
+            ("offset.y", FieldValue::F32(0.0)),
+        ]),
+        "the box takes (radius, radius) and keeps the offset"
+    );
+    assert!(
+        write_leaf(
+            &mut world,
+            &registry,
+            "Collider",
+            entity,
+            "radius",
+            FieldValue::F32(9.0),
+        )
+        .is_err(),
+        "a box has no radius"
+    );
+
+    let before = read_leaves(&world, &registry, "Collider", entity);
+    for (field, value) in [
+        ("shape", FieldValue::String("blob".to_owned())),
+        ("shape", FieldValue::String("none".to_owned())),
+        ("half.x", FieldValue::F32(0.0)),
+        ("half.y", FieldValue::F32(-1.0)),
+        ("half.x", FieldValue::F32(f32::NAN)),
+        ("offset.x", FieldValue::F32(f32::INFINITY)),
+        ("half.x", FieldValue::Bool(true)),
+    ] {
+        assert!(
+            write_leaf(
+                &mut world,
+                &registry,
+                "Collider",
+                entity,
+                field,
+                value.clone()
+            )
+            .is_err(),
+            "Collider.{field} refuses {value:?}"
+        );
+    }
+    assert_eq!(
+        read_leaves(&world, &registry, "Collider", entity),
+        before,
+        "failed writes leave the collider untouched"
+    );
+    assert_eq!(
+        world.world().get::<Collider>(entity),
+        Some(&Collider {
+            shape: ColliderShape::Aabb {
+                half: Vec2::new(2.5, 2.5)
+            },
+            offset: Vec2::new(-3.0, 0.0),
+        })
+    );
 }
 
 #[test]

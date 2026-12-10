@@ -228,6 +228,16 @@ pub trait ScriptApi {
     /// non-finite centre or a zoom that is not finite and positive is refused
     /// with one log line; the previous target stays.
     fn api_camera_set(&mut self, x: f32, y: f32, zoom: Option<f32>) -> bool;
+    /// `engine.collider(id, shape, a?, b?) -> bool`: attach, resize or remove
+    /// one entity's collider. A value the shape cannot take answers `false`
+    /// and one `engine.collider:` log line; the component is untouched.
+    fn api_collider(&mut self, id: i64, shape: &str, a: Option<f32>, b: Option<f32>) -> bool;
+    /// `engine.overlaps() -> number[]`: every overlapping pair as a flat
+    /// list of entity ids, two per pair, canonically ordered by `OrderSerial`.
+    fn api_overlaps(&mut self) -> Result<Vec<i64>, String>;
+    /// `engine.overlaps_with(id) -> number[]`: the entity's partners in
+    /// ascending `OrderSerial`; an unknown id answers an empty list.
+    fn api_overlaps_with(&mut self, id: i64) -> Result<Vec<i64>, String>;
 }
 
 /// The entity a script id names: the bits `engine.spawn` returned. Anything
@@ -491,6 +501,24 @@ impl ScriptApi for EngineWorld {
             self.api_log("engine.camera.set: requires a finite centre and a positive finite zoom");
         }
         accepted
+    }
+
+    fn api_collider(&mut self, id: i64, shape: &str, a: Option<f32>, b: Option<f32>) -> bool {
+        match self.set_collider(id, shape, a, b) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.collider: {reason}"));
+                false
+            }
+        }
+    }
+
+    fn api_overlaps(&mut self) -> Result<Vec<i64>, String> {
+        self.overlaps()
+    }
+
+    fn api_overlaps_with(&mut self, id: i64) -> Result<Vec<i64>, String> {
+        self.overlaps_with(id)
     }
 }
 

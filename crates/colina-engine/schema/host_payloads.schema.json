@@ -591,6 +591,19 @@
           "format": "float",
           "type": "number"
         },
+        "collision_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "collision_pair_tests": {
+          "format": "double",
+          "type": "number"
+        },
+        "collision_queries": {
+          "description": "Collision query meters for the last host frame (display data; not part of the world hash).",
+          "format": "double",
+          "type": "number"
+        },
         "elapsed": {
           "format": "float",
           "type": "number"
@@ -691,6 +704,9 @@
         "script_entity_calls",
         "script_frame_ms",
         "script_allocs",
+        "collision_queries",
+        "collision_pair_tests",
+        "collision_ms",
         "gpu"
       ],
       "type": "object"

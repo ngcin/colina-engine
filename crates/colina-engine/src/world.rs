@@ -202,6 +202,7 @@ impl EngineWorld {
         app.init_resource::<UiCommands>();
         app.init_resource::<UiEvents>();
         app.init_resource::<LayerMask>();
+        app.init_resource::<crate::collision::CollisionMeters>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
         app.insert_resource(SimRng { seed });

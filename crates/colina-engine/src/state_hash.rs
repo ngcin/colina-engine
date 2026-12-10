@@ -30,7 +30,8 @@ use bevy_ecs::resource::IsResource;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteRect, Team, Velocity,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteRect, Team,
+    Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -236,14 +237,25 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 1] = [TaggedEntry {
-    name: "Animator",
-    type_id: TypeId::of::<Animator>(),
-    hash: hash_animator,
-}];
+const TAGGED_BLOCKS: [TaggedEntry; 2] = [
+    TaggedEntry {
+        name: "Animator",
+        type_id: TypeId::of::<Animator>(),
+        hash: hash_animator,
+    },
+    TaggedEntry {
+        name: "Collider",
+        type_id: TypeId::of::<Collider>(),
+        hash: hash_collider,
+    },
+];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
 const ANIM_TAG: u8 = 0xA7;
+
+/// Opens the collider block; distinct from the existence flags, the animator
+/// tag and the set tag that follows an animator block.
+const COLLIDER_TAG: u8 = 0xC0;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -272,6 +284,29 @@ fn hash_animator(entity: &EntityRef, hasher: &mut StateHasher) {
     hasher.write_u8(SET_TAG);
     hasher.write_u64(set as u64);
     hasher.write_u64((set >> 64) as u64);
+}
+
+/// `[COLLIDER_TAG, shape byte, half.x, half.y or radius, offset.x, offset.y]`:
+/// the whole simulation-visible shape, opened by a tag no existence flag can
+/// equal. A world without colliders writes nothing, so its digest is unchanged.
+fn hash_collider(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(collider) = entity.get::<Collider>() else {
+        return;
+    };
+    hasher.write_u8(COLLIDER_TAG);
+    match collider.shape {
+        ColliderShape::Aabb { half } => {
+            hasher.write_u8(0);
+            hasher.write_f32(half.x);
+            hasher.write_f32(half.y);
+        }
+        ColliderShape::Circle { radius } => {
+            hasher.write_u8(1);
+            hasher.write_f32(radius);
+        }
+    }
+    hasher.write_f32(collider.offset.x);
+    hasher.write_f32(collider.offset.y);
 }
 
 /// Presence-only component: the marker carries no simulation state.
@@ -725,6 +760,33 @@ mod tests {
                 "{label} must change the digest"
             );
         }
+    }
+
+    #[test]
+    fn collider_blocks_change_the_digest_and_absent_ones_write_nothing() {
+        let (mut world, players) = three_players(11);
+        let baseline = digest(&world);
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(Collider::default());
+        let with_box = digest(&world);
+        assert_ne!(with_box, baseline, "a collider is simulation state");
+        world.world_mut().entity_mut(players[0]).insert(Collider {
+            shape: ColliderShape::Circle { radius: 8.0 },
+            offset: Vec2::new(1.0, -1.0),
+        });
+        let with_circle = digest(&world);
+        assert_ne!(with_circle, with_box, "the shape and offset are hashed");
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .remove::<Collider>();
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "removing the block restores the digest exactly"
+        );
     }
 
     #[test]

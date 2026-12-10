@@ -334,6 +334,7 @@ fn component_info_json_exports_every_kind() {
             "SpriteAnchor",
             "SpriteTexture",
             "VisibilityLayer",
+            "Collider",
             "Health",
             "Hitbox",
             "Monster",
