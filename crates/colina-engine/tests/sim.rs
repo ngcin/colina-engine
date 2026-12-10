@@ -152,3 +152,62 @@ fn systems_in_tick_n_see_counter_n() {
     );
     assert_eq!(world.sim_tick().tick, 3);
 }
+
+#[test]
+fn tick_refuses_a_non_finite_or_non_positive_dt() {
+    let mut world = EngineWorld::new();
+    world.spawn_monster(10.0, 10.0);
+    let generation = world.sprites().generation();
+    let tick = world.sim_tick();
+    let elapsed = world.elapsed();
+
+    for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+        assert_eq!(
+            world.tick(dt),
+            colina_engine::Refresh::Steady(generation),
+            "dt {dt} must not run the simulation"
+        );
+        assert_eq!(world.sim_tick(), tick, "dt {dt} must not advance the tick");
+        assert_eq!(world.elapsed(), elapsed, "dt {dt} must not touch elapsed");
+    }
+
+    world.tick(1.0 / 60.0);
+    assert_eq!(world.sim_tick().tick, tick.tick + 1);
+    assert_eq!(world.elapsed(), elapsed + 1.0 / 60.0);
+}
+
+#[test]
+fn despawn_all_with_clears_a_nested_marked_parent_and_child() {
+    // Parent and child both carry the marker. An unmarked helper child gives
+    // the parent its `Children` table before the marked child's archetype
+    // exists, so the query visits the parent first: despawning it recursively
+    // takes the marked child, and the later list entry must then be skipped
+    // rather than hit with a panicking lookup.
+    let mut world = EngineWorld::new();
+    let root = world.world_mut().spawn_empty().id();
+    let parent = world.world_mut().spawn((Monster, ChildOf(root))).id();
+    let helper = world.world_mut().spawn(ChildOf(parent)).id();
+    let child = world
+        .world_mut()
+        .spawn((Monster, ChildOf(parent), Health(1.0, 1.0)))
+        .id();
+
+    world.clear_monsters();
+
+    assert!(
+        world.world().get_entity(root).is_ok(),
+        "an unmarked root stays"
+    );
+    assert!(
+        world.world().get_entity(helper).is_err(),
+        "the recursive despawn takes the unmarked helper child too"
+    );
+    assert!(
+        world.world().get_entity(parent).is_err(),
+        "the parent is gone"
+    );
+    assert!(
+        world.world().get_entity(child).is_err(),
+        "the child is gone"
+    );
+}

@@ -10,6 +10,10 @@
 //! changes its size, so the renderer normalizes with the page it actually
 //! holds and no quad can go stale.
 
+/// Longest accepted display text, in bytes: the ui tree, world labels and
+/// rich text all share this one cap.
+pub const MAX_LABEL_TEXT_BYTES: usize = 64 * 1024;
+
 /// One glyph quad in world units. `page` names the host glyph page the quad
 /// samples; `atlas` is the glyph's rectangle in that page in texels (`x0`,
 /// `y0`, `x1`, `y1`, top-left origin), which the renderer divides by the

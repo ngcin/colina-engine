@@ -60,6 +60,10 @@ pub fn despawn_all_with<C: Component>(world: &mut World) {
         to_despawn.push(entity);
     }
     for entity in to_despawn {
-        world.entity_mut(entity).despawn();
+        // A recursive parent despawn may already have taken later entries in
+        // the list (parent and child both carry C), so only hit live entities.
+        if let Ok(entity) = world.get_entity_mut(entity) {
+            entity.despawn();
+        }
     }
 }

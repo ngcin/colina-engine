@@ -92,6 +92,10 @@ impl TextureBinding {
 
     /// UV rectangle of one region; the whole image when the texture is not
     /// sliced or the index is outside the region table.
+    ///
+    /// Region UVs carry no half-texel inset, so Linear filtering samples
+    /// across the edge and bleeds neighbouring regions into the seam of a
+    /// packed atlas. A packed atlas should be sampled with Nearest.
     pub fn uv(&self, region: u32) -> [f32; 4] {
         self.regions
             .get(region as usize)
