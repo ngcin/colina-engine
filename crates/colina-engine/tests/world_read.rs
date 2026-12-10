@@ -197,7 +197,6 @@ fn entity_components_follow_the_registry_and_report_world_transforms() {
         vec![
             "Transform",
             "RenderOrder",
-            "SpriteSize",
             "VisibilityLayer",
             "Team",
             "Velocity",
@@ -333,7 +332,6 @@ fn component_info_json_exports_every_kind() {
             "Animator",
             "RenderOrder",
             "SpriteAnchor",
-            "SpriteSize",
             "SpriteTexture",
             "VisibilityLayer",
             "Health",

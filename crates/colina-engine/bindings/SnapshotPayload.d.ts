@@ -26,9 +26,10 @@ entity_id: bigint | null,
  */
 kind: string, x: number, y: number, 
 /**
- * Sprite edge length in pixels; `0` when the entity has no sprite.
+ * Base sprite rectangle in pixels, before `Transform.scale`; `0` on
+ * both axes when the entity has no sprite.
  */
-size: number, team: number, hp: number, hp_max: number, children: number, 
+width: number, height: number, team: number, hp: number, hp_max: number, children: number, 
 /**
  * Scene-file node name; a generated entity reports `null`.
  */

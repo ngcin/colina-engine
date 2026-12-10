@@ -46,7 +46,7 @@ fn row_of(world: &EngineWorld, entity: Entity) -> u32 {
 fn scene_json(visibility: Option<Value>) -> String {
     let mut components = serde_json::Map::new();
     components.insert("Transform".to_owned(), json!({ "translation": [10, 20] }));
-    components.insert("SpriteSize".to_owned(), json!(16));
+    components.insert("Team".to_owned(), json!(0));
     if let Some(value) = visibility {
         components.insert("VisibilityLayer".to_owned(), value);
     }

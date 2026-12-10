@@ -14,6 +14,7 @@ use bevy_scene::{prelude::*, ScenePlugin};
 use glam::{Mat2, Vec2};
 
 use crate::anim::{animate, ClipTable};
+use crate::assets::SpriteTexture;
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::*;
 use crate::edit::{EditError, NewNode};
@@ -106,8 +107,9 @@ fn ensure_spawn_metadata(world: &mut World, entity: Entity) {
             world.entity_mut(entity).insert(RenderOrder::default());
         }
     }
-    // Sprites without a team still reach the SoA query; default keeps them visible.
-    if world.get::<Team>(entity).is_none() && world.get::<SpriteSize>(entity).is_some() {
+    // Team is what marks a node as a sprite; a textured sprite without one
+    // still reaches the SoA query, so the default keeps it visible.
+    if world.get::<Team>(entity).is_none() && world.get::<SpriteTexture>(entity).is_some() {
         world.entity_mut(entity).insert(Team::default());
     }
     for child in children {

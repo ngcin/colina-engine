@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use bevy_ecs::prelude::*;
 use glam::Vec2;
 
+use crate::assets::{resolve_sprite_rect, SpriteTexture, TextureSlots};
 use crate::components::*;
 use crate::identity::{EntityHandle, EntityId, OrderSerial};
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
@@ -19,7 +20,7 @@ use crate::scene_runtime::SceneNodeMeta;
 use crate::transform::{self, GlobalTransform, LocalTransform};
 
 /// The world-space quad of one sprite, in the shape a host overlay draws with:
-/// the centre and the two half-axis vectors (the `size` x `size` quad carried
+/// the centre and the two half-axis vectors (the base pixel rectangle carried
 /// by the global transform's linear part, anchored like the renderer draws it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpriteQuad {
@@ -38,13 +39,16 @@ pub struct EntitySnapshot {
     pub kind: &'static str,
     pub x: f32,
     pub y: f32,
-    pub size: f32,
+    /// Base pixel rectangle before `Transform.scale`; `0` on both axes when
+    /// the entity has no sprite.
+    pub width: f32,
+    pub height: f32,
     pub team: u8,
     pub hp: f32,
     pub hp_max: f32,
     pub children: usize,
     /// The drawn sprite quad, anchor and transform included; `None` for an
-    /// entity without a positive, finite sprite size.
+    /// entity without a sprite.
     pub quad: Option<SpriteQuad>,
 }
 
@@ -59,30 +63,40 @@ pub struct EntitySnapshot {
 /// the eye removes it from the picture and the lock keeps it from being picked.
 /// Anything else is not drawn and cannot be clicked. A sprite contains the
 /// point when the point, taken into its local space through the inverse global
-/// transform and shifted off the anchor, lies in its `size` x `size` quad, so
-/// rotation, scale (own and inherited, mirrors included) and shear all shape
-/// the hit area. A sprite without [`SpriteAnchor`] sits on the quad's centre;
+/// transform and shifted off the anchor, lies in its base pixel rectangle, so
+/// rotation, scale (own and inherited, mirrors included), non-uniform scale
+/// and shear all shape the hit area. The rectangle is the texture region's
+/// baked size (an explicit [`SpriteRect`] wins), the same source the renderer
+/// draws from. A sprite without [`SpriteAnchor`] sits on the quad's centre;
 /// any other anchor places the entity position on that normalized point, the
 /// same rule the renderer draws with. Among the sprites under the point the
 /// largest render key wins, so the answer never depends on query order.
 /// Identical keys (a duplicated serial) fall back to the order the sprite
 /// columns lay out fresh rows: the larger entity bits are drawn later.
+///
+/// Team is what marks a node as a sprite: the columns and the pick read the
+/// same set.
 pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
     let point = Vec2::new(x, y);
     let mask = layer_mask_of(world);
+    let slots = world.get_resource::<TextureSlots>().cloned();
     let mut query = world.query::<(
         Entity,
         &GlobalTransform,
-        &SpriteSize,
+        &Team,
         &RenderOrder,
         &OrderSerial,
+        Option<&SpriteRect>,
+        Option<&SpriteTexture>,
         Option<&VisibilityLayer>,
         Option<&SpriteAnchor>,
         Option<&SceneNodeMeta>,
     )>();
     let mut best: Option<(RenderKey, Entity)> = None;
 
-    for (entity, global, size, order, serial, visibility, anchor, meta) in query.iter(world) {
+    for (entity, global, _, order, serial, rect, texture, visibility, anchor, meta) in
+        query.iter(world)
+    {
         if meta.is_some_and(|meta| meta.hidden || meta.locked) {
             continue;
         }
@@ -90,7 +104,8 @@ pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
             continue;
         }
         let anchor = anchor.copied().unwrap_or_default();
-        if !contains(global, size.0, anchor, point) {
+        let rect = resolve_sprite_rect(texture, rect, slots.as_ref());
+        if !contains(global, rect, anchor, point) {
             continue;
         }
         let key = RenderKey::for_row(*order, global.translation().y, *serial);
@@ -106,25 +121,26 @@ pub fn pick(world: &mut World, x: f32, y: f32) -> Option<Entity> {
     best.map(|(_, entity)| entity)
 }
 
-/// Local-space hit test: the sprite quad is `size` wide and sits with its
-/// `anchor` point on the node origin, so the point is inside when its
-/// inverse-transformed local coordinates, shifted by the anchor offset, lie in
-/// the closed square around the quad's centre.
+/// Local-space hit test: the sprite quad is the base rectangle wide and tall
+/// and sits with its `anchor` point on the node origin, so the point is inside
+/// when its inverse-transformed local coordinates, shifted by the anchor
+/// offset, lie in the closed rectangle around the quad's centre.
 ///
 /// Written as the closed-interval comparison it is, never as a `>` early-out:
 /// a non-finite point fails every comparison and misses instead of sneaking
 /// through. A transform without an inverse (zero scale, non-finite entries)
 /// has no hit area and misses too.
-fn contains(global: &GlobalTransform, size: f32, anchor: SpriteAnchor, point: Vec2) -> bool {
+fn contains(global: &GlobalTransform, rect: SpriteRect, anchor: SpriteAnchor, point: Vec2) -> bool {
     let Some(inverse) = transform::try_invert(global.affine()) else {
         return false;
     };
     let local = inverse.transform_point2(point);
+    let size = Vec2::new(rect.width, rect.height);
     let half = size * 0.5;
     let offset = (Vec2::splat(0.5) - anchor.0) * size;
     let x = local.x - offset.x;
     let y = local.y - offset.y;
-    x.abs() <= half && y.abs() <= half
+    x.abs() <= half.x && y.abs() <= half.y
 }
 
 /// Pickable kind of one entity, shared by snapshots and node tables.
@@ -165,9 +181,15 @@ pub fn snapshot(world: &World, entity: Entity) -> Option<EntitySnapshot> {
                 .map(|local| local.translation)
         })
         .unwrap_or_default();
-    let size = world.get::<SpriteSize>(entity).map(|s| s.0).unwrap_or(0.0);
-    let quad = sprite_quad(world, entity, size);
     let team = world.get::<Team>(entity).map(|t| t.0).unwrap_or(0);
+    // Team marks a sprite, the same rule the columns and the pick use.
+    let (width, height, quad) = match world.get::<Team>(entity) {
+        Some(_) => {
+            let rect = sprite_rect_of(world, entity);
+            (rect.width, rect.height, sprite_quad(world, entity, rect))
+        }
+        None => (0.0, 0.0, None),
+    };
     let (hp, hp_max) = world
         .get::<Health>(entity)
         .map(|h| (h.0, h.1))
@@ -186,7 +208,8 @@ pub fn snapshot(world: &World, entity: Entity) -> Option<EntitySnapshot> {
         kind: entity_kind(world, entity),
         x: position.x,
         y: position.y,
-        size,
+        width,
+        height,
         team,
         hp,
         hp_max,
@@ -195,13 +218,25 @@ pub fn snapshot(world: &World, entity: Entity) -> Option<EntitySnapshot> {
     })
 }
 
+/// Base pixel rectangle of one live sprite, resolved like the renderer's
+/// column refresh: explicit [`SpriteRect`], then the bound texture region's
+/// baked size, then the 16 x 16 square.
+fn sprite_rect_of(world: &World, entity: Entity) -> SpriteRect {
+    let texture = world.get::<SpriteTexture>(entity);
+    let rect = world.get::<SpriteRect>(entity);
+    let slots = world.get_resource::<TextureSlots>();
+    resolve_sprite_rect(texture, rect, slots)
+}
+
 /// World-space quad of one sprite, placed like the renderer places it:
 /// `centre = position + linear * ((0.5 - anchor) * size)` and each half axis is
-/// the corresponding linear column scaled by `size / 2`. A missing global
-/// transform falls back to the local one, the same rule [`snapshot`] uses. A
-/// zero, negative or non-finite size has no drawable quad.
-fn sprite_quad(world: &World, entity: Entity, size: f32) -> Option<SpriteQuad> {
-    if !size.is_finite() || size <= 0.0 {
+/// the corresponding linear column scaled by `size / 2`, with `size` the base
+/// rectangle. A missing global transform falls back to the local one, the same
+/// rule [`snapshot`] uses. A zero, negative or non-finite rectangle has no
+/// drawable quad.
+fn sprite_quad(world: &World, entity: Entity, rect: SpriteRect) -> Option<SpriteQuad> {
+    let size = Vec2::new(rect.width, rect.height);
+    if !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
         return None;
     }
     let global = world.get::<GlobalTransform>(entity).copied().or_else(|| {
@@ -220,8 +255,8 @@ fn sprite_quad(world: &World, entity: Entity, size: f32) -> Option<SpriteQuad> {
     Some(SpriteQuad {
         cx: translation.x + offset.x,
         cy: translation.y + offset.y,
-        half_x: linear.x_axis * (size * 0.5),
-        half_y: linear.y_axis * (size * 0.5),
+        half_x: linear.x_axis * (size.x * 0.5),
+        half_y: linear.y_axis * (size.y * 0.5),
     })
 }
 

@@ -592,7 +592,8 @@ impl AppSim {
                 prev_x: &[],
                 prev_y: &[],
                 linear: &[],
-                size: cols.size,
+                width: cols.width,
+                height: cols.height,
                 team: cols.team,
                 texture: cols.texture,
                 uv: cols.uv,
@@ -612,10 +613,11 @@ impl AppSim {
             });
         }
         let generation = soa.generation();
-        let (size, team, texture, uv, anchor, tint, linear, prev_x, prev_y, render_index) = {
+        let (width, height, team, texture, uv, anchor, tint, linear, prev_x, prev_y, render_index) = {
             let cols = soa.cols();
             (
-                cols.size,
+                cols.width,
+                cols.height,
                 cols.team,
                 cols.texture,
                 cols.uv,
@@ -641,13 +643,14 @@ impl AppSim {
             let x = unsafe { crate::soa::f64_mut(&mut ab_x) };
             let y = unsafe { crate::soa::f64_mut(&mut ab_y) };
             match (x, y) {
-                (Ok(x), Ok(y)) if x.len() == size.len() && y.len() == size.len() => f(SpriteCols {
+                (Ok(x), Ok(y)) if x.len() == width.len() && y.len() == width.len() => f(SpriteCols {
                     x: &*x,
                     y: &*y,
                     prev_x,
                     prev_y,
                     linear,
-                    size,
+                    width,
+                    height,
                     team,
                     texture,
                     uv,
@@ -695,7 +698,8 @@ fn degrade_frame<R>(
         prev_x: &[],
         prev_y: &[],
         linear: &[],
-        size: &[],
+        width: &[],
+        height: &[],
         team: &[],
         texture: &[],
         uv: &[],

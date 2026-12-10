@@ -1,7 +1,7 @@
 //! Host picking: hit-testing and selection snapshots.
 
 use bevy_ecs::prelude::*;
-use colina_engine::components::{Hitbox, SpriteAnchor, SpriteSize, Velocity};
+use colina_engine::components::{Hitbox, SpriteAnchor, SpriteRect, Team, Velocity};
 use colina_engine::identity::OrderSerial;
 use colina_engine::ordering::RenderOrder;
 use colina_engine::pick::resolve_handle;
@@ -19,7 +19,7 @@ fn still_sprite(world: &mut EngineWorld, x: f32, y: f32, size: f32, order: Rende
     let entity = world.spawn_monster(x, y);
     let mut sprite = world.world_mut().entity_mut(entity);
     sprite.remove::<Velocity>();
-    sprite.insert(SpriteSize(size));
+    sprite.insert(SpriteRect::square(size));
     sprite.insert(order);
     entity
 }
@@ -34,7 +34,8 @@ fn pick_hits_the_sprite_under_the_cursor() {
 
     assert_eq!(snap.kind, "monster");
     assert_eq!(snap.team, 1);
-    assert!((snap.size - 14.0).abs() < f32::EPSILON);
+    assert!((snap.width - 14.0).abs() < f32::EPSILON);
+    assert!((snap.height - 14.0).abs() < f32::EPSILON);
     assert!((snap.hp_max - 6.0).abs() < f32::EPSILON);
     assert_eq!(snap.children, 1, "monster prefab carries a Hitbox child");
 }
@@ -262,7 +263,8 @@ fn a_sprite_without_a_place_in_the_draw_order_is_not_pickable() {
         .world_mut()
         .spawn((
             GlobalTransform::from_local(LocalTransform::from_translation(Vec2::new(100.0, 100.0))),
-            SpriteSize(14.0),
+            SpriteRect::square(14.0),
+            Team(0),
         ))
         .id();
     assert_eq!(
@@ -276,7 +278,8 @@ fn a_sprite_without_a_place_in_the_draw_order_is_not_pickable() {
         .world_mut()
         .spawn((
             GlobalTransform::from_local(LocalTransform::from_translation(Vec2::new(120.0, 100.0))),
-            SpriteSize(14.0),
+            SpriteRect::square(14.0),
+            Team(0),
             OrderSerial(7),
         ))
         .id();
@@ -284,7 +287,8 @@ fn a_sprite_without_a_place_in_the_draw_order_is_not_pickable() {
         .world_mut()
         .spawn((
             GlobalTransform::from_local(LocalTransform::from_translation(Vec2::new(140.0, 100.0))),
-            SpriteSize(14.0),
+            SpriteRect::square(14.0),
+            Team(0),
             RenderOrder::default(),
         ))
         .id();
@@ -316,13 +320,9 @@ struct SeparateTable;
 
 /// The first sprite the pick-shaped query visits.
 fn first_sprite_met(world: &mut EngineWorld) -> Entity {
-    let mut query = world.world_mut().query::<(
-        Entity,
-        &GlobalTransform,
-        &SpriteSize,
-        &RenderOrder,
-        &OrderSerial,
-    )>();
+    let mut query = world
+        .world_mut()
+        .query::<(Entity, &GlobalTransform, &Team, &RenderOrder, &OrderSerial)>();
     query
         .iter(world.world())
         .map(|(entity, ..)| entity)
@@ -743,6 +743,14 @@ fn a_loaded_scene_file_picks_through_node_transforms() {
             &PrefabLibrary::new(),
         )
         .expect("the sample scene loads");
+    // The arena is a solid 200 x 200 sprite: its base rectangle is an engine
+    // shape (a texture binding would supply it in the editor), and the scene
+    // node's [2, 1] transform scale stretches it to 400 x 200 world units.
+    let arena = resolve_handle(world.world(), EntityHandle::Local(2)).expect("arena is live");
+    world
+        .world_mut()
+        .entity_mut(arena)
+        .insert(SpriteRect::square(200.0));
     let handle_at = |world: &mut EngineWorld, x: f32, y: f32| -> Option<EntityHandle> {
         world.pick(x, y).map(|entity| {
             world
@@ -960,8 +968,8 @@ fn snapshot_carries_the_drawn_sprite_quad() {
         "the anchored centre turns: {quad:?}"
     );
 
-    // No sprite size means nothing to frame.
-    world.world_mut().entity_mut(entity).remove::<SpriteSize>();
+    // Without the sprite marker there is nothing to frame.
+    world.world_mut().entity_mut(entity).remove::<Team>();
     assert!(world.snapshot(entity).expect("still live").quad.is_none());
 }
 

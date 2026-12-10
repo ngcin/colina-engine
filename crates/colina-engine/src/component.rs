@@ -16,15 +16,12 @@ use ts_rs::TS;
 
 use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
-use crate::components::{
-    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
-};
+use crate::components::{Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity};
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
-    parse_animator, parse_health, parse_sprite_anchor, parse_sprite_size, parse_team,
-    parse_velocity, SceneNodeMeta,
+    parse_animator, parse_health, parse_sprite_anchor, parse_team, parse_velocity, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -215,7 +212,6 @@ impl ComponentRegistry {
         let mut registry = Self::new();
         for descriptor in [
             transform_descriptor(),
-            sprite_size_descriptor(),
             sprite_anchor_descriptor(),
             render_order_descriptor(),
             visibility_layer_descriptor(),
@@ -420,29 +416,6 @@ fn transform_descriptor() -> ComponentDescriptor {
         write: write_transform,
         insert: None,
         remove: None,
-        migrate: None,
-    }
-}
-
-fn sprite_size_descriptor() -> ComponentDescriptor {
-    ComponentDescriptor {
-        id: "SpriteSize",
-        version: 1,
-        default: || serde_json::json!({ "size": 16.0 }),
-        schema: || {
-            static FIELDS: &[FieldSchema] = &[FieldSchema {
-                name: "size",
-                kind: FieldKind::F32,
-                required: true,
-                read_only: false,
-            }];
-            FIELDS
-        },
-        category: ComponentCategory::Render,
-        read: read_sprite_size,
-        write: write_sprite_size,
-        insert: Some(insert_sprite_size),
-        remove: Some(remove_sprite_size),
         migrate: None,
     }
 }
@@ -793,12 +766,6 @@ fn read_transform(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static st
     ])
 }
 
-fn read_sprite_size(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
-    entity
-        .get::<SpriteSize>()
-        .map(|size| vec![("size", FieldValue::F32(size.0))])
-}
-
 fn read_sprite_anchor(
     _world: &World,
     entity: &EntityRef,
@@ -1041,20 +1008,6 @@ fn write_transform(
     Ok(())
 }
 
-fn write_sprite_size(
-    entity: &mut EntityWorldMut,
-    field: &str,
-    value: FieldValue,
-) -> Result<(), String> {
-    accept_writable_leaf(&sprite_size_descriptor(), field)?;
-    let value = expect_f32("SpriteSize", field, value)?;
-    let mut size = entity
-        .get_mut::<SpriteSize>()
-        .ok_or_else(|| absent_component("SpriteSize"))?;
-    size.0 = value;
-    Ok(())
-}
-
 fn write_sprite_anchor(
     entity: &mut EntityWorldMut,
     field: &str,
@@ -1263,19 +1216,6 @@ fn write_scene_node(
     Ok(())
 }
 
-/// Inserts the default through the loader's parser, so the registry stays the
-/// single source of default values.
-fn insert_sprite_size(entity: &mut EntityWorldMut) -> Result<(), String> {
-    let size = parse_sprite_size(&(sprite_size_descriptor().default)())?;
-    entity.insert(size);
-    // The sprite columns are keyed by Team; defaulting keeps a sprite from
-    // silently disappearing when the author omitted it, same as the loader.
-    if entity.get::<Team>().is_none() {
-        entity.insert(Team::default());
-    }
-    Ok(())
-}
-
 fn insert_sprite_anchor(entity: &mut EntityWorldMut) -> Result<(), String> {
     let anchor = parse_sprite_anchor(&(sprite_anchor_descriptor().default)())?;
     entity.insert(anchor);
@@ -1302,6 +1242,10 @@ fn insert_velocity(entity: &mut EntityWorldMut) -> Result<(), String> {
 
 fn insert_sprite_texture(entity: &mut EntityWorldMut) -> Result<(), String> {
     entity.insert(SpriteTexture::default());
+    // Team marks a sprite; the default keeps an added texture visible.
+    if entity.get::<Team>().is_none() {
+        entity.insert(Team::default());
+    }
     Ok(())
 }
 
@@ -1314,10 +1258,6 @@ fn insert_animator(entity: &mut EntityWorldMut) -> Result<(), String> {
 fn insert_tag<T: Component + Default>(entity: &mut EntityWorldMut) -> Result<(), String> {
     entity.insert(T::default());
     Ok(())
-}
-
-fn remove_sprite_size(entity: &mut EntityWorldMut) {
-    entity.remove::<SpriteSize>();
 }
 
 fn remove_sprite_anchor(entity: &mut EntityWorldMut) {

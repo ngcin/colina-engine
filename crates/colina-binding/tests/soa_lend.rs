@@ -130,7 +130,8 @@ fn lent_render_columns_survive() {
     let ok = sim.with_sprite_columns(|cols| {
         cols.x.len() == 100
             && cols.y.len() == 100
-            && cols.size.len() == 100
+            && cols.width.len() == 100
+            && cols.height.len() == 100
             && cols.team.len() == 100
             && cols.x.iter().all(|v| v.is_finite())
     });

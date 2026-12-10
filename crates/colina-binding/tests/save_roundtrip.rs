@@ -1,8 +1,7 @@
 //! Whole-world save round trip through the real script VM and the save
 //! container. One test file, two hosts: native `cargo test` and wasm via
-//! wasm-bindgen-test (Node); the container fixtures are recorded natively
-//! only. The current body version is written and compared byte for byte; the
-//! version 1 fixture is read back and its stored digest must still verify.
+//! wasm-bindgen-test (Node); the container fixture is recorded natively only.
+//! The current body version is written and compared byte for byte.
 //!
 //! The script keeps every piece of game state in `engine.state`, so a fresh
 //! context on a restored world continues exactly where the original stopped.
@@ -21,15 +20,12 @@ use colina_binding::{AppSim, STEP};
 use colina_engine::{
     state_hash, AssetGuid, EngineWorld, PrefabLibrary, SaveError, ScriptState, StateDigest,
     DET_SEED, MAX_SAVE_BODY_BYTES, WORLD_SAVE_BLOCK_TYPE, WORLD_SAVE_VERSION,
-    WORLD_SAVE_VERSION_V1,
 };
 use colina_save::{decode_with_limit, encode, Block, DecodedBlock};
 
 const SCENE: &str = include_str!("../../colina-engine/tests/fixtures/nodes.scene");
 /// Compile-time copies: the tests do no file IO, only regeneration writes.
 const GOLDEN: &[u8] = include_bytes!("fixtures/world_save_v2.bin");
-/// The body as the previous version wrote it, before extension records.
-const GOLDEN_V1: &[u8] = include_bytes!("fixtures/world_save_v1.bin");
 const GOLDEN_LEVEL: i32 = 3;
 const SAVE_TICK: u32 = 90;
 const TOTAL_TICKS: u32 = 180;
@@ -184,29 +180,6 @@ fn a_missing_or_newer_version_never_reaches_the_world() {
     .expect("the newer container encodes");
     let blocks = decode_world(&newer);
     assert!(blocks.is_empty(), "a newer block is skipped as unknown");
-}
-
-/// A body the previous version wrote carries no extension records and a
-/// digest taken under the same state-hash format: it still loads, verifies
-/// and continues like a body of the current version.
-#[test]
-fn a_v1_fixture_loads_verifies_and_continues() {
-    let blocks = decode_world(GOLDEN_V1);
-    assert_eq!(blocks.len(), 1, "one world block");
-    assert_eq!(blocks[0].version, WORLD_SAVE_VERSION_V1);
-    let restored =
-        EngineWorld::load_body(blocks[0].version, &blocks[0].body).expect("the v1 body restores");
-    assert_eq!(
-        state_hash(restored.world()).expect("the restored world hashes"),
-        hash_after(world(), SAVE_TICK),
-        "the digest stored in the v1 body still verifies"
-    );
-    let resumed = hash_after(restored, TOTAL_TICKS - SAVE_TICK);
-    let uninterrupted = hash_after(world(), TOTAL_TICKS);
-    assert_eq!(
-        resumed, uninterrupted,
-        "a restored v1 continuation must match an uninterrupted run"
-    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]

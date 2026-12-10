@@ -486,7 +486,7 @@ impl RefFrame {
                 x: RING.x,
                 y: RING.y,
                 linear: RING.linear(),
-                size: RING.size,
+                size: Vec2::splat(RING.size),
                 team: RING.team,
             },
         }
@@ -501,7 +501,8 @@ impl RefFrame {
             prev_x: &self.prev_x,
             prev_y: &self.prev_y,
             linear: &self.linear,
-            size: &self.size,
+            width: &self.size,
+            height: &self.size,
             team: &self.team,
             texture: &self.texture,
             uv: &self.uv,

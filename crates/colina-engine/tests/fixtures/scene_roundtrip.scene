@@ -19,7 +19,6 @@
           "y_sort": true,
           "z": -5
         },
-        "SpriteSize": 200,
         "Team": 0,
         "Transform": {
           "scale": [
@@ -41,10 +40,11 @@
       "order": 0,
       "name": "Turret",
       "components": {
+        "Health": [
+          6,
+          6
+        ],
         "Monster": null,
-        "SpriteSize": {
-          "size": 16
-        },
         "Transform": {
           "rotation": 0.5,
           "translation": [

@@ -23,7 +23,7 @@ use bevy_ecs::prelude::*;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
+    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteRect, Team, Velocity,
 };
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer};
@@ -68,7 +68,7 @@ const fn copy_entry<T: Component + Clone>() -> CopyEntry {
 const COPY_TABLE: [CopyEntry; 16] = [
     copy_entry::<LocalTransform>(),
     copy_entry::<GlobalTransform>(),
-    copy_entry::<SpriteSize>(),
+    copy_entry::<SpriteRect>(),
     copy_entry::<Team>(),
     copy_entry::<Health>(),
     copy_entry::<Velocity>(),

@@ -43,6 +43,10 @@ impl LoadState {
     }
 }
 
+/// A ready asset's renderer binding: slot, region UV rectangles and region
+/// source pixel rectangles (all in row-major region order).
+pub type BindingRef<'a> = (u32, &'a [[f32; 4]], &'a [[u32; 4]]);
+
 #[derive(Clone, Debug, Default)]
 struct Entry {
     state: LoadState,
@@ -89,12 +93,19 @@ impl TextureLibrary {
         self.entries.get(&guid).and_then(|entry| entry.slot)
     }
 
-    /// Where a ready asset draws from — its slot and the region rectangles
-    /// its bake declared — for a caller that resolves an image every frame.
-    pub fn binding(&self, guid: AssetGuid) -> Option<(u32, &[[f32; 4]])> {
-        self.entries
-            .get(&guid)
-            .and_then(|entry| entry.slot.map(|slot| (slot, entry.regions.as_slice())))
+    /// Where a ready asset draws from — its slot, the region rectangles its
+    /// bake declared and their source pixel rectangles — for a caller that
+    /// resolves an image every frame.
+    pub fn binding(&self, guid: AssetGuid) -> Option<BindingRef<'_>> {
+        self.entries.get(&guid).and_then(|entry| {
+            entry.slot.map(|slot| {
+                (
+                    slot,
+                    entry.regions.as_slice(),
+                    entry.region_pixels.as_slice(),
+                )
+            })
+        })
     }
 
     pub fn error(&self, guid: AssetGuid) -> Option<&str> {
@@ -538,11 +549,21 @@ impl TextureLibrary {
     }
 
     /// The GUID-to-slot table ready assets contribute to the renderer binding,
-    /// with the region rectangles that came with each bake.
-    pub fn bindings(&self) -> impl Iterator<Item = (AssetGuid, u32, Vec<[f32; 4]>)> + '_ {
-        self.entries
-            .iter()
-            .filter_map(|(guid, entry)| entry.slot.map(|slot| (*guid, slot, entry.regions.clone())))
+    /// with the region UV rectangles and source pixel sizes that came with
+    /// each bake.
+    pub fn bindings(
+        &self,
+    ) -> impl Iterator<Item = (AssetGuid, u32, Vec<[f32; 4]>, Vec<[f32; 2]>)> + '_ {
+        self.entries.iter().filter_map(|(guid, entry)| {
+            entry.slot.map(|slot| {
+                let sizes = entry
+                    .region_pixels
+                    .iter()
+                    .map(|rect| [rect[2] as f32, rect[3] as f32])
+                    .collect();
+                (*guid, slot, entry.regions.clone(), sizes)
+            })
+        })
     }
 
     pub fn errors(&self) -> Vec<(AssetGuid, String)> {
@@ -755,7 +776,7 @@ mod tests {
         assert_eq!(library.slot(a), Some(1));
         assert_eq!(
             library.bindings().collect::<Vec<_>>(),
-            vec![(a, 1, Vec::new())]
+            vec![(a, 1, Vec::new(), vec![[1.0, 1.0]])]
         );
         assert!(
             library.begin(a).is_err(),
@@ -793,8 +814,8 @@ mod tests {
         let slot = library.finish(a, &sliced(), upload).expect("finish");
         let regions = library
             .bindings()
-            .find(|(guid, _, _)| *guid == a)
-            .map(|(_, _, regions)| regions)
+            .find(|(guid, _, _, _)| *guid == a)
+            .map(|(_, _, regions, _)| regions)
             .expect("binding");
         assert_eq!(regions, vec![[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 1.0, 0.5]]);
         assert_eq!(library.slot(a), Some(slot));
@@ -963,8 +984,9 @@ mod tests {
         assert_eq!(library.region_count(b), 1);
         let bindings: Vec<_> = library.bindings().collect();
         assert_eq!(bindings.len(), 2);
-        assert!(bindings.iter().all(|(_, slot, regions)| *slot == 1
+        assert!(bindings.iter().all(|(_, slot, regions, sizes)| *slot == 1
             && regions.len() == 1
+            && sizes.len() == 1
             && regions[0] != [0.0, 0.0, 1.0, 1.0]));
         assert_ne!(
             bindings[0].2, bindings[1].2,

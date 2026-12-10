@@ -23,6 +23,7 @@ use colina_asset::{
     BakedTexture, PackPng, TextureFilterSetting, TextureLibrary,
 };
 use colina_engine::component::ComponentRegistry;
+use colina_engine::components::Team;
 use colina_engine::identity::{EntityHandle, EntityId};
 use colina_engine::inspect;
 use colina_engine::play::{
@@ -33,7 +34,8 @@ use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, engine_anim, entity_hashes, AssetGuid, Camera2d, EditError, EntityHash,
     EntitySnapshot, GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload, SpriteTexture,
-    StatsPayload, TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    StatsPayload, StructureRev, TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll,
+    DEFAULT_SEED,
 };
 use glam::Vec2;
 use serde::Serialize;
@@ -193,7 +195,7 @@ fn performance_clock() -> Box<dyn FnMut() -> f64> {
 /// draws nothing.
 fn resolve_ui_image(textures: &TextureLibrary, image: &UiImage) -> Option<UiImageRef> {
     let guid = AssetGuid::parse(&image.asset).ok()?;
-    let Some((slot, regions)) = textures.binding(guid) else {
+    let Some((slot, regions, _)) = textures.binding(guid) else {
         return Some(UiImageRef {
             slot: 0,
             uv: FULL_UV,
@@ -429,7 +431,8 @@ impl EngineHost {
                     // slot hides the ring too; the selection itself stays.
                     Some(snap)
                         if selection_ring
-                            && snap.size > 0.0
+                            && snap.width > 0.0
+                            && snap.height > 0.0
                             && engine.entity_layer_visible(entity) =>
                     {
                         (
@@ -437,7 +440,7 @@ impl EngineHost {
                                 x: snap.x,
                                 y: snap.y,
                                 linear: engine.global_linear(entity).unwrap_or_default(),
-                                size: snap.size * 1.9,
+                                size: Vec2::new(snap.width * 1.9, snap.height * 1.9),
                                 team: SELECTION_TEAM,
                             }),
                             false,
@@ -796,8 +799,11 @@ impl EngineHost {
     /// so a staleness check would skip the update.
     fn apply_texture_slots(&mut self) {
         let mut slots = TextureSlots::new();
-        for (guid, slot, regions) in self.textures.bindings() {
-            slots.set_binding(guid, TextureBinding::with_regions(slot, regions));
+        for (guid, slot, regions, sizes) in self.textures.bindings() {
+            slots.set_binding(
+                guid,
+                TextureBinding::with_regions_and_sizes(slot, regions, sizes),
+            );
         }
         let mut engine = self.sim.engine.borrow_mut();
         engine.world_mut().insert_resource(slots);
@@ -1130,13 +1136,28 @@ impl EngineHost {
         })?;
         {
             let mut engine = self.sim.engine.borrow_mut();
-            let mut entity_mut = engine.world_mut().entity_mut(entity);
-            match binding {
-                Some((guid, region)) => {
-                    entity_mut.insert(SpriteTexture { guid, region });
+            let world = engine.world_mut();
+            // Team marks a sprite: binding a texture to a plain node brings it
+            // into the columns with the default side. The columns do not watch
+            // Team, so this path bumps the structure itself.
+            let adds_team = binding.is_some() && world.get::<Team>(entity).is_none();
+            {
+                let mut entity_mut = world.entity_mut(entity);
+                match binding {
+                    Some((guid, region)) => {
+                        entity_mut.insert(SpriteTexture { guid, region });
+                        if adds_team {
+                            entity_mut.insert(Team::default());
+                        }
+                    }
+                    None => {
+                        entity_mut.remove::<SpriteTexture>();
+                    }
                 }
-                None => {
-                    entity_mut.remove::<SpriteTexture>();
+            }
+            if adds_team {
+                if let Some(mut revision) = world.get_resource_mut::<StructureRev>() {
+                    revision.0 += 1;
                 }
             }
         }
@@ -2014,10 +2035,10 @@ impl EngineHost {
     }
 
     /// Bulk column-store snapshot (dual-channel data path): copy whole columns out in one
-    /// call — `{gen, count, x: Float64Array, y: Float64Array, team: Uint8Array,
-    /// texture: Uint32Array, uv: Float32Array (4 per row)}` — for the host scene views/charts
-    /// and the asset gates; on demand, not per frame (in-frame render uses the
-    /// wasm-internal path).
+    /// call — `{gen, count, x: Float64Array, y: Float64Array, width: Float32Array,
+    /// height: Float32Array, team: Uint8Array, texture: Uint32Array, uv: Float32Array
+    /// (4 per row)}` — for the host scene views/charts and the asset gates; on
+    /// demand, not per frame (in-frame render uses the wasm-internal path).
     pub fn soa_snapshot(&mut self) -> JsValue {
         let obj = js_sys::Object::new();
         let set = |k: &str, v: JsValue| {
@@ -2025,19 +2046,25 @@ impl EngineHost {
         };
         let sim = &mut self.sim;
         sim.with_sprite_columns(|cols| {
-            let n = cols.size.len();
+            let n = cols.width.len();
             set("count", JsValue::from_f64(n as f64));
             set("gen", JsValue::from_f64(cols.generation as f64));
             // view (zero-copy) + set (one memcpy in the JS engine) = stable snapshot, no per-element traffic
             // unsafe-reason: typed-array view dangling guard — window protocol: cols slices live inside
             // the closure, no wasm memory growth in the window (JS-side allocs only), set copies at once
-            let (x, y, team, texture) = unsafe {
+            let (x, y, width, height, team, texture) = unsafe {
                 let xv = js_sys::Float64Array::view(cols.x);
                 let x = js_sys::Float64Array::new_with_length(n as u32);
                 x.set(&xv, 0);
                 let yv = js_sys::Float64Array::view(cols.y);
                 let y = js_sys::Float64Array::new_with_length(n as u32);
                 y.set(&yv, 0);
+                let wv = js_sys::Float32Array::view(cols.width);
+                let width = js_sys::Float32Array::new_with_length(n as u32);
+                width.set(&wv, 0);
+                let hv = js_sys::Float32Array::view(cols.height);
+                let height = js_sys::Float32Array::new_with_length(n as u32);
+                height.set(&hv, 0);
                 let tv = js_sys::Uint8Array::view(cols.team);
                 let team = js_sys::Uint8Array::new_with_length(n as u32);
                 team.set(&tv, 0);
@@ -2045,7 +2072,7 @@ impl EngineHost {
                 let uv = js_sys::Uint32Array::view(&cols.texture[..tlen]);
                 let texture = js_sys::Uint32Array::new_with_length(tlen as u32);
                 texture.set(&uv, 0);
-                (x, y, team, texture)
+                (x, y, width, height, team, texture)
             };
             let mut uv = vec![0f32; n * 4];
             for (row, rect) in cols.uv.iter().take(n).enumerate() {
@@ -2053,6 +2080,8 @@ impl EngineHost {
             }
             set("x", x.into());
             set("y", y.into());
+            set("width", width.into());
+            set("height", height.into());
             set("team", team.into());
             set("texture", texture.into());
             set("uv", js_sys::Float32Array::from(uv.as_slice()).into());

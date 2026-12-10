@@ -1,10 +1,10 @@
 //! The surface-agnostic sprite renderer: one instanced quad pipeline, one
 //! camera uniform, the column-store packing and the letterbox draw rules.
 //!
-//! Every sprite is drawn as its `size` quad carried by the linear part of its
-//! global transform — the placement the host pick hit-tests. The quad samples
-//! a texture rectangle and multiplies it by a linear tint; solid sprites use a
-//! built-in 1x1 white texture, so the same pipeline paints both.
+//! Every sprite is drawn as its base pixel rectangle carried by the linear
+//! part of its global transform — the placement the host pick hit-tests. The
+//! quad samples a texture rectangle and multiplies it by a linear tint; solid
+//! sprites use a built-in 1x1 white texture, so the same pipeline paints both.
 //!
 //! Text is the same pipeline one step further: a host lays out glyph quads
 //! (`TextCols`) against its own glyph atlas, and the renderer packs them after
@@ -26,8 +26,9 @@ const CAMERA_BINDING: u32 = 0;
 const TEXTURE_BINDING: u32 = 0;
 const SAMPLER_BINDING: u32 = 1;
 const MAX_INSTANCES: u64 = 1 << 16;
-/// Floats per instance: centre (2), the two axis vectors (4), size (1), colour (4), uv (4).
-const INSTANCE_FLOATS: usize = 15;
+/// Floats per instance: centre (2), the two axis vectors (4), width and height
+/// (2), colour (4), uv (4).
+const INSTANCE_FLOATS: usize = 16;
 const STRIDE: u64 = INSTANCE_FLOATS as u64 * 4;
 /// Slot 0 is the built-in white texture every solid sprite samples.
 const DEFAULT_TEXTURE_SLOT: u32 = 0;
@@ -242,7 +243,7 @@ impl Renderer {
                         attributes: &wgpu::vertex_attr_array![
                             0 => Float32x2,
                             1 => Float32x4,
-                            2 => Float32,
+                            2 => Float32x2,
                             3 => Float32x4,
                             4 => Float32x4,
                         ],
@@ -566,8 +567,9 @@ impl Renderer {
         }
         // Defense in depth: clamp to aligned column lengths (mismatch draws fewer, never out-of-bounds panic)
         let n = cols
-            .size
+            .width
             .len()
+            .min(cols.height.len())
             .min(cols.x.len())
             .min(cols.y.len())
             .min(cols.linear.len())
@@ -649,7 +651,7 @@ impl Renderer {
                     x,
                     y,
                     cols.linear[row],
-                    cols.size[row],
+                    Vec2::new(cols.width[row], cols.height[row]),
                     color,
                     uv,
                 );
@@ -680,7 +682,7 @@ impl Renderer {
                     quad.x0 + width / 2.0,
                     quad.y0 + height / 2.0,
                     Mat2::from_cols(glam::Vec2::new(width, 0.0), glam::Vec2::new(0.0, height)),
-                    1.0,
+                    Vec2::ONE,
                     quad.color,
                     [
                         quad.atlas[0] / page_w,
@@ -954,14 +956,14 @@ fn make_texture(
     })
 }
 
-/// Append one instance: the quad of full `size` centred on `(x, y)`, its
-/// corners placed by `linear`, the global linear transform.
+/// Append one instance: the quad of full `size` (width, height) centred on
+/// `(x, y)`, its corners placed by `linear`, the global linear transform.
 fn push_instance(
     pack: &mut Vec<f32>,
     x: f32,
     y: f32,
     linear: Mat2,
-    size: f32,
+    size: Vec2,
     color: [f32; 4],
     uv: [f32; 4],
 ) {
@@ -972,7 +974,8 @@ fn push_instance(
         linear.x_axis.y,
         linear.y_axis.x,
         linear.y_axis.y,
-        size,
+        size.x,
+        size.y,
         color[0],
         color[1],
         color[2],
@@ -1021,13 +1024,14 @@ fn sprite_center(cols: &SpriteCols<'_>, row: usize, alpha: f32) -> (f32, f32) {
 }
 
 /// World-space offset from the entity position to the quad centre:
-/// `linear * ((0.5 - anchor) * size)`. A missing anchor row means the centre.
+/// `linear * ((0.5 - anchor) * size)` with `size` the row's width and height.
+/// A missing anchor row means the centre.
 fn anchor_offset(cols: &SpriteCols<'_>, row: usize) -> (f32, f32) {
     let anchor = cols.anchor.get(row).copied().unwrap_or([0.5, 0.5]);
     let offset = cols.linear[row]
         * glam::Vec2::new(
-            (0.5 - anchor[0]) * cols.size[row],
-            (0.5 - anchor[1]) * cols.size[row],
+            (0.5 - anchor[0]) * cols.width[row],
+            (0.5 - anchor[1]) * cols.height[row],
         );
     (offset.x, offset.y)
 }
@@ -1116,7 +1120,8 @@ fn build_cull_index(
             continue;
         }
         let (x, y) = sprite_center(cols, row, alpha);
-        if !sprite_culled(x, y, cols.linear[row], cols.size[row], rect) {
+        let size = Vec2::new(cols.width[row], cols.height[row]);
+        if !sprite_culled(x, y, cols.linear[row], size, rect) {
             out.push(packed);
         }
     }
@@ -1126,7 +1131,7 @@ fn build_cull_index(
 /// transformed quad's axis-aligned box (conservative for rotation, mirror and
 /// shear), so a quad that can touch the frame is never dropped; a transform
 /// that is not finite is drawn rather than silently lost.
-fn sprite_culled(x: f32, y: f32, linear: Mat2, size: f32, rect: WorldRect) -> bool {
+fn sprite_culled(x: f32, y: f32, linear: Mat2, size: Vec2, rect: WorldRect) -> bool {
     if !(x.is_finite() && y.is_finite() && size.is_finite()) {
         return false;
     }
@@ -1136,8 +1141,8 @@ fn sprite_culled(x: f32, y: f32, linear: Mat2, size: f32, rect: WorldRect) -> bo
         return false;
     }
     let half = size.abs() * 0.5;
-    let extent_x = (x_axis.x.abs() + y_axis.x.abs()) * half;
-    let extent_y = (x_axis.y.abs() + y_axis.y.abs()) * half;
+    let extent_x = x_axis.x.abs() * half.x + y_axis.x.abs() * half.y;
+    let extent_y = x_axis.y.abs() * half.x + y_axis.y.abs() * half.y;
     x + extent_x < rect.left
         || x - extent_x > rect.right
         || y + extent_y < rect.top
@@ -1221,7 +1226,8 @@ mod tests {
             prev_x,
             prev_y,
             linear,
-            size,
+            width: size,
+            height: size,
             team,
             texture: &[],
             uv: &[],
@@ -1387,23 +1393,23 @@ mod tests {
     fn culling_drops_only_quads_wholly_outside() {
         let rect = arena();
         assert!(
-            !sprite_culled(50.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            !sprite_culled(50.0, 50.0, Mat2::IDENTITY, Vec2::splat(10.0), rect),
             "a centred quad is visible"
         );
         assert!(
-            !sprite_culled(95.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            !sprite_culled(95.0, 50.0, Mat2::IDENTITY, Vec2::splat(10.0), rect),
             "touching the edge is visible"
         );
         assert!(
-            !sprite_culled(0.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            !sprite_culled(0.0, 50.0, Mat2::IDENTITY, Vec2::splat(10.0), rect),
             "straddling the edge is visible"
         );
         assert!(
-            sprite_culled(110.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            sprite_culled(110.0, 50.0, Mat2::IDENTITY, Vec2::splat(10.0), rect),
             "wholly right is out"
         );
         assert!(
-            sprite_culled(50.0, -20.0, Mat2::IDENTITY, 10.0, rect),
+            sprite_culled(50.0, -20.0, Mat2::IDENTITY, Vec2::splat(10.0), rect),
             "wholly above is out"
         );
     }
@@ -1415,26 +1421,26 @@ mod tests {
         // upright quad of the same size reaches 10 px and would be culled.
         let turned = Mat2::from_angle(std::f32::consts::FRAC_PI_4);
         assert!(
-            !sprite_culled(111.0, 50.0, turned, 20.0, rect),
+            !sprite_culled(111.0, 50.0, turned, Vec2::splat(20.0), rect),
             "the turned corner reaches into the frame"
         );
         assert!(
-            sprite_culled(111.0, 50.0, Mat2::IDENTITY, 20.0, rect),
+            sprite_culled(111.0, 50.0, Mat2::IDENTITY, Vec2::splat(20.0), rect),
             "the upright quad of the same size is outside"
         );
         // Twice as wide, half as tall: the width reaches the frame, the
         // upright square of the same size does not.
         let stretched = Mat2::from_diagonal(Vec2::new(2.0, 0.5));
         assert!(
-            !sprite_culled(108.0, 50.0, stretched, 10.0, rect),
+            !sprite_culled(108.0, 50.0, stretched, Vec2::splat(10.0), rect),
             "the stretched arm reaches into the frame"
         );
         assert!(
-            sprite_culled(108.0, 50.0, Mat2::IDENTITY, 10.0, rect),
+            sprite_culled(108.0, 50.0, Mat2::IDENTITY, Vec2::splat(10.0), rect),
             "the upright quad of the same size is outside"
         );
         assert!(
-            !sprite_culled(f32::NAN, 50.0, Mat2::IDENTITY, 10.0, rect),
+            !sprite_culled(f32::NAN, 50.0, Mat2::IDENTITY, Vec2::splat(10.0), rect),
             "an unusable transform is drawn, never silently dropped"
         );
     }

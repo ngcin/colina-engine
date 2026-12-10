@@ -19,9 +19,9 @@ pub fn player(x: f32, y: f32) -> impl Scene {
             rotation: { 0.0f32 },
             scale: { Vec2::ONE }
         }
+        SpriteRect { width: { 24.0f32 }, height: { 24.0f32 } }
         Velocity(Vec2::ZERO)
         Team(0)
-        SpriteSize(24.0)
         Player
         Health(100.0, 100.0)
         Children [ Hitbox ]
@@ -36,9 +36,9 @@ pub fn monster(x: f32, y: f32) -> impl Scene {
             rotation: { 0.0f32 },
             scale: { Vec2::ONE }
         }
+        SpriteRect { width: { 14.0f32 }, height: { 14.0f32 } }
         Velocity({ Vec2::new(-24.0, 18.0) })
         Team(1)
-        SpriteSize(14.0)
         Monster
         Health(6.0, 6.0)
         Children [ Hitbox ]

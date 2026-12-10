@@ -510,7 +510,6 @@ const SCENE: &str = r#"{
           "set": "00000000-0000-0000-0000-000000000a11",
           "speed": 100
         },
-        "SpriteSize": 64,
         "SpriteTexture": {
           "guid": "00000000-0000-0000-0000-0000000a11ce",
           "region": 0
@@ -533,7 +532,6 @@ const SCENE: &str = r#"{
         "Animator": {
           "clip": "00000000-0000-0000-0000-000000000c11"
         },
-        "SpriteSize": 16,
         "Transform": {
           "translation": [
             0,
@@ -552,7 +550,6 @@ const SCENE: &str = r#"{
           "clip": "not-a-uuid",
           "speed": 9999
         },
-        "SpriteSize": 16,
         "Transform": {
           "translation": [
             8,
@@ -571,7 +568,6 @@ const SCENE: &str = r#"{
           "clip": "00000000-0000-0000-0000-000000000c11",
           "set": 7
         },
-        "SpriteSize": 16,
         "Transform": {
           "translation": [
             16,
