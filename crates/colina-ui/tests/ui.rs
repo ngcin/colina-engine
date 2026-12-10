@@ -3,7 +3,7 @@
 use colina_ui::{
     IconBox, PaintQuad, PaintTexture, UiColor, UiContent, UiEdges, UiImage, UiImageRef, UiInset,
     UiNode, UiNodeAdd, UiSpan, UiStylePatch, UiText, UiTextOut, UiTextSize, UiTextSpec, UiTree,
-    UiVal, MAX_ICONS, MAX_LABELS, MAX_NODES, MAX_QUADS, MAX_SPANS,
+    UiVal, MAX_ICONS, MAX_LABELS, MAX_LABEL_TEXT_BYTES, MAX_NODES, MAX_QUADS, MAX_SPANS,
 };
 
 /// Kept in step with the tree's `MAX_ERRORS`, which the crate does not
@@ -680,6 +680,81 @@ fn label_and_span_limits_refuse_the_payload() {
             },
         )
         .expect("icon limit exactly");
+}
+
+#[test]
+fn label_text_past_the_byte_cap_is_refused_and_leaves_the_tree_as_it_was() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    let at_cap = "x".repeat(MAX_LABEL_TEXT_BYTES);
+    add_label(&mut tree, 1, 0, label_style(), &at_cap);
+    let mut text = FakeText::new();
+    tree.layout(&mut text);
+    assert_eq!(tree.counts().nodes, 1);
+    assert!(tree.errors().is_empty());
+
+    let over = "y".repeat(MAX_LABEL_TEXT_BYTES + 1);
+    let error = tree
+        .add(
+            UiNode(2),
+            UiNode(0),
+            UiNodeAdd {
+                text: Some(UiContent::Plain(over.clone())),
+                ..UiNodeAdd::default()
+            },
+        )
+        .unwrap_err();
+    assert!(error.is_ascii(), "English error: {error}");
+    assert!(error.contains("bytes"), "the error names the cap: {error}");
+    assert_eq!(tree.counts().nodes, 1, "the refused node left nothing");
+    assert_eq!(tree.rect(UiNode(2)), None);
+    assert!(tree.set_text(UiNode(1), UiContent::Plain(over)).is_err());
+
+    // The cap is the label's total, not one span: two spans that each fit
+    // are refused together.
+    let half = MAX_LABEL_TEXT_BYTES / 2 + 1;
+    let spans = vec![
+        UiSpan::Text {
+            text: "a".repeat(half),
+            px: None,
+            color: None,
+        },
+        UiSpan::Text {
+            text: "b".repeat(half),
+            px: None,
+            color: None,
+        },
+    ];
+    assert!(tree.set_text(UiNode(1), UiContent::Spans(spans)).is_err());
+
+    // The refused edits changed nothing: a forced re-layout measures the
+    // string the label was added with.
+    tree.set_style(UiNode(1), patch(serde_json::json!({ "color": "#FFFFFF" })))
+        .expect("a valid style still applies");
+    tree.layout(&mut text);
+    assert_eq!(
+        text.seen.last().map(Vec::len),
+        Some(1),
+        "the label still has its original span"
+    );
+    match &text.seen.last().unwrap()[0] {
+        UiSpan::Text { text, .. } => assert_eq!(text, &at_cap),
+        span => panic!("expected the original text span, got {span:?}"),
+    }
+    assert_eq!(tree.rect(UiNode(1)), Some([0.0, 0.0, 200.0, 10.0]));
+}
+
+#[test]
+fn a_pixel_length_past_the_layout_cap_is_refused() {
+    use colina_ui::UiKind;
+    fn check(value: serde_json::Value) -> bool {
+        patch(value).check(UiKind::Panel).is_ok()
+    }
+    assert!(!check(serde_json::json!({ "width": 3.4e38 })));
+    assert!(!check(serde_json::json!({ "width": 1_048_577 })));
+    assert!(!check(serde_json::json!({ "inset": [3.4e38, 0, 0, 0] })));
+    assert!(check(serde_json::json!({ "width": 1_048_576 })));
+    assert!(check(serde_json::json!({ "width": 320, "height": 180 })));
 }
 
 #[test]

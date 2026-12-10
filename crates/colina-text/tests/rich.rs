@@ -1,6 +1,7 @@
 //! Rich-label layout: span tints and sizes, wrapping, measurement, inline
 //! icon boxes and argument errors, on real font bytes and without a GPU.
 
+use colina_engine::MAX_LABEL_TEXT_BYTES;
 use colina_text::{
     layout_rich, measure_rich, Align, FaceId, Faces, GlyphAtlas, RichLayout, RichSpan, RichStyle,
     MAX_INLINE_ICONS,
@@ -545,6 +546,30 @@ fn a_scaled_size_past_the_glyph_cap_is_refused() {
     assert_eq!(out.glyphs.len(), 2);
     assert_eq!(out.skipped, 0);
     assert_eq!(atlas.rasterized(), 2);
+}
+
+#[test]
+fn text_up_to_the_byte_cap_lays_out_and_one_byte_past_is_refused() {
+    let (mut faces, face) = loaded();
+    let half = MAX_LABEL_TEXT_BYTES / 2;
+    let first = "a".repeat(half);
+    let second = "b".repeat(half);
+    let at_cap = [text(&first, 16.0, [1.0; 4]), text(&second, 16.0, [1.0; 4])];
+    let size = measure_rich(&mut faces, face, &at_cap, &style(), None)
+        .expect("text that sums to the byte cap is accepted");
+    assert!(size.width > 0.0 && size.height > 0.0);
+
+    // The cap counts the whole label, not one span: either span alone is
+    // under it.
+    let second_over = format!("{second}c");
+    let over = [
+        text(&first, 16.0, [1.0; 4]),
+        text(&second_over, 16.0, [1.0; 4]),
+    ];
+    let error = measure_rich(&mut faces, face, &over, &style(), None)
+        .expect_err("one byte past the cap is refused");
+    assert!(error.is_ascii(), "English error: {error}");
+    assert!(error.contains("bytes"), "the error names the cap: {error}");
 }
 
 #[test]

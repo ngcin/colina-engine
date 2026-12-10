@@ -25,6 +25,9 @@ pub const MAX_DEPTH: usize = 32;
 pub const MAX_LABELS: usize = 256;
 /// Spans in one label.
 pub const MAX_SPANS: usize = 64;
+/// Bytes of text one label holds, across all of its spans. The value the
+/// engine and the text stack use; this crate is a leaf and names it here.
+pub const MAX_LABEL_TEXT_BYTES: usize = 64 * 1024;
 /// Icon spans in one label.
 pub const MAX_ICONS: usize = 16;
 /// Quads one paint produces, glyph quads included.
@@ -130,6 +133,8 @@ pub struct UiTree {
     taffy: TaffyTree<usize>,
     root: NodeId,
     nodes: Vec<Node>,
+    /// Slots in `nodes` whose node was removed; the next add reuses one.
+    free: Vec<usize>,
     by_id: HashMap<UiNode, usize>,
     /// Every id this tree has taken, live or removed.
     used: HashSet<UiNode>,
@@ -158,6 +163,7 @@ impl UiTree {
             taffy,
             root,
             nodes: Vec::new(),
+            free: Vec::new(),
             by_id: HashMap::new(),
             used: HashSet::new(),
             root_children: Vec::new(),
@@ -223,9 +229,11 @@ impl UiTree {
             Ok(content) => content,
             Err(error) => return self.reject(error),
         };
+        let slot = self.free.last().copied();
+        let index = slot.unwrap_or(self.nodes.len());
         let style = taffy_style(&add.style, kind);
         let taffy_node = match kind {
-            UiKind::Label => self.taffy.new_leaf_with_context(style, self.nodes.len()),
+            UiKind::Label => self.taffy.new_leaf_with_context(style, index),
             _ => self.taffy.new_leaf(style),
         };
         let taffy_node = match taffy_node {
@@ -240,8 +248,7 @@ impl UiTree {
             let _ = self.taffy.remove(taffy_node);
             return self.reject(format!("layout child: {error}"));
         }
-        let index = self.nodes.len();
-        self.nodes.push(Node {
+        let node = Node {
             id,
             parent,
             taffy: taffy_node,
@@ -255,7 +262,14 @@ impl UiTree {
             visible: false,
             laid_out: false,
             text_failed: false,
-        });
+        };
+        if let Some(slot) = slot {
+            let popped = self.free.pop();
+            debug_assert_eq!(popped, Some(slot), "the peeked slot is still free");
+            self.nodes[slot] = node;
+        } else {
+            self.nodes.push(node);
+        }
         match parent_index {
             None => self.root_children.push(id),
             Some(parent_index) => self.nodes[parent_index].children.push(id),
@@ -770,6 +784,9 @@ impl UiTree {
         self.nodes[index].visible = false;
         self.nodes[index].laid_out = false;
         self.nodes[index].text_failed = false;
+        // The slot is empty: the next add reuses it, so churn does not grow
+        // `nodes` without bound.
+        self.free.push(index);
     }
 
     /// Read every laid-out node's screen rectangle from taffy, update the
@@ -1387,11 +1404,12 @@ fn normalize_text(text: &str) -> String {
         .collect()
 }
 
-/// A label's content with every text run normalized and the span limits
-/// enforced.
+/// A label's content with every text run normalized and the span and text
+/// byte limits enforced.
 fn prepare_label(content: UiContent) -> Result<Vec<UiSpan>, String> {
     let spans = match content {
         UiContent::Plain(text) => {
+            check_label_text_bytes(text.len())?;
             return Ok(vec![UiSpan::Text {
                 text: normalize_text(&text),
                 px: None,
@@ -1404,6 +1422,7 @@ fn prepare_label(content: UiContent) -> Result<Vec<UiSpan>, String> {
         return Err(format!("a label holds at most {MAX_SPANS} spans"));
     }
     let mut icons = 0;
+    let mut text_bytes = 0usize;
     let mut out = Vec::with_capacity(spans.len());
     for span in spans {
         match span {
@@ -1418,6 +1437,7 @@ fn prepare_label(content: UiContent) -> Result<Vec<UiSpan>, String> {
                         return Err("span color: color channels must be finite".to_owned());
                     }
                 }
+                text_bytes = text_bytes.saturating_add(text.len());
                 out.push(UiSpan::Text {
                     text: normalize_text(&text),
                     px,
@@ -1434,10 +1454,22 @@ fn prepare_label(content: UiContent) -> Result<Vec<UiSpan>, String> {
             }
         }
     }
+    check_label_text_bytes(text_bytes)?;
     if icons > MAX_ICONS {
         return Err(format!("a label holds at most {MAX_ICONS} icon spans"));
     }
     Ok(out)
+}
+
+/// Whether `bytes` fits one label's text budget.
+fn check_label_text_bytes(bytes: usize) -> Result<(), String> {
+    if bytes > MAX_LABEL_TEXT_BYTES {
+        Err(format!(
+            "a label holds at most {MAX_LABEL_TEXT_BYTES} bytes of text, got {bytes}"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// Record an error, dropping the oldest once the cap is reached.
@@ -1538,11 +1570,111 @@ fn physical_rect(rect: [f32; 4], scale: f32) -> [f32; 4] {
     ]
 }
 
+/// The intersection of two `x0, y0, x1, y1` boxes. Boxes that do not
+/// overlap (inverted on either axis) collapse to a zero-area box at the
+/// corner they would share, never to a negative width or height that a
+/// paint quad or a clip would carry.
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [
-        a[0].max(b[0]),
-        a[1].max(b[1]),
-        a[2].min(b[2]),
-        a[3].min(b[3]),
-    ]
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[2].min(b[2]);
+    let y1 = a[3].min(b[3]);
+    if x1 < x0 || y1 < y0 {
+        [x0, y0, x0, y0]
+    } else {
+        [x0, y0, x1, y1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{intersect, UiNode, UiTree};
+    use crate::style::UiNodeAdd;
+    use crate::text::{UiContent, UiText, UiTextOut, UiTextSize, UiTextSpec};
+
+    #[test]
+    fn an_inverted_intersection_collapses_to_zero_area() {
+        assert_eq!(
+            intersect([0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]),
+            [20.0, 20.0, 20.0, 20.0],
+            "disjoint on both axes"
+        );
+        assert_eq!(
+            intersect([20.0, 0.0, 30.0, 10.0], [0.0, 0.0, 10.0, 10.0]),
+            [20.0, 0.0, 20.0, 0.0],
+            "disjoint on x only"
+        );
+        assert_eq!(
+            intersect([0.0, 20.0, 10.0, 30.0], [0.0, 0.0, 10.0, 10.0]),
+            [0.0, 20.0, 0.0, 20.0],
+            "disjoint on y only"
+        );
+        assert_eq!(
+            intersect([0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 20.0, 20.0]),
+            [5.0, 5.0, 10.0, 10.0],
+            "an overlapping pair is unchanged"
+        );
+    }
+
+    #[test]
+    fn churn_reuses_freed_slots_and_keeps_the_node_vec_bounded() {
+        struct FixedText;
+
+        impl UiText for FixedText {
+            fn measure(
+                &mut self,
+                _text: &UiTextSpec<'_>,
+                _max_width: Option<f32>,
+            ) -> Result<UiTextSize, String> {
+                Ok(UiTextSize {
+                    width: 50.0,
+                    height: 10.0,
+                })
+            }
+
+            fn paint(
+                &mut self,
+                _text: &UiTextSpec<'_>,
+                _max_width: Option<f32>,
+                _origin: (f32, f32),
+                _scale: f32,
+                _out: UiTextOut<'_>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let rounds = 1usize << 12;
+        let mut tree = UiTree::new();
+        tree.set_viewport(100.0, 100.0);
+        for id in 1..=rounds {
+            let id = UiNode(id as u32);
+            tree.add(id, UiNode(0), UiNodeAdd::default())
+                .expect("panel added");
+            assert!(tree.remove(id));
+        }
+        assert_eq!(tree.counts().nodes, 0);
+        assert!(
+            tree.nodes.len() <= 4,
+            "churn reuses freed slots, got {} slots",
+            tree.nodes.len()
+        );
+
+        // The reused slot must stay consistent with the taffy context: a
+        // label laid out from it measures its own slot, not a stale index.
+        let id = UiNode(rounds as u32 + 1);
+        tree.add(
+            id,
+            UiNode(0),
+            UiNodeAdd {
+                text: Some(UiContent::Plain("x".to_owned())),
+                ..UiNodeAdd::default()
+            },
+        )
+        .expect("a label reuses a freed slot");
+        let mut text = FixedText;
+        tree.layout(&mut text);
+        assert_eq!(tree.rect(id), Some([0.0, 0.0, 100.0, 10.0]));
+        assert_eq!(tree.counts().labels, 1);
+    }
 }
