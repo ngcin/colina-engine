@@ -22,7 +22,7 @@ use cosmic_text::{
     Style, Weight, Wrap,
 };
 
-use crate::atlas::{GlyphAtlas, GlyphDraw};
+use crate::atlas::{GlyphAtlas, GlyphDraw, MAX_GLYPH_PX};
 use crate::faces::{FaceId, Faces, PLACEHOLDER_FAMILY};
 use crate::layout::is_paragraph_break;
 
@@ -257,7 +257,11 @@ fn shape_label(
 
     let base_size = base_px * scale;
     let base_line = base_size * style.line_height;
-    if !base_size.is_finite() || !base_line.is_finite() || base_line <= 0.0 {
+    if !base_size.is_finite()
+        || base_size > MAX_GLYPH_PX
+        || !base_line.is_finite()
+        || base_line <= 0.0
+    {
         return Err(format!(
             "label size {base_px} at scale {scale} is out of range"
         ));
@@ -288,7 +292,7 @@ fn shape_label(
                 }
                 let px = px * scale;
                 let line = px * style.line_height;
-                if !px.is_finite() || !line.is_finite() || line <= 0.0 {
+                if !px.is_finite() || px > MAX_GLYPH_PX || !line.is_finite() || line <= 0.0 {
                     return Err(format!(
                         "span {span_index} text size at scale {scale} is out of range"
                     ));
@@ -319,7 +323,7 @@ fn shape_label(
                 };
                 let size = size * scale;
                 let line = size * style.line_height;
-                if !size.is_finite() || !line.is_finite() || line <= 0.0 {
+                if !size.is_finite() || size > MAX_GLYPH_PX || !line.is_finite() || line <= 0.0 {
                     return Err(format!(
                         "span {span_index} icon size at scale {scale} is out of range"
                     ));
