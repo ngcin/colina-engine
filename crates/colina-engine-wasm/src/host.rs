@@ -827,13 +827,29 @@ impl EngineHost {
     }
 
     /// Rebuild the generated asset index from `[{path, meta}]` rows with the
-    /// same Rust parser the rest of the pipeline trusts, and keep it: the next
+    /// same Rust parser the rest of the pipeline trusts, keep it, and install
+    /// the sprite key table derived from it into the active world. The next
     /// `load_clips` resolves every clip's frames against it. Returns JSON text
     /// `{assets:[{path,guid,kind,filter,atlas:{columns,rows,names},pack}],errors:[…]}`;
-    /// malformed input degrades to an error list and leaves the kept index as
-    /// it was, never a throw.
+    /// malformed input degrades to an error list and leaves the kept index and
+    /// key table as they were, never a throw.
     pub fn rebuild_asset_index(&mut self, entries_json: &str) -> String {
-        self.clips.rebuild_index(entries_json)
+        let report = self.clips.rebuild_index(entries_json);
+        self.apply_sprite_keys();
+        report
+    }
+
+    /// Put the host's sprite key table into the active world. The table derives
+    /// from the asset index, so it changes only when the index does; a world
+    /// swap installs a world without it, exactly as it does without the texture
+    /// slots.
+    fn apply_sprite_keys(&mut self) {
+        let keys = self.clips.sprite_keys();
+        self.sim
+            .engine
+            .borrow_mut()
+            .world_mut()
+            .insert_resource(keys);
     }
 
     /// A fresh clip `.meta` text: format/version, a new UUID v7 and the
@@ -894,15 +910,21 @@ impl EngineHost {
         self.clips.set_report()
     }
 
-    /// Put the host's clips and animation sets into the active world. A world
-    /// swap — scene load or reset, play enter or exit — installs a world
-    /// without them, exactly as it does without the texture slots.
+    /// Put the host's clips, animation sets and sprite key table into the
+    /// active world. A world swap — scene load or reset, play enter or exit —
+    /// installs a world without them, exactly as it does without the texture
+    /// slots.
     fn apply_clip_table(&mut self) {
-        let (table, sets) = (self.clips.table(), self.clips.set_table());
+        let (table, sets, keys) = (
+            self.clips.table(),
+            self.clips.set_table(),
+            self.clips.sprite_keys(),
+        );
         let mut engine = self.sim.engine.borrow_mut();
         let world = engine.world_mut();
         world.insert_resource(table);
         world.insert_resource(sets);
+        world.insert_resource(keys);
     }
 
     /// Import one PNG into baked bytes (the body of a `.baked` file). `filter`
@@ -1712,7 +1734,7 @@ impl EngineHost {
                 }
             }
         };
-        let world = match self.sim.engine.borrow().snapshot_world() {
+        let mut world = match self.sim.engine.borrow().snapshot_world() {
             Ok(world) => world,
             Err(error) => {
                 return play_failure_json(&PlayFailure {
@@ -1721,6 +1743,11 @@ impl EngineHost {
                 })
             }
         };
+        // The session's script top level runs inside `AppSim::resume` and may
+        // already call `engine.spawn_sprite`; the key table must be in the
+        // session world before that. Everything else the host installs can
+        // wait until after the resume.
+        world.world_mut().insert_resource(self.clips.sprite_keys());
         // The audited count and the soft limit describe the world the session
         // actually runs, not the parked authoring world.
         let entities = entry.len();

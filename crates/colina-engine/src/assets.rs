@@ -11,8 +11,15 @@ use std::sync::Arc;
 
 use bevy_ecs::prelude::*;
 
+use crate::anim::KeyedTable;
 use crate::components::SpriteRect;
 use crate::identity::AssetGuid;
+
+/// Longest accepted project-relative sprite path, in bytes.
+pub const MAX_SPRITE_PATH_BYTES: usize = 240;
+
+/// Longest accepted sprite region name, in bytes.
+pub const MAX_SPRITE_REGION_BYTES: usize = 64;
 
 /// Texture an entity draws, by asset identity.
 ///
@@ -211,5 +218,208 @@ impl FromIterator<(AssetGuid, TextureBinding)> for TextureSlots {
             slots.set_binding(guid, binding);
         }
         slots
+    }
+}
+
+/// One sheet's script keys: how many row-major cells its importer grid has
+/// (`1` for an unsliced image) and the names of the cells that carry one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpriteKeys {
+    cells: u32,
+    names: Vec<String>,
+}
+
+/// Runtime sprite key table: a texture path maps to a GUID and a region name
+/// to a row-major cell, exactly as the `.meta` sidecars a host scanned
+/// declared them.
+///
+/// Host-owned like [`TextureSlots`]: it derives from the asset index, enters
+/// no digest, snapshot or save, and the host reinstalls it into whichever
+/// world is active. A world without the table refuses every
+/// [`crate::world::EngineWorld::spawn_sprite`] call.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpriteKeyTable(KeyedTable<SpriteKeys>);
+
+impl SpriteKeyTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add or replace one sheet, keyed by its project-relative `path`, under
+    /// the same one-partner rule as [`crate::ClipTable::insert`].
+    pub fn insert(
+        &mut self,
+        guid: AssetGuid,
+        path: impl Into<String>,
+        cells: u32,
+        names: Vec<String>,
+    ) {
+        self.0.insert(guid, path, SpriteKeys { cells, names });
+    }
+
+    /// Drop one sheet and its path key; `false` when the table did not have it.
+    pub fn remove(&mut self, guid: AssetGuid) -> bool {
+        self.0.remove(guid)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The sprite a project-relative `path` and region name address: the
+    /// sheet's GUID and the row-major cell number.
+    ///
+    /// An empty region names the whole image and is accepted only on an
+    /// unsliced sheet; on a grid it is refused, because cell 0 is the
+    /// top-left tile and not the image. A non-empty name matches one entry of
+    /// the sheet's name list exactly and answers its position in that list.
+    /// Every refusal is an English reason and never a partial result.
+    pub fn resolve(&self, path: &str, region: &str) -> Result<SpriteTexture, String> {
+        if path.is_empty() {
+            return Err("the texture path is empty".to_owned());
+        }
+        if path.len() > MAX_SPRITE_PATH_BYTES {
+            return Err(format!(
+                "the texture path is {} bytes (limit {MAX_SPRITE_PATH_BYTES})",
+                path.len()
+            ));
+        }
+        if region.len() > MAX_SPRITE_REGION_BYTES {
+            return Err(format!(
+                "the region name is {} bytes (limit {MAX_SPRITE_REGION_BYTES})",
+                region.len()
+            ));
+        }
+        let guid = self
+            .0
+            .guid_of(path)
+            .ok_or_else(|| format!("{path:?} is not a texture in this project"))?;
+        let Some(keys) = self.0.get(guid) else {
+            return Err(format!("{path:?} has no key entry"));
+        };
+        let region = if region.is_empty() {
+            if keys.cells > 1 {
+                return Err(format!(
+                    "{path:?} is sliced into {} cells, so an empty region names no image",
+                    keys.cells
+                ));
+            }
+            0
+        } else {
+            keys.names
+                .iter()
+                .position(|name| !name.is_empty() && name == region)
+                .ok_or_else(|| format!("{path:?} has no region named {region:?}"))?
+                as u32
+        };
+        Ok(SpriteTexture { guid, region })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guid(value: u128) -> AssetGuid {
+        AssetGuid::from_u128(value)
+    }
+
+    fn table() -> SpriteKeyTable {
+        let mut table = SpriteKeyTable::new();
+        table.insert(guid(1), "assets/plain.png", 1, Vec::new());
+        table.insert(
+            guid(2),
+            "assets/items.png",
+            4,
+            vec!["gem".to_owned(), String::new(), "coin".to_owned()],
+        );
+        table
+    }
+
+    #[test]
+    fn resolve_names_a_sheet_and_a_row_major_cell() {
+        let table = table();
+        assert_eq!(
+            table.resolve("assets/items.png", "coin").unwrap(),
+            SpriteTexture {
+                guid: guid(2),
+                region: 2
+            }
+        );
+        assert_eq!(
+            table.resolve("assets/items.png", "gem").unwrap(),
+            SpriteTexture {
+                guid: guid(2),
+                region: 0
+            }
+        );
+        assert_eq!(
+            table.resolve("assets/plain.png", "").unwrap(),
+            SpriteTexture {
+                guid: guid(1),
+                region: 0
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_refuses_an_empty_region_on_a_grid_and_unknown_names() {
+        let table = table();
+        let sliced = table.resolve("assets/items.png", "").unwrap_err();
+        assert!(sliced.contains("sliced into 4 cells"), "{sliced}");
+        let unknown = table.resolve("assets/items.png", "jump").unwrap_err();
+        assert!(unknown.contains("no region named \"jump\""), "{unknown}");
+    }
+
+    #[test]
+    fn resolve_refuses_an_unknown_path_and_oversized_arguments() {
+        let table = table();
+        let missing = table.resolve("assets/none.png", "gem").unwrap_err();
+        assert!(missing.contains("assets/none.png"), "{missing}");
+        assert!(table.resolve("", "gem").is_err());
+
+        let long_path = "a".repeat(MAX_SPRITE_PATH_BYTES + 1);
+        let reason = table.resolve(&long_path, "gem").unwrap_err();
+        assert!(
+            reason.contains(&format!("{} bytes", MAX_SPRITE_PATH_BYTES + 1))
+                && reason.contains(&format!("limit {MAX_SPRITE_PATH_BYTES}")),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains(&long_path),
+            "an oversized path is never echoed"
+        );
+
+        let long_region = "r".repeat(MAX_SPRITE_REGION_BYTES + 1);
+        let reason = table.resolve("assets/items.png", &long_region).unwrap_err();
+        assert!(
+            reason.contains(&format!("{} bytes", MAX_SPRITE_REGION_BYTES + 1))
+                && reason.contains(&format!("limit {MAX_SPRITE_REGION_BYTES}")),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains(&long_region),
+            "an oversized region name is never echoed"
+        );
+    }
+
+    #[test]
+    fn the_table_drops_a_sheet_and_clears() {
+        let mut table = table();
+        assert!(!table.is_empty());
+        assert!(table.remove(guid(2)));
+        assert!(!table.remove(guid(2)));
+        assert!(table.resolve("assets/items.png", "gem").is_err());
+        assert_eq!(table.len(), 1);
+        table.clear();
+        assert!(table.is_empty());
     }
 }

@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use colina_engine::AssetGuid;
+use colina_engine::{AssetGuid, SpriteKeyTable};
 
-use crate::meta::{parse_meta, TextureImportSettings};
+use crate::meta::{parse_meta, TextureImportSettings, KIND_TEXTURE};
 
 /// One indexed asset.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,12 +96,36 @@ impl AssetIndex {
     pub fn iter(&self) -> impl Iterator<Item = &IndexedAsset> + '_ {
         self.by_path.values()
     }
+
+    /// The script key table a host installs: every texture asset keyed by its
+    /// project-relative path, with its row-major cell count (`1` without a
+    /// grid) and the region names its sidecar declared. A clip or `.ani` row
+    /// is not a sprite sheet and is skipped.
+    pub fn sprite_keys(&self) -> SpriteKeyTable {
+        let mut table = SpriteKeyTable::new();
+        for asset in self.iter() {
+            if asset.kind != KIND_TEXTURE {
+                continue;
+            }
+            let atlas = asset
+                .import
+                .as_ref()
+                .and_then(|import| import.atlas.as_ref());
+            let (cells, names) = match atlas {
+                Some(atlas) => (atlas.grid.columns * atlas.grid.rows, atlas.names.clone()),
+                None => (1, Vec::new()),
+            };
+            table.insert(asset.guid, asset.path.clone(), cells, names);
+        }
+        table
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::meta::{write_meta, AssetMeta, AtlasGrid, AtlasSettings, TextureFilterSetting};
+    use colina_engine::SpriteTexture;
 
     fn meta(guid: u128) -> String {
         write_meta(&AssetMeta::texture(
@@ -155,6 +179,63 @@ mod tests {
             rebuild.errors[0].contains("atlas grid"),
             "{:?}",
             rebuild.errors
+        );
+    }
+
+    #[test]
+    fn sprite_keys_cover_texture_rows_with_their_cells_and_names() {
+        let mut named = AssetMeta::texture(AssetGuid::from_u128(3), TextureFilterSetting::Nearest);
+        named.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 2,
+                rows: 2,
+            },
+            names: vec!["gem".to_owned(), String::new(), "coin".to_owned()],
+        });
+        let mut unnamed =
+            AssetMeta::texture(AssetGuid::from_u128(4), TextureFilterSetting::Nearest);
+        unnamed.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 3,
+                rows: 1,
+            },
+            names: Vec::new(),
+        });
+        let plain = AssetMeta::texture(AssetGuid::from_u128(2), TextureFilterSetting::Nearest);
+        let clip = AssetMeta::clip(AssetGuid::from_u128(5));
+        let rebuild = AssetIndex::rebuild([
+            ("assets/plain.png".to_owned(), write_meta(&plain)),
+            ("assets/named.png".to_owned(), write_meta(&named)),
+            ("assets/unnamed.png".to_owned(), write_meta(&unnamed)),
+            ("anims/walk.clip".to_owned(), write_meta(&clip)),
+        ]);
+        assert!(rebuild.errors.is_empty(), "{:?}", rebuild.errors);
+
+        let keys = rebuild.index.sprite_keys();
+        assert_eq!(keys.len(), 3, "only texture rows become sprite keys");
+        assert_eq!(
+            keys.resolve("assets/named.png", "coin").unwrap(),
+            SpriteTexture {
+                guid: AssetGuid::from_u128(3),
+                region: 2
+            },
+            "the region number is the name's position in the list"
+        );
+        assert_eq!(
+            keys.resolve("assets/plain.png", "").unwrap(),
+            SpriteTexture {
+                guid: AssetGuid::from_u128(2),
+                region: 0
+            },
+            "an unsliced image has one cell and takes the whole image"
+        );
+        assert!(
+            keys.resolve("assets/unnamed.png", "").is_err(),
+            "a sliced sheet has no whole-image region"
+        );
+        assert!(
+            keys.resolve("anims/walk.clip", "").is_err(),
+            "a clip is not a sprite sheet"
         );
     }
 

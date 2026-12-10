@@ -14,7 +14,7 @@ use bevy_scene::{prelude::*, ScenePlugin};
 use glam::{Mat2, Vec2};
 
 use crate::anim::{animate, ClipTable};
-use crate::assets::SpriteTexture;
+use crate::assets::{SpriteKeyTable, SpriteTexture};
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::*;
 use crate::edit::{EditError, NewNode};
@@ -191,6 +191,7 @@ impl EngineWorld {
         app.init_resource::<ScriptState>();
         app.init_resource::<crate::input::InputState>();
         app.init_resource::<ClipTable>();
+        app.init_resource::<SpriteKeyTable>();
         app.init_resource::<UiCommands>();
         app.init_resource::<UiEvents>();
         app.init_resource::<LayerMask>();
@@ -245,6 +246,49 @@ impl EngineWorld {
 
     pub fn spawn_player(&mut self, x: f32, y: f32) -> Entity {
         self.spawn_scene(prefabs::player(x, y))
+    }
+
+    /// Generate one static textured sprite from a project-relative texture
+    /// path and region name.
+    ///
+    /// The entity carries [`LocalTransform`] (translation `(x, y)`, scale 1),
+    /// [`SpriteTexture`] and `Team(1)`; the usual spawn metadata (global
+    /// transform, order serial, render order, visibility slot) is filled in by
+    /// the same pass every scene spawn goes through. It is not an authoring
+    /// node: it carries no `Player` / `Monster` marker and never enters
+    /// [`SceneNodeMeta`], the export base or a save. It reaches the sprite
+    /// columns on the next refresh, exactly like `engine.spawn`.
+    ///
+    /// A non-finite position, a path or region [`SpriteKeyTable::resolve`]
+    /// refuses, or a world without the host's key table answers an English
+    /// reason and leaves the world untouched.
+    pub fn spawn_sprite(
+        &mut self,
+        path: &str,
+        region: &str,
+        x: f32,
+        y: f32,
+    ) -> Result<Entity, String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!("the position ({x}, {y}) must be finite"));
+        }
+        let texture = {
+            let table = self
+                .world()
+                .get_resource::<SpriteKeyTable>()
+                .ok_or_else(|| "the world has no sprite key table".to_owned())?;
+            table.resolve(path, region)?
+        };
+        let entity = self
+            .world_mut()
+            .spawn((
+                LocalTransform::from_translation(Vec2::new(x, y)),
+                texture,
+                Team(1),
+            ))
+            .id();
+        ensure_spawn_metadata(self.world_mut(), entity);
+        Ok(entity)
     }
 
     pub fn spawn_duel_arena(&mut self) -> Vec<Entity> {
@@ -867,4 +911,124 @@ fn first_scene_error(errors: Vec<SceneError>) -> SceneError {
     errors.into_iter().next().unwrap_or_else(|| {
         SceneError::Json("scene expansion failed without a reported error".to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::{TextureBinding, TextureSlots};
+    use crate::script::ScriptApi;
+
+    const SHEET: u128 = 0x1CE;
+
+    /// A world with one host-installed sheet: `assets/items.png`, 2 cells
+    /// named `gem` and `coin`, uploaded to renderer slot 5.
+    fn textured_world() -> (EngineWorld, AssetGuid) {
+        let guid = AssetGuid::from_u128(SHEET);
+        let mut world = EngineWorld::new();
+        let mut keys = SpriteKeyTable::new();
+        keys.insert(
+            guid,
+            "assets/items.png",
+            2,
+            vec!["gem".to_owned(), "coin".to_owned()],
+        );
+        world.world_mut().insert_resource(keys);
+        let mut slots = TextureSlots::new();
+        slots.set_binding(
+            guid,
+            TextureBinding::with_regions_and_sizes(
+                5,
+                vec![[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]],
+                vec![[16.0, 16.0], [16.0, 16.0]],
+            ),
+        );
+        world.world_mut().insert_resource(slots);
+        (world, guid)
+    }
+
+    #[test]
+    fn api_spawn_sprite_generates_a_textured_sprite_that_enters_the_columns() {
+        let (mut world, guid) = textured_world();
+        let id = world.api_spawn_sprite("assets/items.png", "coin", 40.0, 56.0);
+        assert_ne!(id, 0, "a valid call answers an entity id");
+
+        let entity = Entity::try_from_bits(id as u64).expect("the id names an entity");
+        let spawned = world.world().entity(entity);
+        assert_eq!(
+            spawned.get::<SpriteTexture>(),
+            Some(&SpriteTexture { guid, region: 1 })
+        );
+        let local = spawned.get::<LocalTransform>().expect("a local transform");
+        assert_eq!(local.translation, Vec2::new(40.0, 56.0));
+        assert_eq!(local.scale, Vec2::ONE);
+        assert_eq!(spawned.get::<Team>(), Some(&Team(1)));
+        assert!(spawned.get::<Player>().is_none(), "not an authoring player");
+        assert!(spawned.get::<Monster>().is_none());
+        assert!(
+            spawned.get::<SceneNodeMeta>().is_none(),
+            "a generated sprite has no scene row"
+        );
+        assert!(spawned.get::<GlobalTransform>().is_some());
+        assert!(spawned.get::<OrderSerial>().is_some());
+        assert!(spawned.get::<RenderOrder>().is_some());
+        assert!(spawned.get::<VisibilityLayer>().is_some());
+
+        world.refresh_sprites();
+        let cols = world.sprites().cols();
+        assert_eq!(cols.x[0], 40.0);
+        assert_eq!(cols.y[0], 56.0);
+        assert_eq!(cols.texture[0], 5);
+        assert_eq!(cols.uv[0], [0.5, 0.0, 1.0, 1.0]);
+        assert_eq!((cols.width[0], cols.height[0]), (16.0, 16.0));
+        assert_eq!(cols.team[0], 1);
+    }
+
+    #[test]
+    fn a_refused_spawn_adds_no_entity_and_logs_one_line() {
+        let (mut world, _) = textured_world();
+        let before = world.entity_count();
+        assert!(world.drain_script_log().is_empty());
+
+        let long_path = "a".repeat(crate::assets::MAX_SPRITE_PATH_BYTES + 1);
+        let long_region = "r".repeat(crate::assets::MAX_SPRITE_REGION_BYTES + 1);
+        let refused = [
+            ("assets/none.png", "gem", 0.0, 0.0),
+            ("assets/items.png", "jump", 0.0, 0.0),
+            ("assets/items.png", "", 0.0, 0.0),
+            ("", "gem", 0.0, 0.0),
+            (long_path.as_str(), "gem", 0.0, 0.0),
+            ("assets/items.png", long_region.as_str(), 0.0, 0.0),
+            ("assets/items.png", "gem", f32::INFINITY, 0.0),
+            ("assets/items.png", "gem", 0.0, f32::NAN),
+        ];
+        for (path, region, x, y) in refused {
+            assert_eq!(world.api_spawn_sprite(path, region, x, y), 0);
+        }
+        assert_eq!(world.entity_count(), before, "no half-built entity is left");
+        let log = world.drain_script_log();
+        assert_eq!(log.len(), refused.len(), "{log:?}");
+        for line in &log {
+            assert!(line.starts_with("engine.spawn_sprite: "), "{line}");
+        }
+        assert!(log[0].contains("assets/none.png"), "{}", log[0]);
+        assert!(log[1].contains("jump"), "{}", log[1]);
+        assert!(log[2].contains("sliced"), "{}", log[2]);
+        assert!(log[4].contains("241 bytes"), "{}", log[4]);
+        assert!(!log[4].contains(&long_path), "{}", log[4]);
+        assert!(log[5].contains("65 bytes"), "{}", log[5]);
+        assert!(!log[5].contains(&long_region), "{}", log[5]);
+        assert!(log[6].contains("finite"), "{}", log[6]);
+
+        // A world stripped of the host's table refuses the same way.
+        let mut bare = EngineWorld::new();
+        bare.world_mut().remove_resource::<SpriteKeyTable>();
+        assert_eq!(
+            bare.api_spawn_sprite("assets/items.png", "gem", 0.0, 0.0),
+            0
+        );
+        let log = bare.drain_script_log();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].contains("no sprite key table"), "{log:?}");
+    }
 }
