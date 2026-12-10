@@ -23,6 +23,9 @@ mod camera_state;
 mod clip_state;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod field_value;
+/// Caps on the host's direct-call debug helpers, testable natively.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod limits;
 /// Play-exit texture accounting has no target dependency either, so native
 /// tests can pin the shifting rule. Only the wasm host calls it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

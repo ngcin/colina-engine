@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use colina_engine::{TextCols, TextQuad};
+use colina_engine::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
 use colina_text::{
     layout_line, layout_rich, measure_rich, Align, FaceId, Faces, GlyphAtlas, RichLayout, RichSpan,
     RichStyle,
@@ -107,6 +107,7 @@ impl TextState {
         y: f32,
         px: f32,
     ) -> Result<u32, String> {
+        check_text(&text)?;
         let face = self.require_face(face)?;
         check_point(x, y)?;
         check_px(px)?;
@@ -126,8 +127,10 @@ impl TextState {
         Ok(id)
     }
 
-    /// Replace a label's text. A missing id is an error, not a silent no-op.
+    /// Replace a label's text. A missing id is an error, not a silent no-op;
+    /// text over the project cap is refused and keeps the old text.
     pub fn set_label_text(&mut self, id: u32, text: String) -> Result<(), String> {
+        check_text(&text)?;
         self.label_mut(id)?.text = text;
         Ok(())
     }
@@ -388,6 +391,17 @@ fn record_error(errors: &mut Vec<String>, message: String) {
     errors.push(message);
 }
 
+/// Refuse display text over the project cap before it can reach the atlas.
+fn check_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_LABEL_TEXT_BYTES {
+        return Err(format!(
+            "label text is {} bytes (limit {MAX_LABEL_TEXT_BYTES})",
+            text.len()
+        ));
+    }
+    Ok(())
+}
+
 fn check_point(x: f32, y: f32) -> Result<(), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("text position must be finite".to_owned());
@@ -544,6 +558,38 @@ mod tests {
         assert!(!state.remove_label(999), "an unknown id removes nothing");
         assert!(state.remove_label(id));
         assert_eq!(state.counts().labels, 0);
+    }
+
+    #[test]
+    fn label_text_over_the_cap_is_refused_and_keeps_the_old_text() {
+        let (mut state, face) = state_with_font();
+        let at_cap = "x".repeat(MAX_LABEL_TEXT_BYTES);
+        let cap_id = state
+            .add_label(face, at_cap.clone(), 0.0, 0.0, 16.0)
+            .expect("text exactly at the cap is accepted");
+        assert!(check_text(&at_cap).is_ok());
+        assert!(state.remove_label(cap_id));
+        let over = "x".repeat(MAX_LABEL_TEXT_BYTES + 1);
+        let error = state
+            .add_label(face, over.clone(), 0.0, 0.0, 16.0)
+            .expect_err("text over the cap is refused");
+        assert!(error.contains("limit"), "{error}");
+        assert_eq!(
+            state.counts().labels,
+            0,
+            "a refused add keeps the label table"
+        );
+
+        let id = state
+            .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        assert!(state.set_label_text(id, over).is_err());
+        frame(&mut state, |_, _, _, _| Ok(())).expect("the old text still lays out");
+        assert_eq!(
+            state.counts().quads,
+            2,
+            "the refused edit kept the old text"
+        );
     }
 
     #[test]
