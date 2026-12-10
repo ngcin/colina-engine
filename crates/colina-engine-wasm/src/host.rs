@@ -32,8 +32,8 @@ use colina_engine::play::{
 };
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
-    engine_10k, engine_anim, entity_hashes, AssetGuid, Camera2d, EditError, EntityHash,
-    EntitySnapshot, Fit, GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload,
+    engine_10k, engine_anim, entity_hashes, AssetGuid, Camera2d, CameraTarget, EditError,
+    EntityHash, EntitySnapshot, Fit, GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload,
     SpriteTexture, StatsPayload, StructureRev, TextureBinding, TextureSlots, UiHover,
     UiPointerKind, UiScroll, DEFAULT_SEED,
 };
@@ -137,6 +137,15 @@ pub struct EngineHost {
     script: ScriptSource,
     /// `Some` exactly while a play session runs: `sim` is then the session.
     parked: Option<Parked>,
+    /// Which camera the viewport shows while a play session runs: `true` is
+    /// the session (Game) view, where the running script owns the camera;
+    /// `false` is the Scene view, where the host sets it. Always `true`
+    /// outside a session.
+    play_view: bool,
+    /// The last camera target the running script queued. The Scene view
+    /// records targets without applying them, so switching back to Game can
+    /// retarget to the newest one; reset on enter and exit.
+    last_play_camera: Option<CameraTarget>,
     /// Component registry shared by the component-info export and per-entity reads.
     registry: ComponentRegistry,
     view: CanvasRenderer,
@@ -251,6 +260,8 @@ async fn create_host_on(
         sim: AppSim::new(),
         script: ScriptSource::Boot,
         parked: None,
+        play_view: true,
+        last_play_camera: None,
         registry: ComponentRegistry::with_builtins(),
         view,
         camera: CameraState::new(),
@@ -662,6 +673,33 @@ impl EngineHost {
         y: f32,
     ) -> Result<(), JsValue> {
         self.require_authoring("set_world_position")?;
+        self.write_world_position(local_id, entity_id, x, y)
+    }
+
+    /// Move the entity behind a handle so its world translation becomes
+    /// `(x, y)` in the running play world. The handle and engine rules are the
+    /// same as `set_world_position`; refused when no play session runs.
+    pub fn set_runtime_world_position(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        x: f32,
+        y: f32,
+    ) -> Result<(), JsValue> {
+        self.require_play("set_runtime_world_position")?;
+        self.write_world_position(local_id, entity_id, x, y)
+    }
+
+    /// Resolve the handle, write the active world and re-read the columns.
+    /// Both world-position entry points share this: the only difference
+    /// between them is which session state they require first.
+    fn write_world_position(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        x: f32,
+        y: f32,
+    ) -> Result<(), JsValue> {
         let handle = required_handle(local_id, entity_id)?;
         let outcome = self
             .sim
@@ -1568,14 +1606,20 @@ impl EngineHost {
         self.sim.engine.borrow_mut().set_layer_mask(mask);
     }
 
-    /// Apply the camera target the running script queued, if any. The stored
-    /// camera and the renderer move together, so the pointer inverse and the
-    /// picture never disagree; a target with no stored camera is dropped
-    /// (a host always sets one before a session).
+    /// Take the camera target the running script queued, if any, and keep it
+    /// as [`EngineHost::last_play_camera`]. In the Game view the stored camera
+    /// and the renderer move together, so the pointer inverse and the picture
+    /// never disagree; a target with no stored camera is dropped (a host
+    /// always sets one before a session). The Scene view only records the
+    /// target: the host owns the camera there.
     fn apply_script_camera(&mut self) {
         let Some(target) = self.sim.engine.borrow_mut().take_camera_target() else {
             return;
         };
+        self.last_play_camera = Some(target);
+        if !self.play_view {
+            return;
+        }
         if let Some((camera, fit)) = self.camera.retarget(target.center, target.zoom) {
             self.view.set_camera(camera, fit);
         }
@@ -1846,6 +1890,10 @@ impl EngineHost {
             ui,
             camera,
         });
+        // Every session starts in the Game view with no recorded target: the
+        // authoring camera is restored on exit, never resumed from here.
+        self.play_view = true;
+        self.last_play_camera = None;
         self.reset_ui_input();
         self.selected = None;
         self.apply_texture_slots();
@@ -1896,7 +1944,10 @@ impl EngineHost {
         self.apply_clip_table();
         // The session owned the camera while it ran; the authoring view comes
         // back exactly as it was, renderer included (the editor's doc-camera
-        // push cache still holds this value, so it will not re-push).
+        // push cache still holds this value, so it will not re-push). The
+        // session's view choice and script target do not outlive it.
+        self.play_view = true;
+        self.last_play_camera = None;
         self.camera.restore(parked.camera);
         if let Some((camera, fit)) = parked.camera {
             self.view.set_camera(camera, fit);
@@ -1985,10 +2036,34 @@ impl EngineHost {
         );
     }
 
+    /// Choose which camera the viewport shows while a play session runs:
+    /// `true` is the session (Game) view, where the running script owns the
+    /// camera, and `false` is the Scene view, where the host sets it through
+    /// [`EngineHost::set_camera`]. Outside a play session the call is a no-op:
+    /// the authoring view has one camera. Switching to Game re-applies the
+    /// last target the session script queued, when it recorded one.
+    pub fn set_play_view(&mut self, game: bool) {
+        if self.parked.is_none() {
+            return;
+        }
+        self.play_view = game;
+        if !game {
+            return;
+        }
+        let Some(target) = self.last_play_camera else {
+            return;
+        };
+        if let Some((camera, fit)) = self.camera.retarget(target.center, target.zoom) {
+            self.view.set_camera(camera, fit);
+        }
+    }
+
     /// Draw through a camera: centre, zoom, rotation (radians), the logical
     /// design viewport and the fit mode (`0` contain, `1` cover). A
     /// non-finite or non-positive value, or an unknown fit, is ignored: the
     /// last valid camera stays (a bad host value must not blank the viewport).
+    /// While a session runs in the Game view the script owns the camera, so
+    /// this call is ignored; the authoring and Scene views keep it.
     #[allow(clippy::too_many_arguments)]
     pub fn set_camera(
         &mut self,
@@ -2000,6 +2075,9 @@ impl EngineHost {
         viewport_height: f32,
         fit: u32,
     ) {
+        if self.parked.is_some() && self.play_view {
+            return;
+        }
         let Some(fit) = fit_from_code(fit) else {
             return;
         };
