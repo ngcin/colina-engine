@@ -2,3 +2,4 @@
 # Regenerate (native only) after an intentional change to boot.js, the RNG, the state hash or the script API:
 #   cargo test -p colina-binding --test det_script -- --ignored regenerate_golden
 script_boot seed=0x5eedcafe ticks=1200 9cf667aec1d6faa73278ad75de692c4e
+input_keys seed=0x5eedcafe ticks=240 4fb700cec058d888c9107a15054b60b8

@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
 use crate::identity::AssetGuid;
+use crate::input::InputState;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
 use crate::soa::BindingsDirty;
@@ -204,11 +205,21 @@ pub trait ScriptApi {
     /// `engine.anim.finished(id) -> bool`: an `once` clip that ran past its
     /// end; always `false` for a clip that loops.
     fn api_anim_finished(&self, id: i64) -> bool;
+    /// `engine.input.down(code) -> bool`: whether a physical key is held.
+    fn api_input_down(&self, code: &str) -> bool;
+    /// `engine.input.pointer() -> [x, y] | null`: the pointer's world point.
+    fn api_input_pointer(&self) -> Option<(f32, f32)>;
+    /// `engine.find(name) -> id`: the first authored node with that name, `0`
+    /// when none is live.
+    fn api_find(&mut self, name: &str) -> i64;
+    /// `engine.velocity(ids, vxs, vys) -> count`: replace or attach `Velocity`
+    /// on a validated batch of entities.
+    fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String>;
 }
 
 /// The entity a script id names: the bits `engine.spawn` returned. Anything
 /// else — zero, a negative number, a pattern that is no entity — is `None`.
-fn script_entity(id: i64) -> Option<Entity> {
+pub(crate) fn script_entity(id: i64) -> Option<Entity> {
     Entity::try_from_bits(id as u64)
 }
 
@@ -418,6 +429,28 @@ impl ScriptApi for EngineWorld {
         script_entity(id)
             .and_then(|entity| self.anim_state(entity))
             .is_some_and(|(animator, def)| animator.finished(def))
+    }
+
+    fn api_input_down(&self, code: &str) -> bool {
+        if code.len() > crate::input::MAX_KEY_BYTES {
+            return false;
+        }
+        self.world().resource::<InputState>().is_down(code)
+    }
+
+    fn api_input_pointer(&self) -> Option<(f32, f32)> {
+        self.world()
+            .resource::<InputState>()
+            .pointer()
+            .map(|p| (p.x, p.y))
+    }
+
+    fn api_find(&mut self, name: &str) -> i64 {
+        self.find_by_name(name)
+    }
+
+    fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String> {
+        self.set_velocities(ids, vxs, vys)
     }
 }
 

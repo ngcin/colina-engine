@@ -529,8 +529,13 @@ impl SpriteSoa {
         }
         let mut query = world.query::<(Entity, &GlobalTransform)>();
         for (entity, global) in query.iter(world) {
+            // A transform with no sprite row (a marker node, an authored
+            // non-sprite) has no column to update: skip it. Query order is not
+            // stable across world construction, so treating it as an error
+            // would make the whole window depend on which entity was visited
+            // first.
             let Some(row) = self.row_of.get(&entity).copied() else {
-                return Err(len);
+                continue;
             };
             let row = row as usize;
             if row >= len {

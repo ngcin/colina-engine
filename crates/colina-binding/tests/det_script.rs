@@ -53,12 +53,9 @@ fn parse_golden(text: &str) -> Golden {
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        assert_eq!(
-            fields.first().copied(),
-            Some("script_boot"),
-            "line {}: expected a script_boot record",
-            line_number + 1
-        );
+        if fields.first().copied() != Some("script_boot") {
+            continue;
+        }
         assert_eq!(
             fields.len(),
             4,
@@ -77,6 +74,100 @@ fn parse_golden(text: &str) -> Golden {
         };
     }
     panic!("the fixture has no script_boot record");
+}
+
+/// The input scenario: a script-owned player whose velocity follows the keys
+/// a host sets on a fixed tick schedule. The digest must match on native and
+/// wasm, like `script_boot`.
+const INPUT_TICKS: u32 = 240;
+const INPUT_SCRIPT: &str = r#"
+const hero = engine.spawn("player", 100, 100);
+function update(dt) {
+  const x = engine.input.down("KeyD") ? 1 : engine.input.down("KeyA") ? -1 : 0;
+  const y = engine.input.down("KeyS") ? 1 : engine.input.down("KeyW") ? -1 : 0;
+  engine.velocity([hero], [x * 60], [y * 60]);
+}
+"#;
+
+struct InputGolden {
+    seed: u64,
+    ticks: u32,
+    digest: String,
+}
+
+fn parse_input_golden(text: &str) -> InputGolden {
+    for (line_number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.first().copied() != Some("input_keys") {
+            continue;
+        }
+        assert_eq!(
+            fields.len(),
+            4,
+            "line {}: expected 4 fields, got {}",
+            line_number + 1,
+            fields.len()
+        );
+        let seed = parse_hex(parse_field(fields[1], "seed="));
+        let ticks = parse_field(fields[2], "ticks=")
+            .parse()
+            .unwrap_or_else(|err| panic!("line {}: bad tick value: {err}", line_number + 1));
+        return InputGolden {
+            seed,
+            ticks,
+            digest: fields[3].to_string(),
+        };
+    }
+    panic!("the fixture has no input_keys record");
+}
+
+fn input_probe(seed: u64, ticks: u32) -> String {
+    let mut sim = AppSim::boot_with_seed(INPUT_SCRIPT, seed);
+    for i in 0..ticks {
+        match i {
+            20 => {
+                sim.engine.borrow_mut().set_key("KeyD", true);
+            }
+            80 => {
+                sim.engine.borrow_mut().set_key("KeyD", false);
+                sim.engine.borrow_mut().set_key("KeyW", true);
+            }
+            140 => {
+                sim.engine.borrow_mut().set_key("KeyW", false);
+                sim.engine.borrow_mut().set_key("KeyA", true);
+            }
+            200 => {
+                sim.engine.borrow_mut().set_key("KeyA", false);
+            }
+            _ => {}
+        }
+        sim.tick(STEP);
+    }
+    let digest = state_hash(sim.engine.borrow().world())
+        .expect("the input world must hash cleanly")
+        .to_hex();
+    digest
+}
+
+#[test]
+fn input_keys_match_golden() {
+    let golden = parse_input_golden(GOLDEN);
+    assert_eq!(golden.seed, DET_SEED, "the input fixture uses DET_SEED");
+    assert_eq!(
+        golden.ticks, INPUT_TICKS,
+        "the input fixture pins {INPUT_TICKS} ticks"
+    );
+    let first = input_probe(DET_SEED, INPUT_TICKS);
+    assert_eq!(
+        first, golden.digest,
+        "the input probe diverges from tests/fixtures/det_script_golden.txt"
+    );
+    let again = input_probe(DET_SEED, INPUT_TICKS);
+    assert_eq!(again, first, "the same key schedule must be reproducible");
 }
 
 #[test]
@@ -337,6 +428,10 @@ fn regenerate_golden() {
     text.push_str(&format!(
         "script_boot seed=0x{DET_SEED:x} ticks={GOLDEN_TICKS} {}\n",
         digest.to_hex()
+    ));
+    text.push_str(&format!(
+        "input_keys seed=0x{DET_SEED:x} ticks={INPUT_TICKS} {}\n",
+        input_probe(DET_SEED, INPUT_TICKS)
     ));
     let path = fixture_path();
     std::fs::write(&path, text).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
