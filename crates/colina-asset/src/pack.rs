@@ -194,6 +194,15 @@ pub fn bake_pack(sources: &[PackPng<'_>]) -> Result<Vec<u8>, String> {
     if sources.is_empty() {
         return Err(PackError::Empty.to_string());
     }
+    if sources.len() > MAX_PACK_SOURCES {
+        return Err(PackError::TooManySources(sources.len()).to_string());
+    }
+    let mut guids = BTreeSet::new();
+    for source in sources {
+        if !guids.insert(source.guid) {
+            return Err(PackError::DuplicateGuid(source.guid).to_string());
+        }
+    }
     let mut decoded = Vec::with_capacity(sources.len());
     let mut padded_pixels = 0u64;
     for source in sources {
@@ -524,6 +533,45 @@ mod tests {
         ];
         let error = bake_pack(&sources).expect_err("a bad PNG is an error");
         assert!(error.contains(&bad.to_string()), "{error}");
+    }
+
+    #[test]
+    fn bake_pack_refuses_bad_source_lists_before_decoding() {
+        // Both PNGs are garbage: if either check ran after decoding, the error
+        // would name the first source that did not decode instead.
+        let twin = AssetGuid::from_u128(34);
+        let duplicate = [
+            PackPng {
+                guid: twin,
+                png: b"not a png",
+                filter: TextureFilterSetting::Nearest,
+                grid: None,
+            },
+            PackPng {
+                guid: twin,
+                png: b"not a png",
+                filter: TextureFilterSetting::Nearest,
+                grid: None,
+            },
+        ];
+        assert_eq!(
+            bake_pack(&duplicate),
+            Err(PackError::DuplicateGuid(twin).to_string())
+        );
+
+        let too_many: Vec<PackPng<'_>> = (0..=MAX_PACK_SOURCES)
+            .map(|_| PackPng {
+                guid: AssetGuid::from_u128(35),
+                png: b"not a png",
+                filter: TextureFilterSetting::Nearest,
+                grid: None,
+            })
+            .collect();
+        assert_eq!(
+            bake_pack(&too_many),
+            Err(PackError::TooManySources(MAX_PACK_SOURCES + 1).to_string()),
+            "the source cap is checked before any PNG decode"
+        );
     }
 
     #[test]
