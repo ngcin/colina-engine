@@ -699,23 +699,34 @@ impl QuickJsVm {
             }
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move |kind: String| -> u64 {
+                    // Native reads are charged too: a loop over natives must be
+                    // cut by the step budget, not only by the next poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     api.borrow_mut().api_count(&kind)
                 })?;
                 table.set("count", f)?;
             }
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move |msg: String| {
+                    // A log call copies the message; charge it so a loop of
+                    // large logs is cut by the budget, not by one poll's work.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     api.borrow_mut().api_log(&msg)
                 })?;
                 table.set("log", f)?;
             }
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(
                     ctx.clone(),
                     move |ctx: Ctx<'_>, domain: String, key: Value<'_>| -> Result<f64, JsError> {
+                        // Native calls are charged even when they only read.
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                         let key = safe_integer_key(&ctx, key)?;
                         Ok(api.borrow().api_rand(&domain, key))
                     },
@@ -724,7 +735,13 @@ impl QuickJsVm {
             }
             {
                 let api = Rc::clone(&api);
-                let f = Function::new(ctx.clone(), move || -> u32 { api.borrow().api_tick() })?;
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move || -> u32 {
+                    // Native reads are charged too: a loop over natives must be
+                    // cut by the step budget, not only by the next poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow().api_tick()
+                })?;
                 table.set("tick", f)?;
             }
             {
@@ -968,14 +985,22 @@ impl QuickJsVm {
             }
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move |id: i64| -> i32 {
+                    // Native reads are charged too: a loop over natives must be
+                    // cut by the step budget, not only by the next poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     api.borrow().api_anim_frame(id)
                 })?;
                 anim.set("_frame", f)?;
             }
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move |id: i64| -> bool {
+                    // Native reads are charged too: a loop over natives must be
+                    // cut by the step budget, not only by the next poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     api.borrow().api_anim_finished(id)
                 })?;
                 anim.set("_finished", f)?;
@@ -985,12 +1010,20 @@ impl QuickJsVm {
             // `engine.camera.*`: one display write. The host applies the last
             // target a frame queued; the call never enters the simulation
             // digest, a snapshot or a save.
+            // This deliberately overturns the CameraScript batch's "camera is
+            // not charged" rule: the interpreter poll only coarsely limits how
+            // many calls run between two checks, not what one call costs, so a
+            // loop of camera sets could still run for a long time uncharged.
             let camera = Object::new(ctx.clone())?;
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(
                     ctx.clone(),
                     move |x: f64, y: f64, zoom: Opt<f64>| -> bool {
+                        // Native calls are charged even when they only write a
+                        // display target: a native loop must meet the budget.
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                         api.borrow_mut().api_camera_set(
                             x as f32,
                             y as f32,
@@ -1003,18 +1036,28 @@ impl QuickJsVm {
             table.set("camera", camera)?;
 
             // `engine.input.*`: key state and the pointer's world point. Both
-            // read host data; neither enters the simulation digest.
+            // read host data; neither enters the simulation digest. Like the
+            // camera, they are charged (the old CameraScript rule is overturned:
+            // the poll bounds calls coarsely, never the cost of one call).
             let input = Object::new(ctx.clone())?;
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move |code: String| -> bool {
+                    // Native reads are charged too: a loop over natives must be
+                    // cut by the step budget, not only by the next poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     api.borrow().api_input_down(&code)
                 })?;
                 input.set("_down", f)?;
             }
             {
                 let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move || -> Option<Vec<f64>> {
+                    // Native reads are charged too: a loop over natives must be
+                    // cut by the step budget, not only by the next poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     api.borrow()
                         .api_input_pointer()
                         .map(|(x, y)| vec![f64::from(x), f64::from(y)])
@@ -1113,7 +1156,11 @@ impl QuickJsVm {
     pub fn bind_positions(&self, engine: &Rc<RefCell<EngineWorld>>) -> Result<(), JsError> {
         self.enter(|ctx| {
             let engine = Rc::clone(engine);
+            // Native calls are charged even when they only lend: a loop of
+            // positions() must meet the budget, not the poll between lends.
+            let steps = Rc::clone(&self.steps_used);
             let f = Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+                steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                 positions_impl(ctx, &engine)
             })?;
             ctx.globals().set("__colina_positions_impl", f)?;
@@ -1148,7 +1195,23 @@ impl QuickJsVm {
     pub fn call(&self, name: &str, seconds: f64) -> Result<(), ScriptError> {
         self.enter(|ctx| {
             let globals = ctx.globals();
-            let func: Option<Function> = globals.get(name).ok();
+            let func: Option<Function> = match globals.get(name) {
+                Ok(func) => func,
+                // A throwing getter is a script throw, not a missing callback:
+                // describe it while the pending exception is still set, then
+                // report it through failure() so it is red text and counts
+                // toward the fuse. Swallowing it would skip the callback every
+                // frame and leave the exception pending for the next entry.
+                Err(err) => {
+                    let failure = self.failure(&ctx, err);
+                    // failure() takes the exception on the script-throw path;
+                    // a non-throw error must not leave a pending one either.
+                    if ctx.has_exception() {
+                        let _ = ctx.catch();
+                    }
+                    return Err(failure);
+                }
+            };
             if let Some(func) = func {
                 if let Err(err) = func.call::<_, ()>((seconds,)) {
                     return Err(self.failure(&ctx, err));

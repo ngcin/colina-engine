@@ -67,6 +67,48 @@ fn repl_error_surfaces_without_counting_and_success_resets_fuse() {
     assert_eq!(sim.script_error_count(), 0);
 }
 
+/// A throwing global getter is a callback failure like any other: it is red
+/// text counted toward the fuse, and it leaves no pending exception that would
+/// misattribute the next real throw. The old `.ok()` stopped the callback
+/// silently and left the exception set.
+#[test]
+fn throwing_global_getter_is_counted_and_does_not_poison_the_next_throw() {
+    let mut sim = AppSim::boot(
+        "Object.defineProperty(globalThis, 'update', {
+            configurable: true,
+            get() { throw new Error('getter boom'); },
+        });
+        function realBoom() { throw new Error('real boom'); }",
+    );
+    sim.tick(1.0 / 60.0);
+    assert_eq!(
+        sim.script_error_count(),
+        1,
+        "the getter throw must count toward the fuse"
+    );
+    let line = sim
+        .last_script_error()
+        .expect("the getter throw is red text");
+    assert!(
+        line.contains("script 'update'") && line.contains("getter boom"),
+        "{line}"
+    );
+
+    // Same context, next entry: a real throw is described by its own message,
+    // not by the getter's leftover exception.
+    sim.eval_script(
+        "Object.defineProperty(globalThis, 'update', {
+            configurable: true,
+            value: function (dt) { throw new Error('real boom'); },
+        });",
+    )
+    .expect("the context stays usable after the getter throw");
+    sim.tick(1.0 / 60.0);
+    let line = sim.last_script_error().expect("the real throw is red text");
+    assert!(line.contains("real boom"), "{line}");
+    assert!(!line.contains("getter boom"), "{line}");
+}
+
 #[test]
 fn good_boot_still_spawns_via_script() {
     // Reverse-mutation guard: fail-soft must not break the normal path (boot.js init spawns 61 entities).

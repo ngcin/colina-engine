@@ -239,6 +239,79 @@ fn the_cut_lands_on_the_same_step_on_every_run() {
     assert_eq!(second, third);
 }
 
+/// Native reads are charged too: a loop whose work is a native call (a string
+/// copy in `log`, a counter read in `tick`) must be cut by the step budget,
+/// not by whatever the interpreter happens to do between two polls. Rows are
+/// `(name, update body, call ceiling)`. At this budget the cut lands after
+/// about two polls of interpreter steps; each charge of ten steps cuts the
+/// number of native turns roughly by half against an uncharged loop, and the
+/// ceilings leave room above the charged count while staying under the
+/// uncharged one.
+#[test]
+fn native_read_calls_are_charged_against_the_budget() {
+    let budget = 20_000;
+    let rows: [(&str, &str, f64); 8] = [
+        ("log", "engine.log(PAD); globalThis.calls = i;", 10_000.0), // libm-exempt: string repeat in test JS source, not a math call
+        (
+            "count",
+            "engine.count('monster'); globalThis.calls = i;",
+            10_000.0,
+        ),
+        ("tick", "engine.tick(); globalThis.calls = i;", 10_000.0),
+        (
+            "rand",
+            "engine.rand('x', i); globalThis.calls = i;",
+            10_000.0,
+        ),
+        (
+            "camera.set",
+            "engine.camera.set(1, 2); globalThis.calls = i;",
+            2_500.0,
+        ),
+        (
+            "input.down",
+            "engine.input.down('KeyA'); globalThis.calls = i;",
+            3_500.0,
+        ),
+        (
+            "anim.frame",
+            "engine.anim.frame(1); globalThis.calls = i;",
+            2_000.0,
+        ),
+        (
+            "positions",
+            "engine.positions(); globalThis.calls = i;",
+            2_000.0,
+        ),
+    ];
+    for (name, body, ceiling) in rows {
+        let _guard = hang_guard(name);
+        let mut sim = watchdog_sim(&format!(
+            // One entity at boot so `engine.positions()` has columns to lend
+            // from the first update on: the column store refreshes at tick
+            // start, before the callback runs.
+            "engine.spawn('monster', 0, 0);
+             const PAD = 'x'.repeat(4096);
+             function update(dt) {{ for (let i = 1; ; i++) {{ {body} }} }}"
+        ));
+        sim.set_script_step_budget(budget);
+        sim.tick(STEP);
+        assert!(
+            sim.fuse_tripped(),
+            "{name}: the cut must fuse, last error: {:?}",
+            sim.last_script_error()
+        );
+        let line = sim.last_script_error().expect("the cut is reported in red");
+        assert!(line.contains("step budget"), "{name}: {line}");
+        let calls = sim.eval_script_f64("globalThis.calls").unwrap();
+        assert!(calls > 0.0, "{name}: the loop must have run");
+        assert!(
+            calls < ceiling,
+            "{name}: {calls} native calls before the cut, the charge is missing"
+        );
+    }
+}
+
 /// A structural engine call is charged to the budget, so a loop whose work is
 /// a native call is cut long before its interpreter steps run out. Rows are
 /// `(name, update body)`; the loop counter is what the cut leaves behind.

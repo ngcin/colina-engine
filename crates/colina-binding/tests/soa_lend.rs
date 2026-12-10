@@ -112,6 +112,46 @@ fn stale_view_read_throws_red_and_engine_survives() {
     assert_eq!(sim.engine.borrow().sprites().len(), 11);
 }
 
+/// A throwing registry getter in the steady write window is reported and the
+/// shared context stays clean: `lent_ab` clears the pending exception, so the
+/// next evaluation is not poisoned by it.
+#[test]
+fn throwing_registry_getter_leaves_no_pending_exception() {
+    let mut sim =
+        AppSim::boot("function update(dt) { globalThis.updates = (globalThis.updates ?? 0) + 1; }");
+    spawn_lattice(&mut sim, 10);
+    sim.eval_script("engine.positions()").unwrap();
+    sim.eval_script(
+        "Object.defineProperty(__colina_soa, 'x', {
+            configurable: true,
+            get() { throw new Error('soa boom'); },
+        });",
+    )
+    .unwrap();
+    sim.tick(1.0 / 60.0); // steady write window reads the throwing column
+
+    // The failed window is reported but leaves nothing behind: the callback of
+    // the same tick still runs and the next eval is clean.
+    assert_eq!(
+        sim.eval_script_f64("globalThis.updates ?? 0").unwrap(),
+        1.0,
+        "the update callback must still run after the failed write window"
+    );
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "a window error is not a script throw"
+    );
+    sim.eval_script("globalThis.clean = 1;")
+        .expect("a clean eval after the registry throw");
+    assert_eq!(sim.eval_script_f64("globalThis.clean").unwrap(), 1.0);
+    let err = sim
+        .eval_script_f64("(function () { throw new Error('after soa'); })()")
+        .unwrap_err();
+    assert!(err.contains("after soa"), "{err}");
+    assert!(!err.contains("soa boom"), "{err}");
+}
+
 #[test]
 fn empty_scene_positions_rejected() {
     let mut sim = AppSim::boot("function update(dt) {}");

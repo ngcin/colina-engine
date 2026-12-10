@@ -175,14 +175,24 @@ pub(crate) unsafe fn f64_mut<'a, 'js>(
 
 /// Fetch a column's ArrayBuffer handle from the registry (missing/tampered -> Err red text).
 pub(crate) fn lent_ab<'js>(js: &Ctx<'js>, col: &str) -> Result<ArrayBuffer<'js>, String> {
+    // A throwing registry getter leaves a pending exception in the shared
+    // context; clear it here so the next entry is not poisoned by it. The
+    // engine error text comes from the formatted error, never from the
+    // exception, so taking it before returning loses nothing.
+    fn registry_error(js: &Ctx<'_>, what: String) -> String {
+        let _ = js.catch();
+        what
+    }
     let reg: Object = js
         .globals()
         .get("__colina_soa")
-        .map_err(|e| format!("soa registry: {e:?}"))?;
+        .map_err(|e| registry_error(js, format!("soa registry: {e:?}")))?;
     let entry: Object = reg
         .get(col)
-        .map_err(|e| format!("soa column {col}: {e:?}"))?;
-    let v: Value = entry.get("ab").map_err(|e| format!("soa ab: {e:?}"))?;
+        .map_err(|e| registry_error(js, format!("soa column {col}: {e:?}")))?;
+    let v: Value = entry
+        .get("ab")
+        .map_err(|e| registry_error(js, format!("soa ab: {e:?}")))?;
     ArrayBuffer::from_value(v).ok_or_else(|| format!("SoA column {col} buffer handle missing"))
 }
 
@@ -211,4 +221,36 @@ pub(crate) fn detach_lent(js: &Ctx<'_>, new_gen: u64) -> Result<(), String> {
             .map_err(|e| format!("tombstone {col}: {e:?}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lent_ab;
+    use rquickjs::{Context, Runtime};
+
+    /// A throwing registry getter is an engine error, and `lent_ab` clears the
+    /// pending exception it leaves: the same context still evaluates cleanly
+    /// afterwards. Without the catch, `has_exception` stays true.
+    #[test]
+    fn throwing_registry_getter_leaves_no_pending_exception() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "globalThis.__colina_soa = {};
+                 Object.defineProperty(__colina_soa, 'x', {
+                     configurable: true,
+                     get() { throw new Error('soa boom'); },
+                 });",
+            )
+            .unwrap();
+            let err = lent_ab(&ctx, "x").unwrap_err();
+            assert!(err.contains("soa column x"), "{err}");
+            assert!(
+                !ctx.has_exception(),
+                "the getter exception must not stay pending"
+            );
+            assert_eq!(ctx.eval::<f64, _>("6 * 7").unwrap(), 42.0);
+        });
+    }
 }

@@ -141,6 +141,10 @@ pub struct Renderer {
     /// cannot share the sprite instance buffer.
     ui: UiRenderer,
     view: Option<View>,
+    /// The last frame a camera framed successfully. A camera that cannot
+    /// frame falls back to it, so a bad host value keeps the previous view
+    /// instead of blanking the world.
+    last_frame: Option<FrameView>,
 }
 
 impl Renderer {
@@ -336,6 +340,7 @@ impl Renderer {
             cull: Vec::new(),
             ui,
             view: None,
+            last_frame: None,
         })
     }
 
@@ -580,19 +585,28 @@ impl Renderer {
         let alpha = frame_alpha(cols.alpha);
         // Resolve the view before packing: culling filters rows against its
         // world rectangle, and the draw below uses the same frame.
-        let frame = resolve_view(self.view, target.width, target.height);
+        let frame = resolve_view(self.view, &mut self.last_frame, target.width, target.height);
         let text_quads = text.map_or(&[][..], |text| text.quads);
         let ui_quads = ui.map_or(&[][..], |ui| ui.quads);
         let upper = (n + usize::from(overlay.is_some())) as u64 + text_quads.len() as u64;
         if upper > self.capacity {
             let capacity = upper.next_power_of_two();
+            let size = capacity * STRIDE;
+            // A growth past the device cap would be a wgpu validation error,
+            // which reaches the default handler as a panic; report it instead.
+            let limit = self.device.limits().max_buffer_size;
+            if !buffer_within(size, limit) {
+                return Err(format!(
+                    "instance buffer needs {size} bytes but the device allows {limit}"
+                ));
+            }
             // the larger buffer replaces the old one, which drops with the
             // assignment: the instance buffer stays one live object
             let grown = self.ledger.clone().track(
                 GpuKind::Buffer,
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("instances"),
-                    size: capacity * STRIDE,
+                    size,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
@@ -770,7 +784,7 @@ impl Renderer {
                 pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
                 pass.set_scissor_rect(x, y, w, h);
             }
-            if count > 0 && (self.view.is_none() || frame.letterbox.is_some()) {
+            if count > 0 && frame.draw_world {
                 pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
                 for (index, &(texture, start)) in self.runs.iter().enumerate() {
                     // The last sprite run ends where the text instances start.
@@ -837,6 +851,18 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
+}
+
+/// Whether an allocation of `bytes` fits the device `limit`: equal fits, one
+/// byte over does not. Pure so the boundary is pinned without a device.
+pub(crate) fn buffer_within(bytes: u64, limit: u64) -> bool {
+    bytes <= limit
+}
+
+/// Whether a `width` x `height` texture fits the device's per-dimension cap:
+/// equal fits, one pixel over does not.
+pub(crate) fn texture_within(width: u32, height: u32, limit: u32) -> bool {
+    width <= limit && height <= limit
 }
 
 /// Create one sampled texture and its bind group. The texture is RGBA8 sRGB;
@@ -1037,7 +1063,7 @@ fn anchor_offset(cols: &SpriteCols<'_>, row: usize) -> (f32, f32) {
 }
 
 /// A world rectangle a frame shows; culling drops sprites wholly outside it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct WorldRect {
     left: f32,
     top: f32,
@@ -1054,50 +1080,90 @@ const WHOLE_ARENA: WorldRect = WorldRect {
 };
 
 /// One frame's resolved view: the projection, the letterbox (empty when the
-/// surface rectangle clips away) and the world rectangle culling filters
-/// against.
+/// surface rectangle clips away), the world rectangle culling filters against
+/// and whether the sprite and text passes draw at all.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameView {
     proj: Mat4,
     letterbox: Option<(u32, u32, u32, u32)>,
     rect: WorldRect,
+    /// False when the surface rectangle clips away entirely: the world is off
+    /// screen, so the pass draws UI only. A camera that cannot frame reuses
+    /// the last framed view instead of resolving to such a frame.
+    draw_world: bool,
 }
 
 /// Resolve the host view into a frame. For a rotated camera the world
 /// rectangle is the unrotated frame, a conservative bound: a sprite outside
 /// it cannot reach the turned frame either.
-fn resolve_view(view: Option<View>, width: u32, height: u32) -> FrameView {
+///
+/// A camera that cannot frame falls back to `last`, the last camera frame
+/// that did frame, so a bad camera value never blanks the world; with no such
+/// frame the fixed whole-arena frame draws instead. The reused letterbox is
+/// dropped when the target changed size, and `last` is refreshed only by
+/// camera frames that frame successfully.
+fn resolve_view(
+    view: Option<View>,
+    last: &mut Option<FrameView>,
+    width: u32,
+    height: u32,
+) -> FrameView {
     match view {
-        Some(View::Rect(view)) => FrameView {
-            proj: rect_view_proj(view),
-            letterbox: clamp_letterbox(view, width, height),
-            rect: WorldRect {
-                left: view.world_left,
-                top: view.world_top,
-                right: view.world_left + view.world_w,
-                bottom: view.world_top + view.world_h,
-            },
-        },
-        Some(View::Camera { camera, fit }) => match camera_view(camera, fit, width, height) {
-            Some((view, proj)) => FrameView {
-                proj,
-                letterbox: clamp_letterbox(view, width, height),
+        Some(View::Rect(view)) => {
+            let letterbox = clamp_letterbox(view, width, height);
+            FrameView {
+                proj: rect_view_proj(view),
+                letterbox,
                 rect: WorldRect {
                     left: view.world_left,
                     top: view.world_top,
                     right: view.world_left + view.world_w,
                     bottom: view.world_top + view.world_h,
                 },
-            },
-            None => FrameView {
-                proj: whole_arena_view_proj(),
-                letterbox: None,
-                rect: WHOLE_ARENA,
-            },
+                draw_world: letterbox.is_some(),
+            }
+        }
+        Some(View::Camera { camera, fit }) => match camera_view(camera, fit, width, height) {
+            Some((view, proj)) => {
+                let letterbox = clamp_letterbox(view, width, height);
+                let frame = FrameView {
+                    proj,
+                    letterbox,
+                    rect: WorldRect {
+                        left: view.world_left,
+                        top: view.world_top,
+                        right: view.world_left + view.world_w,
+                        bottom: view.world_top + view.world_h,
+                    },
+                    draw_world: letterbox.is_some(),
+                };
+                *last = Some(frame);
+                frame
+            }
+            // Framing failed: drawing this frame would leave only the UI on a
+            // blank world, so keep the last view that framed instead. wgpu
+            // checks the scissor against the attachment extent (the viewport
+            // only against the device limit), so a letterbox saved at another
+            // target size is dropped rather than reused as-is: it would be an
+            // invalid scissor on the current target.
+            None => {
+                let mut frame = (*last).unwrap_or(FrameView {
+                    proj: whole_arena_view_proj(),
+                    letterbox: None,
+                    rect: WHOLE_ARENA,
+                    draw_world: true,
+                });
+                frame.letterbox = frame.letterbox.filter(|&(x, y, w, h)| {
+                    x.saturating_add(w) <= width && y.saturating_add(h) <= height
+                });
+                frame
+            }
         },
         None => FrameView {
             proj: whole_arena_view_proj(),
             letterbox: None,
             rect: WHOLE_ARENA,
+            draw_world: true,
         },
     }
 }
@@ -1536,5 +1602,182 @@ mod tests {
     fn an_invalid_camera_has_no_frame() {
         let camera = Camera2d::new(Vec2::new(0.0, 0.0), 0.0, 0.0, Vec2::new(1280.0, 720.0));
         assert!(camera_view(camera, Fit::Contain, 1280, 720).is_none());
+    }
+
+    fn whole_view_spec() -> ViewSpec {
+        ViewSpec {
+            world_left: 0.0,
+            world_top: 0.0,
+            world_w: 64.0,
+            world_h: 32.0,
+            surface_x: 0.0,
+            surface_y: 8.0,
+            surface_w: 64.0,
+            surface_h: 16.0,
+        }
+    }
+
+    fn arena_camera() -> Camera2d {
+        Camera2d::new(Vec2::new(640.0, 360.0), 1.0, 0.0, Vec2::new(1280.0, 720.0))
+    }
+
+    /// The camera the renderer accepts but cannot frame: `viewport / zoom`
+    /// overflows, so the framing scale is zero. `set_camera` keeps it, and
+    /// `camera_view` must report no frame.
+    fn unframeable_camera() -> Camera2d {
+        Camera2d::new(
+            Vec2::new(640.0, 360.0),
+            f32::MIN_POSITIVE,
+            0.0,
+            Vec2::new(1280.0, 720.0),
+        )
+    }
+
+    #[test]
+    fn a_frame_draws_the_world_unless_its_surface_rectangle_clips_away() {
+        let mut last = None;
+        let no_view = resolve_view(None, &mut last, 64, 32);
+        assert!(no_view.draw_world, "no host view draws the whole arena");
+        assert_eq!(no_view.rect, WHOLE_ARENA);
+        assert_eq!(no_view.letterbox, None);
+
+        let letterboxed = resolve_view(Some(View::Rect(whole_view_spec())), &mut last, 64, 32);
+        assert_eq!(letterboxed.letterbox, Some((0, 8, 64, 16)));
+        assert!(letterboxed.draw_world, "a letterboxed rect draws the world");
+
+        let clipped = View::Rect(ViewSpec {
+            surface_x: 128.0,
+            ..whole_view_spec()
+        });
+        let mut last = None;
+        let clipped = resolve_view(Some(clipped), &mut last, 64, 32);
+        assert_eq!(clipped.letterbox, None);
+        assert!(
+            !clipped.draw_world,
+            "a surface rectangle wholly outside the target still skips the world"
+        );
+
+        let mut last = None;
+        let framed = resolve_view(
+            Some(View::Camera {
+                camera: arena_camera(),
+                fit: Fit::Contain,
+            }),
+            &mut last,
+            1280,
+            720,
+        );
+        assert_eq!(framed.letterbox, Some((0, 0, 1280, 720)));
+        assert!(framed.draw_world, "a framed camera draws the world");
+        assert_eq!(last, Some(framed), "a framed camera is remembered");
+    }
+
+    #[test]
+    fn a_camera_that_cannot_frame_reuses_the_last_framed_view() {
+        let mut last = None;
+        let framed = resolve_view(
+            Some(View::Camera {
+                camera: arena_camera(),
+                fit: Fit::Contain,
+            }),
+            &mut last,
+            1280,
+            720,
+        );
+        assert!(camera_view(unframeable_camera(), Fit::Contain, 1280, 720).is_none());
+        let fallback = resolve_view(
+            Some(View::Camera {
+                camera: unframeable_camera(),
+                fit: Fit::Contain,
+            }),
+            &mut last,
+            1280,
+            720,
+        );
+        assert!(
+            fallback.draw_world,
+            "a framing failure keeps drawing the world"
+        );
+        assert_eq!(fallback.proj, framed.proj);
+        assert_eq!(fallback.letterbox, framed.letterbox);
+        assert_eq!(fallback.rect, framed.rect);
+        assert_eq!(
+            last,
+            Some(framed),
+            "the failure does not overwrite the saved frame"
+        );
+    }
+
+    #[test]
+    fn a_fallback_letterbox_from_another_target_size_is_dropped() {
+        let mut last = None;
+        let framed = resolve_view(
+            Some(View::Camera {
+                camera: arena_camera(),
+                fit: Fit::Contain,
+            }),
+            &mut last,
+            1280,
+            720,
+        );
+        assert_eq!(framed.letterbox, Some((0, 0, 1280, 720)));
+        // The same camera state resolved on a smaller target after a resize:
+        // the saved letterbox would exceed the scissor's attachment extent.
+        let fallback = resolve_view(
+            Some(View::Camera {
+                camera: unframeable_camera(),
+                fit: Fit::Contain,
+            }),
+            &mut last,
+            800,
+            600,
+        );
+        assert_eq!(
+            fallback.letterbox, None,
+            "a letterbox saved at another target size must not become an invalid scissor"
+        );
+        assert!(
+            fallback.draw_world,
+            "the previous projection still draws over the whole target"
+        );
+        assert_eq!(fallback.proj, framed.proj);
+        assert_eq!(fallback.rect, framed.rect);
+        assert_eq!(last, Some(framed), "the saved frame itself is unchanged");
+    }
+
+    #[test]
+    fn a_camera_that_cannot_frame_without_a_saved_view_draws_the_whole_arena() {
+        let mut last = None;
+        let frame = resolve_view(
+            Some(View::Camera {
+                camera: unframeable_camera(),
+                fit: Fit::Contain,
+            }),
+            &mut last,
+            1280,
+            720,
+        );
+        assert!(frame.draw_world);
+        assert_eq!(frame.proj, whole_arena_view_proj());
+        assert_eq!(frame.letterbox, None);
+        assert_eq!(frame.rect, WHOLE_ARENA);
+        assert_eq!(last, None, "a failure is not remembered as a frame");
+    }
+
+    #[test]
+    fn a_buffer_of_exactly_the_device_limit_fits() {
+        let limit = 1 << 20;
+        assert!(buffer_within(limit, limit));
+        assert!(!buffer_within(limit + 1, limit));
+        assert!(buffer_within(0, limit));
+    }
+
+    #[test]
+    fn a_texture_at_exactly_the_device_dimension_fits() {
+        let limit = 8192;
+        assert!(texture_within(limit, limit, limit));
+        assert!(!texture_within(limit + 1, limit, limit));
+        assert!(!texture_within(limit, limit + 1, limit));
+        assert!(texture_within(1, limit, limit));
     }
 }

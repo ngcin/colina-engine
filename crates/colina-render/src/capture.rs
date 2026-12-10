@@ -9,7 +9,7 @@
 
 use colina_engine::{OverlayQuad, SpriteCols, TextCols};
 
-use crate::renderer::{Renderer, Target};
+use crate::renderer::{buffer_within, texture_within, Renderer, Target};
 
 /// One captured frame, with the backend label taken from the adapter info.
 pub struct Captured {
@@ -28,6 +28,13 @@ pub fn backend_label(backend: wgpu::Backend) -> &'static str {
         wgpu::Backend::Gl => "webgl2",
         other => other.to_str(),
     }
+}
+
+/// The readback row stride: `width` RGBA8 pixels padded up to the copy
+/// alignment `copy_texture_to_buffer` requires.
+fn readback_stride(width: u32) -> u32 {
+    let unpadded = width * 4;
+    unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
 }
 
 impl Renderer {
@@ -137,6 +144,14 @@ impl Renderer {
         if width == 0 || height == 0 {
             return Err("capture target has a zero dimension".to_owned());
         }
+        // An oversize target would be a wgpu validation error, which reaches
+        // the default handler as a panic; report it instead.
+        let max_dimension = self.device.limits().max_texture_dimension_2d;
+        if !texture_within(width, height, max_dimension) {
+            return Err(format!(
+                "capture target is {width}x{height}, the device allows at most {max_dimension} per dimension"
+            ));
+        }
 
         let extent = wgpu::Extent3d {
             width,
@@ -166,12 +181,19 @@ impl Renderer {
             None,
         )?;
 
-        let unpadded_row = width * 4;
-        let padded_row = unpadded_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = readback_stride(width);
+        let readback_size = u64::from(padded_row) * u64::from(height);
+        // The readback buffer is created at the padded size: past the device
+        // cap that is a wgpu validation error, which would panic.
+        let limit = self.device.limits().max_buffer_size;
+        if !buffer_within(readback_size, limit) {
+            return Err(format!(
+                "capture readback buffer needs {readback_size} bytes but the device allows {limit}"
+            ));
+        }
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("capture readback"),
-            size: u64::from(padded_row) * u64::from(height),
+            size: readback_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -228,5 +250,38 @@ impl Renderer {
             rgba,
             backend: self.backend_name(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_rows_are_padded_to_the_copy_alignment() {
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        assert_eq!(readback_stride(1), alignment);
+        assert_eq!(
+            readback_stride(64),
+            alignment,
+            "64 RGBA8 pixels are 256 bytes"
+        );
+        assert_eq!(readback_stride(65), 2 * alignment);
+    }
+
+    #[test]
+    fn a_capture_target_at_the_device_limit_fits_but_one_pixel_over_does_not() {
+        let limit = 8192;
+        assert!(texture_within(limit, limit, limit));
+        assert!(!texture_within(limit + 1, limit, limit));
+        assert!(!texture_within(limit, limit + 1, limit));
+    }
+
+    #[test]
+    fn a_readback_at_the_device_limit_fits_but_one_row_over_does_not() {
+        let row = u64::from(readback_stride(1));
+        let limit = row * 64;
+        assert!(buffer_within(row * 64, limit));
+        assert!(!buffer_within(row * 65, limit));
     }
 }

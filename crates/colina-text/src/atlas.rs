@@ -28,6 +28,13 @@ pub const MAX_GLYPH_PX: f32 = 2048.0;
 /// Most pages one atlas may hold. At 2048x2048 RGBA8 this bounds the page
 /// pixels at 64 MiB.
 pub const MAX_PAGES: usize = 4;
+/// Hard cap on cached glyph outcomes (bitmaps, blanks and permanent skips).
+/// A page eviction drops the blank and skipped outcomes together with the
+/// recycled page's bitmaps, since both are cheap to recompute. If insertion
+/// still pushes the table past this cap, blanks and skips are dropped first;
+/// when bitmap entries alone exceed it, the whole table is cleared and live
+/// glyphs rasterize again on demand (fail-soft: no page is touched).
+pub const MAX_SLOT_ENTRIES: usize = 1 << 16;
 /// The edge a new (or recycled) page starts with.
 const START_PAGE: u32 = 256;
 /// Empty pixels kept between glyphs on both axes.
@@ -180,7 +187,9 @@ impl Page {
 pub struct GlyphAtlas {
     pages: Vec<Page>,
     /// Placed glyphs and permanent outcomes, keyed by the rasterization
-    /// inputs. Bitmap entries are dropped when their page is recycled.
+    /// inputs, bounded by [`MAX_SLOT_ENTRIES`]. Recycling a page drops its
+    /// bitmaps plus every blank and skipped outcome (they have no page and
+    /// are cheap to recompute); the cap drops those two first as well.
     slots: BTreeMap<CacheKey, GlyphDraw>,
     /// Glyphs that did not fit at the current capacity. Cleared whenever the
     /// capacity changes, so a transient skip is retried after growth, a new
@@ -330,22 +339,37 @@ impl GlyphAtlas {
         match self.rasterize(faces, key) {
             Rasterized::Bitmap(slot) => {
                 self.rasterized += 1;
-                self.slots.insert(key, GlyphDraw::Bitmap(slot));
+                self.cache(key, GlyphDraw::Bitmap(slot));
                 GlyphDraw::Bitmap(slot)
             }
             Rasterized::Blank => {
-                self.slots.insert(key, GlyphDraw::Blank);
+                self.cache(key, GlyphDraw::Blank);
                 GlyphDraw::Blank
             }
             Rasterized::Permanent => {
                 self.skipped += 1;
-                self.slots.insert(key, GlyphDraw::Skipped);
+                self.cache(key, GlyphDraw::Skipped);
                 GlyphDraw::Skipped
             }
             Rasterized::Full => {
                 self.skipped += 1;
                 self.space_skips.insert(key);
                 GlyphDraw::Skipped
+            }
+        }
+    }
+
+    /// Insert one outcome and enforce [`MAX_SLOT_ENTRIES`]. Blank and skipped
+    /// outcomes are recomputed cheaply, so they go first; if the bitmap
+    /// entries alone still exceed the cap the table is dropped and every
+    /// live glyph rasterizes again on demand.
+    fn cache(&mut self, key: CacheKey, draw: GlyphDraw) {
+        self.slots.insert(key, draw);
+        if self.slots.len() > MAX_SLOT_ENTRIES {
+            self.slots
+                .retain(|_, draw| matches!(draw, GlyphDraw::Bitmap(_)));
+            if self.slots.len() > MAX_SLOT_ENTRIES {
+                self.slots.clear();
             }
         }
     }
@@ -454,10 +478,11 @@ impl GlyphAtlas {
             return Placement::Full;
         };
         // Recycling a page frees room for every glyph that was skipped while
-        // the atlas was full.
+        // the atlas was full. Blank and skipped outcomes have no page and are
+        // cheap to recompute, so they go with the victim's bitmaps.
         self.pages[victim] = Page::new(START_PAGE.min(self.max_page));
         self.slots.retain(
-            |_, draw| !matches!(draw, GlyphDraw::Bitmap(slot) if slot.page as usize == victim),
+            |_, draw| matches!(draw, GlyphDraw::Bitmap(slot) if slot.page as usize != victim),
         );
         self.space_skips.clear();
         let Some((x, y)) = self.pages[victim].place(width, height, self.max_page) else {
@@ -484,5 +509,76 @@ impl GlyphAtlas {
             .filter(|(_, page)| page.last_used < self.frame)
             .min_by_key(|(index, page)| (page.last_used, *index))
             .map(|(index, _)| index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::layout_line;
+
+    const FONT: &[u8] = include_bytes!("../tests/fonts/Latin-subset.ttf");
+
+    /// The cache keys one real layout of `text` produced at 16 px.
+    fn keys_of(faces: &mut Faces, atlas: &mut GlyphAtlas, text: &str) -> Vec<CacheKey> {
+        let face = faces.add_face(FONT).expect("the fixture font loads");
+        layout_line(faces, atlas, face, text, 16.0, [1.0; 4], (0.0, 0.0))
+            .expect("the fixture shapes");
+        atlas.slots.keys().copied().collect()
+    }
+
+    #[test]
+    fn page_eviction_drops_page_less_outcomes_and_keeps_the_cache_bounded() {
+        let mut faces = Faces::new();
+        let mut atlas = GlyphAtlas::with_page(32);
+        // "H " caches one bitmap and one outcome with no page (the space).
+        let keys = keys_of(&mut faces, &mut atlas, "H ");
+        assert_eq!(atlas.slots.len(), 2, "one bitmap and one page-less outcome");
+        assert!(
+            keys.len() == 2 && atlas.slots.values().any(|draw| *draw == GlyphDraw::Blank),
+            "the space is cached as blank"
+        );
+        // Ten thousand distinct size bit patterns for the same two glyphs: a
+        // long session where sizes drift by a fraction of a pixel each frame.
+        // The bitmap fills and recycles the small page; the page-less outcome
+        // must be dropped with it instead of accumulating.
+        let base = 16.0f32.to_bits();
+        for step in 1..=10_000u32 {
+            atlas.begin_frame();
+            for key in &keys {
+                let mut key = *key;
+                key.font_size_bits = base + step;
+                atlas.glyph(&mut faces, key);
+            }
+        }
+        assert!(
+            atlas.slots.len() < 64,
+            "the cache stays bounded across evictions: {} entries",
+            atlas.slots.len()
+        );
+    }
+
+    #[test]
+    fn the_hard_cap_bounds_blank_outcomes_without_any_eviction() {
+        let mut faces = Faces::new();
+        let mut atlas = GlyphAtlas::new();
+        // A space rasterizes blank at every size and never fills a page, so
+        // only the hard cap can bound its cache entries.
+        let blank = keys_of(&mut faces, &mut atlas, " ")
+            .into_iter()
+            .next()
+            .expect("the space is cached");
+        assert_eq!(atlas.slots[&blank], GlyphDraw::Blank);
+        let base = blank.font_size_bits;
+        for step in 1..=MAX_SLOT_ENTRIES as u32 + 8 {
+            let mut key = blank;
+            key.font_size_bits = base + step;
+            assert_eq!(atlas.glyph(&mut faces, key), GlyphDraw::Blank);
+        }
+        assert!(
+            atlas.slots.len() <= MAX_SLOT_ENTRIES,
+            "the hard cap bounds the cache: {} entries",
+            atlas.slots.len()
+        );
     }
 }

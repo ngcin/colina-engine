@@ -90,6 +90,14 @@ pub enum SaveError {
         next: u32,
         max: u32,
     },
+    BadNextSerialHeadroom {
+        next: u64,
+        limit: u64,
+    },
+    BadNextLocalIdHeadroom {
+        next: u32,
+        limit: u32,
+    },
     UncoveredChild {
         parent: u32,
     },
@@ -174,6 +182,14 @@ impl std::fmt::Display for SaveError {
             Self::BadNextLocalId { next, max } => write!(
                 f,
                 "next local id {next} is not above the highest saved local id {max}"
+            ),
+            Self::BadNextSerialHeadroom { next, limit } => write!(
+                f,
+                "next OrderSerial {next} is above {limit}: fewer than {MAX_SAVE_ENTITIES} serials remain below the u64 ceiling"
+            ),
+            Self::BadNextLocalIdHeadroom { next, limit } => write!(
+                f,
+                "next local id {next} is above {limit}: fewer than {MAX_SAVE_ENTITIES} ids remain below the u32 ceiling"
             ),
             Self::UncoveredChild { parent } => {
                 write!(f, "save row {parent} has a child outside the audited rows")
@@ -784,10 +800,25 @@ impl WorldSave {
                 max: max_serial,
             });
         }
+        // A restored allocator needs room for a whole save worth of new ids:
+        // at the top of the type range its saturating add stalls and repeats
+        // one serial, so every later save of the world would be refused.
+        if self.head.next_serial > u64::MAX - MAX_SAVE_ENTITIES as u64 {
+            return Err(SaveError::BadNextSerialHeadroom {
+                next: self.head.next_serial,
+                limit: u64::MAX - MAX_SAVE_ENTITIES as u64,
+            });
+        }
         if self.head.next_local_id <= max_local_id {
             return Err(SaveError::BadNextLocalId {
                 next: self.head.next_local_id,
                 max: max_local_id,
+            });
+        }
+        if self.head.next_local_id > u32::MAX - MAX_SAVE_ENTITIES as u32 {
+            return Err(SaveError::BadNextLocalIdHeadroom {
+                next: self.head.next_local_id,
+                limit: u32::MAX - MAX_SAVE_ENTITIES as u32,
             });
         }
 
@@ -1526,6 +1557,90 @@ mod tests {
         assert_eq!(
             save.validate(),
             Err(SaveError::BadStateKind { index: 0, kind: 9 })
+        );
+    }
+
+    #[test]
+    fn allocator_high_water_marks_must_keep_save_headroom() {
+        let serial_limit = u64::MAX - MAX_SAVE_ENTITIES as u64;
+        let local_id_limit = u32::MAX - MAX_SAVE_ENTITIES as u32;
+
+        // The last value that still leaves a full save worth of room is
+        // accepted; one past it is refused, because the restored allocator
+        // would saturate and repeat an id before the next save fills up.
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = serial_limit;
+        save.head.next_local_id = local_id_limit;
+        assert!(save.validate().is_ok(), "the headroom boundary is accepted");
+
+        save.head.next_serial = serial_limit + 1;
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadNextSerialHeadroom {
+                next: serial_limit + 1,
+                limit: serial_limit,
+            })
+        );
+
+        save.head.next_serial = u64::MAX;
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadNextSerialHeadroom {
+                next: u64::MAX,
+                limit: serial_limit,
+            })
+        );
+
+        save.head.next_serial = 1;
+        save.head.next_local_id = local_id_limit + 1;
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadNextLocalIdHeadroom {
+                next: local_id_limit + 1,
+                limit: local_id_limit,
+            })
+        );
+
+        save.head.next_local_id = u32::MAX;
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadNextLocalIdHeadroom {
+                next: u32::MAX,
+                limit: local_id_limit,
+            })
+        );
+    }
+
+    #[test]
+    fn a_hostile_allocator_high_water_mark_fails_the_restore() {
+        // A crafted body can pass the "above the highest saved id" checks and
+        // still restore an allocator that can never issue another id; loading
+        // it must fail instead of returning a world that cannot be saved.
+        let source = saved_world();
+        let save = WorldSave::capture(&source).expect("the world captures");
+        let next_serial = save.head.next_serial;
+        let mut hostile = save;
+
+        hostile.head.next_serial = u64::MAX;
+        let body = postcard::to_stdvec(&hostile).expect("the body serializes");
+        assert_eq!(
+            EngineWorld::load_body(WORLD_SAVE_VERSION, &body).err(),
+            Some(SaveError::BadNextSerialHeadroom {
+                next: u64::MAX,
+                limit: u64::MAX - MAX_SAVE_ENTITIES as u64,
+            })
+        );
+
+        hostile.head.next_serial = next_serial;
+        hostile.head.next_local_id = u32::MAX;
+        let body = postcard::to_stdvec(&hostile).expect("the body serializes");
+        assert_eq!(
+            EngineWorld::load_body(WORLD_SAVE_VERSION, &body).err(),
+            Some(SaveError::BadNextLocalIdHeadroom {
+                next: u32::MAX,
+                limit: u32::MAX - MAX_SAVE_ENTITIES as u32,
+            })
         );
     }
 

@@ -5,7 +5,7 @@
 
 use colina_save::{
     block, decode, decode_typed, decode_with_limit, encode, Block, DecodeError, DecodedBlock,
-    CONTAINER_VERSION, MAGIC, MAX_CONTAINER_BYTES,
+    CONTAINER_VERSION, MAGIC, MAX_BLOCKS, MAX_CONTAINER_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -383,6 +383,51 @@ fn decode_stops_at_the_decompressed_size_cap() {
         decode_with_limit(&bytes, raw_len - 1, accept_known),
         Err(DecodeError::TooLarge { limit: raw_len - 1 })
     );
+}
+
+#[test]
+fn decode_caps_the_accepted_block_count() {
+    let minimal = Block {
+        block_type: BT_ENTITY,
+        version: 1,
+        body: Vec::new(),
+    };
+
+    let at_limit = vec![minimal.clone(); MAX_BLOCKS];
+    let bytes = compress(&container_stream(&at_limit));
+    assert_eq!(
+        decode(&bytes, accept_known)
+            .expect("a stream exactly at the cap decodes")
+            .len(),
+        MAX_BLOCKS
+    );
+
+    let over_limit = vec![minimal; MAX_BLOCKS + 1];
+    let bytes = compress(&container_stream(&over_limit));
+    assert_eq!(
+        decode(&bytes, accept_known),
+        Err(DecodeError::TooManyBlocks { limit: MAX_BLOCKS })
+    );
+}
+
+#[test]
+fn skipped_blocks_do_not_count_toward_the_block_cap() {
+    let mut blocks = vec![
+        Block {
+            block_type: BT_UNKNOWN,
+            version: 1,
+            body: Vec::new(),
+        };
+        MAX_BLOCKS + 1
+    ];
+    blocks.push(Block {
+        block_type: BT_ENTITY,
+        version: 1,
+        body: vec![7],
+    });
+    let bytes = compress(&container_stream(&blocks));
+    let decoded = decode(&bytes, accept_known).expect("skipped blocks are not counted");
+    assert_eq!(decoded.len(), 1, "only the known block comes back");
 }
 
 #[test]
