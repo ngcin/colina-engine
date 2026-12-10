@@ -25,6 +25,8 @@ const GOLDEN: &str = include_str!("fixtures/det_script_golden.txt");
 const GOLDEN_TICKS: u32 = 1200;
 const MATH_RANDOM_DISABLED: &str =
     "Math.random() is disabled in the deterministic simulation VM; use engine.rand(domain, key)";
+const DATE_DISABLED: &str =
+    "Date is disabled in the deterministic simulation VM; use engine.tick()";
 
 struct Golden {
     seed: u64,
@@ -447,6 +449,52 @@ fn math_random_is_disabled_and_fuses_without_killing_engine() {
         sim.script_error_count(),
         frozen,
         "the failed restore attempt must not count toward the fuse"
+    );
+}
+
+#[test]
+fn date_is_disabled_and_its_guard_cannot_be_restored() {
+    let mut sim = AppSim::boot_with_seed("function update(dt) { Date.now(); }", 1);
+    sim.tick(STEP);
+    assert_eq!(
+        sim.script_error_count(),
+        1,
+        "the first Date throw must be counted"
+    );
+    let error = sim
+        .last_script_error()
+        .expect("the Date throw must be recorded");
+    assert!(
+        error.contains(DATE_DISABLED),
+        "the error must carry the guidance, got: {error}"
+    );
+
+    let now_error = sim
+        .eval_script("Date.now()")
+        .expect_err("the REPL must surface the disabled Date.now");
+    assert!(
+        now_error.contains(DATE_DISABLED),
+        "the now error must carry the guidance, got: {now_error}"
+    );
+    let construct_error = sim
+        .eval_script("new Date()")
+        .expect_err("the REPL must surface the disabled Date constructor");
+    assert_eq!(
+        now_error, construct_error,
+        "Date.now() and new Date() must throw the same message"
+    );
+
+    assert!(
+        sim.eval_script("Object.defineProperty(globalThis, 'Date', { value: function () {} })")
+            .is_err(),
+        "the Date guard must be non-configurable and non-writable, so scripts cannot restore Date"
+    );
+    let restored = sim
+        .eval_script("Date = function () {};")
+        .expect_err("assignment must not restore a working Date");
+    assert!(
+        restored.contains("read-only"),
+        "the assignment must be rejected as read-only, got: {restored}"
     );
 }
 

@@ -138,6 +138,21 @@ const DISABLE_MATH_RANDOM: &str = r#"Object.defineProperty(Math, "random", {
 });
 "#;
 
+/// `Date` reads the host wall clock, so a script could stamp a timestamp into
+/// persistent state or seed its own RNG from it; two runs would diverge. The
+/// whole global is replaced by one stub: calling it (with or without `new`)
+/// and `Date.now()` throw the same message. The binding is non-writable and
+/// non-configurable so script code cannot put a working clock back.
+const DISABLE_DATE: &str = r#"{
+    const MSG = "Date is disabled in the deterministic simulation VM; use engine.tick()";
+    const Disabled = function Date() { throw new Error(MSG); };
+    Disabled.now = function now() { throw new Error(MSG); };
+    Object.defineProperty(globalThis, "Date", {
+        value: Disabled, writable: false, enumerable: false, configurable: false
+    });
+}
+"#;
+
 /// `engine.emit(name, payload)`: the native half receives JSON text, so the JS
 /// wrapper stringifies the value here (undefined -> `null`). A value JSON
 /// cannot encode (BigInt, a throwing `toJSON`, a cycle) raises a readable
@@ -591,6 +606,7 @@ impl QuickJsVm {
         // Fail-soft: a failed guard eval only disables this VM (the caller
         // reports it as red text); it never panics.
         vm.enter(|ctx| ctx.eval::<(), _>(DISABLE_MATH_RANDOM))?;
+        vm.enter(|ctx| ctx.eval::<(), _>(DISABLE_DATE))?;
         Ok(vm)
     }
 
