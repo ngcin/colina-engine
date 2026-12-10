@@ -21,7 +21,7 @@ use crate::edit::{EditError, NewNode};
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::layers::{layer_mask_of, layer_visible, LayerMask, VisibilityLayer};
 use crate::ordering::RenderOrder;
-use crate::pick::resolve_handle;
+use crate::pick::{resolve_handle, resolve_handle_in};
 use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
 use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile, SceneKind};
@@ -380,6 +380,7 @@ impl EngineWorld {
             self.world(),
             registry,
             self.scene_source.as_ref(),
+            self.scene_asset,
             &self.deleted,
         )?;
         let mut text = file.to_json_string_pretty()?;
@@ -452,8 +453,15 @@ impl EngineWorld {
         self.observe_local_id(max_id.saturating_add(1));
 
         if let Some(parent_id) = parent_id {
-            let parent = resolve_handle(self.world(), EntityHandle::Local(parent_id));
-            let root = resolve_handle(self.world(), EntityHandle::Local(root_id));
+            // The restored subtree was spawned from the scene document, so its
+            // rows are the ones this file declares, not a colliding prefab node.
+            let parent = resolve_handle_in(
+                self.world(),
+                self.scene_asset,
+                EntityHandle::Local(parent_id),
+            );
+            let root =
+                resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(root_id));
             if let (Some(parent), Some(root)) = (parent, root) {
                 self.world_mut().entity_mut(root).insert(ChildOf(parent));
                 crate::edit::refresh_node_visibility(self.world_mut(), root);

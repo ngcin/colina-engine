@@ -18,8 +18,8 @@ use bevy_ecs::world::EntityRef;
 use serde_json::{Map, Value};
 
 use crate::component::{ComponentRegistry, FieldValue};
-use crate::identity::EntityHandle;
-use crate::pick::resolve_handle;
+use crate::identity::{AssetGuid, EntityHandle};
+use crate::pick::resolve_handle_in;
 use crate::scene::{SceneError, SceneFile, SceneKind, SceneNode};
 use crate::scene_runtime::{self, LoadedState, SceneNodeMeta};
 use crate::world::LocalIdAllocator;
@@ -29,15 +29,19 @@ type Leaves = BTreeMap<&'static str, FieldValue>;
 
 /// Export the live world as an authoring file based on `source`.
 ///
-/// With no source the file starts empty (a `scene` with no nodes); live nodes
-/// that carry [`SceneNodeMeta`] are still exported, runtime-only entities are
-/// not. The returned file always passes [`SceneFile::validate`].
+/// `asset` is the file `source` was declared by: a `local:` row resolves only
+/// against nodes of that file, so an id shared with a prefab-internal node
+/// cannot pick the wrong entity. With no source the file starts empty (a
+/// `scene` with no nodes); live nodes that carry [`SceneNodeMeta`] are still
+/// exported, runtime-only entities are not. The returned file always passes
+/// [`SceneFile::validate`].
 pub fn export_scene_file(
     world: &World,
     registry: &ComponentRegistry,
     source: Option<&SceneFile>,
+    asset: AssetGuid,
 ) -> Result<SceneFile, SceneError> {
-    export_scene_file_with_deleted(world, registry, source, &BTreeSet::new())
+    export_scene_file_with_deleted(world, registry, source, asset, &BTreeSet::new())
 }
 
 /// [`export_scene_file`] for a world that deleted authoring nodes: rows whose
@@ -46,6 +50,7 @@ pub fn export_scene_file_with_deleted(
     world: &World,
     registry: &ComponentRegistry,
     source: Option<&SceneFile>,
+    asset: AssetGuid,
     deleted: &BTreeSet<u32>,
 ) -> Result<SceneFile, SceneError> {
     let mut file = source
@@ -59,7 +64,7 @@ pub fn export_scene_file_with_deleted(
     for node in &mut file.nodes {
         // A node whose entity is gone (despawned or never spawned) keeps its
         // whole row: the exporter only rewrites component leaves.
-        let Some(entity) = resolve_handle(world, EntityHandle::Local(node.id)) else {
+        let Some(entity) = resolve_handle_in(world, asset, EntityHandle::Local(node.id)) else {
             continue;
         };
         let Ok(entity_ref) = world.get_entity(entity) else {
@@ -76,10 +81,10 @@ pub fn export_scene_file_with_deleted(
         export_components(world, registry, &entity_ref, &loaded, &mut node.components);
     }
 
-    let new_nodes = collect_new_nodes(world, &source_ids);
+    let new_nodes = collect_new_nodes(world, asset, &source_ids);
     let new_ids: BTreeSet<u32> = new_nodes.iter().map(|(_, id)| *id).collect();
     for (_, id) in new_nodes {
-        let Some(entity) = resolve_handle(world, EntityHandle::Local(id)) else {
+        let Some(entity) = resolve_handle_in(world, asset, EntityHandle::Local(id)) else {
             continue;
         };
         let Ok(entity_ref) = world.get_entity(entity) else {
@@ -130,14 +135,19 @@ pub fn export_scene_file_with_deleted(
     Ok(file)
 }
 
-/// Ids of live authoring nodes the source does not declare, paired with their
-/// authoring order for the append sort. Runtime-only entities (no
-/// [`SceneNodeMeta`]) are not authoring nodes and never appear.
-fn collect_new_nodes(world: &World, source_ids: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+/// Ids of live nodes `asset` declares that the source does not, paired with
+/// their authoring order for the append sort. Runtime-only entities (no
+/// [`SceneNodeMeta`]) are not authoring nodes, and a prefab-internal node
+/// carries the prefab file's guid, so neither ever appears.
+fn collect_new_nodes(
+    world: &World,
+    asset: AssetGuid,
+    source_ids: &BTreeSet<u32>,
+) -> Vec<(u32, u32)> {
     let mut ids = BTreeSet::new();
     if let Some(query) = QueryState::<(Entity, &SceneNodeMeta)>::try_new(world) {
         for (_, meta) in query.iter_manual(world) {
-            if !source_ids.contains(&meta.source_id) {
+            if meta.source_asset == asset && !source_ids.contains(&meta.source_id) {
                 ids.insert(meta.source_id);
             }
         }
@@ -146,7 +156,7 @@ fn collect_new_nodes(world: &World, source_ids: &BTreeSet<u32>) -> Vec<(u32, u32
     let mut nodes: Vec<(u32, u32)> = ids
         .into_iter()
         .map(|id| {
-            let order = resolve_handle(world, EntityHandle::Local(id))
+            let order = resolve_handle_in(world, asset, EntityHandle::Local(id))
                 .and_then(|entity| world.get::<SceneNodeMeta>(entity))
                 .map(|meta| meta.order)
                 .unwrap_or(0);

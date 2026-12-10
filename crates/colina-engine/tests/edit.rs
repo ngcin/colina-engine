@@ -14,7 +14,7 @@ use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind};
 use colina_engine::{
     inspect, state_hash, AssetGuid, ComponentValues, EditError, EngineWorld, EntityHandle,
-    EntityId, GlobalTransform, NewNode, NodeRow, StateDigest,
+    EntityId, GlobalTransform, LocalTransform, NewNode, NodeRow, SceneNodeMeta, StateDigest,
 };
 
 const SAMPLE: &str = include_str!("fixtures/nodes.scene");
@@ -850,6 +850,112 @@ fn despawn_node_removes_the_node_and_its_descendants() {
     assert_eq!(
         world.despawn_node(EntityHandle::Local(3)),
         Err(EditError::NoLiveEntity(EntityHandle::Local(3)))
+    );
+}
+
+/// Every live prefab-internal child named by the prefab file (`id`), with its
+/// authored local x.
+fn prefab_children(world: &EngineWorld, id: u32) -> Vec<(Entity, f32)> {
+    world
+        .world()
+        .iter_entities()
+        .filter_map(|entity_ref| {
+            let meta = entity_ref.get::<SceneNodeMeta>()?;
+            if meta.source_id != id {
+                return None;
+            }
+            let x = entity_ref.get::<LocalTransform>()?.translation.x;
+            Some((entity_ref.id(), x))
+        })
+        .collect()
+}
+
+#[test]
+fn two_prefab_instances_make_their_internal_handle_ambiguous() {
+    let registry = ComponentRegistry::with_builtins();
+    let (library, prefab_guid) = prefab_library();
+    let mut world = EngineWorld::new();
+    for id in [3, 4] {
+        world
+            .spawn_node(
+                NewNode {
+                    id,
+                    name: format!("Instance{id}"),
+                    prefab: Some(prefab_guid),
+                },
+                &library,
+            )
+            .expect("the prefab instance spawns");
+    }
+    let handle = EntityHandle::Local(2);
+    let before = prefab_children(&world, 2);
+    assert_eq!(before.len(), 2, "both instances keep their own child copy");
+    assert!(
+        before.iter().all(|(_, x)| *x == 3.0),
+        "the prefab's authored x is 3: {before:?}"
+    );
+
+    let err = world
+        .set_field(
+            &registry,
+            handle,
+            "Transform",
+            "translation.x",
+            FieldValue::F32(9.0),
+        )
+        .expect_err("an ambiguous handle is refused");
+    assert_eq!(err, EditError::NoLiveEntity(handle));
+    assert!(
+        inspect::entity_components(world.world(), &registry, handle).is_none(),
+        "the read path refuses an ambiguous handle too"
+    );
+    assert_eq!(
+        prefab_children(&world, 2),
+        before,
+        "a refused edit leaves every instance untouched"
+    );
+}
+
+#[test]
+fn a_single_prefab_instance_keeps_its_internal_handle_live() {
+    let registry = ComponentRegistry::with_builtins();
+    let (library, prefab_guid) = prefab_library();
+    let mut world = EngineWorld::new();
+    world
+        .spawn_node(
+            NewNode {
+                id: 3,
+                name: "Instance".to_owned(),
+                prefab: Some(prefab_guid),
+            },
+            &library,
+        )
+        .expect("the prefab instance spawns");
+    let handle = EntityHandle::Local(2);
+    let entity = resolve_handle(world.world(), handle).expect("the only instance's child is live");
+    assert_eq!(
+        colina_engine::pick::resolve_handle_in(world.world(), prefab_guid, handle),
+        Some(entity),
+        "the asset-aware lookup names the same child"
+    );
+
+    world
+        .set_field(
+            &registry,
+            handle,
+            "Transform",
+            "translation.x",
+            FieldValue::F32(9.0),
+        )
+        .expect("an unambiguous handle still edits");
+    assert_eq!(
+        world
+            .world()
+            .get::<LocalTransform>(entity)
+            .expect("the child carries a local transform")
+            .translation
+            .x,
+        9.0
     );
 }
 
