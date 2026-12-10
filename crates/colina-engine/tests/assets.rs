@@ -273,7 +273,7 @@ fn sprite_texture_round_trips_through_scene_files() -> Result<(), SceneError> {
 
     let registry = ComponentRegistry::with_builtins();
     let source = SceneFile::from_json_str(&json)?;
-    let exported = export_scene_file(world.world(), &registry, Some(&source))?;
+    let exported = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())?;
     let value = exported
         .node(1)
         .and_then(|node| node.components.get("SpriteTexture"))

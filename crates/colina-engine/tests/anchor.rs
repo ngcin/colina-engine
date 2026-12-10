@@ -60,8 +60,8 @@ fn a_scene_anchor_loads_writes_and_exports() {
     );
 
     let source = SceneFile::from_json_str(&json).expect("the source parses");
-    let exported =
-        export_scene_file(world.world(), &registry, Some(&source)).expect("the scene exports");
+    let exported = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+        .expect("the scene exports");
     assert_eq!(
         exported
             .node(1)

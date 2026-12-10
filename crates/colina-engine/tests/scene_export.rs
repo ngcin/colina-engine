@@ -61,7 +61,8 @@ fn export_source(
     registry: &ComponentRegistry,
     source: &SceneFile,
 ) -> SceneFile {
-    export_scene_file(world.world(), registry, Some(source)).expect("export succeeds")
+    export_scene_file(world.world(), registry, Some(source), AssetGuid::nil())
+        .expect("export succeeds")
 }
 
 fn export(world: &EngineWorld, registry: &ComponentRegistry) -> SceneFile {
@@ -501,8 +502,8 @@ fn source_less_worlds_export_only_authoring_nodes() {
         .entity_mut(runtime)
         .insert(LocalTransform::default());
 
-    let exported =
-        export_scene_file(world.world(), &registry, None).expect("a source-less export succeeds");
+    let exported = export_scene_file(world.world(), &registry, None, AssetGuid::nil())
+        .expect("a source-less export succeeds");
     assert_eq!(exported.kind, SceneKind::Scene);
     assert_eq!(exported.nodes.len(), 1, "runtime entities never export");
     assert_eq!(node(&exported, 1).name, "Only");
@@ -562,7 +563,7 @@ fn export_never_panics_and_returns_a_valid_document() {
 
     // A world that never loaded the document keeps every source row.
     let empty = EngineWorld::new();
-    let passthrough = export_scene_file(empty.world(), &registry, Some(&source))
+    let passthrough = export_scene_file(empty.world(), &registry, Some(&source), AssetGuid::nil())
         .expect("untouched source rows stay valid");
     passthrough
         .validate()
@@ -585,7 +586,7 @@ fn export_never_panics_and_returns_a_valid_document() {
     duplicate.nodes.push(row.clone());
     duplicate.nodes.push(row);
     assert!(matches!(
-        export_scene_file(empty.world(), &registry, Some(&duplicate)),
+        export_scene_file(empty.world(), &registry, Some(&duplicate), AssetGuid::nil()),
         Err(SceneError::DuplicateNodeId(1))
     ));
 
@@ -598,7 +599,12 @@ fn export_never_panics_and_returns_a_valid_document() {
         .expect("the node has a local transform")
         .translation
         .x = f32::NAN;
-    match export_scene_file(nan_world.world(), &registry, Some(&source)) {
+    match export_scene_file(
+        nan_world.world(),
+        &registry,
+        Some(&source),
+        AssetGuid::nil(),
+    ) {
         Ok(file) => file
             .validate()
             .expect("the NaN export is still a valid file"),
@@ -622,7 +628,7 @@ fn export_never_panics_and_returns_a_valid_document() {
         .world_mut()
         .entity_mut(entity)
         .insert(ChildOf(entity));
-    let exported = export_scene_file(cyclic.world(), &registry, None)
+    let exported = export_scene_file(cyclic.world(), &registry, None, AssetGuid::nil())
         .expect("a self-parenting node still exports");
     exported
         .validate()
@@ -663,7 +669,61 @@ fn next_local_id_takes_the_largest_of_three_sources() {
     generated
         .world_mut()
         .insert_resource(LocalIdAllocator { next: 1 });
-    let exported = export_scene_file(generated.world(), &registry, None)
+    let exported = export_scene_file(generated.world(), &registry, None, AssetGuid::nil())
         .expect("the source-less export succeeds");
     assert_eq!(exported.next_local_id, 6);
+}
+
+#[test]
+fn a_scene_row_wins_over_a_prefab_internal_id_on_export() {
+    let registry = registry();
+    let prefab_guid = AssetGuid::parse("018f0000-0000-7000-8000-0000000000aa")
+        .expect("the fixed prefab guid parses");
+    let mut prefab = SceneFile::new(SceneKind::Prefab);
+    let root = prefab.add_root("PrefabRoot");
+    let child = prefab.add_child(root, "PrefabChild");
+    prefab
+        .set_component(child, "Transform", json!({ "translation": [1.0, 2.0] }))
+        .expect("the prefab child transform");
+    let mut library = PrefabLibrary::new();
+    library
+        .insert(prefab_guid, prefab)
+        .expect("the prefab registers");
+
+    let mut world = EngineWorld::new();
+    let scene = r#"{
+        "format":"colina","version":1,"kind":"scene","next_local_id":3,
+        "nodes":[{"id":2,"parent":null,"order":0,"name":"SceneRow",
+                  "components":{"Transform":{"translation":[10.0,20.0]}}}]
+    }"#;
+    world
+        .spawn_scene_file(scene, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the scene loads");
+    // The instance is spawned after the scene, so an id-only lookup that picks
+    // the smallest entity bits lands on the colliding prefab child.
+    world
+        .spawn_node(
+            NewNode {
+                id: 3,
+                name: "Instance".to_owned(),
+                prefab: Some(prefab_guid),
+            },
+            &library,
+        )
+        .expect("the prefab instance spawns");
+
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the export succeeds");
+    let exported = SceneFile::from_json_str(&text).expect("the exported text parses");
+    let row = node(&exported, 2);
+    assert_eq!(
+        row.name, "SceneRow",
+        "the row keeps the scene entity, not the colliding prefab child"
+    );
+    assert_eq!(
+        component(&exported, 2, "Transform")["translation"][0],
+        json!(10.0),
+        "the row carries the scene entity's live transform"
+    );
 }

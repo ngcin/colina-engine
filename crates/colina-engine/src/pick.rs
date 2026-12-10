@@ -13,7 +13,7 @@ use glam::Vec2;
 
 use crate::assets::{resolve_sprite_rect, SpriteTexture, TextureSlots};
 use crate::components::*;
-use crate::identity::{EntityHandle, EntityId, OrderSerial};
+use crate::identity::{AssetGuid, EntityHandle, EntityId, OrderSerial};
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
 use crate::scene_runtime::SceneNodeMeta;
@@ -263,9 +263,22 @@ fn sprite_quad(world: &World, entity: Entity, rect: SpriteRect) -> Option<Sprite
 /// The live entity behind a saved handle; `None` once it is gone.
 ///
 /// `Local` resolves through the authoring metadata. Several entities can claim
-/// the same source id (one prefab instantiated twice), so the smallest entity
-/// bits win and the choice stays deterministic.
+/// the same source id (one prefab instantiated twice); such a handle is
+/// ambiguous and resolves to nothing, so every caller reports "no live entity"
+/// instead of touching an arbitrary instance.
 pub fn resolve_handle(world: &World, handle: EntityHandle) -> Option<Entity> {
+    resolve_local(world, handle, None)
+}
+
+/// [`resolve_handle`] for a caller that knows which file a `Local` handle
+/// belongs to: only a node declared by `asset` matches, so a row whose id is
+/// also held by a prefab-internal node cannot be confused for it. An id still
+/// claimed twice inside the same file stays ambiguous and resolves to nothing.
+pub fn resolve_handle_in(world: &World, asset: AssetGuid, handle: EntityHandle) -> Option<Entity> {
+    resolve_local(world, handle, Some(asset))
+}
+
+fn resolve_local(world: &World, handle: EntityHandle, asset: Option<AssetGuid>) -> Option<Entity> {
     match handle {
         EntityHandle::Local(source_id) => {
             let mut matched: Option<Entity> = None;
@@ -276,9 +289,15 @@ pub fn resolve_handle(world: &World, handle: EntityHandle) -> Option<Entity> {
                     if meta.source_id != source_id {
                         continue;
                     }
-                    if matched.is_none_or(|current| entity.to_bits() < current.to_bits()) {
-                        matched = Some(entity);
+                    if asset.is_some_and(|asset| meta.source_asset != asset) {
+                        continue;
                     }
+                    if matched.is_some() {
+                        // Two live nodes claim the same row: refusing is the
+                        // only answer that never edits the wrong one.
+                        return None;
+                    }
+                    matched = Some(entity);
                 }
             }
             matched
