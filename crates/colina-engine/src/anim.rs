@@ -170,9 +170,10 @@ impl AnimSetDef {
 }
 
 /// Animation assets keyed two ways: by GUID, sorted for lookups, and by the
-/// project-relative path a script names an asset by.
+/// project-relative path a script names an asset by. Shared with the sprite
+/// key table in [`crate::assets`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct KeyedTable<T> {
+pub(crate) struct KeyedTable<T> {
     entries: Vec<(AssetGuid, T)>,
     /// `(path, GUID)`, sorted by path.
     paths: Vec<(String, AssetGuid)>,
@@ -203,7 +204,7 @@ impl<T> KeyedTable<T> {
     /// under a new path is no longer found by the old one, and a path that
     /// names another asset drops that asset from the table. Every asset in
     /// the table is therefore keyed by exactly one path.
-    fn insert(&mut self, guid: AssetGuid, path: impl Into<String>, value: T) {
+    pub(crate) fn insert(&mut self, guid: AssetGuid, path: impl Into<String>, value: T) {
         let path = path.into();
         if let Ok(index) = self.path_index(&path) {
             let displaced = self.paths[index].1;
@@ -223,7 +224,7 @@ impl<T> KeyedTable<T> {
     }
 
     /// Drop one asset and its path key; `false` when the table did not have it.
-    fn remove(&mut self, guid: AssetGuid) -> bool {
+    pub(crate) fn remove(&mut self, guid: AssetGuid) -> bool {
         self.paths.retain(|(_, keyed)| *keyed != guid);
         match self.guid_index(guid) {
             Ok(index) => {
@@ -234,7 +235,7 @@ impl<T> KeyedTable<T> {
         }
     }
 
-    fn get(&self, guid: AssetGuid) -> Option<&T> {
+    pub(crate) fn get(&self, guid: AssetGuid) -> Option<&T> {
         self.guid_index(guid)
             .ok()
             .map(|index| &self.entries[index].1)
@@ -249,7 +250,7 @@ impl<T> KeyedTable<T> {
     }
 
     /// The asset a project-relative path keys.
-    fn guid_of(&self, path: &str) -> Option<AssetGuid> {
+    pub(crate) fn guid_of(&self, path: &str) -> Option<AssetGuid> {
         self.path_index(path).ok().map(|index| self.paths[index].1)
     }
 
@@ -263,15 +264,15 @@ impl<T> KeyedTable<T> {
         })
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.paths.clear();
     }

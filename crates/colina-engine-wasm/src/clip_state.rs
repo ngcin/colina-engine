@@ -12,7 +12,7 @@
 //! green without reloading the set.
 
 use colina_asset::{loop_as_str, AssetIndex, ClipEntry, ClipLibrary, SetEntry, SetLibrary};
-use colina_engine::{AnimSetTable, AssetGuid, ClipTable};
+use colina_engine::{AnimSetTable, AssetGuid, ClipTable, SpriteKeyTable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -302,19 +302,21 @@ struct AssetIndexReport<'a> {
 }
 
 /// The asset index a host rebuilt, with the clips and the animation sets it
-/// loaded.
+/// loaded and the sprite key table derived from the index.
 #[derive(Clone, Debug, Default)]
 pub struct ClipState {
     index: AssetIndex,
     clips: ClipLibrary,
     sets: SetLibrary,
+    sprite_keys: SpriteKeyTable,
 }
 
 impl ClipState {
-    /// Rebuild the asset index from `[{path, meta}]` rows and keep it. Returns
+    /// Rebuild the asset index from `[{path, meta}]` rows and keep it, with
+    /// the sprite key table derived from it. Returns
     /// `{assets:[{path,guid,kind,filter,atlas:{columns,rows,names},pack}],errors:[…]}`;
-    /// malformed input is an error list, the kept index stays as it was, and
-    /// nothing throws.
+    /// malformed input is an error list, the kept index and key table stay as
+    /// they were, and nothing throws.
     pub fn rebuild_index(&mut self, entries_json: &str) -> String {
         let entries: Vec<IndexEntryInput> = match serde_json::from_str(entries_json) {
             Ok(entries) => entries,
@@ -328,6 +330,7 @@ impl ClipState {
         };
         let rebuild =
             AssetIndex::rebuild(entries.into_iter().map(|entry| (entry.path, entry.meta)));
+        let keys = rebuild.index.sprite_keys();
         let report = AssetIndexReport {
             assets: rebuild
                 .index
@@ -354,6 +357,7 @@ impl ClipState {
         };
         let text = asset_index_text(&report);
         self.index = rebuild.index;
+        self.sprite_keys = keys;
         text
     }
 
@@ -468,6 +472,13 @@ impl ClipState {
     pub fn set_table(&self) -> AnimSetTable {
         self.sets.table().clone()
     }
+
+    /// The sprite key table of the kept asset index: a copy, to install into a
+    /// world. It derives again whenever the index rebuilds; a rebuild it
+    /// cannot read keeps the previous table.
+    pub fn sprite_keys(&self) -> SpriteKeyTable {
+        self.sprite_keys.clone()
+    }
 }
 
 /// Split checked rows into the entries a library takes and the refused rows
@@ -491,7 +502,7 @@ fn split_rows<E, R>(
 mod tests {
     use super::*;
     use colina_asset::{write_meta, AssetMeta, AtlasGrid, AtlasSettings, TextureFilterSetting};
-    use colina_engine::{AssetGuid, LoopMode};
+    use colina_engine::{AssetGuid, LoopMode, SpriteTexture};
     use serde_json::json;
 
     const SHEET: u128 = 1;
@@ -929,5 +940,61 @@ mod tests {
             );
             assert_eq!(state.set_table().len(), 1, "the loaded sets stay");
         }
+    }
+
+    #[test]
+    fn rebuild_index_derives_the_sprite_key_table_and_keeps_it_on_bad_input() {
+        let mut sliced = AssetMeta::texture(AssetGuid::from_u128(1), TextureFilterSetting::Nearest);
+        sliced.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 2,
+                rows: 1,
+            },
+            names: vec!["walk".to_owned(), "idle".to_owned()],
+        });
+        let payload = json!([
+            {"path": "assets/hero.png", "meta": write_meta(&sliced)},
+            {
+                "path": "assets/plain.png",
+                "meta": write_meta(&AssetMeta::texture(
+                    AssetGuid::from_u128(7),
+                    TextureFilterSetting::Nearest,
+                )),
+            },
+            {
+                "path": "anims/hero.clip",
+                "meta": write_meta(&AssetMeta::clip(AssetGuid::from_u128(2))),
+            },
+        ])
+        .to_string();
+        let mut state = ClipState::default();
+        state.rebuild_index(&payload);
+
+        let keys = state.sprite_keys();
+        assert_eq!(keys.len(), 2, "a clip row is not a sprite sheet");
+        assert_eq!(
+            keys.resolve("assets/hero.png", "idle").unwrap(),
+            SpriteTexture {
+                guid: AssetGuid::from_u128(1),
+                region: 1
+            }
+        );
+        assert_eq!(
+            keys.resolve("assets/plain.png", "").unwrap(),
+            SpriteTexture {
+                guid: AssetGuid::from_u128(7),
+                region: 0
+            }
+        );
+        assert!(
+            keys.resolve("assets/hero.png", "").is_err(),
+            "an empty region names no cell of a sliced sheet"
+        );
+        assert!(keys.resolve("anims/hero.clip", "").is_err());
+
+        // A rebuild that cannot be read keeps the index and its table.
+        let broken = json_of(&state.rebuild_index("not json"));
+        assert_eq!(broken["errors"].as_array().map(Vec::len), Some(1));
+        assert_eq!(state.sprite_keys(), keys);
     }
 }

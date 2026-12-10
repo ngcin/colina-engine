@@ -42,7 +42,7 @@ pub use anim::{
     animate, sample, slots_at, AnimSetDef, AnimSetTable, Animator, ClipDef, ClipTable, LoopMode,
     MAX_ANIM_SPEED, TICK_HZ,
 };
-pub use assets::{SpriteTexture, TextureBinding, TextureSlots};
+pub use assets::{SpriteKeyTable, SpriteTexture, TextureBinding, TextureSlots};
 pub use camera::{Camera2d, Fit, Framing, Rect};
 pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,

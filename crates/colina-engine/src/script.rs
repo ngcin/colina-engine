@@ -141,6 +141,11 @@ impl ScriptEvents {
 pub trait ScriptApi {
     /// `engine.spawn(kind, x, y) -> id`
     fn api_spawn(&mut self, kind: &str, x: f32, y: f32) -> i64;
+    /// `engine.spawn_sprite(path, region, x, y) -> id`: generate one static
+    /// sprite from a project-relative texture path and a region name. A
+    /// refused path, region or position answers `0` and logs one
+    /// `engine.spawn_sprite:` line; the entity count does not change.
+    fn api_spawn_sprite(&mut self, path: &str, region: &str, x: f32, y: f32) -> i64;
     /// `engine.kill(id)`
     fn api_kill(&mut self, id: i64);
     /// `engine.count(kind) -> n`
@@ -230,6 +235,16 @@ impl ScriptApi for EngineWorld {
             _ => self.spawn_monster(x, y),
         };
         entity.to_bits() as i64
+    }
+
+    fn api_spawn_sprite(&mut self, path: &str, region: &str, x: f32, y: f32) -> i64 {
+        match self.spawn_sprite(path, region, x, y) {
+            Ok(entity) => entity.to_bits() as i64,
+            Err(reason) => {
+                self.api_log(&format!("engine.spawn_sprite: {reason}"));
+                0
+            }
+        }
     }
 
     fn api_kill(&mut self, id: i64) {

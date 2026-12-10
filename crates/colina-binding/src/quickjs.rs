@@ -344,6 +344,22 @@ const INPUT_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.spawn_sprite(path, region, x, y)`: argument types are English
+/// throws, like `engine.find` / `engine.velocity`; a value the engine refuses
+/// answers `0` with one log line instead of a throw.
+const SPRITE_SHIM: &str = r#"{
+    const spawnSprite = engine._spawn_sprite;
+    delete engine._spawn_sprite;
+    engine.spawn_sprite = (path, region, x, y) => {
+        if (typeof path !== "string") throw new Error("engine.spawn_sprite: path must be a string");
+        if (typeof region !== "string") throw new Error("engine.spawn_sprite: region must be a string");
+        if (typeof x !== "number") throw new Error("engine.spawn_sprite: x must be a number");
+        if (typeof y !== "number") throw new Error("engine.spawn_sprite: y must be a number");
+        return spawnSprite(path, region, x, y);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -618,6 +634,24 @@ impl QuickJsVm {
                     api.borrow_mut().api_spawn(&kind, x as f32, y as f32)
                 })?;
                 table.set("spawn", f)?;
+            }
+            {
+                // A spawn is structural: charge the step budget and the entity
+                // call counter even when the engine refuses the path, region or
+                // position.
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |path: String, region: String, x: f64, y: f64| -> i64 {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        counters.entity_call();
+                        api.borrow_mut()
+                            .api_spawn_sprite(&path, &region, x as f32, y as f32)
+                    },
+                )?;
+                table.set("_spawn_sprite", f)?;
             }
             {
                 let api = Rc::clone(&api);
@@ -1015,6 +1049,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(STATE_SHIM)?;
             ctx.eval::<(), _>(ANIM_SHIM)?;
             ctx.eval::<(), _>(INPUT_SHIM)?;
+            ctx.eval::<(), _>(SPRITE_SHIM)?;
             Ok(())
         })
     }

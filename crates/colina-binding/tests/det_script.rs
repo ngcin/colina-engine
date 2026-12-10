@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use colina_binding::{script_boot, AppSim, BOOT_JS, SCRIPT_FUSE_THRESHOLD, STEP};
 #[cfg(not(target_arch = "wasm32"))]
 use colina_engine::STATE_HASH_FORMAT;
-use colina_engine::{mix, state_hash, to_unit_f64, RngDomain, DET_SEED};
+use colina_engine::{
+    mix, state_hash, to_unit_f64, AssetGuid, EngineWorld, RngDomain, SpriteKeyTable, DET_SEED,
+};
 
 /// Compile-time copy: the tests do no file IO, only regeneration writes.
 const GOLDEN: &str = include_str!("fixtures/det_script_golden.txt");
@@ -46,14 +48,15 @@ fn parse_hex(word: &str) -> u64 {
     u64::from_str_radix(digits, 16).unwrap_or_else(|err| panic!("bad hex word {word}: {err}"))
 }
 
-fn parse_golden(text: &str) -> Golden {
+/// The one record of `tag` in the fixture: its seed, tick count and digest.
+fn parse_record(text: &str, tag: &str) -> Golden {
     for (line_number, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.first().copied() != Some("script_boot") {
+        if fields.first().copied() != Some(tag) {
             continue;
         }
         assert_eq!(
@@ -73,7 +76,7 @@ fn parse_golden(text: &str) -> Golden {
             digest: fields[3].to_string(),
         };
     }
-    panic!("the fixture has no script_boot record");
+    panic!("the fixture has no {tag} record");
 }
 
 /// The input scenario: a script-owned player whose velocity follows the keys
@@ -88,42 +91,6 @@ function update(dt) {
   engine.velocity([hero], [x * 60], [y * 60]);
 }
 "#;
-
-struct InputGolden {
-    seed: u64,
-    ticks: u32,
-    digest: String,
-}
-
-fn parse_input_golden(text: &str) -> InputGolden {
-    for (line_number, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.first().copied() != Some("input_keys") {
-            continue;
-        }
-        assert_eq!(
-            fields.len(),
-            4,
-            "line {}: expected 4 fields, got {}",
-            line_number + 1,
-            fields.len()
-        );
-        let seed = parse_hex(parse_field(fields[1], "seed="));
-        let ticks = parse_field(fields[2], "ticks=")
-            .parse()
-            .unwrap_or_else(|err| panic!("line {}: bad tick value: {err}", line_number + 1));
-        return InputGolden {
-            seed,
-            ticks,
-            digest: fields[3].to_string(),
-        };
-    }
-    panic!("the fixture has no input_keys record");
-}
 
 fn input_probe(seed: u64, ticks: u32) -> String {
     let mut sim = AppSim::boot_with_seed(INPUT_SCRIPT, seed);
@@ -155,7 +122,7 @@ fn input_probe(seed: u64, ticks: u32) -> String {
 
 #[test]
 fn input_keys_match_golden() {
-    let golden = parse_input_golden(GOLDEN);
+    let golden = parse_record(GOLDEN, "input_keys");
     assert_eq!(golden.seed, DET_SEED, "the input fixture uses DET_SEED");
     assert_eq!(
         golden.ticks, INPUT_TICKS,
@@ -170,9 +137,82 @@ fn input_keys_match_golden() {
     assert_eq!(again, first, "the same key schedule must be reproducible");
 }
 
+/// The sprite spawn scenario: a fixed cadence of `engine.spawn_sprite` calls,
+/// a few refused calls that must leave no trace, and a velocity batch on the
+/// generated entities. The world carries the key table before the script runs,
+/// the way the wasm host installs it ahead of a play session.
+const SPRITE_SPAWN_TICKS: u32 = 240;
+const SPRITE_SPAWN_SCRIPT: &str = r#"
+let spawned = [];
+function update(dt) {
+  const tick = engine.tick();
+  if (tick % 20 === 0) {
+    const name = tick % 40 === 0 ? "walk" : "idle";
+    const id = engine.spawn_sprite("assets/hero.png", name, 60 + tick, 100 + (tick % 7) * 10);
+    if (id !== 0) spawned.push(id);
+    if (tick === 120) {
+      engine.spawn_sprite("assets/hero.png", "jump", 0, 0);
+      engine.spawn_sprite("assets/missing.png", "walk", 0, 0);
+      engine.spawn_sprite("assets/hero.png", "", 0, 0);
+      engine.spawn_sprite("assets/hero.png", "walk", 0 / 0, 0);
+    }
+  }
+  if (spawned.length > 0) {
+    const vx = spawned.map((_, i) => 20 + i);
+    const vy = spawned.map((_, i) => -10 - i);
+    engine.velocity(spawned, vx, vy);
+  }
+}
+"#;
+
+fn sprite_spawn_world(seed: u64) -> EngineWorld {
+    let mut world = EngineWorld::with_seed(seed);
+    let mut keys = SpriteKeyTable::new();
+    keys.insert(
+        AssetGuid::from_u128(0x51A3),
+        "assets/hero.png",
+        2,
+        vec!["walk".to_owned(), "idle".to_owned()],
+    );
+    world.world_mut().insert_resource(keys);
+    world
+}
+
+fn sprite_probe(seed: u64, ticks: u32) -> String {
+    let mut sim = AppSim::resume(sprite_spawn_world(seed), SPRITE_SPAWN_SCRIPT);
+    for _ in 0..ticks {
+        sim.tick(STEP);
+    }
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "the sprite probe must not throw: {:?}",
+        sim.last_script_error()
+    );
+    let engine = sim.engine.borrow();
+    state_hash(engine.world())
+        .expect("the sprite world must hash cleanly")
+        .to_hex()
+}
+
+#[test]
+fn sprite_spawn_matches_golden() {
+    let golden = parse_record(GOLDEN, "sprite_spawn");
+    assert_eq!(golden.seed, DET_SEED, "the sprite fixture uses DET_SEED");
+    assert_eq!(
+        golden.ticks, SPRITE_SPAWN_TICKS,
+        "the sprite fixture pins {SPRITE_SPAWN_TICKS} ticks"
+    );
+    let actual = sprite_probe(DET_SEED, SPRITE_SPAWN_TICKS);
+    assert_eq!(
+        actual, golden.digest,
+        "the sprite probe diverges from tests/fixtures/det_script_golden.txt"
+    );
+}
+
 #[test]
 fn script_boot_matches_golden() {
-    let golden = parse_golden(GOLDEN);
+    let golden = parse_record(GOLDEN, "script_boot");
     assert_eq!(
         golden.seed, DET_SEED,
         "the fixture must be recorded for DET_SEED"
@@ -432,6 +472,10 @@ fn regenerate_golden() {
     text.push_str(&format!(
         "input_keys seed=0x{DET_SEED:x} ticks={INPUT_TICKS} {}\n",
         input_probe(DET_SEED, INPUT_TICKS)
+    ));
+    text.push_str(&format!(
+        "sprite_spawn seed=0x{DET_SEED:x} ticks={SPRITE_SPAWN_TICKS} {}\n",
+        sprite_probe(DET_SEED, SPRITE_SPAWN_TICKS)
     ));
     let path = fixture_path();
     std::fs::write(&path, text).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
