@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+
 use bevy_ecs::prelude::*;
 use glam::{Mat2, Vec2};
+
+use crate::script_state::StateKind;
 
 /// Logical entity kinds exposed to the scripting layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +148,53 @@ impl ColliderShape {
             Self::Circle { radius } => Vec2::splat(radius),
         }
     }
+}
+
+/// One script-declared value of a user component. The three arms are the
+/// kinds a script may declare (the same domain as `engine.state`): a finite
+/// `f64`, a boolean, or a bounded string. `-0` is stored as `+0`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UserValue {
+    Number(f64),
+    Bool(bool),
+    String(Box<str>),
+}
+
+impl UserValue {
+    /// The declared kind this value names; kind tags follow `StateKind`.
+    pub fn kind(&self) -> StateKind {
+        match self {
+            Self::Number(_) => StateKind::Number,
+            Self::Bool(_) => StateKind::Bool,
+            Self::String(_) => StateKind::String,
+        }
+    }
+
+    /// `-0` has the same game meaning as `+0`; keeping one form makes the
+    /// digest, the save and a re-declared schema agree on the sign bit.
+    pub(crate) fn canonical(self) -> Self {
+        match self {
+            Self::Number(value) => {
+                if value == 0.0 {
+                    Self::Number(0.0)
+                } else {
+                    Self::Number(value)
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+/// The user components attached to one entity: schema name -> field values.
+///
+/// Neither map is a hot path: scripts attach, read and write these values
+/// directly, and the state digest and the save walk the same maps. Both are
+/// `BTreeMap`s, so byte order is the canonical order and neither the digest
+/// nor the wire bytes depend on attachment or archetype order.
+#[derive(Component, Clone, Debug, PartialEq, Default)]
+pub struct UserFields {
+    pub entries: BTreeMap<Box<str>, BTreeMap<Box<str>, UserValue>>,
 }
 
 /// 0 = player side, 1 = monster side. Renderer maps this to colors.

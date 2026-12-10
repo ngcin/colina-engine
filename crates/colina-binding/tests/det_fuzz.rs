@@ -20,7 +20,7 @@ use colina_binding::{AppSim, STEP};
 use colina_engine::sim::{ARENA_H, ARENA_W};
 use colina_engine::{
     mix, state_hash, to_unit_f64, EngineWorld, EntityId, OrderSerial, RngDomain, SaveError,
-    StateDigest, DET_SEED, MAX_SAVE_BODY_BYTES, WORLD_SAVE_VERSION,
+    ScriptApi, StateDigest, UserValue, DET_SEED, MAX_SAVE_BODY_BYTES, WORLD_SAVE_VERSION,
 };
 
 /// Compile-time copy: the tests do no file IO, only regeneration writes.
@@ -37,16 +37,22 @@ const SEED_DOMAIN: &str = "fuzz.seed";
 const CORRUPT_DOMAIN: &str = "fuzz.corrupt";
 
 /// The fixture script: all game state lives in the engine's declared state
-/// table, so it enters the digest and travels through a save body.
+/// table or in declared user components, so it enters the digest and travels
+/// through a save body.
 const SCRIPT: &str = r#"
 const S = engine.state.declare({ gold: 0, level: 0 });
+engine.user.declare("fuzz", { n: 0, flag: false, label: "" });
 function update(dt) { S.gold = S.gold + 0.5; }
 function bump(n) { S.gold = S.gold + n; S.level = S.level + 1; }
 "#;
 
+/// The one user schema the op stream attaches.
+const USER_SCHEMA: &str = "fuzz";
+
 /// The op alphabet: spawn monster, spawn player, despawn one, clear monsters,
-/// tick 1..=4, script bump.
-const OPS: u64 = 6;
+/// tick 1..=4, script bump, user attach + set, user detach, velocity batch,
+/// collider attach or remove.
+const OPS: u64 = 10;
 
 struct Golden {
     seed: u64,
@@ -122,9 +128,10 @@ fn unit_position(word: u64) -> (f32, f32) {
     (x, y)
 }
 
-/// Despawn the entity at `word % count` in ascending `OrderSerial` order.
-/// Raw entity bits never choose the target, and an empty world is a no-op.
-fn despawn_by_serial(sim: &mut AppSim, word: u64) {
+/// Entity bits in ascending `OrderSerial` order. New operations address an
+/// entity by its position in this order, never by raw entity bits: native and
+/// wasm number entities differently, and the op stream must not see that.
+fn ordered_entity_bits(sim: &AppSim) -> Vec<i64> {
     let mut rows: Vec<(u64, u64)> = {
         let engine = sim.engine.borrow();
         engine
@@ -137,12 +144,18 @@ fn despawn_by_serial(sim: &mut AppSim, word: u64) {
             })
             .collect()
     };
+    rows.sort_unstable_by_key(|row| row.0);
+    rows.into_iter().map(|row| row.1 as i64).collect()
+}
+
+/// Despawn the entity at `word % count` in ascending `OrderSerial` order.
+/// Raw entity bits never choose the target, and an empty world is a no-op.
+fn despawn_by_serial(sim: &mut AppSim, word: u64) {
+    let rows = ordered_entity_bits(sim);
     if rows.is_empty() {
         return;
     }
-    rows.sort_unstable_by_key(|row| row.0);
-    let selected = (word % rows.len() as u64) as usize;
-    let bits = rows[selected].1;
+    let bits = rows[(word % rows.len() as u64) as usize] as u64;
     let Some(entity) = EntityId::from_bits(bits).and_then(EntityId::to_entity) else {
         return;
     };
@@ -151,6 +164,24 @@ fn despawn_by_serial(sim: &mut AppSim, word: u64) {
         .world_mut()
         .entity_mut(entity)
         .despawn();
+}
+
+/// One entity selected by `word`, in ascending `OrderSerial` order.
+fn pick_entity(bits: &[i64], word: u64) -> Option<i64> {
+    if bits.is_empty() {
+        return None;
+    }
+    Some(bits[(word % bits.len() as u64) as usize])
+}
+
+/// The field a user-component op writes, chosen by `word`: `n` (number),
+/// `flag` (boolean) or `label` (string).
+fn user_field(word: u64) -> (&'static str, UserValue) {
+    match (word >> 24) % 3 {
+        0 => ("n", UserValue::Number(((word >> 32) % 4096) as f64 / 64.0)),
+        1 => ("flag", UserValue::Bool(word & 1 == 1)),
+        _ => ("label", UserValue::String(format!("v{}", word % 97).into())),
+    }
 }
 
 /// Apply one operation. Every choice is a pure function of `(seed, index)`.
@@ -173,11 +204,58 @@ fn apply_step(sim: &mut AppSim, seed: u64, index: u32) {
                 sim.tick(STEP);
             }
         }
-        _ => {
+        5 => {
             let amount = (word >> 16) % 8;
             let source = format!("bump({amount})");
             sim.eval_script(&source)
                 .unwrap_or_else(|err| panic!("{source} must not throw: {err}"));
+        }
+        6 => {
+            let rows = ordered_entity_bits(sim);
+            let Some(id) = pick_entity(&rows, word >> 8) else {
+                return;
+            };
+            let (field, value) = user_field(word);
+            let mut engine = sim.engine.borrow_mut();
+            engine.api_user_attach(id, USER_SCHEMA, None);
+            engine.api_user_set(id, USER_SCHEMA, field, value);
+        }
+        7 => {
+            let rows = ordered_entity_bits(sim);
+            let Some(id) = pick_entity(&rows, word >> 16) else {
+                return;
+            };
+            sim.engine.borrow_mut().api_user_detach(id, USER_SCHEMA);
+        }
+        8 => {
+            let rows = ordered_entity_bits(sim);
+            if rows.is_empty() {
+                return;
+            }
+            let count = (1 + (word >> 8) % 4) as usize;
+            let ids: Vec<i64> = rows.into_iter().take(count).collect();
+            let mut vxs = Vec::with_capacity(ids.len());
+            let mut vys = Vec::with_capacity(ids.len());
+            for step in 0..ids.len() as u32 {
+                vxs.push((to_unit_f64(word.rotate_left(16 + 8 * step)) * 480.0 - 240.0) as f32);
+                vys.push((to_unit_f64(word.rotate_left(40 + 8 * step)) * 480.0 - 240.0) as f32);
+            }
+            sim.engine
+                .borrow_mut()
+                .api_velocity(&ids, &vxs, &vys)
+                .unwrap_or_else(|err| panic!("the fuzz velocity batch must be accepted: {err}"));
+        }
+        _ => {
+            let rows = ordered_entity_bits(sim);
+            let Some(id) = pick_entity(&rows, word >> 32) else {
+                return;
+            };
+            let mut engine = sim.engine.borrow_mut();
+            if word & 1 == 0 {
+                engine.api_collider(id, "box", Some(16.0), Some(16.0));
+            } else {
+                engine.api_collider(id, "none", None, None);
+            }
         }
     }
 }

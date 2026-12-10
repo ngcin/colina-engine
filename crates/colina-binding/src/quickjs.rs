@@ -17,12 +17,14 @@ use std::cell::{Cell, RefCell};
 use std::ptr;
 use std::rc::Rc;
 
-use colina_engine::{CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue, UiEdit};
+use colina_engine::{
+    CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue, UiEdit, UserValue,
+};
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
     prelude::Opt,
-    Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, Object, Runtime, Type,
-    Value,
+    Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, IntoJs, Object,
+    Result as JsResult, Runtime, Type, Value,
 };
 
 use crate::soa::positions_impl;
@@ -417,6 +419,75 @@ const COLLISION_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.user.*`: the public table over the six per-entity component
+/// natives. Wrong argument types and wrong field value types are English
+/// throws; a value the engine refuses answers `false` with one `engine.user:`
+/// log line (the native half logs it). `get` answers `null` for anything it
+/// cannot read, so a missing field never throws.
+const USER_SHIM: &str = r#"{
+    const user = engine.user;
+    const declareNative = user._declare, attachNative = user._attach;
+    const detachNative = user._detach, hasNative = user._has;
+    const getNative = user._get, setNative = user._set;
+    delete user._declare;
+    delete user._attach;
+    delete user._detach;
+    delete user._has;
+    delete user._get;
+    delete user._set;
+    const kindOf = (value) => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+    const fields = (values, call) => {
+        const checked = Object.create(null);
+        for (const name of Object.keys(values)) {
+            const value = values[name];
+            if (typeof value !== "number" && typeof value !== "boolean" && typeof value !== "string")
+                throw new Error(call + ": '" + name + "' must be a number, a boolean or a string, got " + kindOf(value));
+            checked[name] = value;
+        }
+        return checked;
+    };
+    user.declare = (name, defaults) => {
+        if (typeof name !== "string") throw new Error("engine.user.declare: name must be a string");
+        if (typeof defaults !== "object" || defaults === null || Array.isArray(defaults))
+            throw new Error("engine.user.declare: defaults must be an object");
+        return declareNative(name, JSON.stringify(fields(defaults, "engine.user.declare")));
+    };
+    user.attach = (id, name, values) => {
+        if (typeof id !== "number") throw new Error("engine.user.attach: id must be a number");
+        if (typeof name !== "string") throw new Error("engine.user.attach: name must be a string");
+        if (values === undefined || values === null) return attachNative(id, name, null);
+        if (typeof values !== "object" || Array.isArray(values))
+            throw new Error("engine.user.attach: values must be an object");
+        return attachNative(id, name, fields(values, "engine.user.attach"));
+    };
+    user.detach = (id, name) => {
+        if (typeof id !== "number") throw new Error("engine.user.detach: id must be a number");
+        if (typeof name !== "string") throw new Error("engine.user.detach: name must be a string");
+        return detachNative(id, name);
+    };
+    user.has = (id, name) => {
+        if (typeof id !== "number") throw new Error("engine.user.has: id must be a number");
+        if (typeof name !== "string") throw new Error("engine.user.has: name must be a string");
+        return hasNative(id, name);
+    };
+    user.get = (id, name, field) => {
+        if (typeof id !== "number") throw new Error("engine.user.get: id must be a number");
+        if (typeof name !== "string") throw new Error("engine.user.get: name must be a string");
+        if (typeof field !== "string") throw new Error("engine.user.get: field must be a string");
+        const value = getNative(id, name, field);
+        return value === undefined ? null : value;
+    };
+    user.set = (id, name, field, value) => {
+        if (typeof id !== "number") throw new Error("engine.user.set: id must be a number");
+        if (typeof name !== "string") throw new Error("engine.user.set: name must be a string");
+        if (typeof field !== "string") throw new Error("engine.user.set: field must be a string");
+        if (typeof value !== "number" && typeof value !== "boolean" && typeof value !== "string")
+            throw new Error("engine.user.set: value must be a number, a boolean or a string, got " + kindOf(value));
+        return setNative(id, name, field, value);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -544,6 +615,87 @@ fn entity_id(ctx: &Ctx<'_>, value: f64, call: &str) -> Result<i64, JsError> {
             ctx,
             &format!("{call}: id must be an integer"),
         ))
+    }
+}
+
+/// One JS value as a user-component value. The accepted kinds are the
+/// field-value surface (number, boolean, string); anything else is an English
+/// throw. Numbers pass through whole — the engine owns finiteness and answers
+/// `false` with one log line, exactly as the contract says for a bad value.
+fn user_value(
+    ctx: &Ctx<'_>,
+    value: &Value<'_>,
+    call: &str,
+    field: &str,
+) -> Result<UserValue, JsError> {
+    if let Some(number) = value.as_number() {
+        return Ok(UserValue::Number(number));
+    }
+    if let Some(flag) = value.as_bool() {
+        return Ok(UserValue::Bool(flag));
+    }
+    if let Some(text) = value.as_string() {
+        let text = text.to_string().map_err(|_| {
+            Exception::throw_message(ctx, &format!("{call}: '{field}' is not valid UTF-8"))
+        })?;
+        return Ok(UserValue::String(text.into()));
+    }
+    Err(Exception::throw_message(
+        ctx,
+        &format!(
+            "{call}: '{field}' must be a number, a boolean or a string, got {}",
+            value.type_of()
+        ),
+    ))
+}
+
+/// The optional `values` overrides of one `engine.user.attach` call.
+type UserAttachValues = Option<Vec<(Box<str>, UserValue)>>;
+
+/// The optional `values` object of `engine.user.attach`: `undefined` and
+/// `null` mean "no overrides", a non-object is an English throw, and every
+/// field is read out as a [`UserValue`].
+fn user_values(ctx: &Ctx<'_>, value: &Value<'_>, call: &str) -> Result<UserAttachValues, JsError> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    if value.is_array() {
+        return Err(Exception::throw_message(
+            ctx,
+            &format!("{call}: values must be an object"),
+        ));
+    }
+    let Some(object) = value.as_object() else {
+        return Err(Exception::throw_message(
+            ctx,
+            &format!("{call}: values must be an object"),
+        ));
+    };
+    let mut values = Vec::new();
+    for entry in object.props::<String, Value>() {
+        let (field, value) = entry?;
+        let value = user_value(ctx, &value, call, &field)?;
+        values.push((field.into(), value));
+    }
+    Ok(Some(values))
+}
+
+/// A user-component value on its way back to JS: `null` never reaches this
+/// enum (the native answers `undefined`, the shim turns it into the documented
+/// `null`), and `-0`/sign bits are already canonical in the stored value.
+enum JsUserValue {
+    Number(f64),
+    Bool(bool),
+    String(String),
+}
+
+impl<'js> IntoJs<'js> for JsUserValue {
+    fn into_js(self, ctx: &Ctx<'js>) -> JsResult<Value<'js>> {
+        match self {
+            Self::Number(number) => Ok(Value::new_number(ctx.clone(), number)),
+            Self::Bool(flag) => Ok(Value::new_bool(ctx.clone(), flag)),
+            Self::String(text) => text.into_js(ctx),
+        }
     }
 }
 
@@ -1347,6 +1499,116 @@ impl QuickJsVm {
                 table.set("_overlaps_with", f)?;
             }
 
+            // `engine.user.*`: six per-entity component natives. The shim
+            // below owns the public table and checks every argument type; each
+            // native charges the structural step budget whether it accepts or
+            // refuses, and a refusal answers `false` with the engine's own
+            // `engine.user:` log line.
+            let user = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |name: String, defaults: String| -> bool {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        api.borrow_mut().api_user_declare(&name, &defaults)
+                    },
+                )?;
+                user.set("_declare", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          id: f64,
+                          name: String,
+                          values: Value<'_>|
+                          -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.user.attach")?;
+                        let values = user_values(&ctx, &values, "engine.user.attach")?;
+                        Ok(api
+                            .borrow_mut()
+                            .api_user_attach(id, &name, values.as_deref()))
+                    },
+                )?;
+                user.set("_attach", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64, name: String| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.user.detach")?;
+                        Ok(api.borrow_mut().api_user_detach(id, &name))
+                    },
+                )?;
+                user.set("_detach", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64, name: String| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.user.has")?;
+                        Ok(api.borrow().api_user_has(id, &name))
+                    },
+                )?;
+                user.set("_has", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          id: f64,
+                          name: String,
+                          field: String|
+                          -> Result<Option<JsUserValue>, JsError> {
+                        // A read is charged too: a loop over gets must meet
+                        // the budget, not only the next poll.
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.user.get")?;
+                        Ok(api.borrow().api_user_get(id, &name, &field).map(
+                            |value| match value {
+                                UserValue::Number(number) => JsUserValue::Number(number),
+                                UserValue::Bool(flag) => JsUserValue::Bool(flag),
+                                UserValue::String(text) => JsUserValue::String(text.into()),
+                            },
+                        ))
+                    },
+                )?;
+                user.set("_get", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          id: f64,
+                          name: String,
+                          field: String,
+                          value: Value<'_>|
+                          -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.user.set")?;
+                        let value = user_value(&ctx, &value, "engine.user.set", &field)?;
+                        Ok(api.borrow_mut().api_user_set(id, &name, &field, value))
+                    },
+                )?;
+                user.set("_set", f)?;
+            }
+            table.set("user", user)?;
+
             ctx.globals().set("engine", table)?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
@@ -1357,6 +1619,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(INPUT_SHIM)?;
             ctx.eval::<(), _>(SPRITE_SHIM)?;
             ctx.eval::<(), _>(COLLISION_SHIM)?;
+            ctx.eval::<(), _>(USER_SHIM)?;
             Ok(())
         })
     }

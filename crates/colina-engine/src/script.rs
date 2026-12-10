@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
 use crate::camera::ScriptCamera;
+use crate::components::UserValue;
 use crate::identity::AssetGuid;
 use crate::input::InputState;
 use crate::rng::RngDomain;
@@ -191,6 +192,35 @@ pub trait ScriptApi {
     fn api_state_read(&self, name: &str) -> Result<StateValue, String>;
     /// Write one declared field; the kind must match the declaration.
     fn api_state_write(&mut self, name: &str, value: StateValue) -> Result<(), String>;
+    /// `engine.user.declare(name, defaultsJson) -> bool`: register or replace
+    /// one user schema from a JSON object of field defaults. A refused
+    /// declaration (a kind change, an invalid name or value, a full table)
+    /// answers `false` and one `engine.user:` log line; nothing changes.
+    fn api_user_declare(&mut self, name: &str, defaults: &str) -> bool;
+    /// `engine.user.attach(id, name, values?) -> bool`: attach the declared
+    /// schema to a live entity. A new attachment starts from the declared
+    /// defaults; an attached one keeps its values and merges only the given
+    /// fields. A refusal answers `false` and one log line; nothing changes.
+    fn api_user_attach(
+        &mut self,
+        id: i64,
+        name: &str,
+        values: Option<&[(Box<str>, UserValue)]>,
+    ) -> bool;
+    /// `engine.user.detach(id, name) -> bool`: remove one schema from a live
+    /// entity; an entity without it is a no-op.
+    fn api_user_detach(&mut self, id: i64, name: &str) -> bool;
+    /// `engine.user.has(id, name) -> bool`: whether the live entity carries
+    /// the schema. Data only: an undeclared schema whose values survived
+    /// still answers `true`.
+    fn api_user_has(&self, id: i64, name: &str) -> bool;
+    /// `engine.user.get(id, name, field) -> value | null`: a declared field
+    /// value; anything unreadable answers `None` instead of throwing.
+    fn api_user_get(&self, id: i64, name: &str, field: &str) -> Option<UserValue>;
+    /// `engine.user.set(id, name, field, value) -> bool`: write one declared
+    /// field. A value of the wrong kind or outside the value bounds answers
+    /// `false` and one log line; the stored value is untouched.
+    fn api_user_set(&mut self, id: i64, name: &str, field: &str, value: UserValue) -> bool;
     /// `engine.anim.play(id, key) -> bool`: switch the entity to the clip the
     /// `key` names, from its first frame, playing; the first frame shows at
     /// once. The key names a segment of the entity's bound set first and a
@@ -370,6 +400,59 @@ impl ScriptApi for EngineWorld {
             .get_resource_mut::<ScriptState>()
             .ok_or_else(|| "engine.state: the world has no script state".to_owned())?;
         state.write(name, value).map_err(|error| error.to_string())
+    }
+
+    fn api_user_declare(&mut self, name: &str, defaults: &str) -> bool {
+        match self.set_user_schema(name, defaults) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.user: {reason}"));
+                false
+            }
+        }
+    }
+
+    fn api_user_attach(
+        &mut self,
+        id: i64,
+        name: &str,
+        values: Option<&[(Box<str>, UserValue)]>,
+    ) -> bool {
+        match self.user_attach(id, name, values) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.user: {reason}"));
+                false
+            }
+        }
+    }
+
+    fn api_user_detach(&mut self, id: i64, name: &str) -> bool {
+        match self.user_detach(id, name) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.user: {reason}"));
+                false
+            }
+        }
+    }
+
+    fn api_user_has(&self, id: i64, name: &str) -> bool {
+        self.user_has(id, name)
+    }
+
+    fn api_user_get(&self, id: i64, name: &str, field: &str) -> Option<UserValue> {
+        self.user_get(id, name, field)
+    }
+
+    fn api_user_set(&mut self, id: i64, name: &str, field: &str, value: UserValue) -> bool {
+        match self.user_set(id, name, field, value) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.user: {reason}"));
+                false
+            }
+        }
     }
 
     fn api_anim_play(&mut self, id: i64, key: &str) -> bool {

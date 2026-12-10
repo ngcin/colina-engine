@@ -15,7 +15,7 @@
 //! records, and every later component appends a variant. A version 1 body is
 //! still read, through its own row layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bevy_ecs::prelude::*;
 use colina_save::{block, decode_typed, decode_with_limit, encode, Block};
@@ -25,7 +25,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, UserFields,
+    UserValue, Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -38,6 +39,9 @@ use crate::state_hash::{
     audited_rows, state_hash, AuditedRow, StateDigest, StateHashError, StateHasher,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
+use crate::user::{
+    MAX_ENTITY_SCHEMAS, MAX_USER_FIELDS, MAX_USER_NAME_BYTES, MAX_USER_STRING_BYTES,
+};
 use crate::world::{EngineWorld, LocalIdAllocator, SpawnCounter};
 
 /// Container block type for a whole-world save, `COLW` in file order.
@@ -151,6 +155,28 @@ pub enum SaveError {
     BadCollider {
         row: u32,
     },
+    /// A row carries more user schemas than an entity may hold.
+    TooManyUserSchemas {
+        row: u32,
+        count: usize,
+        limit: usize,
+    },
+    /// One user schema carries more fields than a declaration may hold.
+    TooManyUserFields {
+        row: u32,
+        count: usize,
+        limit: usize,
+    },
+    /// A user schema or field name is empty or over the byte bound.
+    BadUserName {
+        row: u32,
+        bytes: usize,
+    },
+    /// A user string value is over the byte bound.
+    BadUserString {
+        row: u32,
+        bytes: usize,
+    },
     BadStateKind {
         index: usize,
         kind: u8,
@@ -245,6 +271,22 @@ impl std::fmt::Display for SaveError {
             Self::BadCollider { row } => {
                 write!(f, "save row {row} has a collider with a non-positive extent")
             }
+            Self::TooManyUserSchemas { row, count, limit } => write!(
+                f,
+                "save row {row} has {count} user schemas (limit {limit})"
+            ),
+            Self::TooManyUserFields { row, count, limit } => write!(
+                f,
+                "save row {row} has a user schema with {count} fields (limit {limit})"
+            ),
+            Self::BadUserName { row, bytes } => write!(
+                f,
+                "save row {row} has a user schema or field name of {bytes} bytes (limit {MAX_USER_NAME_BYTES})"
+            ),
+            Self::BadUserString { row, bytes } => write!(
+                f,
+                "save row {row} has a user string of {bytes} bytes (limit {MAX_USER_STRING_BYTES})"
+            ),
             Self::State(err) => write!(f, "save script state is invalid: {err}"),
             Self::DigestMismatch { expected, actual } => write!(
                 f,
@@ -433,6 +475,134 @@ impl From<StateValue> for SavedStateValue {
     }
 }
 
+/// The user component values one row carries. Both maps are ordered, so the
+/// wire bytes follow the same canonical name order as the digest. The value
+/// variant is the kind: postcard is not self-describing, so an explicit kind
+/// byte would only duplicate the variant index.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedUserFields {
+    schemas: BTreeMap<String, BTreeMap<String, SavedUserValue>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum SavedUserValue {
+    Number(f64),
+    Bool(bool),
+    String(String),
+}
+
+impl From<&UserFields> for SavedUserFields {
+    fn from(fields: &UserFields) -> Self {
+        let schemas = fields
+            .entries
+            .iter()
+            .map(|(schema, entries)| {
+                (
+                    schema.to_string(),
+                    entries
+                        .iter()
+                        .map(|(field, value)| (field.to_string(), SavedUserValue::from(value)))
+                        .collect(),
+                )
+            })
+            .collect();
+        Self { schemas }
+    }
+}
+
+impl From<&UserValue> for SavedUserValue {
+    fn from(value: &UserValue) -> Self {
+        match value {
+            // The same canonical form the digest writes, so a save -> load ->
+            // save round trip stays byte-identical.
+            UserValue::Number(number) => Self::Number(if *number == 0.0 { 0.0 } else { *number }),
+            UserValue::Bool(flag) => Self::Bool(*flag),
+            UserValue::String(text) => Self::String(text.to_string()),
+        }
+    }
+}
+
+impl SavedUserValue {
+    fn into_user_value(self) -> UserValue {
+        match self {
+            Self::Number(number) => UserValue::Number(number).canonical(),
+            Self::Bool(flag) => UserValue::Bool(flag),
+            Self::String(text) => UserValue::String(text.into_boxed_str()),
+        }
+    }
+}
+
+impl SavedUserFields {
+    /// The external-data bounds of one row's user component: the per-entity
+    /// schema cap, each schema's field cap, the name bounds and the value
+    /// bounds. A damaged record is a readable error, never a panic.
+    fn validate(&self, row: u32) -> Result<(), SaveError> {
+        if self.schemas.len() > MAX_ENTITY_SCHEMAS {
+            return Err(SaveError::TooManyUserSchemas {
+                row,
+                count: self.schemas.len(),
+                limit: MAX_ENTITY_SCHEMAS,
+            });
+        }
+        for (schema, fields) in &self.schemas {
+            if schema.is_empty() || schema.len() > MAX_USER_NAME_BYTES {
+                return Err(SaveError::BadUserName {
+                    row,
+                    bytes: schema.len(),
+                });
+            }
+            if fields.len() > MAX_USER_FIELDS {
+                return Err(SaveError::TooManyUserFields {
+                    row,
+                    count: fields.len(),
+                    limit: MAX_USER_FIELDS,
+                });
+            }
+            for (field, value) in fields {
+                if field.is_empty() || field.len() > MAX_USER_NAME_BYTES {
+                    return Err(SaveError::BadUserName {
+                        row,
+                        bytes: field.len(),
+                    });
+                }
+                match value {
+                    SavedUserValue::Number(number) if !number.is_finite() => {
+                        return Err(SaveError::NonFinite {
+                            field: "UserFields",
+                        });
+                    }
+                    SavedUserValue::String(text) if text.len() > MAX_USER_STRING_BYTES => {
+                        return Err(SaveError::BadUserString {
+                            row,
+                            bytes: text.len(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn into_fields(self) -> UserFields {
+        UserFields {
+            entries: self
+                .schemas
+                .into_iter()
+                .map(|(schema, entries)| {
+                    (
+                        schema.into_boxed_str(),
+                        entries
+                            .into_iter()
+                            .map(|(field, value)| (field.into_boxed_str(), value.into_user_value()))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The component fields every body version writes for one row. Field order
 /// is the wire layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -460,7 +630,7 @@ struct EntityParts {
 /// A record a row holds beyond its fixed fields. Variants are appended and
 /// never reordered: the variant index is the wire tag, so an index this build
 /// does not know fails to decode instead of being skipped.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum SavedExtension {
     Animator(SavedAnimator),
     SpriteAnchor(SavedAnchor),
@@ -470,6 +640,9 @@ enum SavedExtension {
     /// The simulation collider: shape tag plus the active geometry and the
     /// offset from the entity position.
     Collider(SavedCollider),
+    /// The entity's script-attached user component: both maps in canonical
+    /// name order.
+    UserFields(SavedUserFields),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1189,6 +1362,11 @@ impl SavedEntity {
                     .get::<Collider>(entity)
                     .map(|collider| SavedExtension::Collider(SavedCollider::from(*collider))),
             )
+            .chain(
+                world
+                    .get::<UserFields>(entity)
+                    .map(|fields| SavedExtension::UserFields(SavedUserFields::from(fields))),
+            )
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1250,6 +1428,7 @@ impl SavedEntity {
                         return Err(SaveError::BadCollider { row });
                     }
                 }
+                SavedExtension::UserFields(saved) => saved.validate(row)?,
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1278,6 +1457,9 @@ impl SavedEntity {
                 SavedExtension::AnimSet(_) => {}
                 SavedExtension::Collider(saved) => {
                     entity.insert(Collider::from(*saved));
+                }
+                SavedExtension::UserFields(saved) => {
+                    entity.insert(saved.clone().into_fields());
                 }
             }
         }
@@ -1761,8 +1943,8 @@ mod tests {
         assert_eq!(save.validate(), Err(SaveError::BadAnimator { row: 0 }));
 
         // A variant index this build does not know is a decode error, never a
-        // skipped record. The animator is 0, the anchor 1, the set 2 and the
-        // collider 3, so 4 is unknown.
+        // skipped record. The animator is 0, the anchor 1, the set 2, the
+        // collider 3 and the user component 4, so 5 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -1778,7 +1960,15 @@ mod tests {
         }))
         .expect("a collider record serializes");
         assert_eq!(collider[0], 3, "the collider is the appended variant 3");
-        assert!(postcard::from_bytes::<SavedExtension>(&[4, 0]).is_err());
+        let user = postcard::to_stdvec(&SavedExtension::UserFields(SavedUserFields {
+            schemas: BTreeMap::from([(
+                "hero".to_owned(),
+                BTreeMap::from([("score".to_owned(), SavedUserValue::Number(1.0))]),
+            )]),
+        }))
+        .expect("a user component record serializes");
+        assert_eq!(user[0], 4, "the user component is the appended variant 4");
+        assert!(postcard::from_bytes::<SavedExtension>(&[5, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -1928,6 +2118,179 @@ mod tests {
         assert_eq!(
             save.validate(),
             Err(SaveError::NonFinite { field: "Collider" })
+        );
+    }
+
+    #[test]
+    fn a_user_component_round_trips_and_keeps_running_the_same_way() {
+        let mut source = saved_world();
+        let keyed = source.spawn_monster(70.0, 80.0);
+        source.world_mut().entity_mut(keyed).insert(UserFields {
+            entries: BTreeMap::from([(
+                "hero".into(),
+                BTreeMap::from([
+                    ("score".into(), UserValue::Number(-0.0)),
+                    ("muted".into(), UserValue::Bool(true)),
+                    ("title".into(), UserValue::String("run".into())),
+                ]),
+            )]),
+        });
+        let parent = source.spawn_player(0.0, 0.0);
+        source.world_mut().spawn((
+            ChildOf(parent),
+            UserFields {
+                entries: BTreeMap::from([(
+                    "loot".into(),
+                    BTreeMap::from([("value".into(), UserValue::Number(10.0))]),
+                )]),
+            },
+        ));
+
+        let body = source.save_body().expect("the world saves");
+        let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        assert_eq!(
+            state_hash(source.world()).expect("the source hashes"),
+            state_hash(restored.world()).expect("the restored world hashes"),
+            "the user component block hashes on both sides"
+        );
+
+        let mut hero_checked = false;
+        let mut loot_checked = false;
+        for entity in restored.world().iter_entities() {
+            if let Some(fields) = entity.get::<UserFields>() {
+                if let Some(hero) = fields.entries.get("hero") {
+                    assert!(
+                        matches!(&hero["score"], UserValue::Number(value) if *value == 0.0 && !value.is_sign_negative()),
+                        "-0 travels as +0"
+                    );
+                    assert_eq!(hero["muted"], UserValue::Bool(true));
+                    assert_eq!(hero["title"], UserValue::String("run".into()));
+                    hero_checked = true;
+                }
+                if let Some(loot) = fields.entries.get("loot") {
+                    assert_eq!(loot["value"], UserValue::Number(10.0));
+                    loot_checked = true;
+                }
+            }
+        }
+        assert!(hero_checked, "the keyed entity's user component survives");
+        assert!(loot_checked, "the serial-less child's component survives");
+        assert_eq!(
+            restored.save_body().expect("the restored world saves"),
+            body,
+            "save -> load -> save is byte-identical"
+        );
+
+        // A restored world and the uninterrupted one stay in step.
+        for _ in 0..5 {
+            source.tick(1.0 / 60.0);
+            restored.tick(1.0 / 60.0);
+        }
+        assert_eq!(
+            state_hash(source.world()).expect("the running source hashes"),
+            state_hash(restored.world()).expect("the running copy hashes"),
+            "a restored run continues with the same state"
+        );
+    }
+
+    #[test]
+    fn a_hostile_user_component_record_is_refused() {
+        let record = |schemas: BTreeMap<String, BTreeMap<String, SavedUserValue>>| {
+            SavedExtension::UserFields(SavedUserFields { schemas })
+        };
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+
+        save.entities[0].extensions = vec![record(BTreeMap::from([(
+            "hero".to_owned(),
+            BTreeMap::from([("score".to_owned(), SavedUserValue::Number(1.0))]),
+        )]))];
+        assert!(save.validate().is_ok(), "a valid record is accepted");
+
+        let many = (0..=MAX_ENTITY_SCHEMAS)
+            .map(|index| (format!("s{index}"), BTreeMap::new()))
+            .collect();
+        save.entities[0].extensions = vec![record(many)];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::TooManyUserSchemas {
+                row: 0,
+                count: MAX_ENTITY_SCHEMAS + 1,
+                limit: MAX_ENTITY_SCHEMAS,
+            })
+        );
+
+        let wide = (0..=MAX_USER_FIELDS)
+            .map(|index| (format!("f{index}"), SavedUserValue::Number(0.0)))
+            .collect();
+        save.entities[0].extensions = vec![record(BTreeMap::from([("hero".to_owned(), wide)]))];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::TooManyUserFields {
+                row: 0,
+                count: MAX_USER_FIELDS + 1,
+                limit: MAX_USER_FIELDS,
+            })
+        );
+
+        save.entities[0].extensions =
+            vec![record(BTreeMap::from([(String::new(), BTreeMap::new())]))];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadUserName { row: 0, bytes: 0 })
+        );
+        let long_name = "s".repeat(MAX_USER_NAME_BYTES + 1);
+        save.entities[0].extensions = vec![record(BTreeMap::from([(
+            long_name.clone(),
+            BTreeMap::new(),
+        )]))];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadUserName {
+                row: 0,
+                bytes: long_name.len(),
+            })
+        );
+        save.entities[0].extensions = vec![record(BTreeMap::from([(
+            "hero".to_owned(),
+            BTreeMap::from([(long_name.clone(), SavedUserValue::Bool(true))]),
+        )]))];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadUserName {
+                row: 0,
+                bytes: long_name.len(),
+            })
+        );
+
+        for number in [f64::NAN, f64::INFINITY] {
+            save.entities[0].extensions = vec![record(BTreeMap::from([(
+                "hero".to_owned(),
+                BTreeMap::from([("score".to_owned(), SavedUserValue::Number(number))]),
+            )]))];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::NonFinite {
+                    field: "UserFields"
+                })
+            );
+        }
+
+        let long_string = "x".repeat(MAX_USER_STRING_BYTES + 1);
+        save.entities[0].extensions = vec![record(BTreeMap::from([(
+            "hero".to_owned(),
+            BTreeMap::from([(
+                "title".to_owned(),
+                SavedUserValue::String(long_string.clone()),
+            )]),
+        )]))];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadUserString {
+                row: 0,
+                bytes: long_string.len(),
+            })
         );
     }
 

@@ -53,6 +53,19 @@
 //
 // A value a collider cannot take answers false and is logged; wrong argument
 // types throw, and a query past the 4096-pair cap throws.
+//
+// Per-entity user components. Declare a schema once at the top level, attach
+// it to an entity, then read or write fields by name (values are number,
+// boolean or string; an unreadable field answers null):
+//
+//   engine.user.declare("hero", { score: 0, alive: true });
+//   engine.user.attach(id, "hero", { score: 5 }) -> bool   // values optional, merges
+//   engine.user.detach(id, "hero") -> bool   engine.user.has(id, "hero") -> bool
+//   engine.user.get(id, "hero", "score") -> value | null
+//   engine.user.set(id, "hero", "score", 7) -> bool
+//
+// Wrong argument types throw; a value the engine refuses answers false and
+// is logged.
 
 let tick = 0;
 const state = engine.state.declare({ ticks: 0, spawned: 0 });
