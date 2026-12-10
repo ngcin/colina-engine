@@ -17,7 +17,9 @@
 //! that guarantee holds for anything this crate accepts. Decoding caps the
 //! decompressed container at [`MAX_CONTAINER_BYTES`] so a small corrupt or
 //! hostile input cannot force unbounded allocation, and reads one frame only:
-//! bytes after the frame are ignored.
+//! bytes after the frame are ignored. The accepted block count is capped at
+//! [`MAX_BLOCKS`] as well, so a stream inside that byte cap still cannot grow
+//! an unbounded block vector.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -34,6 +36,13 @@ pub const CONTAINER_VERSION: u16 = 1;
 /// Decoding stops reading once the stream passes this bound, so a small
 /// corrupt or hostile input cannot force unbounded allocation.
 pub const MAX_CONTAINER_BYTES: usize = 256 * 1024 * 1024;
+
+/// Upper bound of accepted blocks in one container: 65,536.
+///
+/// An engine save carries two blocks, so the cap only stops a hostile stream
+/// of minimal block headers inside [`MAX_CONTAINER_BYTES`] from growing an
+/// unbounded block vector.
+pub const MAX_BLOCKS: usize = 65_536;
 
 /// Magic number of a standard zstd frame, as it appears on the wire.
 const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -103,6 +112,9 @@ pub enum DecodeError {
     MissingChecksum,
     /// The decompressed container stream exceeds the configured cap.
     TooLarge { limit: usize },
+    /// The stream holds more accepted blocks than [`MAX_BLOCKS`]. Skipped
+    /// blocks do not count toward the limit.
+    TooManyBlocks { limit: usize },
 }
 
 impl std::fmt::Display for DecodeError {
@@ -132,6 +144,9 @@ impl std::fmt::Display for DecodeError {
             }
             DecodeError::TooLarge { limit } => {
                 write!(f, "decompressed container exceeds the {limit}-byte limit")
+            }
+            DecodeError::TooManyBlocks { limit } => {
+                write!(f, "container has more than {limit} accepted blocks")
             }
         }
     }
@@ -322,6 +337,11 @@ where
             });
         };
         if accept(block_type).is_some_and(|known| version <= known) {
+            // Only accepted blocks count: skipping a block costs no vector
+            // entry, so a hostile stream cannot spend the cap on skipped ones.
+            if blocks.len() == MAX_BLOCKS {
+                return Err(DecodeError::TooManyBlocks { limit: MAX_BLOCKS });
+            }
             blocks.push(DecodedBlock {
                 block_type,
                 version,
