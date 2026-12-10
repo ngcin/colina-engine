@@ -1,21 +1,21 @@
 //! Demo acceptance: nested prefabs + scene tree + save/reload, machine-checked.
 //!
 //! Fixture (fixed GUIDs, no file IO):
-//! - `barrel.prefab`: one root `Barrel` (Transform / SpriteSize 8 / z=2);
-//! - `turret.prefab`: root `Turret` (Transform / SpriteSize 24 / z=0) whose
-//!   child `BarrelMount` instances `barrel` and overrides `SpriteSize.size`=10;
+//! - `barrel.prefab`: one root `Barrel` (Transform scale 0.5 / Team / z=2);
+//! - `turret.prefab`: root `Turret` (Transform scale 1.5 / Team / z=0) whose
+//!   child `BarrelMount` instances `barrel` and overrides `Transform.scale`
+//!   to 0.625;
 //! - `scene.scene`: `Arena` with children `Tank` (instances `turret`, rotates
 //!   the mount by PI/2) and `Turret2` (instances `turret` and overrides the
-//!   mount `SpriteSize.size` back to 8 with a scene-level override).
+//!   mount scale back to 0.5 with a scene-level override).
 //!
 //! The resolved scene is a 5-node DFS tree; this test pins provenance, leaf
-//! transforms, sprite sizes, render order and the SoA render permutation.
+//! transforms, sprite scales, render order and the SoA render permutation.
 
 use bevy_ecs::prelude::Entity;
 use glam::Vec2;
 use serde_json::{json, Map, Value};
 
-use colina_engine::components::SpriteSize;
 use colina_engine::identity::AssetGuid;
 use colina_engine::ordering::RenderOrder;
 use colina_engine::scene::{
@@ -33,11 +33,20 @@ fn guid(text: &str) -> AssetGuid {
     AssetGuid::parse(text).expect("fixed guid literal parses")
 }
 
+/// An instance transform: translation and rotation only, so a prefab root's
+/// `scale` (an array, replaced wholesale on merge) survives instancing.
 fn transform_value(x: f32, y: f32, rotation: f32) -> Value {
     json!({
         "translation": [x, y],
         "rotation": rotation,
-        "scale": [1.0, 1.0],
+    })
+}
+
+fn transform_scaled(x: f32, y: f32, rotation: f32, scale: [f32; 2]) -> Value {
+    json!({
+        "translation": [x, y],
+        "rotation": rotation,
+        "scale": scale,
     })
 }
 
@@ -63,12 +72,15 @@ fn barrel_prefab() -> SceneFile {
     let mut prefab = SceneFile::new(SceneKind::Prefab);
     let root = prefab.add_root("Barrel");
     prefab
-        .set_component(root, "Transform", transform_value(0.0, 0.0, 0.0))
+        .set_component(
+            root,
+            "Transform",
+            transform_scaled(0.0, 0.0, 0.0, [0.5, 0.5]),
+        )
         .expect("barrel transform");
-    // Object form: `overrides { field: "size" }` needs a key to write into.
     prefab
-        .set_component(root, "SpriteSize", json!({ "size": 8.0 }))
-        .expect("barrel sprite size");
+        .set_component(root, "Team", json!(0))
+        .expect("barrel team");
     prefab
         .set_component(
             root,
@@ -83,11 +95,15 @@ fn turret_prefab() -> SceneFile {
     let mut prefab = SceneFile::new(SceneKind::Prefab);
     let root = prefab.add_root("Turret");
     prefab
-        .set_component(root, "Transform", transform_value(0.0, 0.0, 0.0))
+        .set_component(
+            root,
+            "Transform",
+            transform_scaled(0.0, 0.0, 0.0, [1.5, 1.5]),
+        )
         .expect("turret transform");
     prefab
-        .set_component(root, "SpriteSize", json!(24.0))
-        .expect("turret sprite size");
+        .set_component(root, "Team", json!(0))
+        .expect("turret team");
     prefab
         .set_component(
             root,
@@ -101,7 +117,12 @@ fn turret_prefab() -> SceneFile {
         .expect("mount transform");
     prefab.node_mut(mount).expect("mount node exists").prefab = Some(prefab_ref(
         BARREL_GUID,
-        vec![property_override(1, "SpriteSize", "size", json!(10.0))],
+        vec![property_override(
+            1,
+            "Transform",
+            "scale",
+            json!([0.625, 0.625]),
+        )],
     ));
     prefab
 }
@@ -139,8 +160,14 @@ fn demo_scene() -> SceneFile {
     scene.node_mut(turret2).expect("turret2 node exists").prefab = Some(prefab_ref(
         TURRET_GUID,
         // Scene-level override beats the turret prefab's nested
-        // `BarrelMount -> barrel SpriteSize.size = 10` for this instance only.
-        vec![property_override(2, "SpriteSize", "size", json!(8.0))],
+        // `BarrelMount -> barrel Transform.scale = [0.625, 0.625]` for this
+        // instance only.
+        vec![property_override(
+            2,
+            "Transform",
+            "scale",
+            json!([0.5, 0.5]),
+        )],
     ));
     scene
 }
@@ -401,7 +428,7 @@ fn spawn_tick_world_transforms_and_render_index() {
     assert_translation(
         &world,
         mount,
-        Vec2::new(100.0, 62.0),
+        Vec2::new(100.0, 68.0),
         "BarrelMount (local 3)",
     );
     assert_rotation(&world, mount, std::f32::consts::PI, "BarrelMount (local 3)");
@@ -410,23 +437,23 @@ fn spawn_tick_world_transforms_and_render_index() {
     assert_translation(
         &world,
         mount2,
-        Vec2::new(312.0, 50.0),
+        Vec2::new(318.0, 50.0),
         "BarrelMount (local 5)",
     );
     assert_rotation(&world, mount2, 0.0, "BarrelMount (local 5)");
 
-    for (name, entity, want_size, want_z) in [
-        ("Tank", tank, 24.0, 0),
-        ("BarrelMount (local 3)", mount, 10.0, 2),
-        ("Turret2", turret2, 24.0, 0),
-        ("BarrelMount (local 5)", mount2, 8.0, 2),
+    for (name, entity, want_scale, want_z) in [
+        ("Tank", tank, 1.5, 0),
+        ("BarrelMount (local 3)", mount, 0.625, 2),
+        ("Turret2", turret2, 1.5, 0),
+        ("BarrelMount (local 5)", mount2, 0.5, 2),
     ] {
-        let size = world
+        let scale = world
             .world()
-            .get::<SpriteSize>(entity)
-            .map(|size| size.0)
-            .unwrap_or_else(|| panic!("{name}: missing SpriteSize"));
-        assert_eq!(size, want_size, "{name} sprite size");
+            .get::<LocalTransform>(entity)
+            .map(|local| local.scale.x)
+            .unwrap_or_else(|| panic!("{name}: missing LocalTransform"));
+        assert_eq!(scale, want_scale, "{name} transform scale");
         let z = world
             .world()
             .get::<RenderOrder>(entity)
@@ -448,7 +475,7 @@ fn spawn_tick_world_transforms_and_render_index() {
     assert_eq!(
         world.sprites().len(),
         4,
-        "Arena has no SpriteSize and must stay out of the sprite SoA"
+        "Arena has no Team and must stay out of the sprite SoA"
     );
     assert_eq!(
         world.render_index(),
@@ -467,8 +494,8 @@ fn spawn_tick_world_transforms_and_render_index() {
         let global = global_of(world.world(), entity).expect("propagated global");
         let size = world
             .world()
-            .get::<SpriteSize>(entity)
-            .map(|size| size.0)
+            .get::<LocalTransform>(entity)
+            .map(|local| local.scale.x * 16.0)
             .unwrap_or_default();
         let z = world
             .world()

@@ -1,6 +1,6 @@
 //! Scene runtime mapping: [`ResolvedScene`] -> live ECS entities.
 //!
-//! Authoring component ids (`"Transform"`, `"SpriteSize"`, …) map to the
+//! Authoring component ids (`"Transform"`, `"SpriteAnchor"`, …) map to the
 //! runtime components; `GlobalTransform` is always derived, never authored.
 //! Every failure degrades to a warning plus a default value and the spawn keeps
 //! going: unknown components are skipped, malformed ones keep their
@@ -22,9 +22,7 @@ use serde_json::{Map, Value};
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
-use crate::components::{
-    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
-};
+use crate::components::{Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity};
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
@@ -121,12 +119,7 @@ pub fn spawn_resolved_scene(
             locked: node.locked,
             hidden,
         });
-        if let Some(size) = bundle.sprite_size {
-            entity.insert(size);
-            // The sprite SoA query requires Team; defaulting keeps a sprite
-            // from silently disappearing when the author omitted it.
-            entity.insert(bundle.team.unwrap_or_default());
-        } else if let Some(team) = bundle.team {
+        if let Some(team) = bundle.team {
             entity.insert(team);
         }
         if let Some(anchor) = bundle.sprite_anchor {
@@ -184,7 +177,6 @@ struct NodeBundle {
     local: LocalTransform,
     render_order: RenderOrder,
     visibility_layer: VisibilityLayer,
-    sprite_size: Option<SpriteSize>,
     sprite_anchor: Option<SpriteAnchor>,
     team: Option<Team>,
     health: Option<Health>,
@@ -222,7 +214,6 @@ pub(crate) struct ComponentSpec {
 type WriteLeafFn = fn(&mut Value, &str, &FieldValue, &BTreeMap<&'static str, FieldValue>) -> bool;
 
 const TRANSFORM_ID: &str = "Transform";
-const SPRITE_SIZE_ID: &str = "SpriteSize";
 const SPRITE_ANCHOR_ID: &str = "SpriteAnchor";
 const RENDER_ORDER_ID: &str = "RenderOrder";
 const VISIBILITY_LAYER_ID: &str = "VisibilityLayer";
@@ -244,13 +235,6 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         leaves: transform_leaves,
         write_leaf: write_transform_leaf,
         implicit: true,
-    },
-    ComponentSpec {
-        id: SPRITE_SIZE_ID,
-        apply: apply_sprite_size,
-        leaves: sprite_size_leaves,
-        write_leaf: write_sprite_size_leaf,
-        implicit: false,
     },
     ComponentSpec {
         id: SPRITE_ANCHOR_ID,
@@ -413,19 +397,6 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         }
     }
 
-    // A sprite always reaches the sprite columns with a team; the loader
-    // inserts the default when the file omitted (or malformed) it.
-    if bundle.sprite_size.is_some() && !matches!(states.get(TEAM_ID), Some(LoadedState::Parsed(_)))
-    {
-        bundle.team = Some(Team::default());
-        let leaves = team_leaves(&bundle);
-        let state = match states.get(TEAM_ID) {
-            Some(LoadedState::Degraded(_)) => LoadedState::Degraded(Some(leaves)),
-            _ => LoadedState::Parsed(leaves),
-        };
-        states.insert(TEAM_ID, state);
-    }
-
     // A malformed animator degrades to its default, like a team does, so the
     // node still carries the component and an edit can repair it.
     if let Some(LoadedState::Degraded(_)) = states.get(ANIMATOR_ID) {
@@ -457,6 +428,21 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(SPRITE_TEXTURE_ID, state);
     }
 
+    // A sprite always reaches the sprite columns with a team: Team is what
+    // marks a node as a sprite now that the retired size component is gone.
+    // The loader inserts the default when the file omitted (or malformed) it.
+    if bundle.sprite_texture.is_some()
+        && !matches!(states.get(TEAM_ID), Some(LoadedState::Parsed(_)))
+    {
+        bundle.team = Some(Team::default());
+        let leaves = team_leaves(&bundle);
+        let state = match states.get(TEAM_ID) {
+            Some(LoadedState::Degraded(_)) => LoadedState::Degraded(Some(leaves)),
+            _ => LoadedState::Parsed(leaves),
+        };
+        states.insert(TEAM_ID, state);
+    }
+
     LoadedNode {
         bundle,
         states,
@@ -466,11 +452,6 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
 
 fn apply_transform(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.local = parse_transform(value)?;
-    Ok(())
-}
-
-fn apply_sprite_size(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
-    bundle.sprite_size = Some(parse_sprite_size(value)?);
     Ok(())
 }
 
@@ -556,13 +537,6 @@ fn transform_leaves(bundle: &NodeBundle) -> ComponentLeaves {
         ("scale.x", FieldValue::F32(local.scale.x)),
         ("scale.y", FieldValue::F32(local.scale.y)),
     ]
-}
-
-fn sprite_size_leaves(bundle: &NodeBundle) -> ComponentLeaves {
-    match bundle.sprite_size {
-        Some(size) => vec![("size", FieldValue::F32(size.0))],
-        None => Vec::new(),
-    }
 }
 
 fn sprite_anchor_leaves(bundle: &NodeBundle) -> ComponentLeaves {
@@ -730,29 +704,6 @@ fn write_transform_leaf(
             true
         }
         _ => false,
-    }
-}
-
-fn write_sprite_size_leaf(
-    target: &mut Value,
-    path: &str,
-    value: &FieldValue,
-    _leaves: &LeafMap,
-) -> bool {
-    if path != "size" {
-        return false;
-    }
-    match target {
-        // The `{ "size": n }` authoring shape keeps its object.
-        Value::Object(map) => {
-            map.insert("size".to_owned(), json_value(value));
-            true
-        }
-        // The bare-number shape replaces the whole value.
-        _ => {
-            *target = json_value(value);
-            true
-        }
     }
 }
 
@@ -932,18 +883,6 @@ fn parse_transform(value: &Value) -> Result<LocalTransform, String> {
         local.scale = parse_pair(scale, "scale")?;
     }
     Ok(local)
-}
-
-pub(crate) fn parse_sprite_size(value: &Value) -> Result<SpriteSize, String> {
-    match value {
-        Value::Object(map) => {
-            let size = map
-                .get("size")
-                .ok_or("\"SpriteSize\" is missing \"size\"")?;
-            Ok(SpriteSize(parse_f32(size)?))
-        }
-        _ => Ok(SpriteSize(parse_f32(value)?)),
-    }
 }
 
 /// A normalized `[x, y]` pair; the loader rejects a non-finite axis and the

@@ -31,8 +31,8 @@ use bevy_ecs::entity::{Entity, EntityHashMap};
 use bevy_ecs::prelude::*;
 use glam::Mat2;
 
-use crate::assets::{SpriteTexture, TextureSlots};
-use crate::components::{SpriteAnchor, SpriteSize, Team};
+use crate::assets::{resolve_sprite_rect, SpriteTexture, TextureSlots};
+use crate::components::{SpriteAnchor, SpriteRect, Team};
 use crate::identity::OrderSerial;
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
@@ -68,7 +68,9 @@ pub struct SpriteCols<'a> {
     pub prev_y: &'a [f64],
     /// Linear part of each row's `GlobalTransform`, in row order.
     pub linear: &'a [Mat2],
-    pub size: &'a [f32],
+    /// Base pixel rectangle per row, before the transform's scale.
+    pub width: &'a [f32],
+    pub height: &'a [f32],
     pub team: &'a [u8],
     /// Texture slot per row. Slot 0 is the built-in white texture, which the
     /// renderer paints in the sprite's team colour; a slice shorter than the
@@ -77,9 +79,9 @@ pub struct SpriteCols<'a> {
     /// Texture rectangle per row (`u0`, `v0`, `u1`, `v1`). A missing row means
     /// the full texture.
     pub uv: &'a [[f32; 4]],
-    /// Normalized quad anchor per row: the point of the `size` x `size` quad
-    /// the entity position sits on, y growing downward like the texture. A
-    /// missing row means the centre (`[0.5, 0.5]`).
+    /// Normalized quad anchor per row: the point of the `width` x `height`
+    /// quad the entity position sits on, y growing downward like the texture.
+    /// A missing row means the centre (`[0.5, 0.5]`).
     pub anchor: &'a [[f32; 2]],
     /// Linear RGBA tint per row, used by textured sprites. A missing row means
     /// white; solid sprites keep their team colour.
@@ -142,7 +144,8 @@ struct RowEntry {
     x: f64,
     y: f64,
     linear: Mat2,
-    size: f32,
+    width: f32,
+    height: f32,
     team: u8,
     texture: u32,
     uv: [f32; 4],
@@ -161,7 +164,8 @@ pub struct SpriteSoa {
     prev_x: Vec<f64>,
     prev_y: Vec<f64>,
     linear: Vec<Mat2>,
-    size: Vec<f32>,
+    width: Vec<f32>,
+    height: Vec<f32>,
     team: Vec<u8>,
     texture: Vec<u32>,
     uv: Vec<[f32; 4]>,
@@ -187,11 +191,11 @@ impl SpriteSoa {
     }
 
     pub fn len(&self) -> usize {
-        self.size.len()
+        self.width.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.size.is_empty()
+        self.width.is_empty()
     }
 
     pub fn lent(&self) -> bool {
@@ -213,7 +217,8 @@ impl SpriteSoa {
             prev_x: &self.prev_x,
             prev_y: &self.prev_y,
             linear: &self.linear,
-            size: &self.size,
+            width: &self.width,
+            height: &self.height,
             team: &self.team,
             texture: &self.texture,
             uv: &self.uv,
@@ -263,7 +268,7 @@ impl SpriteSoa {
         let mut query = world.query::<(
             Entity,
             &GlobalTransform,
-            &SpriteSize,
+            Option<&SpriteRect>,
             &Team,
             &RenderOrder,
             &OrderSerial,
@@ -276,15 +281,17 @@ impl SpriteSoa {
             .iter(world)
             .filter(|(_, _, _, _, _, _, _, _, _, meta)| !meta.is_some_and(|meta| meta.hidden))
             .map(
-                |(entity, global, size, team, order, serial, visibility, texture, anchor, _)| {
+                |(entity, global, rect, team, order, serial, visibility, texture, anchor, _)| {
                     let translation = global.translation();
+                    let base = resolve_sprite_rect(texture, rect, slots);
                     let (texture, uv, tint) = resolve_texture(slots, texture);
                     RowEntry {
                         entity,
                         x: translation.x as f64,
                         y: translation.y as f64,
                         linear: global.linear(),
-                        size: size.0,
+                        width: base.width,
+                        height: base.height,
                         team: team.0,
                         texture,
                         uv,
@@ -334,7 +341,8 @@ impl SpriteSoa {
         self.x.clear();
         self.y.clear();
         self.linear.clear();
-        self.size.clear();
+        self.width.clear();
+        self.height.clear();
         self.team.clear();
         self.texture.clear();
         self.uv.clear();
@@ -351,7 +359,8 @@ impl SpriteSoa {
             self.x.push(entry.x);
             self.y.push(entry.y);
             self.linear.push(entry.linear);
-            self.size.push(entry.size);
+            self.width.push(entry.width);
+            self.height.push(entry.height);
             self.team.push(entry.team);
             self.texture.push(entry.texture);
             self.uv.push(entry.uv);
@@ -386,7 +395,7 @@ impl SpriteSoa {
         let mut query = world.query::<(
             Entity,
             &GlobalTransform,
-            &SpriteSize,
+            Option<&SpriteRect>,
             &Team,
             &RenderOrder,
             &OrderSerial,
@@ -394,7 +403,7 @@ impl SpriteSoa {
             Option<&SpriteTexture>,
             Option<&SpriteAnchor>,
         )>();
-        for (entity, global, size, team, order, serial, visibility, texture, anchor) in
+        for (entity, global, rect, team, order, serial, visibility, texture, anchor) in
             query.iter(world)
         {
             let Some(row) = self.row_of.get(&entity).copied() else {
@@ -405,7 +414,9 @@ impl SpriteSoa {
             self.x[row] = translation.x as f64;
             self.y[row] = translation.y as f64;
             self.linear[row] = global.linear();
-            self.size[row] = size.0;
+            let base = resolve_sprite_rect(texture, rect, slots);
+            self.width[row] = base.width;
+            self.height[row] = base.height;
             self.team[row] = team.0;
             let (texture, uv, tint) = resolve_texture(slots, texture);
             self.texture[row] = texture;
@@ -434,7 +445,7 @@ impl SpriteSoa {
         let mut query = world.query::<(
             Entity,
             &GlobalTransform,
-            &SpriteSize,
+            Option<&SpriteRect>,
             &Team,
             &RenderOrder,
             &OrderSerial,
@@ -442,7 +453,7 @@ impl SpriteSoa {
             Option<&SpriteTexture>,
             Option<&SpriteAnchor>,
         )>();
-        for (entity, global, size, team, order, serial, visibility, texture, anchor) in
+        for (entity, global, rect, team, order, serial, visibility, texture, anchor) in
             query.iter(world)
         {
             let Some(row) = self.row_of.get(&entity).copied() else {
@@ -450,7 +461,9 @@ impl SpriteSoa {
             };
             let row = row as usize;
             self.linear[row] = global.linear();
-            self.size[row] = size.0;
+            let base = resolve_sprite_rect(texture, rect, slots);
+            self.width[row] = base.width;
+            self.height[row] = base.height;
             self.team[row] = team.0;
             let (texture, uv, tint) = resolve_texture(slots, texture);
             self.texture[row] = texture;
@@ -514,15 +527,8 @@ impl SpriteSoa {
             self.prev_y.clear();
             self.prev_y.extend_from_slice(&y[..len]);
         }
-        let mut query = world.query::<(
-            Entity,
-            &GlobalTransform,
-            &SpriteSize,
-            &Team,
-            &RenderOrder,
-            &OrderSerial,
-        )>();
-        for (entity, global, _, _, _, _) in query.iter(world) {
+        let mut query = world.query::<(Entity, &GlobalTransform)>();
+        for (entity, global) in query.iter(world) {
             let Some(row) = self.row_of.get(&entity).copied() else {
                 return Err(len);
             };

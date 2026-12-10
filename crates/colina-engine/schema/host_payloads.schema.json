@@ -503,6 +503,10 @@
           "$ref": "#/$defs/HandleKind",
           "description": "Handle namespace; the inline union keeps the generated declaration\nself-contained."
         },
+        "height": {
+          "format": "float",
+          "type": "number"
+        },
         "hp": {
           "format": "float",
           "type": "number"
@@ -542,16 +546,16 @@
           ],
           "description": "The drawn sprite quad; `null` for an entity without a sprite."
         },
-        "size": {
-          "description": "Sprite edge length in pixels; `0` when the entity has no sprite.",
-          "format": "float",
-          "type": "number"
-        },
         "team": {
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
           "type": "integer"
+        },
+        "width": {
+          "description": "Base sprite rectangle in pixels, before `Transform.scale`; `0` on\nboth axes when the entity has no sprite.",
+          "format": "float",
+          "type": "number"
         },
         "x": {
           "format": "float",
@@ -567,7 +571,8 @@
         "kind",
         "x",
         "y",
-        "size",
+        "width",
+        "height",
         "team",
         "hp",
         "hp_max",

@@ -23,14 +23,39 @@ impl EntityKind {
 #[derive(Component, Default, Clone, Copy, Debug, PartialEq)]
 pub struct Velocity(pub Vec2);
 
-/// Quad edge length in pixels (anchor at center). Renamed from the legacy
-/// render-size component so it never collides with transform scale.
+/// Base pixel rectangle of a sprite, before `Transform.scale` (anchor at
+/// center): the width and height of the texture region the sprite draws.
+///
+/// Not an authoring component: the host's texture binding supplies the
+/// rectangle from the baked region pixels, and a sprite without a loaded
+/// texture falls back to a 16 x 16 square. The component exists so an engine
+/// caller can pin a rectangle explicitly (tests, future free-form atlases);
+/// the sprite columns and the pick read prefer it to the binding.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub struct SpriteSize(pub f32);
+pub struct SpriteRect {
+    pub width: f32,
+    pub height: f32,
+}
 
-impl Default for SpriteSize {
+impl SpriteRect {
+    /// The rectangle a sprite without a texture draws at scale 1.
+    pub const DEFAULT: Self = Self {
+        width: 16.0,
+        height: 16.0,
+    };
+
+    /// A square rectangle, the picture a solid sprite has always drawn.
+    pub const fn square(size: f32) -> Self {
+        Self {
+            width: size,
+            height: size,
+        }
+    }
+}
+
+impl Default for SpriteRect {
     fn default() -> Self {
-        Self(16.0)
+        Self::DEFAULT
     }
 }
 
@@ -80,15 +105,15 @@ pub struct Monster;
 pub struct Hitbox;
 
 /// Host overlay draw (selection outline ring etc.): draws one extra quad **under** the sprites.
-/// Placed like a sprite: the `size` x `size` quad centered on `(x, y)` is
-/// carried by `linear`, the linear part of the sprite's global transform, so
-/// the ring of a rotated or scaled sprite is rotated or scaled with it.
+/// Placed like a sprite: the `size` wide and tall quad centered on `(x, y)`
+/// is carried by `linear`, the linear part of the sprite's global transform,
+/// so the ring of a rotated or scaled sprite is rotated or scaled with it.
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayQuad {
     pub x: f32,
     pub y: f32,
     /// Linear part of the placement; the identity draws an upright quad.
     pub linear: Mat2,
-    pub size: f32,
+    pub size: Vec2,
     pub team: u8,
 }

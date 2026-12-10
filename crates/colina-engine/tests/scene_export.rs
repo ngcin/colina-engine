@@ -29,7 +29,7 @@ const MALFORMED: &str = r#"{
       "name": "Broken",
       "components": {
         "Health": "oops",
-        "SpriteSize": "big",
+        "Team": "big",
         "Transform": {
           "translation": [
             1
@@ -128,20 +128,20 @@ fn edited_leaves_keep_source_shapes_and_unknown_fields() {
         .set_field(
             &registry,
             EntityHandle::Local(1),
-            "SpriteSize",
-            "size",
-            FieldValue::F32(250.0),
+            "Team",
+            "value",
+            FieldValue::U8(3),
         )
-        .expect("the sprite size writes");
+        .expect("the bare-number team writes");
     world
         .set_field(
             &registry,
             EntityHandle::Local(2),
-            "SpriteSize",
-            "size",
-            FieldValue::F32(24.0),
+            "Health",
+            "current",
+            FieldValue::F32(7.0),
         )
-        .expect("the object-shaped sprite size writes");
+        .expect("the array-shaped health writes");
 
     let source = source_file();
     let exported = export_source(&world, &registry, &source);
@@ -159,14 +159,19 @@ fn edited_leaves_keep_source_shapes_and_unknown_fields() {
     );
     assert_eq!(transform["scale"], json!([2, 1]), "untouched leaves stay");
     assert_eq!(
-        component(&exported, 1, "SpriteSize").as_f64(),
-        Some(250.0),
+        component(&exported, 1, "Team").as_i64(),
+        Some(3),
         "the bare-number authoring shape stays"
     );
     assert_eq!(
-        component(&exported, 2, "SpriteSize"),
-        &json!({ "size": 24.0 }),
-        "the object authoring shape stays an object"
+        component(&exported, 2, "Health"),
+        &json!([7.0, 6]),
+        "the array authoring shape stays an array"
+    );
+    assert_eq!(
+        component(&exported, 1, "Health"),
+        &json!({ "current": 80, "max": 80 }),
+        "the untouched object shape stays an object"
     );
     assert_eq!(
         node(&exported, 1).extra,
@@ -242,10 +247,6 @@ fn implicit_components_only_materialize_when_edited() {
         components(&untouched, 5).is_empty(),
         "implicit defaults never inflate an untouched row"
     );
-    assert!(
-        !components(&untouched, 2).contains_key("Team"),
-        "a sprite's implicit team stays out of the file"
-    );
 
     world
         .set_field(
@@ -277,29 +278,7 @@ fn implicit_components_only_materialize_when_edited() {
         "an edited implicit component writes its canonical shape"
     );
 
-    world
-        .set_field(
-            &registry,
-            EntityHandle::Local(2),
-            "Team",
-            "value",
-            FieldValue::U8(3),
-        )
-        .expect("the implicit team writes");
-    assert_eq!(component(&export(&world, &registry), 2, "Team"), &json!(3));
-
-    // Sprites regain the default team on the next load, so removing it must
-    // not delete a file key that was never there.
-    world
-        .remove_component(&registry, EntityHandle::Local(2), "Team")
-        .expect("the implicit team removes from the live world");
-    assert!(
-        !components(&export(&world, &registry), 2).contains_key("Team"),
-        "removing an implicit team leaves no file difference"
-    );
-
-    // An explicit team on another sprite node is a real file key, so the
-    // removal deletes it; the loader will default it again on reopen.
+    // An explicit team is a real file key, so its removal deletes it.
     world
         .remove_component(&registry, EntityHandle::Local(1), "Team")
         .expect("the explicit team removes from the live world");
@@ -377,8 +356,8 @@ fn malformed_source_values_stay_verbatim_until_edited() {
         .add_component(&registry, EntityHandle::Local(1), "Health")
         .expect("health adds over the malformed value");
     world
-        .add_component(&registry, EntityHandle::Local(1), "SpriteSize")
-        .expect("the sprite adds over the malformed value");
+        .add_component(&registry, EntityHandle::Local(1), "SpriteTexture")
+        .expect("the sprite texture adds over the malformed value");
 
     let edited = export_source(&world, &registry, &source);
     assert_eq!(
@@ -392,8 +371,11 @@ fn malformed_source_values_stay_verbatim_until_edited() {
     );
     assert_eq!(component(&edited, 1, "Health"), &json!([10.0, 10.0]));
     assert_eq!(
-        component(&edited, 1, "SpriteSize"),
-        &json!({ "size": 16.0 })
+        component(&edited, 1, "SpriteTexture"),
+        &json!({
+            "guid": "00000000-0000-0000-0000-000000000000",
+            "region": 0,
+        })
     );
     assert_eq!(
         component(&edited, 1, "Team"),

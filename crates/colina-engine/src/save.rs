@@ -24,9 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
-use crate::components::{
-    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
-};
+use crate::components::{Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity};
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
 use crate::ordering::RenderOrder;
@@ -417,6 +415,10 @@ struct EntityParts {
     serial: Option<u64>,
     local: Option<SavedTransform>,
     global: Option<SavedAffine>,
+    /// Retired `SpriteSize` wire slot. The frozen v1 layout keeps the field so
+    /// old bodies still align; this build never writes it and ignores it on
+    /// restore (sprite size now comes from the texture region and
+    /// `Transform.scale`).
     sprite_size: Option<f32>,
     team: Option<u8>,
     health: Option<SavedHealth>,
@@ -899,7 +901,9 @@ impl EntityParts {
                     translation: affine.translation.to_array(),
                 }
             }),
-            sprite_size: world.get::<SpriteSize>(entity).map(|size| size.0),
+            // The slot is frozen into the wire layout but never written: the
+            // retired component no longer exists.
+            sprite_size: None,
             team: world.get::<Team>(entity).map(|team| team.0),
             health: world.get::<Health>(entity).map(|health| SavedHealth {
                 current: health.0,
@@ -1003,9 +1007,10 @@ impl EntityParts {
                 Vec2::new(global.translation[0], global.translation[1]),
             )));
         }
-        if let Some(size) = self.sprite_size {
-            entity.insert(SpriteSize(size));
-        }
+        // `sprite_size` is a retired wire slot: a body that still carries a
+        // value is ignored, exactly as the scene loader now warns and skips a
+        // retired `SpriteSize` component.
+        let _ = self.sprite_size;
         if let Some(team) = self.team {
             entity.insert(Team(team));
         }

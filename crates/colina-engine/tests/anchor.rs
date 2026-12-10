@@ -4,11 +4,11 @@
 use glam::Vec2;
 use serde_json::json;
 
-use colina_engine::components::{SpriteAnchor, SpriteSize};
+use colina_engine::components::SpriteAnchor;
 use colina_engine::pick::resolve_handle;
 use colina_engine::{
     export_scene_file, state_hash, AssetGuid, ComponentRegistry, EngineWorld, EntityHandle,
-    FieldValue, PrefabLibrary, SceneFile,
+    FieldValue, LocalTransform, PrefabLibrary, SceneFile,
 };
 
 fn scene_json(anchor: &str) -> String {
@@ -19,7 +19,7 @@ fn scene_json(anchor: &str) -> String {
             "id": 1, "parent": null, "order": 0, "name": "Sprite",
             "components": {{
               "Transform": {{"translation": [4.0, 5.0], "rotation": 0.0, "scale": [1.0, 1.0]}},
-              "SpriteSize": {{"size": 16.0}},
+              "Team": 0,
               "SpriteAnchor": {anchor}
             }}
           }}]
@@ -173,9 +173,12 @@ fn an_attached_anchor_defaults_to_the_centre() {
         .expect("SpriteAnchor is attachable");
     assert_eq!(anchor_of(&world, player), Some(SpriteAnchor::default()));
     assert_eq!(
-        world.world().get::<SpriteSize>(player),
-        Some(&SpriteSize(24.0)),
-        "attaching an anchor leaves the sprite size alone"
+        world
+            .world()
+            .get::<LocalTransform>(player)
+            .map(|local| local.scale),
+        Some(Vec2::ONE),
+        "attaching an anchor leaves the transform scale alone"
     );
     world
         .remove_component(&registry, handle, "SpriteAnchor")

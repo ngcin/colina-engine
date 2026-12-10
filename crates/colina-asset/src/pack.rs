@@ -494,10 +494,10 @@ mod tests {
         // first source lands at the origin of the 16x16 page, the second
         // keeps to its own grid cells away from it.
         assert_eq!(
-            library.binding(a).map(|(_, regions)| regions.to_vec()),
+            library.binding(a).map(|(_, regions, _)| regions.to_vec()),
             Some(vec![[0.0, 0.0, 0.125, 0.125]])
         );
-        let (_, cells) = library.binding(b).expect("b is bound");
+        let (_, cells, _) = library.binding(b).expect("b is bound");
         assert_eq!(cells.len(), 2);
         assert!(cells.iter().all(|cell| cell[0] >= 0.125), "{cells:?}");
     }

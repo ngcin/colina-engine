@@ -233,7 +233,7 @@ fn every_field_kind_writes_and_reads_back() {
         .expect("the string component adds");
 
     let cases: &[(&str, &str, FieldValue)] = &[
-        ("SpriteSize", "size", FieldValue::F32(7.5)),
+        ("Transform", "scale.x", FieldValue::F32(1.5)),
         ("Transform", "translation.x", FieldValue::F32(12.5)),
         ("Transform", "translation.y", FieldValue::F32(-4.5)),
         ("RenderOrder", "y_sort", FieldValue::Bool(true)),
@@ -344,7 +344,7 @@ fn failed_edits_leave_the_world_untouched() {
         }),
         ("add: already present", |world, registry| {
             world
-                .add_component(registry, EntityHandle::Local(5), "SpriteSize")
+                .add_component(registry, EntityHandle::Local(5), "Team")
                 .unwrap_err()
         }),
         ("remove: no live entity", |world, registry| {
@@ -511,7 +511,16 @@ fn writing_a_parent_transform_updates_descendant_world_reads_immediately() {
 #[test]
 fn added_components_start_at_their_defaults() {
     let cases: &[(&str, &[(&str, FieldValue)])] = &[
-        ("SpriteSize", &[("size", FieldValue::F32(16.0))]),
+        (
+            "SpriteTexture",
+            &[
+                (
+                    "guid",
+                    FieldValue::String("00000000-0000-0000-0000-000000000000".to_owned()),
+                ),
+                ("region", FieldValue::I32(0)),
+            ],
+        ),
         ("Team", &[("value", FieldValue::U8(1))]),
         (
             "Health",
@@ -557,7 +566,7 @@ fn added_components_start_at_their_defaults() {
                 "{component}.{field} starts at its default"
             );
         }
-        if *component == "SpriteSize" {
+        if *component == "SpriteTexture" {
             assert_eq!(
                 leaf(&world, &registry, handle, "Team", "value"),
                 FieldValue::U8(1),
@@ -590,8 +599,8 @@ fn component_set_changes_bump_the_structure_revision_and_the_sprite_columns() {
     let revision = world.structure_rev();
 
     world
-        .add_component(&registry, handle, "SpriteSize")
-        .expect("the sprite component adds");
+        .add_component(&registry, handle, "Team")
+        .expect("the sprite marker adds");
     assert_eq!(
         world.structure_rev(),
         revision + 1,
@@ -604,8 +613,8 @@ fn component_set_changes_bump_the_structure_revision_and_the_sprite_columns() {
     );
 
     world
-        .remove_component(&registry, handle, "SpriteSize")
-        .expect("the sprite component removes");
+        .remove_component(&registry, handle, "Team")
+        .expect("the sprite marker removes");
     assert_eq!(
         world.structure_rev(),
         revision + 2,
@@ -1211,9 +1220,9 @@ fn scene_file_flags_load_hide_the_subtree_and_export_round_trip() {
         "format":"colina","version":1,"kind":"scene","next_local_id":3,
         "nodes":[
             {"id":1,"parent":null,"order":0,"name":"Hidden","visible":false,"locked":true,
-             "components":{"Transform":{"translation":[0,0]},"SpriteSize":32}},
+             "components":{"Transform":{"translation":[0,0]},"Team":0}},
             {"id":2,"parent":1,"order":0,"name":"Child",
-             "components":{"Transform":{"translation":[0,0]},"SpriteSize":16}}
+             "components":{"Transform":{"translation":[0,0]},"Team":1}}
         ]
     }"#;
     let mut world = EngineWorld::new();

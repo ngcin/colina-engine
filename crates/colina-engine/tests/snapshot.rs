@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
 use colina_engine::component::{ComponentRegistry, FieldValue};
-use colina_engine::components::{SpriteSize, Team};
+use colina_engine::components::{Team, Velocity};
 use colina_engine::inspect::{self, HandleKind, NodeRow, SnapshotPayload};
 use colina_engine::pick::resolve_handle;
 use colina_engine::play::reconcile_play_exit;
@@ -134,10 +134,12 @@ fn snapshot_keeps_digest_node_table_and_export_base() {
 fn snapshot_rebuilds_child_links_in_source_children_order() {
     let mut source = EngineWorld::new();
     let parent = source.spawn_player(10.0, 10.0);
-    for (size, team) in [(8.0, 0u8), (9.0, 1)] {
-        source
-            .world_mut()
-            .spawn((ChildOf(parent), SpriteSize(size), Team(team)));
+    for (speed, team) in [(8.0, 0u8), (9.0, 1)] {
+        source.world_mut().spawn((
+            ChildOf(parent),
+            Velocity(glam::Vec2::new(speed, 0.0)),
+            Team(team),
+        ));
     }
     let copy = source.snapshot_world().expect("the fixture snapshots");
     assert_eq!(
@@ -198,9 +200,9 @@ fn snapshot_copies_scalar_resources_so_identical_steps_stay_identical() {
             .set_field(
                 &registry,
                 EntityHandle::Local(2),
-                "SpriteSize",
-                "size",
-                FieldValue::F32(180.0),
+                "Transform",
+                "scale.x",
+                FieldValue::F32(1.8),
             )
             .expect("the later field writes");
     }

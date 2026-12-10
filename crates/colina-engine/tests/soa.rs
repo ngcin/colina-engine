@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use bevy_ecs::prelude::ChildOf;
 use bevy_scene::prelude::bsn;
-use colina_engine::components::{SpriteAnchor, SpriteSize};
+use colina_engine::components::{SpriteAnchor, Team};
 use colina_engine::{
     ComponentRegistry, EngineWorld, EntityHandle, EntityId, FieldValue, GlobalTransform,
     LocalTransform, Refresh,
@@ -259,7 +259,7 @@ fn columns_carry_the_global_linear_part_and_follow_edits() {
             rotation: { 0.0f32 },
             scale: { Vec2::new(2.0, 0.5) }
         }
-        SpriteSize(40.0)
+        Team(0)
     });
     let child = w.spawn_scene(bsn! {
         LocalTransform {
@@ -267,7 +267,7 @@ fn columns_carry_the_global_linear_part_and_follow_edits() {
             rotation: { FRAC_PI_4 },
             scale: { Vec2::ONE }
         }
-        SpriteSize(20.0)
+        Team(0)
     });
     w.world_mut().entity_mut(child).insert(ChildOf(parent));
     let _ = w.tick(1.0 / 60.0);

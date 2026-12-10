@@ -14,7 +14,7 @@ use colina_engine::component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue,
 };
-use colina_engine::components::{Health, Hitbox, Player, SpriteAnchor, SpriteSize, Team, Velocity};
+use colina_engine::components::{Health, Hitbox, Player, SpriteAnchor, Team, Velocity};
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
 use colina_engine::scene::{PrefabLibrary, SceneError, SceneFile, SceneKind};
@@ -180,7 +180,6 @@ fn spawn_full_entity(world: &mut EngineWorld) -> Entity {
         .spawn((
             local,
             GlobalTransform::from_local(local),
-            SpriteSize(24.0),
             SpriteAnchor(Vec2::new(0.5, 0.5)),
             Team(0),
             Health(7.0, 9.0),
@@ -222,10 +221,6 @@ fn builtin_defaults_are_stable() {
         }))
     );
     assert_eq!(
-        registry.default_value("SpriteSize"),
-        Some(json!({ "size": 16.0 }))
-    );
-    assert_eq!(
         registry.default_value("SpriteAnchor"),
         Some(json!([0.5, 0.5]))
     );
@@ -255,7 +250,6 @@ fn builtin_defaults_are_stable() {
 
     for id in [
         "Transform",
-        "SpriteSize",
         "SpriteAnchor",
         "RenderOrder",
         "SpriteTexture",
@@ -370,7 +364,6 @@ fn ordered_puts_categories_first_then_ids() {
             ("render", "Animator"),
             ("render", "RenderOrder"),
             ("render", "SpriteAnchor"),
-            ("render", "SpriteSize"),
             ("render", "SpriteTexture"),
             ("render", "VisibilityLayer"),
             ("gameplay", "Health"),
@@ -452,7 +445,7 @@ fn builtin_reads_match_their_field_tables() {
         SpriteAnchor(Vec2::new(0.5, 1.0)),
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 14, "all builtins take part");
+    assert_eq!(descriptors.len(), 13, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -484,13 +477,6 @@ fn builtin_reads_match_their_field_tables() {
     assert!(leaves.contains(&("translation.y", FieldValue::F32(20.0))));
     assert!(leaves.contains(&("world_translation.x", FieldValue::F32(10.0))));
     assert!(leaves.contains(&("world_translation.y", FieldValue::F32(20.0))));
-    let sprite = registry
-        .get("SpriteSize")
-        .expect("SpriteSize is registered");
-    assert_eq!(
-        (sprite.read)(world.world(), &player_ref),
-        Some(vec![("size", FieldValue::F32(24.0))])
-    );
     let team = registry.get("Team").expect("Team is registered");
     assert_eq!(
         (team.read)(world.world(), &player_ref),
@@ -785,7 +771,6 @@ fn prefab_insert_rejects_invalid_structure() {
 fn attachable_builtins_insert_their_default_and_remove_cleanly() {
     let registry = ComponentRegistry::with_builtins();
     let cases: Vec<(&str, Leaves)> = vec![
-        ("SpriteSize", vec![("size", FieldValue::F32(16.0))]),
         (
             "SpriteAnchor",
             vec![
@@ -867,7 +852,6 @@ fn builtin_descriptors_agree_on_attachable() {
         ("Transform", false),
         ("RenderOrder", false),
         ("VisibilityLayer", false),
-        ("SpriteSize", true),
         ("SpriteAnchor", true),
         ("Health", true),
         ("Hitbox", true),
@@ -891,13 +875,13 @@ fn builtin_descriptors_agree_on_attachable() {
 }
 
 #[test]
-fn adding_a_sprite_size_supplies_the_default_team() {
+fn adding_a_sprite_texture_supplies_the_default_team() {
     let registry = ComponentRegistry::with_builtins();
     let insert = registry
-        .get("SpriteSize")
-        .expect("SpriteSize is registered")
+        .get("SpriteTexture")
+        .expect("SpriteTexture is registered")
         .insert
-        .expect("SpriteSize is attachable");
+        .expect("SpriteTexture is attachable");
 
     let mut world = EngineWorld::new();
     for (initial_team, expected_team) in [(None, 1), (Some(Team(4)), 4)] {
@@ -919,11 +903,17 @@ fn adding_a_sprite_size_supplies_the_default_team() {
         }
         {
             let mut entity_mut = world.world_mut().entity_mut(node);
-            insert(&mut entity_mut).expect("SpriteSize inserts");
+            insert(&mut entity_mut).expect("SpriteTexture inserts");
         }
         assert_eq!(
-            read_leaves(&world, &registry, "SpriteSize", node),
-            Some(vec![("size", FieldValue::F32(16.0))])
+            read_leaves(&world, &registry, "SpriteTexture", node),
+            Some(vec![
+                (
+                    "guid",
+                    FieldValue::String("00000000-0000-0000-0000-000000000000".to_owned())
+                ),
+                ("region", FieldValue::I32(0)),
+            ])
         );
         assert_eq!(
             read_leaves(&world, &registry, "Team", node),
@@ -942,7 +932,6 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Transform", "rotation", FieldKind::F32),
         ("Transform", "scale.x", FieldKind::F32),
         ("Transform", "scale.y", FieldKind::F32),
-        ("SpriteSize", "size", FieldKind::F32),
         ("SpriteAnchor", "anchor.x", FieldKind::F32),
         ("SpriteAnchor", "anchor.y", FieldKind::F32),
         ("RenderOrder", "layer", FieldKind::I16),
@@ -1025,7 +1014,6 @@ fn write_rejects_an_absent_component_without_touching_the_world() {
     let before = entity_snapshot(&world, &registry, entity);
 
     for (id, field, value) in [
-        ("SpriteSize", "size", FieldValue::F32(8.0)),
         ("SpriteAnchor", "anchor.y", FieldValue::F32(0.0)),
         ("Health", "current", FieldValue::F32(1.0)),
         ("Velocity", "value.x", FieldValue::F32(1.0)),
@@ -1060,7 +1048,6 @@ fn write_rejects_a_value_kind_mismatch_without_touching_the_world() {
         ("RenderOrder", "layer", FieldValue::F32(1.0)),
         ("RenderOrder", "z", FieldValue::I16(1)),
         ("RenderOrder", "y_sort", FieldValue::U8(1)),
-        ("SpriteSize", "size", FieldValue::I32(1)),
         ("SpriteAnchor", "anchor.x", FieldValue::Bool(true)),
         ("Team", "value", FieldValue::F32(1.0)),
         ("VisibilityLayer", "value", FieldValue::I32(1)),
@@ -1135,7 +1122,6 @@ fn write_changes_only_the_targeted_leaf() {
         ("RenderOrder", "layer", FieldValue::I16(7)),
         ("RenderOrder", "z", FieldValue::I32(-5)),
         ("RenderOrder", "y_sort", FieldValue::Bool(true)),
-        ("SpriteSize", "size", FieldValue::F32(8.0)),
         ("SpriteAnchor", "anchor.x", FieldValue::F32(0.25)),
         ("SpriteAnchor", "anchor.y", FieldValue::F32(1.0)),
         ("Team", "value", FieldValue::U8(3)),

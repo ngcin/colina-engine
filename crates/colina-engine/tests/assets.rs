@@ -254,7 +254,6 @@ fn sprite_texture_round_trips_through_scene_files() -> Result<(), SceneError> {
             "id": 1, "parent": null, "order": 0, "name": "Sprite",
             "components": {{
               "Transform": {{"translation": [4.0, 5.0], "rotation": 0.0, "scale": [1.0, 1.0]}},
-              "SpriteSize": {{"size": 16.0}},
               "SpriteTexture": {{"guid": "{guid_text}", "region": 2}}
             }}
           }}]

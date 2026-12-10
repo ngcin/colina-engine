@@ -30,7 +30,7 @@ use bevy_ecs::resource::IsResource;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteSize, Team, Velocity,
+    Health, Hitbox, Monster, Player, SpriteAnchor, SpriteRect, Team, Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -43,7 +43,7 @@ use crate::transform::{GlobalTransform, LocalTransform};
 use crate::world::SpawnCounter;
 
 /// Bump when the digest definition changes; golden vectors must be re-pinned with it.
-pub const STATE_HASH_FORMAT: u64 = 3;
+pub const STATE_HASH_FORMAT: u64 = 4;
 
 /// 128-bit simulation state digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -302,18 +302,20 @@ fn hash_field<T: Component>(
 /// already decides the order of the serial-less children below; `SceneNodeMeta`
 /// is authoring identity for the host, not simulation state; `SpriteTexture`
 /// is the author's binding or an animator's derived output, which the
-/// simulation never reads; `SpriteAnchor` is presentation placement the
-/// renderer and the pick read, never a simulation input.
-const EXEMPT: [(&str, TypeId); 4] = [
+/// simulation never reads; `SpriteAnchor` and `SpriteRect` are presentation
+/// placement and shape the renderer and the pick read, never a simulation
+/// input.
+const EXEMPT: [(&str, TypeId); 5] = [
     ("Children", TypeId::of::<Children>()),
     ("SceneNodeMeta", TypeId::of::<SceneNodeMeta>()),
     ("SpriteTexture", TypeId::of::<SpriteTexture>()),
     ("SpriteAnchor", TypeId::of::<SpriteAnchor>()),
+    ("SpriteRect", TypeId::of::<SpriteRect>()),
 ];
 
 /// The per-entity component table. A component added here changes every digest
 /// ever taken: a new simulation component goes into [`TAGGED_BLOCKS`] instead.
-const COMPONENT_TABLE: [ComponentEntry; 13] = [
+const COMPONENT_TABLE: [ComponentEntry; 12] = [
     entry::<LocalTransform>("LocalTransform", |_, e, h| {
         hash_field::<LocalTransform>(e, h, |t, h| {
             h.write_f32(t.translation.x);
@@ -330,10 +332,6 @@ const COMPONENT_TABLE: [ComponentEntry; 13] = [
                 h.write_f32(value);
             }
         });
-        Ok(())
-    }),
-    entry::<SpriteSize>("SpriteSize", |_, e, h| {
-        hash_field::<SpriteSize>(e, h, |v, h| h.write_f32(v.0));
         Ok(())
     }),
     entry::<Team>("Team", |_, e, h| {
@@ -713,8 +711,8 @@ mod tests {
             ("visibility layer", |w, p| {
                 edit::<VisibilityLayer>(w, p, |t| t.0 = 1)
             }),
-            ("sprite size", |w, p| {
-                edit::<SpriteSize>(w, p, |t| t.0 += 4.0)
+            ("scale", |w, p| {
+                edit::<LocalTransform>(w, p, |t| t.scale.x += 0.5)
             }),
             ("despawn", |w, p| {
                 w.world_mut().get_entity_mut(p).unwrap().despawn()
@@ -839,10 +837,10 @@ mod tests {
         fn world_with(children: [(f32, u8); 2]) -> EngineWorld {
             let mut world = EngineWorld::with_seed(5);
             let parent = world.spawn_player(10.0, 10.0);
-            for (size, team) in children {
+            for (x, team) in children {
                 world
                     .world_mut()
-                    .spawn((ChildOf(parent), SpriteSize(size), Team(team)));
+                    .spawn((ChildOf(parent), Velocity(Vec2::new(x, 0.0)), Team(team)));
             }
             world
         }

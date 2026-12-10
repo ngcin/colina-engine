@@ -380,8 +380,10 @@ pub struct SnapshotPayload {
     pub kind: &'static str,
     pub x: f32,
     pub y: f32,
-    /// Sprite edge length in pixels; `0` when the entity has no sprite.
-    pub size: f32,
+    /// Base sprite rectangle in pixels, before `Transform.scale`; `0` on
+    /// both axes when the entity has no sprite.
+    pub width: f32,
+    pub height: f32,
     pub team: u8,
     pub hp: f32,
     pub hp_max: f32,
@@ -405,7 +407,8 @@ impl From<&pick::EntitySnapshot> for SnapshotPayload {
             kind: snapshot.kind,
             x: snapshot.x,
             y: snapshot.y,
-            size: snapshot.size,
+            width: snapshot.width,
+            height: snapshot.height,
             team: snapshot.team,
             hp: snapshot.hp,
             hp_max: snapshot.hp_max,

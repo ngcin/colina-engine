@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use bevy_ecs::prelude::*;
 
+use crate::components::SpriteRect;
 use crate::identity::AssetGuid;
 
 /// Texture an entity draws, by asset identity.
@@ -38,12 +39,14 @@ impl Default for SpriteTexture {
     }
 }
 
-/// One uploaded texture: its renderer slot and the UV rectangles of the
-/// regions the bake declared (empty = the whole image).
+/// One uploaded texture: its renderer slot, the UV rectangles of the regions
+/// the bake declared (empty = the whole image) and the source pixel size of
+/// every region.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextureBinding {
     pub slot: u32,
     regions: Arc<[[f32; 4]]>,
+    region_sizes: Arc<[[f32; 2]]>,
 }
 
 /// The whole image, the fallback of an unsliced texture or an unknown region.
@@ -54,6 +57,7 @@ impl TextureBinding {
         Self {
             slot,
             regions: Arc::from(Vec::new()),
+            region_sizes: Arc::from(Vec::new()),
         }
     }
 
@@ -61,6 +65,21 @@ impl TextureBinding {
         Self {
             slot,
             regions: Arc::from(regions),
+            region_sizes: Arc::from(Vec::new()),
+        }
+    }
+
+    /// A binding with both the region UVs and the baked source pixel size of
+    /// each region, in the same row-major order.
+    pub fn with_regions_and_sizes(
+        slot: u32,
+        regions: Vec<[f32; 4]>,
+        region_sizes: Vec<[f32; 2]>,
+    ) -> Self {
+        Self {
+            slot,
+            regions: Arc::from(regions),
+            region_sizes: Arc::from(region_sizes),
         }
     }
 
@@ -73,9 +92,49 @@ impl TextureBinding {
             .unwrap_or(FULL_UV)
     }
 
+    /// Pixel size of one region: the source rectangle the bake declared, not
+    /// the packed atlas area. `None` when the binding carries no size table
+    /// (a plain slot binding) or the index is outside it.
+    pub fn region_size(&self, region: u32) -> Option<(f32, f32)> {
+        self.region_sizes
+            .get(region as usize)
+            .map(|size| (size[0], size[1]))
+    }
+
     pub fn region_count(&self) -> usize {
         self.regions.len()
     }
+}
+
+/// The base pixel rectangle of one sprite: an explicit [`SpriteRect`] wins,
+/// then the texture region's baked size, then the 16 x 16 square a solid
+/// sprite has always drawn. A missing or not-yet-loaded texture never becomes
+/// a zero-sized sprite.
+pub fn resolve_sprite_rect(
+    texture: Option<&SpriteTexture>,
+    rect: Option<&SpriteRect>,
+    slots: Option<&TextureSlots>,
+) -> SpriteRect {
+    if let Some(rect) = rect {
+        if rect.width.is_finite()
+            && rect.height.is_finite()
+            && rect.width > 0.0
+            && rect.height > 0.0
+        {
+            return *rect;
+        }
+    }
+    if let Some(texture) = texture {
+        if let Some((width, height)) = slots
+            .and_then(|slots| slots.get(texture.guid))
+            .and_then(|binding| binding.region_size(texture.region))
+        {
+            if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+                return SpriteRect { width, height };
+            }
+        }
+    }
+    SpriteRect::DEFAULT
 }
 
 /// Runtime slot table: asset GUID -> renderer texture slot + region UVs.
