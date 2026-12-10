@@ -311,6 +311,39 @@ const ANIM_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.input.*`, `engine.find` and `engine.velocity`: the public shapes
+/// over the natives. Wrong argument types are English throws; a key that is
+/// not held is `false`, a pointer outside the drawn world is `null`.
+const INPUT_SHIM: &str = r#"{
+    const input = engine.input;
+    const down = input._down, pointer = input._pointer;
+    delete input._down;
+    delete input._pointer;
+    input.down = (code) => {
+        if (typeof code !== "string") throw new Error("engine.input.down: code must be a string");
+        return code.length > 32 ? false : down(code);
+    };
+    input.pointer = () => {
+        const p = pointer();
+        return p === undefined ? null : p;
+    };
+    const find = engine._find, velocity = engine._velocity;
+    delete engine._find;
+    delete engine._velocity;
+    engine.find = (name) => {
+        if (typeof name !== "string") throw new Error("engine.find: name must be a string");
+        return name.length > 256 ? 0 : find(name);
+    };
+    engine.velocity = (ids, vxs, vys) => {
+        if (!Array.isArray(ids) || !Array.isArray(vxs) || !Array.isArray(vys))
+            throw new Error("engine.velocity: ids, vxs and vys must be arrays");
+        if (ids.length > 1024 || vxs.length > 1024 || vys.length > 1024)
+            throw new Error("engine.velocity: at most 1024 entities per call");
+        return velocity(ids, vxs, vys);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -882,12 +915,106 @@ impl QuickJsVm {
             }
             table.set("anim", anim)?;
 
+            // `engine.input.*`: key state and the pointer's world point. Both
+            // read host data; neither enters the simulation digest.
+            let input = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move |code: String| -> bool {
+                    api.borrow().api_input_down(&code)
+                })?;
+                input.set("_down", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let f = Function::new(ctx.clone(), move || -> Option<Vec<f64>> {
+                    api.borrow()
+                        .api_input_pointer()
+                        .map(|(x, y)| vec![f64::from(x), f64::from(y)])
+                })?;
+                input.set("_pointer", f)?;
+            }
+            table.set("input", input)?;
+
+            // `engine.find(name)` and `engine.velocity(ids, vxs, vys)`: the
+            // shim below checks argument shapes; a lookup charges the same
+            // watchdog steps as a structural call, a batch call once.
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |name: String| -> i64 {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_find(&name)
+                })?;
+                table.set("_find", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          ids: Vec<f64>,
+                          vxs: Vec<f64>,
+                          vys: Vec<f64>|
+                          -> Result<u32, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let mut id_bits = Vec::with_capacity(ids.len());
+                        for (index, id) in ids.iter().enumerate() {
+                            if !id.is_finite()
+                                || id.fract() != 0.0
+                                || id.abs() > 9_007_199_254_740_992.0
+                            {
+                                return Err(Exception::throw_message(
+                                    &ctx,
+                                    &format!(
+                                        "engine.velocity: id {index} must be a safe integer ({id})"
+                                    ),
+                                ));
+                            }
+                            id_bits.push(*id as i64);
+                        }
+                        let mut vx = Vec::with_capacity(vxs.len());
+                        for (index, value) in vxs.iter().enumerate() {
+                            let narrowed = *value as f32;
+                            if !value.is_finite() || !narrowed.is_finite() {
+                                return Err(Exception::throw_message(
+                                    &ctx,
+                                    &format!(
+                                        "engine.velocity: vx {index} must be finite ({value})"
+                                    ),
+                                ));
+                            }
+                            vx.push(narrowed);
+                        }
+                        let mut vy = Vec::with_capacity(vys.len());
+                        for (index, value) in vys.iter().enumerate() {
+                            let narrowed = *value as f32;
+                            if !value.is_finite() || !narrowed.is_finite() {
+                                return Err(Exception::throw_message(
+                                    &ctx,
+                                    &format!(
+                                        "engine.velocity: vy {index} must be finite ({value})"
+                                    ),
+                                ));
+                            }
+                            vy.push(narrowed);
+                        }
+                        api.borrow_mut()
+                            .api_velocity(&id_bits, &vx, &vy)
+                            .map_err(|message| Exception::throw_message(&ctx, &message))
+                    },
+                )?;
+                table.set("_velocity", f)?;
+            }
+
             ctx.globals().set("engine", table)?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
             ctx.eval::<(), _>(UI_SHIM)?;
             ctx.eval::<(), _>(STATE_SHIM)?;
             ctx.eval::<(), _>(ANIM_SHIM)?;
+            ctx.eval::<(), _>(INPUT_SHIM)?;
             Ok(())
         })
     }

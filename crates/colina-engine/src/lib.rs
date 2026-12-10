@@ -13,6 +13,7 @@ pub mod components;
 pub mod det;
 pub mod edit;
 pub mod identity;
+pub mod input;
 pub mod inspect;
 pub mod layers;
 pub mod ordering;
@@ -56,6 +57,7 @@ pub use edit::{EditError, NewNode};
 pub use identity::{
     AssetGuid, AuthoringId, EntityHandle, EntityId, OrderSerial, OrderSerialAllocator,
 };
+pub use input::{InputState, MAX_HELD_KEYS, MAX_KEY_BYTES, MAX_VELOCITY_BATCH};
 pub use inspect::{
     ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodeRow,
     NodeTable, QuadPayload, SnapshotPayload,

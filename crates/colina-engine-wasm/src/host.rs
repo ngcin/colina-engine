@@ -1418,6 +1418,35 @@ impl EngineHost {
         true
     }
 
+    /// Press or release one physical key (`KeyboardEvent.code` shape) for the
+    /// running script. Host data: never hashed or saved; an empty or
+    /// over-long code is ignored.
+    pub fn set_key(&mut self, code: &str, down: bool) {
+        self.sim.engine.borrow_mut().set_key(code, down);
+    }
+
+    /// Release every key (window blur, play entry / exit).
+    pub fn clear_keys(&mut self) {
+        self.sim.engine.borrow_mut().clear_keys();
+    }
+
+    /// Set the pointer's world position for the running script; a non-finite
+    /// point is ignored.
+    pub fn set_pointer_world(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.sim
+            .engine
+            .borrow_mut()
+            .set_pointer_world(x as f32, y as f32);
+    }
+
+    /// The pointer left the drawn world (canvas edge, letterbox bar).
+    pub fn clear_pointer(&mut self) {
+        self.sim.engine.borrow_mut().clear_pointer();
+    }
+
     /// Mirror a hover change into the world, when the host-side state moved.
     fn push_hover_change(&mut self) {
         if let Some(hover) = self.ui.take_hover_change() {
@@ -1700,6 +1729,9 @@ impl EngineHost {
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();
         let session = AppSim::resume(world, self.script.src());
+        // Input is host data: a key held before Play must not reach the new
+        // session (the copy does not carry `InputState` either).
+        session.engine.borrow_mut().clear_input();
         // The session's script evaluates from the top, so it builds its own
         // panel layer: the authoring one is parked with its simulation, and
         // the session starts from an empty tree at the same scale. Pointer
@@ -1758,6 +1790,8 @@ impl EngineHost {
         // the session ran; the ratio the host last set stays authoritative.
         let scale = f64::from(self.ui.scale());
         self.sim = parked.sim;
+        // Keys held in the play session (or before it) do not survive Stop.
+        self.sim.engine.borrow_mut().clear_input();
         self.ui = parked.ui;
         self.ui.set_scale(scale);
         self.reset_ui_input();
