@@ -622,7 +622,7 @@ impl EngineHost {
     /// Write one writable leaf of a component on the entity behind a handle.
     /// The JS value must match the registry's leaf kind; every other shape is
     /// rejected with English text. A rejected call leaves the world and the
-    /// display columns untouched.
+    /// display columns untouched. Refused while a play session runs.
     pub fn set_component_field(
         &mut self,
         local_id: Option<u32>,
@@ -632,19 +632,22 @@ impl EngineHost {
         value: &JsValue,
     ) -> Result<(), JsValue> {
         self.require_authoring("set_component_field")?;
-        let handle = required_handle(local_id, entity_id)?;
-        let kind = self
-            .registry
-            .leaf_kind(component, field)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let value = to_field_value(kind, leaf_input(value))
-            .map_err(|message| JsValue::from_str(&message))?;
-        let outcome =
-            self.sim
-                .engine
-                .borrow_mut()
-                .set_field(&self.registry, handle, component, field, value);
-        self.after_edit(outcome)
+        self.write_component_field(local_id, entity_id, component, field, value)
+    }
+
+    /// Write one writable leaf of a component on an entity of the running
+    /// play world. The handle, kind and value rules are the same as
+    /// `set_component_field`; refused when no play session runs.
+    pub fn set_runtime_field(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        component: &str,
+        field: &str,
+        value: &JsValue,
+    ) -> Result<(), JsValue> {
+        self.require_play("set_runtime_field")?;
+        self.write_component_field(local_id, entity_id, component, field, value)
     }
 
     /// Move the entity behind a handle so its world translation becomes
@@ -786,6 +789,46 @@ impl EngineHost {
             )));
         }
         Ok(())
+    }
+
+    /// A runtime write needs the play session's world: outside one there is
+    /// nothing to write and the call is refused with English text.
+    fn require_play(&self, call: &str) -> Result<(), JsValue> {
+        if self.parked.is_none() {
+            return Err(JsValue::from_str(&format!(
+                "{call} is only available while a play session runs"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolve the handle, check the leaf kind and value shape, then write the
+    /// active world. Both field entry points share this: the only difference
+    /// between them is which session state they require first. This module
+    /// exists only on wasm32 and `EngineHost` needs a canvas and an `AppSim`, so
+    /// no native test can reach these lines; the value decision table they
+    /// call is pinned natively in `field_value`.
+    fn write_component_field(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        component: &str,
+        field: &str,
+        value: &JsValue,
+    ) -> Result<(), JsValue> {
+        let handle = required_handle(local_id, entity_id)?;
+        let kind = self
+            .registry
+            .leaf_kind(component, field)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let value = to_field_value(kind, leaf_input(value))
+            .map_err(|message| JsValue::from_str(&message))?;
+        let outcome =
+            self.sim
+                .engine
+                .borrow_mut()
+                .set_field(&self.registry, handle, component, field, value);
+        self.after_edit(outcome)
     }
 
     /// Finish one authoring call: a success resyncs the display columns; a
