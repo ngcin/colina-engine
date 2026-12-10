@@ -238,6 +238,12 @@ pub(crate) fn script_entity(id: i64) -> Option<Entity> {
 
 impl ScriptApi for EngineWorld {
     fn api_spawn(&mut self, kind: &str, x: f32, y: f32) -> i64 {
+        if !x.is_finite() || !y.is_finite() {
+            self.api_log(&format!(
+                "engine.spawn: requires finite x and y, got {x}, {y}"
+            ));
+            return 0;
+        }
         let entity = match kind {
             "player" => self.spawn_player(x, y),
             _ => self.spawn_monster(x, y),

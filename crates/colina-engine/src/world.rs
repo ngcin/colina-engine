@@ -26,7 +26,7 @@ use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
 use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile, SceneKind};
 use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
-use crate::script::{ScriptEvent, ScriptEvents, ScriptLog};
+use crate::script::{ScriptApi, ScriptEvent, ScriptEvents, ScriptLog};
 use crate::script_state::ScriptState;
 use crate::sim::*;
 use crate::sim_order::{
@@ -46,6 +46,12 @@ pub struct SpawnCounter {
     pub monsters: u64,
     pub players: u64,
 }
+
+/// Marks the lifecycle observers the engine installs itself; `engine.kill`
+/// refuses these entities (and resource entities) so a script cannot tear
+/// down the bookkeeping the world runs on.
+#[derive(Component)]
+pub(crate) struct EngineObserver;
 
 /// High-water mark for generated node ids (`local:` handles). Only ever grows:
 /// an id handed out once is never reused.
@@ -202,12 +208,24 @@ impl EngineWorld {
         app.init_resource::<SimTick>();
         {
             let world = app.world_mut();
-            world.add_observer(count_monster_spawns);
-            world.add_observer(count_monster_removals);
-            world.add_observer(count_player_spawns);
-            world.add_observer(count_player_removals);
-            world.add_observer(bump_structure_on_add);
-            world.add_observer(bump_structure_on_remove);
+            world
+                .add_observer(count_monster_spawns)
+                .insert(EngineObserver);
+            world
+                .add_observer(count_monster_removals)
+                .insert(EngineObserver);
+            world
+                .add_observer(count_player_spawns)
+                .insert(EngineObserver);
+            world
+                .add_observer(count_player_removals)
+                .insert(EngineObserver);
+            world
+                .add_observer(bump_structure_on_add)
+                .insert(EngineObserver);
+            world
+                .add_observer(bump_structure_on_remove)
+                .insert(EngineObserver);
         }
         app.finish();
         let sim_order = install_sim_schedule(&mut app);
@@ -883,11 +901,26 @@ impl EngineWorld {
     }
 
     pub fn kill(&mut self, id: i64) {
-        if let Some(entity) = Entity::try_from_bits(id as u64) {
-            if let Ok(entity_mut) = self.world_mut().get_entity_mut(entity) {
-                entity_mut.despawn();
-            }
+        let Some(entity) = Entity::try_from_bits(id as u64) else {
+            return;
+        };
+        if self.world().get_entity(entity).is_err() {
+            return;
         }
+        // Engine-internal entities: resource entities (despawning one makes the
+        // next resource access panic) and the lifecycle observers themselves.
+        let internal = self
+            .world()
+            .get::<bevy_ecs::resource::IsResource>(entity)
+            .is_some()
+            || self.world().get::<EngineObserver>(entity).is_some();
+        if internal {
+            self.api_log(&format!(
+                "engine.kill: refused an engine-internal entity {id}"
+            ));
+            return;
+        }
+        self.world_mut().entity_mut(entity).despawn();
     }
 }
 
@@ -1031,5 +1064,105 @@ mod tests {
         let log = bare.drain_script_log();
         assert_eq!(log.len(), 1);
         assert!(log[0].contains("no sprite key table"), "{log:?}");
+    }
+
+    #[test]
+    fn kill_refuses_resource_and_observer_entities() {
+        let mut world = EngineWorld::new();
+        assert_ne!(world.api_spawn("monster", 8.0, 9.0), 0);
+
+        let counter_entity = {
+            let w = world.world();
+            let id = w
+                .component_id::<SpawnCounter>()
+                .expect("SpawnCounter is registered");
+            w.resource_entities()
+                .get(id)
+                .expect("SpawnCounter has a resource entity")
+        };
+        let observer_entity = {
+            let mut query = world
+                .world_mut()
+                .query_filtered::<Entity, With<EngineObserver>>();
+            let observers: Vec<Entity> = query.iter(world.world()).collect();
+            assert_eq!(observers.len(), 6, "every lifecycle observer is marked");
+            observers[0]
+        };
+        let before = world.spawn_counter();
+        assert_eq!(before.monsters, 1);
+        assert!(world.drain_script_log().is_empty());
+
+        world.kill(counter_entity.to_bits() as i64);
+        world.kill(observer_entity.to_bits() as i64);
+
+        let log = world.drain_script_log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        for line in &log {
+            assert!(
+                line.starts_with("engine.kill: refused an engine-internal entity"),
+                "{line}"
+            );
+        }
+        assert!(
+            world.world().get_entity(counter_entity).is_ok(),
+            "the resource entity stays"
+        );
+        assert!(
+            world.world().get_entity(observer_entity).is_ok(),
+            "the observer stays"
+        );
+
+        // The next tick still reads the resources the refused entity backed.
+        world.tick(1.0 / 60.0);
+        let after = world.spawn_counter();
+        assert_eq!(
+            (after.monsters, after.players),
+            (before.monsters, before.players),
+            "counters did not move"
+        );
+        assert_eq!(world.count_monsters(), 1);
+    }
+
+    #[test]
+    fn kill_despawns_a_plain_entity() {
+        let mut world = EngineWorld::new();
+        let id = world.api_spawn("monster", 10.0, 20.0);
+        assert_ne!(id, 0, "a finite position spawns");
+        let entity = Entity::try_from_bits(id as u64).expect("an entity id");
+        assert_eq!(world.count_monsters(), 1);
+
+        world.kill(id);
+
+        assert!(
+            world.world().get_entity(entity).is_err(),
+            "the entity is despawned"
+        );
+        assert!(
+            world.drain_script_log().is_empty(),
+            "a plain kill is not refused"
+        );
+        world.tick(1.0 / 60.0);
+        assert_eq!(world.count_monsters(), 0);
+    }
+
+    #[test]
+    fn api_spawn_refuses_a_non_finite_position() {
+        let mut world = EngineWorld::new();
+        let before = world.entity_count();
+        assert!(world.drain_script_log().is_empty());
+
+        assert_eq!(world.api_spawn("monster", f32::NAN, 0.0), 0);
+        assert_eq!(world.api_spawn("player", 0.0, f32::INFINITY), 0);
+
+        assert_eq!(world.entity_count(), before, "no entity is left behind");
+        let log = world.drain_script_log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(
+            log[0].starts_with("engine.spawn: requires finite x and y"),
+            "{}",
+            log[0]
+        );
+        assert!(log[0].contains("NaN"), "{}", log[0]);
+        assert!(log[1].contains("inf"), "{}", log[1]);
     }
 }
