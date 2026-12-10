@@ -315,19 +315,34 @@ impl ClipState {
     /// Rebuild the asset index from `[{path, meta}]` rows and keep it, with
     /// the sprite key table derived from it. Returns
     /// `{assets:[{path,guid,kind,filter,atlas:{columns,rows,names},pack}],errors:[…]}`;
-    /// malformed input is an error list, the kept index and key table stay as
-    /// they were, and nothing throws.
+    /// malformed input or a payload over the byte or row cap is an error list,
+    /// the kept index and key table stay as they were, and nothing throws.
     pub fn rebuild_index(&mut self, entries_json: &str) -> String {
+        let refused = |error: String| {
+            let report = AssetIndexReport {
+                assets: Vec::new(),
+                errors: vec![error],
+            };
+            asset_index_text(&report)
+        };
+        if entries_json.len() > MAX_LOAD_BYTES {
+            return refused(format!(
+                "asset index input is {} bytes (limit {MAX_LOAD_BYTES}); the kept index and key table stay",
+                entries_json.len()
+            ));
+        }
         let entries: Vec<IndexEntryInput> = match serde_json::from_str(entries_json) {
             Ok(entries) => entries,
             Err(error) => {
-                let report = AssetIndexReport {
-                    assets: Vec::new(),
-                    errors: vec![format!("asset index input is not valid JSON: {error}")],
-                };
-                return asset_index_text(&report);
+                return refused(format!("asset index input is not valid JSON: {error}"));
             }
         };
+        if entries.len() > MAX_LOAD_ROWS {
+            return refused(format!(
+                "asset index input has {} rows (limit {MAX_LOAD_ROWS}); the kept index and key table stay",
+                entries.len()
+            ));
+        }
         let rebuild =
             AssetIndex::rebuild(entries.into_iter().map(|entry| (entry.path, entry.meta)));
         let keys = rebuild.index.sprite_keys();
@@ -996,5 +1011,67 @@ mod tests {
         let broken = json_of(&state.rebuild_index("not json"));
         assert_eq!(broken["errors"].as_array().map(Vec::len), Some(1));
         assert_eq!(state.sprite_keys(), keys);
+    }
+
+    #[test]
+    fn a_rebuild_payload_over_a_cap_keeps_the_index() {
+        let mut state = named_sheet();
+        let index = state.index.clone();
+        let keys = state.sprite_keys();
+        let over_rows = json!(vec![
+            json!({"path": "assets/hero.png", "meta": ""});
+            MAX_LOAD_ROWS + 1
+        ])
+        .to_string();
+        let cases = [
+            (
+                " ".repeat(MAX_LOAD_BYTES + 1),
+                format!("{} bytes", MAX_LOAD_BYTES + 1),
+                format!("limit {MAX_LOAD_BYTES}"),
+            ),
+            (
+                over_rows,
+                format!("{} rows", MAX_LOAD_ROWS + 1),
+                format!("limit {MAX_LOAD_ROWS}"),
+            ),
+        ];
+        for (payload, actual, limit) in cases {
+            let report = json_of(&state.rebuild_index(&payload));
+            assert_eq!(
+                report["assets"],
+                json!([]),
+                "a refused rebuild reports no assets: {payload:.40}"
+            );
+            let errors = report["errors"].as_array().expect("errors is an array");
+            assert_eq!(errors.len(), 1, "one call-level error: {payload:.40}");
+            let line = errors[0].as_str().expect("the error is a string");
+            assert!(line.contains(&actual), "{line}");
+            assert!(line.contains(&limit), "{line}");
+            assert!(
+                line.ends_with("the kept index and key table stay"),
+                "{line}"
+            );
+            assert_eq!(state.index, index, "the kept index stays");
+            assert_eq!(state.sprite_keys(), keys, "the kept key table stays");
+        }
+
+        // The cap itself is allowed: MAX_LOAD_ROWS valid rows rebuild in full.
+        let at_limit: Vec<Value> = (1..=MAX_LOAD_ROWS)
+            .map(|ordinal| {
+                json!({
+                    "path": format!("assets/{ordinal}.png"),
+                    "meta": write_meta(&AssetMeta::texture(
+                        AssetGuid::from_u128(ordinal as u128),
+                        TextureFilterSetting::Nearest,
+                    )),
+                })
+            })
+            .collect();
+        let report = json_of(&state.rebuild_index(&json!(at_limit).to_string()));
+        assert_eq!(report["errors"], json!([]));
+        assert_eq!(
+            report["assets"].as_array().map(Vec::len),
+            Some(MAX_LOAD_ROWS)
+        );
     }
 }
