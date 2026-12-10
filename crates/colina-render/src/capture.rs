@@ -44,6 +44,15 @@ impl Renderer {
     }
 
     /// Capture one frame into a new offscreen `rgba8unorm` texture.
+    ///
+    /// The target is unorm, so the shader encodes its output and blending
+    /// happens in gamma space. Semi-transparent content therefore differs
+    /// systematically from the sRGB display path; every golden so far is
+    /// fully opaque, which hides the offset.
+    ///
+    /// The readback blocks on a device poll. Per WebGPU the map callback is
+    /// delivered even when the device is lost, so the wait needs no timeout:
+    /// colina-render has no clock source and gains no timer dependency.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn capture(
         &mut self,
@@ -72,6 +81,14 @@ impl Renderer {
 
     /// Capture one frame into a new offscreen `rgba8unorm` texture. The map
     /// callback runs from the page's event loop, so the result is awaited.
+    ///
+    /// As in the native capture, the unorm target blends in gamma space,
+    /// unlike the sRGB display path, so semi-transparent content carries a
+    /// systematic offset the all-opaque goldens never exercise.
+    ///
+    /// Per WebGPU the map callback is delivered even on device loss, so the
+    /// future needs no timeout: colina-render has no clock source and gains
+    /// no timer dependency.
     #[cfg(target_arch = "wasm32")]
     pub async fn capture(
         &mut self,
