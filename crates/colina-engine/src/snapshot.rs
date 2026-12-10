@@ -23,7 +23,7 @@ use bevy_ecs::prelude::*;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteRect, Team, Velocity,
+    Collider, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteRect, Team, UserFields, Velocity,
 };
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer};
@@ -34,6 +34,7 @@ use crate::script_state::ScriptState;
 use crate::sim::SimTime;
 use crate::state_hash::{audited_entities, hashed_components, StateHashError};
 use crate::transform::{GlobalTransform, LocalTransform};
+use crate::user::UserSchemas;
 use crate::world::{EngineWorld, LocalIdAllocator, SpawnCounter};
 
 type CopyFn = fn(&World, &mut World, Entity, Entity);
@@ -65,7 +66,7 @@ const fn copy_entry<T: Component + Clone>() -> CopyEntry {
 /// Components copied value by value. It is the digest's component table plus
 /// the authoring metadata, minus `ChildOf`: links are rebuilt from `Children`
 /// so their order survives, and `Children` itself is derived by bevy.
-const COPY_TABLE: [CopyEntry; 17] = [
+const COPY_TABLE: [CopyEntry; 18] = [
     copy_entry::<LocalTransform>(),
     copy_entry::<GlobalTransform>(),
     copy_entry::<SpriteRect>(),
@@ -83,6 +84,7 @@ const COPY_TABLE: [CopyEntry; 17] = [
     copy_entry::<Animator>(),
     copy_entry::<SpriteAnchor>(),
     copy_entry::<Collider>(),
+    copy_entry::<UserFields>(),
 ];
 
 impl EngineWorld {
@@ -92,9 +94,9 @@ impl EngineWorld {
     /// observers and simulation schedule. Component values, `ChildOf` links in
     /// `Children` order, the scalar resources (`SimTick`, `SimRng`, `SimTime`,
     /// `OrderSerialAllocator`, `LocalIdAllocator`, `SpawnCounter`, `LayerMask`,
-    /// `ScriptState`) and the export-base document are carried over; the column
-    /// store is rebuilt once from the copy. `ScriptLog` and `StructureRev` stay
-    /// with the host and the copy respectively.
+    /// `ScriptState`, `UserSchemas`) and the export-base document are carried
+    /// over; the column store is rebuilt once from the copy. `ScriptLog` and
+    /// `StructureRev` stay with the host and the copy respectively.
     ///
     /// The per-entity name is `snapshot_world` because the per-entity pick
     /// read already owns `snapshot`.
@@ -217,10 +219,74 @@ fn copy_resources(source: &World, target: &mut World) {
     copy_resource::<SpawnCounter>(source, target);
     copy_resource::<LayerMask>(source, target);
     copy_resource::<ScriptState>(source, target);
+    copy_resource::<UserSchemas>(source, target);
 }
 
 fn copy_resource<R: Resource + Clone>(source: &World, target: &mut World) {
     if let Some(value) = source.get_resource::<R>() {
         target.insert_resource(value.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::UserValue;
+    use crate::state_hash::state_hash;
+
+    fn fields(score: f64) -> UserFields {
+        UserFields {
+            entries: BTreeMap::from([(
+                "hero".into(),
+                BTreeMap::from([("score".into(), UserValue::Number(score))]),
+            )]),
+        }
+    }
+
+    #[test]
+    fn snapshot_copies_user_fields_and_the_schema_table() {
+        let mut source = EngineWorld::with_seed(7);
+        let parent = source.spawn_player(1.0, 2.0);
+        source.world_mut().entity_mut(parent).insert(fields(3.0));
+        source.world_mut().spawn((ChildOf(parent), fields(4.0)));
+        source
+            .set_user_schema("hero", r#"{"score": 0}"#)
+            .expect("the schema declares");
+
+        let copy = source.snapshot_world().expect("the world snapshots");
+        assert_eq!(
+            state_hash(copy.world()).expect("the copy hashes"),
+            state_hash(source.world()).expect("the source hashes"),
+            "the copy must carry the user component and hash like the source"
+        );
+        assert!(
+            copy.world().resource::<UserSchemas>().get("hero").is_some(),
+            "the schema table travels with the copy"
+        );
+
+        let parent_serial = *source
+            .world()
+            .get::<OrderSerial>(parent)
+            .expect("the parent is keyed");
+        let mut found_parent = false;
+        let mut found_child = false;
+        for entity in copy.world().iter_entities() {
+            if entity.get::<OrderSerial>() == Some(&parent_serial) {
+                assert_eq!(entity.get::<UserFields>(), Some(&fields(3.0)));
+                found_parent = true;
+                for child in entity
+                    .get::<Children>()
+                    .map(|children| children.iter().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                {
+                    if let Some(copied) = copy.world().get::<UserFields>(child) {
+                        assert_eq!(copied, &fields(4.0));
+                        found_child = true;
+                    }
+                }
+            }
+        }
+        assert!(found_parent, "the parent survived the copy");
+        assert!(found_child, "the serial-less child kept its user component");
     }
 }

@@ -37,6 +37,7 @@ pub mod stats;
 pub mod text;
 pub mod transform;
 pub mod ui;
+pub mod user;
 pub mod world;
 
 pub use anim::{
@@ -50,7 +51,7 @@ pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,
 };
-pub use components::{Collider, ColliderShape, EntityKind, OverlayQuad};
+pub use components::{Collider, ColliderShape, EntityKind, OverlayQuad, UserFields, UserValue};
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
     ENGINE_10K_CHECKPOINTS, ENGINE_10K_MONSTERS, ENGINE_ANIM_CHECKPOINTS, ENGINE_ANIM_ENTITIES,
@@ -107,5 +108,9 @@ pub use transform::{
 pub use ui::{
     UiCols, UiCommand, UiCommands, UiEdit, UiEvents, UiHover, UiOp, UiPointerEvent, UiPointerKind,
     UiQuad, UiScroll, UiTexture,
+};
+pub use user::{
+    UserFieldSchema, UserSchema, UserSchemas, MAX_ENTITY_SCHEMAS, MAX_USER_DECLARE_BYTES,
+    MAX_USER_FIELDS, MAX_USER_NAME_BYTES, MAX_USER_SCHEMAS, MAX_USER_STRING_BYTES,
 };
 pub use world::{EngineWorld, LocalIdAllocator, SpawnCounter};

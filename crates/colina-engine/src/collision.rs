@@ -244,8 +244,8 @@ fn clamp(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-/// Every overlapping pair in canonical order, flattened as `[a0, b0, a1, b1,
-/// ...]`; each pair opens with the smaller serial and pairs sort by
+/// Every overlapping pair in canonical order, flattened as entity ids, two
+/// per pair; each pair opens with the smaller serial and pairs sort by
 /// `(serial_a, serial_b)`.
 pub fn query_overlaps(world: &mut World) -> Result<Vec<Entity>, CollisionError> {
     let rows = collect_rows(world);
@@ -406,9 +406,9 @@ impl EngineWorld {
         Ok(())
     }
 
-    /// `engine.overlaps()`: every overlapping pair as a flat `[a0, b0, ...]`
-    /// of entity ids, canonically ordered. Refused above the pair or cell cap
-    /// with English text.
+    /// `engine.overlaps()`: every overlapping pair as a flat list of entity
+    /// ids, two per pair, canonically ordered. Refused above the pair or cell
+    /// cap with English text.
     pub fn overlaps(&mut self) -> Result<Vec<i64>, String> {
         query_overlaps(self.world_mut())
             .map(|entities| {

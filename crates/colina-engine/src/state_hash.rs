@@ -31,7 +31,7 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteRect, Team,
-    Velocity,
+    UserFields, UserValue, Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -237,7 +237,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 2] = [
+const TAGGED_BLOCKS: [TaggedEntry; 3] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -248,6 +248,11 @@ const TAGGED_BLOCKS: [TaggedEntry; 2] = [
         type_id: TypeId::of::<Collider>(),
         hash: hash_collider,
     },
+    TaggedEntry {
+        name: "UserFields",
+        type_id: TypeId::of::<UserFields>(),
+        hash: hash_user_fields,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -256,6 +261,10 @@ const ANIM_TAG: u8 = 0xA7;
 /// Opens the collider block; distinct from the existence flags, the animator
 /// tag and the set tag that follows an animator block.
 const COLLIDER_TAG: u8 = 0xC0;
+
+/// Opens the user component block; distinct from the existence flags and the
+/// tags above.
+const USER_FIELDS_TAG: u8 = 0xC1;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -307,6 +316,34 @@ fn hash_collider(entity: &EntityRef, hasher: &mut StateHasher) {
     }
     hasher.write_f32(collider.offset.x);
     hasher.write_f32(collider.offset.y);
+}
+
+/// `[USER_FIELDS_TAG, schema count, per schema: name, field count, per field:
+/// name, kind, value]`: the whole user component, both maps in `BTreeMap`
+/// order. Numbers follow the `ScriptState` normalization (`-0` becomes `+0`,
+/// so the tag block and the save agree). A world without the component writes
+/// nothing, so every digest taken before it existed is unchanged.
+fn hash_user_fields(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(fields) = entity.get::<UserFields>() else {
+        return;
+    };
+    hasher.write_u8(USER_FIELDS_TAG);
+    hasher.write_usize(fields.entries.len());
+    for (schema, entries) in &fields.entries {
+        hasher.write_str(schema);
+        hasher.write_usize(entries.len());
+        for (field, value) in entries {
+            hasher.write_str(field);
+            hasher.write_u8(value.kind().tag());
+            match value {
+                UserValue::Number(number) => {
+                    hasher.write_f64(if *number == 0.0 { 0.0 } else { *number })
+                }
+                UserValue::Bool(flag) => hasher.write_bool(*flag),
+                UserValue::String(text) => hasher.write_str(text),
+            }
+        }
+    }
 }
 
 /// Presence-only component: the marker carries no simulation state.
@@ -677,6 +714,7 @@ mod tests {
     use crate::world::EngineWorld;
     use bevy_ecs::component::Mutable;
     use glam::Vec2;
+    use std::collections::BTreeMap;
 
     #[derive(Component)]
     struct Unhashed(u8);
@@ -760,6 +798,118 @@ mod tests {
                 "{label} must change the digest"
             );
         }
+    }
+
+    fn user_fields(score: f64) -> UserFields {
+        UserFields {
+            entries: BTreeMap::from([(
+                "hero".into(),
+                BTreeMap::from([("score".into(), UserValue::Number(score))]),
+            )]),
+        }
+    }
+
+    #[test]
+    fn user_fields_blocks_change_the_digest_and_absent_ones_write_nothing() {
+        let (mut world, players) = three_players(11);
+        let baseline = digest(&world);
+        assert_eq!(
+            baseline.to_hex(),
+            "29c25381391a285b5b3e7b80f32a4124",
+            "a world without user fields keeps the digest it had before the block existed"
+        );
+
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(user_fields(1.0));
+        let with_fields = digest(&world);
+        assert_ne!(
+            with_fields, baseline,
+            "a user component is simulation state"
+        );
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(user_fields(2.0));
+        assert_ne!(
+            digest(&world),
+            with_fields,
+            "a value change moves the digest"
+        );
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .remove::<UserFields>();
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "removing the block restores the digest exactly"
+        );
+    }
+
+    #[test]
+    fn user_field_numbers_follow_the_state_normalization() {
+        let (mut world, players) = three_players(11);
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(user_fields(0.0));
+        let positive = digest(&world);
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(user_fields(-0.0));
+        assert_eq!(digest(&world), positive, "-0 hashes as +0");
+    }
+
+    #[test]
+    fn user_fields_do_not_depend_on_component_insertion_order() {
+        let (mut first, first_players) = three_players(11);
+        first
+            .world_mut()
+            .entity_mut(first_players[0])
+            .insert((user_fields(3.0), Collider::default()));
+        let (mut second, second_players) = three_players(11);
+        second
+            .world_mut()
+            .entity_mut(second_players[0])
+            .insert((Collider::default(), user_fields(3.0)));
+        assert_eq!(
+            digest(&first),
+            digest(&second),
+            "the fixed component walk ignores archetype layout"
+        );
+    }
+
+    #[test]
+    fn user_fields_on_a_serial_less_child_are_hashed() {
+        let mut world = EngineWorld::with_seed(5);
+        let parent = world.spawn_player(10.0, 10.0);
+        let child = world
+            .world_mut()
+            .spawn((ChildOf(parent), user_fields(1.0)))
+            .id();
+        let first = digest(&world);
+        world
+            .world_mut()
+            .get_mut::<UserFields>(child)
+            .expect("the child carries the component")
+            .entries
+            .get_mut("hero")
+            .expect("the schema")
+            .insert("score".into(), UserValue::Number(2.0));
+        assert_ne!(digest(&world), first, "the child block is hashed");
+
+        world.world_mut().entity_mut(child).remove::<UserFields>();
+        let mut twin = EngineWorld::with_seed(5);
+        let twin_parent = twin.spawn_player(10.0, 10.0);
+        twin.world_mut().spawn(ChildOf(twin_parent));
+        assert_eq!(
+            digest(&world),
+            digest(&twin),
+            "a serial-less child without the component hashes as before"
+        );
     }
 
     #[test]

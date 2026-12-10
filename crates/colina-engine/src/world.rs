@@ -195,6 +195,7 @@ impl EngineWorld {
         app.init_resource::<ScriptLog>();
         app.init_resource::<ScriptEvents>();
         app.init_resource::<ScriptState>();
+        app.init_resource::<crate::user::UserSchemas>();
         app.init_resource::<crate::input::InputState>();
         app.init_resource::<crate::camera::ScriptCamera>();
         app.init_resource::<ClipTable>();

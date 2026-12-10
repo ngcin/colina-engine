@@ -3,8 +3,9 @@
 //! wasm-bindgen-test (Node); the container fixture is recorded natively only.
 //! The current body version is written and compared byte for byte.
 //!
-//! The script keeps every piece of game state in `engine.state`, so a fresh
-//! context on a restored world continues exactly where the original stopped.
+//! The scripts keep their game state in `engine.state` or in per-entity
+//! `engine.user` components, so a fresh context on a restored world continues
+//! exactly where the original stopped.
 
 // One test file, two hosts: native `cargo test` and wasm via wasm-bindgen-test
 // (Node). `tools/save-check.sh` runs both against the same fixture.
@@ -17,9 +18,11 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 use std::path::{Path, PathBuf};
 
 use colina_binding::{AppSim, STEP};
+use colina_engine::user::UserSchemas;
 use colina_engine::{
-    state_hash, AssetGuid, EngineWorld, PrefabLibrary, SaveError, ScriptState, StateDigest,
-    DET_SEED, MAX_SAVE_BODY_BYTES, WORLD_SAVE_BLOCK_TYPE, WORLD_SAVE_VERSION,
+    pack_save, script_digest, state_hash, unpack_save, AssetGuid, EngineWorld, PrefabLibrary,
+    SaveError, ScriptState, StateDigest, UserValue, DET_SEED, MAX_SAVE_BODY_BYTES,
+    WORLD_SAVE_BLOCK_TYPE, WORLD_SAVE_VERSION,
 };
 use colina_save::{decode_with_limit, encode, Block, DecodedBlock};
 
@@ -145,6 +148,154 @@ fn a_script_session_continues_from_its_save() {
     let uninterrupted = hash_after(world(), TOTAL_TICKS);
     assert_eq!(
         resumed, uninterrupted,
+        "a restored continuation must match an uninterrupted run"
+    );
+}
+
+/// Per-entity state: the schema is declared at the top level (rebuilt by every
+/// resume, never saved) and the values are rewritten from the component alone,
+/// so the saved world is the whole continuation. `engine.find` reaches the
+/// scene node in both the original and the restored world.
+const USER_SCRIPT: &str = r#"
+engine.user.declare("hero", { score: 0, label: "x" });
+function update(dt) {
+    const hero = engine.find("Arena");
+    const tick = engine.tick();
+    engine.user.attach(hero, "hero");
+    const score = engine.user.get(hero, "hero", "score");
+    engine.user.set(hero, "hero", "score", score + 1);
+    if (tick % 6 === 0) {
+        engine.user.set(hero, "hero", "label", "tick " + tick);
+    }
+    if (tick % 11 === 0) {
+        engine.user.attach(hero, "hero", { score: score + 100 });
+    }
+}
+"#;
+
+/// The session's user values: the scene node carries the attached schema.
+fn user_values(engine: &mut EngineWorld) -> (UserValue, UserValue) {
+    let arena = engine.find_by_name("Arena");
+    let score = engine
+        .user_get(arena, "hero", "score")
+        .expect("the session attached the hero schema");
+    let label = engine
+        .user_get(arena, "hero", "label")
+        .expect("the session wrote the label");
+    (score, label)
+}
+
+fn user_save_at(ticks: u32) -> (Vec<u8>, StateDigest, UserValue, UserValue) {
+    let mut sim = AppSim::resume(world(), USER_SCRIPT);
+    for _ in 0..ticks {
+        sim.tick(STEP);
+    }
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    let (score, label) = {
+        let mut engine = sim.engine.borrow_mut();
+        user_values(&mut engine)
+    };
+    let body = sim
+        .engine
+        .borrow()
+        .save_body()
+        .expect("the session world saves");
+    let digest = state_hash(sim.engine.borrow().world()).expect("the session hashes");
+    (body, digest, score, label)
+}
+
+fn user_hash_after(world: EngineWorld, ticks: u32) -> StateDigest {
+    let mut sim = AppSim::resume(world, USER_SCRIPT);
+    for _ in 0..ticks {
+        sim.tick(STEP);
+    }
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    let digest = state_hash(sim.engine.borrow().world()).expect("the continued world hashes");
+    digest
+}
+
+#[test]
+fn script_user_components_continue_from_their_save() {
+    let (body, saved_digest, saved_score, saved_label) = user_save_at(SAVE_TICK);
+    assert_ne!(
+        saved_score,
+        UserValue::Number(0.0),
+        "the session changed the declared default"
+    );
+
+    let packed = pack_save(&body, script_digest(USER_SCRIPT)).expect("the save packs");
+    let container = unpack_save(&packed).expect("the save unpacks");
+    assert_eq!(container.version, WORLD_SAVE_VERSION);
+    assert_eq!(
+        container.script,
+        script_digest(USER_SCRIPT),
+        "the container carries the source the world was saved under"
+    );
+
+    let restored = EngineWorld::load_body(container.version, &container.body)
+        .expect("the saved body restores");
+    assert_eq!(
+        state_hash(restored.world()).expect("the restored world hashes"),
+        saved_digest,
+        "restore alone preserves the digest"
+    );
+    assert!(
+        restored
+            .world()
+            .resource::<UserSchemas>()
+            .schemas
+            .is_empty(),
+        "schemas are script state and never travel in a save"
+    );
+
+    let mut resumed = AppSim::resume(restored, USER_SCRIPT);
+    assert_eq!(
+        resumed.script_error_count(),
+        0,
+        "{:?}",
+        resumed.last_script_error()
+    );
+    {
+        let mut engine = resumed.engine.borrow_mut();
+        assert_eq!(
+            user_values(&mut engine),
+            (saved_score.clone(), saved_label.clone()),
+            "the top-level declaration rebuilds the schema over the saved values"
+        );
+    }
+
+    // The first attach after a load lands on an already attached schema: it
+    // must keep the restored values (the continuation rewrites them from
+    // `get`), not reset them to the declared defaults.
+    assert_eq!(
+        resumed
+            .eval_script_f64("engine.user.attach(engine.find('Arena'), 'hero') ? 1 : 0")
+            .expect("attach answers a boolean"),
+        1.0
+    );
+    {
+        let mut engine = resumed.engine.borrow_mut();
+        assert_eq!(
+            user_values(&mut engine),
+            (saved_score, saved_label),
+            "attach on a loaded component keeps the saved values"
+        );
+    }
+
+    for _ in 0..(TOTAL_TICKS - SAVE_TICK) {
+        resumed.tick(STEP);
+    }
+    assert_eq!(
+        resumed.script_error_count(),
+        0,
+        "{:?}",
+        resumed.last_script_error()
+    );
+    let resumed_digest =
+        state_hash(resumed.engine.borrow().world()).expect("the resumed world hashes");
+    let uninterrupted = user_hash_after(world(), TOTAL_TICKS);
+    assert_eq!(
+        resumed_digest, uninterrupted,
         "a restored continuation must match an uninterrupted run"
     );
 }
