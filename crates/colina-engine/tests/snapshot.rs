@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
 use colina_engine::component::{ComponentRegistry, FieldValue};
-use colina_engine::components::{Team, Velocity};
+use colina_engine::components::{Collider, ColliderShape, Team, Velocity};
 use colina_engine::inspect::{self, HandleKind, NodeRow, SnapshotPayload};
 use colina_engine::pick::resolve_handle;
 use colina_engine::play::reconcile_play_exit;
@@ -146,6 +146,43 @@ fn snapshot_rebuilds_child_links_in_source_children_order() {
         digest(&copy),
         digest(&source),
         "serial-less children are hashed in Children order, so the order must survive"
+    );
+}
+
+#[test]
+fn snapshot_carries_colliders_and_keeps_the_source_author_state() {
+    let mut source = EngineWorld::new();
+    let entity = source.spawn_monster(70.0, 80.0);
+    source
+        .world_mut()
+        .entity_mut(entity)
+        .insert(Collider::default());
+
+    let mut copy = source.snapshot_world().expect("the world snapshots");
+    assert_eq!(
+        digest(&copy),
+        digest(&source),
+        "the collider block travels and hashes alike"
+    );
+    let copied = copy
+        .world()
+        .iter_entities()
+        .find(|entity| entity.contains::<Collider>())
+        .map(|entity| entity.id())
+        .expect("the copy carries the collider");
+    assert_eq!(
+        copy.world().get::<Collider>(copied),
+        Some(&Collider::default())
+    );
+
+    copy.world_mut().entity_mut(copied).insert(Collider {
+        shape: ColliderShape::Circle { radius: 3.0 },
+        offset: glam::Vec2::new(1.0, 2.0),
+    });
+    assert_eq!(
+        source.world().get::<Collider>(entity),
+        Some(&Collider::default()),
+        "editing the play copy never reaches the author world"
     );
 }
 

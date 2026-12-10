@@ -2322,6 +2322,9 @@ impl EngineHost {
             script_entity_calls: self.script_metrics.entity_calls as f64,
             script_frame_ms: self.script_metrics.frame_ms,
             script_allocs: self.script_metrics.allocs as f64,
+            collision_queries: self.script_metrics.collision_queries as f64,
+            collision_pair_tests: self.script_metrics.collision_pair_tests as f64,
+            collision_ms: self.script_metrics.collision_ms,
             gpu: self.view.gpu_counts(),
         };
         to_js(&payload).unwrap_or_else(|| js_sys::Object::new().into())

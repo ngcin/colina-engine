@@ -22,7 +22,9 @@ use serde_json::{Map, Value};
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity};
+use crate::components::{
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity,
+};
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
@@ -137,6 +139,9 @@ pub fn spawn_resolved_scene(
         if let Some(animator) = bundle.animator {
             entity.insert(animator);
         }
+        if let Some(collider) = bundle.collider {
+            entity.insert(collider);
+        }
         if bundle.player {
             entity.insert(Player);
         }
@@ -183,6 +188,7 @@ struct NodeBundle {
     velocity: Option<Velocity>,
     sprite_texture: Option<SpriteTexture>,
     animator: Option<Animator>,
+    collider: Option<Collider>,
     player: bool,
     monster: bool,
     hitbox: bool,
@@ -222,6 +228,7 @@ const HEALTH_ID: &str = "Health";
 const VELOCITY_ID: &str = "Velocity";
 const SPRITE_TEXTURE_ID: &str = "SpriteTexture";
 const ANIMATOR_ID: &str = "Animator";
+const COLLIDER_ID: &str = "Collider";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
 const HITBOX_ID: &str = "Hitbox";
@@ -290,6 +297,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_animator,
         leaves: animator_leaves,
         write_leaf: write_animator_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: COLLIDER_ID,
+        apply: apply_collider,
+        leaves: collider_leaves,
+        write_leaf: write_collider_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -413,6 +427,14 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(SPRITE_ANCHOR_ID, LoadedState::Degraded(Some(leaves)));
     }
 
+    // A malformed collider degrades to the default 16 x 16 box, so the node
+    // still carries the component and an edit can repair it.
+    if let Some(LoadedState::Degraded(_)) = states.get(COLLIDER_ID) {
+        bundle.collider = Some(Collider::default());
+        let leaves = collider_leaves(&bundle);
+        states.insert(COLLIDER_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
     // An animator shows its frames through a sprite texture. A node with the
     // one and not the other gets the nil binding, which an export leaves out
     // of the file exactly like an implicit component until it is edited.
@@ -510,6 +532,11 @@ fn apply_sprite_texture(value: &Value, bundle: &mut NodeBundle) -> Result<(), St
 
 fn apply_animator(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.animator = Some(parse_animator(value)?);
+    Ok(())
+}
+
+fn apply_collider(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.collider = Some(parse_collider(value)?);
     Ok(())
 }
 
@@ -611,6 +638,34 @@ fn animator_leaves(bundle: &NodeBundle) -> ComponentLeaves {
             ("playing", FieldValue::Bool(animator.playing)),
         ],
         None => Vec::new(),
+    }
+}
+
+/// Only the active shape's geometry: a box reads `half` and a circle reads
+/// `radius`, never both, so the Inspector shows the other one as "—".
+fn collider_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    let Some(collider) = bundle.collider else {
+        return Vec::new();
+    };
+    let mut leaves = vec![("shape", FieldValue::String(shape_word(collider.shape)))];
+    match collider.shape {
+        ColliderShape::Aabb { half } => {
+            leaves.push(("half.x", FieldValue::F32(half.x)));
+            leaves.push(("half.y", FieldValue::F32(half.y)));
+        }
+        ColliderShape::Circle { radius } => {
+            leaves.push(("radius", FieldValue::F32(radius)));
+        }
+    }
+    leaves.push(("offset.x", FieldValue::F32(collider.offset.x)));
+    leaves.push(("offset.y", FieldValue::F32(collider.offset.y)));
+    leaves
+}
+
+fn shape_word(shape: ColliderShape) -> String {
+    match shape {
+        ColliderShape::Aabb { .. } => "box".to_owned(),
+        ColliderShape::Circle { .. } => "circle".to_owned(),
     }
 }
 
@@ -825,6 +880,161 @@ fn write_animator_leaf(
     }
 }
 
+/// Writes one collider leaf. The geometry keys are shape-exclusive: writing
+/// `shape` converts the other side and drops its key, so an exported file never
+/// carries both `half` and `radius`.
+fn write_collider_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    leaves: &LeafMap,
+) -> bool {
+    let Value::Object(map) = target else {
+        return false;
+    };
+    match path {
+        "shape" => {
+            let FieldValue::String(word) = value else {
+                return false;
+            };
+            let current = map.get("shape").and_then(Value::as_str).unwrap_or("box");
+            match word.as_str() {
+                "box" => {
+                    let half = if current == "circle" {
+                        radius_from_target(map)
+                            .or_else(|| radius_from_leaves(leaves))
+                            .map(Vec2::splat)
+                            .unwrap_or_else(|| Vec2::splat(8.0))
+                    } else {
+                        pair_from_target(map, "half")
+                            .or_else(|| half_from_leaves(leaves))
+                            .unwrap_or_else(|| Vec2::splat(8.0))
+                    };
+                    map.insert("shape".to_owned(), Value::from("box"));
+                    map.remove("radius");
+                    set_pair(map, "half", half);
+                    true
+                }
+                "circle" => {
+                    let radius = if current == "circle" {
+                        radius_from_target(map)
+                            .or_else(|| radius_from_leaves(leaves))
+                            .unwrap_or(8.0)
+                    } else {
+                        pair_from_target(map, "half")
+                            .or_else(|| half_from_leaves(leaves))
+                            .map(|half| half.x.min(half.y))
+                            .unwrap_or(8.0)
+                    };
+                    map.insert("shape".to_owned(), Value::from("circle"));
+                    map.remove("half");
+                    map.insert("radius".to_owned(), json_value(&FieldValue::F32(radius)));
+                    true
+                }
+                // "none" is the absence of the component, not a component
+                // shape; a typo never silently rewrites the geometry.
+                _ => false,
+            }
+        }
+        "half.x" | "half.y" => {
+            // The export plane is a BTreeMap and may hand `half` before
+            // `shape`: convert here so the leaf order never decides the
+            // result. The registry write plane still refuses an inactive leaf.
+            if map.get("shape").and_then(Value::as_str) == Some("circle") {
+                let radius = radius_from_target(map)
+                    .or_else(|| radius_from_leaves(leaves))
+                    .unwrap_or(8.0);
+                map.insert("shape".to_owned(), Value::from("box"));
+                map.remove("radius");
+                set_pair(map, "half", Vec2::splat(radius));
+            }
+            let axis = usize::from(path == "half.y");
+            let slot = map
+                .entry("half".to_owned())
+                .or_insert_with(|| pair_from_leaves(leaves, "half.x", "half.y"));
+            write_pair_axis(slot, axis, value)
+        }
+        "radius" => {
+            // Same order-independence as the half axes above.
+            if map.get("shape").and_then(Value::as_str) != Some("circle") {
+                let radius = pair_from_target(map, "half")
+                    .or_else(|| half_from_leaves(leaves))
+                    .map(|half| half.x.min(half.y))
+                    .unwrap_or(8.0);
+                map.insert("shape".to_owned(), Value::from("circle"));
+                map.remove("half");
+                map.insert("radius".to_owned(), json_value(&FieldValue::F32(radius)));
+            }
+            map.insert("radius".to_owned(), json_value(value));
+            true
+        }
+        "offset.x" | "offset.y" => {
+            let axis = usize::from(path == "offset.y");
+            let slot = map
+                .entry("offset".to_owned())
+                .or_insert_with(|| pair_from_leaves(leaves, "offset.x", "offset.y"));
+            write_pair_axis(slot, axis, value)
+        }
+        _ => false,
+    }
+}
+
+/// `f32` payload of one live leaf.
+fn leaf_f32(leaves: &LeafMap, key: &'static str) -> Option<f32> {
+    match leaves.get(key) {
+        Some(FieldValue::F32(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+fn half_from_leaves(leaves: &LeafMap) -> Option<Vec2> {
+    Some(Vec2::new(
+        leaf_f32(leaves, "half.x")?,
+        leaf_f32(leaves, "half.y")?,
+    ))
+}
+
+fn radius_from_leaves(leaves: &LeafMap) -> Option<f32> {
+    leaf_f32(leaves, "radius")
+}
+
+/// `[x, y]` or `{ "x": .., "y": .. }` inside one target object.
+fn pair_from_target(map: &Map<String, Value>, key: &str) -> Option<Vec2> {
+    match map.get(key)? {
+        Value::Array(items) if items.len() == 2 => Some(Vec2::new(
+            items[0].as_f64()? as f32,
+            items[1].as_f64()? as f32,
+        )),
+        Value::Object(pair) => Some(Vec2::new(
+            pair.get("x")?.as_f64()? as f32,
+            pair.get("y")?.as_f64()? as f32,
+        )),
+        _ => None,
+    }
+}
+
+fn radius_from_target(map: &Map<String, Value>) -> Option<f32> {
+    map.get("radius")?.as_f64().map(|radius| radius as f32)
+}
+
+/// Write both axes of a pair into the target's existing array / object form,
+/// or an array when the key is new.
+fn set_pair(map: &mut Map<String, Value>, key: &str, pair: Vec2) {
+    let value = match map.get(key) {
+        Some(Value::Object(existing)) => {
+            let mut object = existing.clone();
+            object.insert("x".to_owned(), json_value(&FieldValue::F32(pair.x)));
+            object.insert("y".to_owned(), json_value(&FieldValue::F32(pair.y)));
+            Value::Object(object)
+        }
+        _ => Value::Array(vec![
+            json_value(&FieldValue::F32(pair.x)),
+            json_value(&FieldValue::F32(pair.y)),
+        ]),
+    };
+    map.insert(key.to_owned(), value);
+}
+
 /// Label components carry presence only, so no leaf exists to write.
 fn write_no_leaf(_target: &mut Value, _path: &str, _value: &FieldValue, _leaves: &LeafMap) -> bool {
     false
@@ -976,6 +1186,51 @@ pub(crate) fn parse_animator(value: &Value) -> Result<Animator, String> {
     Ok(animator)
 }
 
+/// `{ "shape": "box", "half": [w, h], "offset"?: [x, y] }` or
+/// `{ "shape": "circle", "radius": r, "offset"?: [x, y] }`. The geometry the
+/// active shape does not own is ignored.
+pub(crate) fn parse_collider(value: &Value) -> Result<Collider, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with a shape, got {value}"))?;
+    let word = map
+        .get("shape")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "expected a shape string".to_owned())?;
+    let offset = match map.get("offset") {
+        None | Some(Value::Null) => Vec2::ZERO,
+        Some(offset) => parse_pair(offset, "offset")?,
+    };
+    let shape = match word {
+        "box" => {
+            let half = map
+                .get("half")
+                .ok_or_else(|| "a box collider needs \"half\"".to_owned())?;
+            let half = parse_pair(half, "half")?;
+            if half.x <= 0.0 || half.y <= 0.0 {
+                return Err(format!("half must be positive, got {half}"));
+            }
+            ColliderShape::Aabb { half }
+        }
+        "circle" => {
+            let radius = map
+                .get("radius")
+                .ok_or_else(|| "a circle collider needs \"radius\"".to_owned())?;
+            let radius = parse_f32(radius)?;
+            if radius <= 0.0 {
+                return Err(format!("radius must be positive, got {radius}"));
+            }
+            ColliderShape::Circle { radius }
+        }
+        other => {
+            return Err(format!(
+                "shape must be \"box\" or \"circle\", got \"{other}\""
+            ))
+        }
+    };
+    Ok(Collider { shape, offset })
+}
+
 pub(crate) fn parse_team(value: &Value) -> Result<Team, String> {
     let raw = value
         .as_i64()
@@ -1002,4 +1257,201 @@ pub(crate) fn parse_health(value: &Value) -> Result<Health, String> {
 
 pub(crate) fn parse_velocity(value: &Value) -> Result<Velocity, String> {
     parse_pair(value, "velocity").map(Velocity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::{ComponentRegistry, FieldValue};
+    use crate::identity::{AssetGuid, EntityHandle};
+    use crate::scene::{PrefabLibrary, SceneFile};
+    use crate::world::EngineWorld;
+    use serde_json::json;
+
+    const SCENE: &str = r#"{
+        "format": "colina",
+        "version": 1,
+        "kind": "scene",
+        "next_local_id": 3,
+        "nodes": [
+            { "id": 1, "parent": null, "order": 0, "name": "Wall",
+              "components": { "Transform": { "translation": [0, 0] },
+                              "Collider": { "shape": "box", "half": [16, 120], "offset": [0, -4] } } },
+            { "id": 2, "parent": null, "order": 1, "name": "Bare",
+              "components": { "Transform": { "translation": [10, 0] } } }
+        ]
+    }"#;
+
+    fn collider_components(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("an object of components")
+    }
+
+    #[test]
+    fn parse_collider_accepts_both_shapes_and_rejects_bad_geometry() {
+        assert_eq!(
+            parse_collider(&json!({ "shape": "box", "half": [32, 120] })),
+            Ok(Collider {
+                shape: ColliderShape::Aabb {
+                    half: Vec2::new(32.0, 120.0)
+                },
+                offset: Vec2::ZERO,
+            })
+        );
+        assert_eq!(
+            parse_collider(&json!({
+                "shape": "circle", "radius": 20, "offset": { "x": 1, "y": -2 }
+            })),
+            Ok(Collider {
+                shape: ColliderShape::Circle { radius: 20.0 },
+                offset: Vec2::new(1.0, -2.0),
+            })
+        );
+        for bad in [
+            json!({ "shape": "blob", "half": [8, 8] }),
+            json!({ "shape": "box" }),
+            json!({ "shape": "box", "half": [0, 8] }),
+            json!({ "shape": "box", "half": [-8, 8] }),
+            json!({ "shape": "circle" }),
+            json!({ "shape": "circle", "radius": 0 }),
+            json!({ "shape": "circle", "radius": -4 }),
+            json!({ "shape": "circle", "radius": 4, "offset": [0, 1e40] }),
+        ] {
+            assert!(parse_collider(&bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_malformed_collider_degrades_to_the_default_box() {
+        let loaded = load_node_state(
+            &collider_components(json!({
+                "Collider": { "shape": "blob" }
+            })),
+            7,
+        );
+        assert_eq!(loaded.bundle().collider, Some(Collider::default()));
+        match loaded.state("Collider") {
+            Some(LoadedState::Degraded(Some(leaves))) => assert_eq!(
+                leaves,
+                &collider_leaves(loaded.bundle()),
+                "the degraded state is the default box the spawner installs"
+            ),
+            _ => panic!("expected a degraded collider state"),
+        }
+        assert!(loaded.warnings().iter().any(|warning| matches!(
+            warning,
+            SceneWarning::MalformedComponent { component, .. } if component == "Collider"
+        )));
+    }
+
+    #[test]
+    fn a_malformed_collider_spawns_and_can_be_repaired() {
+        const BROKEN: &str = r#"{
+            "format": "colina",
+            "version": 1,
+            "kind": "scene",
+            "next_local_id": 2,
+            "nodes": [
+                { "id": 1, "parent": null, "order": 0, "name": "Broken",
+                  "components": { "Transform": { "translation": [0, 0] },
+                                  "Collider": { "shape": "blob" } } }
+            ]
+        }"#;
+        let mut world = EngineWorld::new();
+        world
+            .spawn_scene_file(BROKEN, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("a malformed component does not fail the load");
+        let entity = crate::pick::resolve_handle(world.world(), EntityHandle::Local(1))
+            .expect("the node spawns");
+        assert_eq!(
+            world.world().get::<Collider>(entity),
+            Some(&Collider::default()),
+            "the bad value degrades to the default box"
+        );
+
+        let registry = ComponentRegistry::with_builtins();
+        world
+            .set_field(
+                &registry,
+                EntityHandle::Local(1),
+                "Collider",
+                "half.x",
+                FieldValue::F32(4.0),
+            )
+            .expect("the default box is editable");
+        let text = world.export_scene_text(&registry).expect("the export");
+        let file = SceneFile::from_json_str(&text).expect("the export parses");
+        let collider = &file.node(1).expect("the node stays").components["Collider"];
+        assert_eq!(collider["shape"], json!("box"));
+        assert_eq!(collider["half"], json!([4.0, 8.0]));
+        assert!(collider.get("radius").is_none(), "{collider}");
+    }
+
+    #[test]
+    fn a_switched_collider_exports_only_the_active_geometry() {
+        let mut world = EngineWorld::new();
+        world
+            .spawn_scene_file(SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("the scene loads");
+        let registry = ComponentRegistry::with_builtins();
+
+        // In-place path: the source carries a box, the live edit turns it into
+        // a circle whose radius is min(half).
+        world
+            .set_field(
+                &registry,
+                EntityHandle::Local(1),
+                "Collider",
+                "shape",
+                FieldValue::String("circle".to_owned()),
+            )
+            .expect("the shape writes");
+        world
+            .set_field(
+                &registry,
+                EntityHandle::Local(1),
+                "Collider",
+                "radius",
+                FieldValue::F32(20.0),
+            )
+            .expect("the radius writes");
+        let text = world.export_scene_text(&registry).expect("the export");
+        let file = SceneFile::from_json_str(&text).expect("the export parses");
+        let collider = &file.node(1).expect("Wall stays").components["Collider"];
+        assert_eq!(collider["shape"], json!("circle"));
+        assert_eq!(collider["radius"], json!(20.0));
+        assert_eq!(collider["offset"], json!([0, -4]));
+        assert!(collider.get("half").is_none(), "{collider}");
+
+        // The exported file reads back unchanged, canonical shape and all.
+        let mut reloaded = EngineWorld::new();
+        reloaded
+            .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("the exported scene loads");
+        assert_eq!(
+            reloaded.export_scene_text(&registry).expect("re-export"),
+            text
+        );
+
+        // Added-component path: a node without a collider gets the default box
+        // and export writes the box geometry only.
+        world
+            .add_component(&registry, EntityHandle::Local(2), "Collider")
+            .expect("the default collider attaches");
+        world
+            .set_field(
+                &registry,
+                EntityHandle::Local(2),
+                "Collider",
+                "half.y",
+                FieldValue::F32(40.0),
+            )
+            .expect("the extent writes");
+        let text = world.export_scene_text(&registry).expect("the export");
+        let file = SceneFile::from_json_str(&text).expect("the export parses");
+        let collider = &file.node(2).expect("Bare stays").components["Collider"];
+        assert_eq!(collider["shape"], json!("box"));
+        assert_eq!(collider["half"], json!([8.0, 40.0]));
+        assert!(collider.get("radius").is_none(), "{collider}");
+        assert_eq!(collider["offset"], json!([0.0, 0.0]));
+    }
 }

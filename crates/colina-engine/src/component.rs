@@ -9,6 +9,7 @@ use std::fmt;
 
 use bevy_ecs::component::Component;
 use bevy_ecs::world::{EntityRef, EntityWorldMut, World};
+use glam::Vec2;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
@@ -16,12 +17,15 @@ use ts_rs::TS;
 
 use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity};
+use crate::components::{
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity,
+};
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
-    parse_animator, parse_health, parse_sprite_anchor, parse_team, parse_velocity, SceneNodeMeta,
+    parse_animator, parse_collider, parse_health, parse_sprite_anchor, parse_team, parse_velocity,
+    SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -218,6 +222,7 @@ impl ComponentRegistry {
             team_descriptor(),
             health_descriptor(),
             velocity_descriptor(),
+            collider_descriptor(),
             sprite_texture_descriptor(),
             animator_descriptor(),
             tag_descriptor::<Player>("Player"),
@@ -586,6 +591,59 @@ fn velocity_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// Collision shape: `shape` plus the geometry that shape owns and the centre
+/// offset. `half` and `radius` are shape-exclusive: only the active one is
+/// read, and writing `shape` converts the pair (min half <-> radius) so the
+/// other leaf never appears beside it in a file.
+fn collider_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "Collider",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "shape": "box",
+                "half": [8.0, 8.0],
+                "offset": [0.0, 0.0],
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "shape",
+                    kind: FieldKind::String,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "half",
+                    kind: FieldKind::Vec2,
+                    required: false,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "radius",
+                    kind: FieldKind::F32,
+                    required: false,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "offset",
+                    kind: FieldKind::Vec2,
+                    required: false,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Physics,
+        read: read_collider,
+        write: write_collider,
+        insert: Some(insert_collider),
+        remove: Some(remove_collider),
+        migrate: None,
+    }
+}
+
 /// Texture binding: the asset GUID and the sliced-atlas region index. Both
 /// fields are writable (the asset browser journals them through the writing
 /// plane); a fresh component is the nil GUID, which draws the white default.
@@ -822,6 +880,34 @@ fn read_velocity(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str
             ("value.y", FieldValue::F32(velocity.0.y)),
         ]
     })
+}
+
+/// Only the active shape's geometry is read; the Inspector shows the other
+/// side as "—" and cannot edit it.
+fn read_collider(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    let collider = *entity.get::<Collider>()?;
+    let mut leaves = vec![(
+        "shape",
+        FieldValue::String(
+            match collider.shape {
+                ColliderShape::Aabb { .. } => "box",
+                ColliderShape::Circle { .. } => "circle",
+            }
+            .to_owned(),
+        ),
+    )];
+    match collider.shape {
+        ColliderShape::Aabb { half } => {
+            leaves.push(("half.x", FieldValue::F32(half.x)));
+            leaves.push(("half.y", FieldValue::F32(half.y)));
+        }
+        ColliderShape::Circle { radius } => {
+            leaves.push(("radius", FieldValue::F32(radius)));
+        }
+    }
+    leaves.push(("offset.x", FieldValue::F32(collider.offset.x)));
+    leaves.push(("offset.y", FieldValue::F32(collider.offset.y)));
+    Some(leaves)
 }
 
 fn read_sprite_texture(
@@ -1106,6 +1192,96 @@ fn write_velocity(
     Ok(())
 }
 
+/// `Collider`: a shape word is a conversion, a geometry leaf is a size, and
+/// an offset axis moves the centre. Every size must stay positive and finite,
+/// every offset finite; a refused write leaves the component untouched.
+fn write_collider(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&collider_descriptor(), field)?;
+    let mut collider = entity
+        .get_mut::<Collider>()
+        .ok_or_else(|| absent_component("Collider"))?;
+    match field {
+        "shape" => {
+            let word = expect_string("Collider", field, value)?;
+            collider.shape = match word.as_str() {
+                "box" => match collider.shape {
+                    ColliderShape::Aabb { .. } => collider.shape,
+                    ColliderShape::Circle { radius } => ColliderShape::Aabb {
+                        half: Vec2::splat(radius),
+                    },
+                },
+                "circle" => match collider.shape {
+                    ColliderShape::Aabb { half } => ColliderShape::Circle {
+                        radius: half.x.min(half.y),
+                    },
+                    ColliderShape::Circle { .. } => collider.shape,
+                },
+                other => {
+                    return Err(format!(
+                        "shape must be \"box\" or \"circle\", got \"{other}\""
+                    ))
+                }
+            };
+        }
+        "half.x" | "half.y" => {
+            let value = expect_f32("Collider", field, value)?;
+            let half = match &mut collider.shape {
+                ColliderShape::Aabb { half } => half,
+                ColliderShape::Circle { .. } => {
+                    return Err(format!(
+                        "field \"{field}\" belongs to a box collider, this one is a circle"
+                    ))
+                }
+            };
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!(
+                    "half extents must be positive finite numbers, got {value}"
+                ));
+            }
+            if field == "half.x" {
+                half.x = value;
+            } else {
+                half.y = value;
+            }
+        }
+        "radius" => {
+            let value = expect_f32("Collider", field, value)?;
+            let radius = match &mut collider.shape {
+                ColliderShape::Circle { radius } => radius,
+                ColliderShape::Aabb { .. } => {
+                    return Err(
+                        "field \"radius\" belongs to a circle collider, this one is a box"
+                            .to_owned(),
+                    )
+                }
+            };
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!(
+                    "circle radius must be a positive finite number, got {value}"
+                ));
+            }
+            *radius = value;
+        }
+        "offset.x" | "offset.y" => {
+            let value = expect_f32("Collider", field, value)?;
+            if !value.is_finite() {
+                return Err(format!("collider offset must be finite, got {value}"));
+            }
+            if field == "offset.x" {
+                collider.offset.x = value;
+            } else {
+                collider.offset.y = value;
+            }
+        }
+        other => return Err(unknown_leaf("Collider", other)),
+    }
+    Ok(())
+}
+
 fn write_sprite_texture(
     entity: &mut EntityWorldMut,
     field: &str,
@@ -1240,6 +1416,12 @@ fn insert_velocity(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_collider(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let collider = parse_collider(&(collider_descriptor().default)())?;
+    entity.insert(collider);
+    Ok(())
+}
+
 fn insert_sprite_texture(entity: &mut EntityWorldMut) -> Result<(), String> {
     entity.insert(SpriteTexture::default());
     // Team marks a sprite; the default keeps an added texture visible.
@@ -1274,6 +1456,10 @@ fn remove_health(entity: &mut EntityWorldMut) {
 
 fn remove_velocity(entity: &mut EntityWorldMut) {
     entity.remove::<Velocity>();
+}
+
+fn remove_collider(entity: &mut EntityWorldMut) {
+    entity.remove::<Collider>();
 }
 
 fn remove_sprite_texture(entity: &mut EntityWorldMut) {

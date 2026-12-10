@@ -8,6 +8,7 @@
 pub mod anim;
 pub mod assets;
 pub mod camera;
+pub mod collision;
 pub mod component;
 pub mod components;
 pub mod det;
@@ -44,11 +45,12 @@ pub use anim::{
 };
 pub use assets::{SpriteKeyTable, SpriteTexture, TextureBinding, TextureSlots};
 pub use camera::{Camera2d, CameraTarget, Fit, Framing, Rect};
+pub use collision::{CollisionError, CollisionMeters, MAX_COLLISION_CELLS, MAX_COLLISION_PAIRS};
 pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,
 };
-pub use components::{EntityKind, OverlayQuad};
+pub use components::{Collider, ColliderShape, EntityKind, OverlayQuad};
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
     ENGINE_10K_CHECKPOINTS, ENGINE_10K_MONSTERS, ENGINE_ANIM_CHECKPOINTS, ENGINE_ANIM_ENTITIES,

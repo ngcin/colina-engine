@@ -55,5 +55,9 @@ pub struct StatsPayload {
     pub script_frame_ms: f64,
     /// QuickJS allocator calls in the last host frame.
     pub script_allocs: f64,
+    /// Collision query meters for the last host frame (display data; not part of the world hash).
+    pub collision_queries: f64,
+    pub collision_pair_tests: f64,
+    pub collision_ms: f64,
     pub gpu: GpuCounts,
 }

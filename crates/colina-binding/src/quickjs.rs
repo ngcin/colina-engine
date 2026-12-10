@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::ptr;
 use std::rc::Rc;
 
-use colina_engine::{EngineWorld, ScriptApi, ScriptEvents, StateValue, UiEdit};
+use colina_engine::{CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue, UiEdit};
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
     prelude::Opt,
@@ -392,6 +392,31 @@ const SPRITE_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.collider(id, shape, a?, b?)`, `engine.overlaps()` and
+/// `engine.overlaps_with(id)`: argument types are English throws. A value the
+/// engine refuses answers `false` with one log line for `collider`; a query
+/// past its cap throws from the native with the English limit text.
+const COLLISION_SHIM: &str = r#"{
+    const collider = engine._collider, overlaps = engine._overlaps;
+    const overlapsWith = engine._overlaps_with;
+    delete engine._collider;
+    delete engine._overlaps;
+    delete engine._overlaps_with;
+    engine.collider = (id, shape, a, b) => {
+        if (typeof id !== "number") throw new Error("engine.collider: id must be a number");
+        if (typeof shape !== "string") throw new Error("engine.collider: shape must be a string");
+        if (a !== undefined && typeof a !== "number") throw new Error("engine.collider: a must be a number");
+        if (b !== undefined && typeof b !== "number") throw new Error("engine.collider: b must be a number");
+        return collider(id, shape, a, b);
+    };
+    engine.overlaps = overlaps;
+    engine.overlaps_with = (id) => {
+        if (typeof id !== "number") throw new Error("engine.overlaps_with: id must be a number");
+        return overlapsWith(id);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -434,6 +459,11 @@ const SCRIPT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 pub struct ScriptCounters {
     entity_calls: Cell<u64>,
     allocs: Cell<u64>,
+    /// The host wall clock, shared by `script_frame_ms` and the collision
+    /// queries. Binding code never reads a wall clock itself (the
+    /// deterministic simulation redline); a host installs its own, and a
+    /// clockless host (tests, a native shell) records zero.
+    clock: RefCell<Option<Box<dyn FnMut() -> f64>>>,
 }
 
 impl ScriptCounters {
@@ -446,9 +476,95 @@ impl ScriptCounters {
         self.allocs.set(self.allocs.get().saturating_add(1));
     }
 
+    /// Install the host clock for `script_frame_ms` and the collision meters.
+    pub(crate) fn set_clock(&self, clock: Box<dyn FnMut() -> f64>) {
+        *self.clock.borrow_mut() = Some(clock);
+    }
+
+    pub(crate) fn has_clock(&self) -> bool {
+        self.clock.borrow().is_some()
+    }
+
+    /// One host-clock reading in milliseconds; `None` without a clock.
+    pub(crate) fn now_ms(&self) -> Option<f64> {
+        self.clock.borrow_mut().as_mut().map(|clock| clock())
+    }
+
     /// Entity-addressed native calls and allocator calls since the last take.
     pub(crate) fn take(&self) -> (u64, u64) {
         (self.entity_calls.replace(0), self.allocs.replace(0))
+    }
+}
+
+/// The binding's host-side meter channel for [`CollisionMeters::query_ms`].
+///
+/// The engine never reads a clock, so the query wall time is measured around
+/// the native call. `EngineWorld` is the only `ScriptApi` a host binds; the
+/// trait keeps [`QuickJsVm::bind_api`] generic while letting the collision
+/// natives add the measurement to the world resource the host takes next.
+pub trait CollisionMeterHost {
+    /// Add `ms` to the world's pending collision query time.
+    fn add_collision_ms(&mut self, ms: f64);
+}
+
+impl CollisionMeterHost for EngineWorld {
+    fn add_collision_ms(&mut self, ms: f64) {
+        if let Some(mut meters) = self.world_mut().get_resource_mut::<CollisionMeters>() {
+            meters.query_ms += ms;
+        }
+    }
+}
+
+/// Run one collision query and charge its host-measured wall time. A clockless
+/// host records zero (the field stays as the engine left it, 0).
+fn measure_collision_query<A: ScriptApi + CollisionMeterHost, R>(
+    api: &Rc<RefCell<A>>,
+    counters: &ScriptCounters,
+    query: impl FnOnce(&mut A) -> R,
+) -> R {
+    let started = counters.now_ms();
+    let result = query(&mut *api.borrow_mut());
+    if let Some(started) = started {
+        if let Some(finished) = counters.now_ms() {
+            api.borrow_mut()
+                .add_collision_ms((finished - started).max(0.0));
+        }
+    }
+    result
+}
+
+/// A script id argument as the `i64` entity bits the engine takes. Fractions
+/// would truncate onto another entity; a non-finite or unsafe integer would
+/// lose bits, so both are English throws like `engine.kill`.
+fn entity_id(ctx: &Ctx<'_>, value: f64, call: &str) -> Result<i64, JsError> {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER {
+        Ok(value as i64)
+    } else {
+        Err(Exception::throw_message(
+            ctx,
+            &format!("{call}: id must be an integer"),
+        ))
+    }
+}
+
+/// One optional `engine.collider` size argument. `undefined` is an omitted
+/// argument (the `Opt<T>` parameter kind cannot take an explicit one); any
+/// other non-number is an English throw.
+fn optional_number(
+    ctx: &Ctx<'_>,
+    value: &Value<'_>,
+    call: &str,
+    name: &str,
+) -> Result<Option<f64>, JsError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    match value.as_number() {
+        Some(number) => Ok(Some(number)),
+        None => Err(Exception::throw_message(
+            ctx,
+            &format!("{call}: {name} must be a number"),
+        )),
     }
 }
 
@@ -667,7 +783,10 @@ impl QuickJsVm {
     }
 
     /// Install the global `engine` table bound to a shared native API.
-    pub fn bind_api<A: ScriptApi + 'static>(&self, api: Rc<RefCell<A>>) -> Result<(), JsError> {
+    pub fn bind_api<A: ScriptApi + CollisionMeterHost + 'static>(
+        &self,
+        api: Rc<RefCell<A>>,
+    ) -> Result<(), JsError> {
         self.enter(|ctx| {
             let table = Object::new(ctx.clone())?;
 
@@ -1164,6 +1283,70 @@ impl QuickJsVm {
                 table.set("_velocity", f)?;
             }
 
+            // `engine.collider` / `engine.overlaps` / `engine.overlaps_with`:
+            // the shim below owns the public shapes and checks every argument
+            // type; a query is charged like a structural call and its wall
+            // time goes to the world's collision meters.
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          id: f64,
+                          shape: String,
+                          a: Value<'_>,
+                          b: Value<'_>|
+                          -> Result<bool, JsError> {
+                        // A refused value is charged too: the loop must meet
+                        // the budget whatever the call answers.
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.collider")?;
+                        let a = optional_number(&ctx, &a, "engine.collider", "a")?;
+                        let b = optional_number(&ctx, &b, "engine.collider", "b")?;
+                        Ok(api.borrow_mut().api_collider(
+                            id,
+                            &shape,
+                            a.map(|value| value as f32),
+                            b.map(|value| value as f32),
+                        ))
+                    },
+                )?;
+                table.set("_collider", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>| -> Result<Vec<f64>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let ids = measure_collision_query(&api, &counters, |api| api.api_overlaps())
+                            .map_err(|message| Exception::throw_message(&ctx, &message))?;
+                        Ok(ids.into_iter().map(|id| id as f64).collect())
+                    },
+                )?;
+                table.set("_overlaps", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64| -> Result<Vec<f64>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.overlaps_with")?;
+                        let ids =
+                            measure_collision_query(&api, &counters, |api| api.api_overlaps_with(id))
+                                .map_err(|message| Exception::throw_message(&ctx, &message))?;
+                        Ok(ids.into_iter().map(|id| id as f64).collect())
+                    },
+                )?;
+                table.set("_overlaps_with", f)?;
+            }
+
             ctx.globals().set("engine", table)?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
@@ -1173,6 +1356,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(CAMERA_SHIM)?;
             ctx.eval::<(), _>(INPUT_SHIM)?;
             ctx.eval::<(), _>(SPRITE_SHIM)?;
+            ctx.eval::<(), _>(COLLISION_SHIM)?;
             Ok(())
         })
     }

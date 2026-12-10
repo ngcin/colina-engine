@@ -25,4 +25,8 @@ script_frame_ms: number,
 /**
  * QuickJS allocator calls in the last host frame.
  */
-script_allocs: number, gpu: GpuCounts, };
+script_allocs: number, 
+/**
+ * Collision query meters for the last host frame (display data; not part of the world hash).
+ */
+collision_queries: number, collision_pair_tests: number, collision_ms: number, gpu: GpuCounts, };

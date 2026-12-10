@@ -24,7 +24,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
-use crate::components::{Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity};
+use crate::components::{
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity,
+};
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
 use crate::ordering::RenderOrder;
@@ -145,6 +147,10 @@ pub enum SaveError {
     BadAnimSet {
         row: u32,
     },
+    /// A collider record carries a non-positive extent.
+    BadCollider {
+        row: u32,
+    },
     BadStateKind {
         index: usize,
         kind: u8,
@@ -236,6 +242,9 @@ impl std::fmt::Display for SaveError {
                 f,
                 "save state field {index} has kind tag {kind} that does not match its value"
             ),
+            Self::BadCollider { row } => {
+                write!(f, "save row {row} has a collider with a non-positive extent")
+            }
             Self::State(err) => write!(f, "save script state is invalid: {err}"),
             Self::DigestMismatch { expected, actual } => write!(
                 f,
@@ -458,6 +467,9 @@ enum SavedExtension {
     /// The animator's set binding; written only for a bound set, and only
     /// ever beside a [`SavedExtension::Animator`] record of the same row.
     AnimSet(SavedAnimSet),
+    /// The simulation collider: shape tag plus the active geometry and the
+    /// offset from the entity position.
+    Collider(SavedCollider),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -481,6 +493,45 @@ struct SavedAnimSet {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedAnchor {
     anchor: [f32; 2],
+}
+
+/// The collider shape in wire form: one variant per shape, each carrying only
+/// the geometry that shape owns. Validated finite and positive before it
+/// reaches the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum SavedCollider {
+    Aabb { half: [f32; 2], offset: [f32; 2] },
+    Circle { radius: f32, offset: [f32; 2] },
+}
+
+impl From<Collider> for SavedCollider {
+    fn from(collider: Collider) -> Self {
+        let offset = collider.offset.to_array();
+        match collider.shape {
+            ColliderShape::Aabb { half } => Self::Aabb {
+                half: half.to_array(),
+                offset,
+            },
+            ColliderShape::Circle { radius } => Self::Circle { radius, offset },
+        }
+    }
+}
+
+impl From<SavedCollider> for Collider {
+    fn from(saved: SavedCollider) -> Self {
+        match saved {
+            SavedCollider::Aabb { half, offset } => Self {
+                shape: ColliderShape::Aabb {
+                    half: Vec2::from(half),
+                },
+                offset: Vec2::from(offset),
+            },
+            SavedCollider::Circle { radius, offset } => Self {
+                shape: ColliderShape::Circle { radius },
+                offset: Vec2::from(offset),
+            },
+        }
+    }
 }
 
 /// A row as version 1 wrote it: the shared fields, then `children`.
@@ -1133,6 +1184,11 @@ impl SavedEntity {
                 (animator.set != AssetGuid::nil())
                     .then_some(SavedExtension::AnimSet(SavedAnimSet { set: animator.set }))
             }))
+            .chain(
+                world
+                    .get::<Collider>(entity)
+                    .map(|collider| SavedExtension::Collider(SavedCollider::from(*collider))),
+            )
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1178,6 +1234,22 @@ impl SavedEntity {
                         return Err(SaveError::BadAnimSet { row });
                     }
                 }
+                SavedExtension::Collider(saved) => {
+                    let (extents, offset): (&[f32], &[f32]) = match saved {
+                        SavedCollider::Aabb { half, offset } => (half, offset),
+                        SavedCollider::Circle { radius, offset } => {
+                            (std::slice::from_ref(radius), offset)
+                        }
+                    };
+                    if !extents.iter().all(|value| value.is_finite())
+                        || !offset.iter().all(|value| value.is_finite())
+                    {
+                        return Err(SaveError::NonFinite { field: "Collider" });
+                    }
+                    if !extents.iter().all(|value| *value > 0.0) {
+                        return Err(SaveError::BadCollider { row });
+                    }
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1204,6 +1276,9 @@ impl SavedEntity {
                     entity.insert(SpriteAnchor(Vec2::from(saved.anchor)));
                 }
                 SavedExtension::AnimSet(_) => {}
+                SavedExtension::Collider(saved) => {
+                    entity.insert(Collider::from(*saved));
+                }
             }
         }
         // The binding lands on the animator whatever order the records came
@@ -1686,8 +1761,8 @@ mod tests {
         assert_eq!(save.validate(), Err(SaveError::BadAnimator { row: 0 }));
 
         // A variant index this build does not know is a decode error, never a
-        // skipped record. The animator is 0, the anchor 1 and the set 2, so 3
-        // is unknown.
+        // skipped record. The animator is 0, the anchor 1, the set 2 and the
+        // collider 3, so 4 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -1697,7 +1772,13 @@ mod tests {
         assert_eq!(anchor[0], 1, "the anchor is the appended variant 1");
         let set = postcard::to_stdvec(&set_record(9)).expect("a set record serializes");
         assert_eq!(set[0], 2, "the set is the appended variant 2");
-        assert!(postcard::from_bytes::<SavedExtension>(&[3, 0]).is_err());
+        let collider = postcard::to_stdvec(&SavedExtension::Collider(SavedCollider::Circle {
+            radius: 4.0,
+            offset: [0.0, 0.0],
+        }))
+        .expect("a collider record serializes");
+        assert_eq!(collider[0], 3, "the collider is the appended variant 3");
+        assert!(postcard::from_bytes::<SavedExtension>(&[4, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -1764,6 +1845,89 @@ mod tests {
             restored.save_body().expect("the restored world saves"),
             body,
             "save -> load -> save keeps the extension record"
+        );
+    }
+
+    #[test]
+    fn a_collider_round_trips_as_an_extension_record() {
+        let boxed = Collider {
+            shape: ColliderShape::Aabb {
+                half: Vec2::new(16.0, 120.0),
+            },
+            offset: Vec2::new(0.0, -4.0),
+        };
+        let circular = Collider {
+            shape: ColliderShape::Circle { radius: 20.0 },
+            offset: Vec2::new(3.0, 5.0),
+        };
+        let mut source = saved_world();
+        let first = source.spawn_monster(70.0, 80.0);
+        let second = source.spawn_monster(90.0, 80.0);
+        source.world_mut().entity_mut(first).insert(boxed);
+        source.world_mut().entity_mut(second).insert(circular);
+
+        let body = source.save_body().expect("the world saves");
+        let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        let colliders: Vec<Collider> = {
+            let mut query = restored.world_mut().query::<&Collider>();
+            query.iter(restored.world()).copied().collect()
+        };
+        assert_eq!(colliders.len(), 2);
+        assert!(colliders.contains(&boxed), "{colliders:?}");
+        assert!(colliders.contains(&circular), "{colliders:?}");
+        assert_eq!(
+            state_hash(restored.world()).expect("the restored world hashes"),
+            state_hash(source.world()).expect("the source hashes"),
+            "the collider block hashes on both sides"
+        );
+        assert_eq!(
+            restored.save_body().expect("the restored world saves"),
+            body,
+            "save -> load -> save keeps both shape records"
+        );
+    }
+
+    #[test]
+    fn a_hostile_collider_record_is_refused() {
+        let collider = |collider: SavedCollider| SavedExtension::Collider(collider);
+        let boxed = |half: [f32; 2], offset: [f32; 2]| SavedCollider::Aabb { half, offset };
+        let circular = |radius: f32, offset: [f32; 2]| SavedCollider::Circle { radius, offset };
+
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), Vec::new())];
+        save.head.next_serial = 1;
+
+        save.entities[0].extensions = vec![collider(boxed([8.0, 8.0], [1.0, -1.0]))];
+        assert!(save.validate().is_ok(), "a valid box is accepted");
+        save.entities[0].extensions = vec![collider(circular(4.0, [0.0, 0.0]))];
+        assert!(save.validate().is_ok(), "a valid circle is accepted");
+
+        for half in [[f32::NAN, 8.0], [8.0, f32::INFINITY]] {
+            save.entities[0].extensions = vec![collider(boxed(half, [0.0, 0.0]))];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::NonFinite { field: "Collider" })
+            );
+        }
+        for offset in [[f32::NAN, 0.0], [0.0, f32::INFINITY]] {
+            save.entities[0].extensions = vec![collider(boxed([8.0, 8.0], offset))];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::NonFinite { field: "Collider" })
+            );
+        }
+        for half in [[0.0, 8.0], [8.0, -1.0]] {
+            save.entities[0].extensions = vec![collider(boxed(half, [0.0, 0.0]))];
+            assert_eq!(save.validate(), Err(SaveError::BadCollider { row: 0 }));
+        }
+        for radius in [0.0, -2.0] {
+            save.entities[0].extensions = vec![collider(circular(radius, [0.0, 0.0]))];
+            assert_eq!(save.validate(), Err(SaveError::BadCollider { row: 0 }));
+        }
+        save.entities[0].extensions = vec![collider(circular(f32::NAN, [0.0, 0.0]))];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::NonFinite { field: "Collider" })
         );
     }
 
