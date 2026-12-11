@@ -6,10 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use colina_engine::{
-    script_digest, state_hash, unpack_save, AnimSetTable, AssetGuid, CameraTarget, ClipTable,
-    EngineWorld, PrefabLibrary, Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest,
-    StateHashError, TextureSlots, UiCommand, UiHover, UiPointerKind, UiScroll, BOOT_SCENE,
-    DEFAULT_SEED,
+    script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget, ClipTable, EngineWorld,
+    Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TextureSlots,
+    UiCommand, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -185,23 +184,6 @@ impl AppSim {
         Self::boot_with_seed(src, DEFAULT_SEED)
     }
 
-    /// The built-in start world a host shows: the boot scene document composed
-    /// through the scene path, then the boot script mounted without `init` (the
-    /// document already composed the world, so the construction hook must not
-    /// compose it a second time). Both inputs are first-party data pinned by
-    /// tests, so a failure to load either is a build defect, not a runtime
-    /// condition a host could recover from.
-    pub fn boot_world() -> Self {
-        let mut sim = Self::boot_with_seed("", DEFAULT_SEED);
-        sim.engine
-            .borrow_mut()
-            .spawn_scene_file(BOOT_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
-            .expect("the built-in boot scene loads");
-        sim.reload_script(BOOT_JS)
-            .expect("the boot script evaluates");
-        sim
-    }
-
     /// Like [`AppSim::boot`], with an explicit simulation seed.
     pub fn boot_with_seed(src: &str, seed: u64) -> Self {
         let mut sim = Self::with_context(Rc::new(RefCell::new(EngineWorld::with_seed(seed))), src);
@@ -225,6 +207,35 @@ impl AppSim {
         // Evaluation builds the context's globals; the first frame should not
         // inherit boot-cost allocations in its meter.
         let _ = sim.take_script_metrics();
+        sim
+    }
+
+    /// A simulation on `engine` with **no script context at all**: the
+    /// document world. Every script-backed facility stays in its degraded
+    /// form — no callbacks, no REPL, no saved state — while the ECS world
+    /// still steps and its columns still drive the viewport. This is the
+    /// authoring side of a host: game scripts run only in a play session,
+    /// built by [`resume`](Self::resume).
+    pub fn without_script(engine: EngineWorld) -> Self {
+        let mut sim = Self {
+            engine: Rc::new(RefCell::new(engine)),
+            vm: None,
+            fuse: ScriptFuse::default(),
+            accumulator: 0.0,
+            draw_current: false,
+            frames: 0,
+            loads: 0,
+            counters: Rc::new(ScriptCounters::default()),
+            script_ms: 0.0,
+            save: Rc::new(RefCell::new(SaveState::default())),
+            camera_from: None,
+            camera_to: None,
+        };
+        if let Some(violation) = sim.engine.borrow().sim_order_violation() {
+            let line =
+                format!("[colina] sim schedule audit failed, simulation disabled: {violation}");
+            sim.fuse.record(line);
+        }
         sim
     }
 
@@ -894,6 +905,17 @@ impl AppSim {
         let Some(vm) = &self.vm else {
             let mut engine = self.engine.borrow_mut();
             let soa = engine.sprites_mut();
+            if !soa.lent() {
+                // A scriptless world owns its columns: hand them out whole, or
+                // the authoring viewport would draw nothing.
+                return f(SpriteCols {
+                    alpha,
+                    ..soa.cols()
+                });
+            }
+            // A lent store belongs to a VM that is gone. The lending channel
+            // cannot recover x/y without a context, so this frame degrades to
+            // empty columns instead of reading a store nobody owns.
             let cols = soa.cols();
             return f(SpriteCols {
                 x: &[],
@@ -1066,6 +1088,47 @@ mod tests {
     }
 
     const UPDATE_JS: &str = "globalThis.ticks = 0; function update(dt) { globalThis.ticks += 1; }";
+
+    #[test]
+    fn a_scriptless_sim_hands_out_its_whole_columns() {
+        let mut world = EngineWorld::new();
+        world.spawn_monster(10.0, 20.0);
+        world.spawn_monster(30.0, 40.0);
+        let mut sim = AppSim::without_script(world);
+        assert!(!sim.script_available(), "the document world has no VM");
+        sim.refresh_columns();
+        sim.with_sprite_columns(|cols| {
+            assert_eq!(cols.x.len(), 2, "the authoring viewport must see rows");
+            assert_eq!(cols.y.len(), 2);
+            assert_eq!(cols.width.len(), 2);
+            assert_eq!(cols.height.len(), 2);
+            assert_eq!(cols.team.len(), 2);
+            assert_eq!(cols.texture.len(), 2);
+            assert_eq!(cols.uv.len(), 2);
+            assert_eq!(cols.tint.len(), 2);
+        });
+        // A scriptless sim still steps its ECS world; only callbacks are gone.
+        sim.tick(STEP);
+        assert_eq!(sim.engine.borrow().elapsed(), STEP);
+    }
+
+    #[test]
+    fn a_scriptless_sim_runs_no_callback_and_starts_with_empty_state() {
+        let mut world = EngineWorld::new();
+        world.spawn_monster(0.0, 0.0);
+        let mut sim = AppSim::without_script(world);
+        let before = sim.entities();
+        sim.tick(STEP);
+        assert_eq!(sim.script_error_count(), 0);
+        assert_eq!(sim.last_script_error(), None);
+        assert!(!sim.fuse_tripped());
+        assert!(sim
+            .engine
+            .borrow()
+            .script_state()
+            .is_none_or(|state| state.is_empty()));
+        assert_eq!(sim.entities(), before, "the tick runs no script spawn");
+    }
 
     #[test]
     fn advance_refuses_non_finite_and_non_positive_dt() {

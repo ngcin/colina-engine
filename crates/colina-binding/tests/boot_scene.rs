@@ -3,14 +3,18 @@
 //! script) must stay equal: this test pins, per sprite, the kind, position,
 //! drawn size, team, health, velocity and child count.
 //!
-//! The document side is `AppSim::boot_world`, the start path a host runs, so
-//! the pin covers the real assembly and not a copy of it.
+//! The document side is the boot preset's play session as a host builds it:
+//! the built-in document assembled through the engine's document constructor,
+//! then the boot script mounted without `init`. The pin covers the real
+//! assembly and not a copy of it.
 
 use colina_binding::{AppSim, BOOT_JS};
 use colina_engine::components::Velocity;
 use colina_engine::inspect::node_rows;
+use colina_engine::layers::LAYER_MASK_ALL;
 use colina_engine::pick::{resolve_handle, snapshot};
-use colina_engine::{EngineWorld, EntityHandle};
+use colina_engine::scene::SceneFile;
+use colina_engine::{EngineWorld, EntityHandle, BOOT_SCENE, DEFAULT_SEED};
 
 /// One sprite's fingerprint. The document spells `boot.js`'s 24 x 24 / 14 x 14
 /// prefab rectangles as `Transform.scale` over the 16 x 16 untextured default,
@@ -67,9 +71,13 @@ fn scripted_world() -> AppSim {
     AppSim::boot(BOOT_JS)
 }
 
-/// The world the built-in document composes: the start path a host runs.
+/// The world the built-in document composes: what Play runs on the boot
+/// preset, whose authoring world is the document with no script context.
 fn documented_world() -> AppSim {
-    AppSim::boot_world()
+    let document = SceneFile::from_json_str(BOOT_SCENE).expect("the built-in boot scene parses");
+    let (world, _report) = EngineWorld::from_scene_document(document, DEFAULT_SEED, LAYER_MASK_ALL)
+        .expect("the built-in boot scene loads");
+    AppSim::resume(world, BOOT_JS)
 }
 
 #[test]

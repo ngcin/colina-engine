@@ -30,6 +30,10 @@ mod limits;
 /// tests can pin the shifting rule. Only the wasm host calls it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod play_shift;
+/// Sandbox validation of the authoring script has no target dependency: it
+/// assembles a throwaway world and evaluates there, so native tests pin it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod session;
 /// Host-side text display state has no target dependency either, so a native
 /// lint still sees it even though only the wasm host drives it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

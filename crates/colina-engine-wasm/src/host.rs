@@ -33,9 +33,9 @@ use colina_engine::play::{
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, engine_anim, entity_hashes, AssetGuid, Camera2d, CameraTarget, EditError,
-    EntityHash, EntitySnapshot, Fit, GpuCounts, NewNode, OverlayQuad, ScriptEvent, SnapshotPayload,
-    SpriteTexture, StatsPayload, StructureRev, TextureBinding, TextureSlots, UiHover,
-    UiPointerKind, UiScroll, DEFAULT_SEED,
+    EngineWorld, EntityHash, EntitySnapshot, Fit, GpuCounts, NewNode, OverlayQuad, SceneFile,
+    ScriptApi, ScriptEvent, SnapshotPayload, SpriteTexture, StatsPayload, StructureRev,
+    TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,7 @@ use wasm_bindgen::prelude::*;
 
 use colina_binding::app::{SaveRequest, SaveSlotInfo};
 use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS};
+use colina_engine::layers::LAYER_MASK_ALL;
 use colina_render::TextureFilter;
 use colina_ui::{UiImage, UiImageRef};
 
@@ -52,6 +53,7 @@ use crate::field_value::{to_field_value, to_user_value, LeafInput};
 use crate::limits;
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
+use crate::session::{self, ScriptCheck};
 use crate::text_state::TextState;
 use crate::ui_state::UiState;
 
@@ -165,9 +167,6 @@ struct Parked {
     textures: u32,
     /// Whether the renderer already held a glyph page as the session started.
     text_atlas: bool,
-    /// The authoring script's panel layer, node handles included: the
-    /// session builds its own, and this one comes back whole on exit.
-    ui: UiState,
     /// The camera the host showed as the session started: a script camera is
     /// session display state, so Stop puts this one back and pushes it to the
     /// renderer.
@@ -184,6 +183,10 @@ pub struct EngineHost {
     sim: AppSim,
     /// Script the current simulation runs; see [`ScriptSource`].
     script: ScriptSource,
+    /// Result of the latest sandbox validation. The authoring world has no
+    /// VM, so every authoring script reading — availability, errors, fuse,
+    /// declared state, panel-layer reasons — comes from here.
+    script_check: ScriptCheck,
     /// `Some` exactly while a play session runs: `sim` is then the session.
     parked: Option<Parked>,
     /// Which camera the viewport shows while a play session runs: `true` is
@@ -312,9 +315,16 @@ async fn create_host_on(
     let view = CanvasRenderer::with_backend(canvas, width, height, backend)
         .await
         .map_err(|e| JsValue::from_str(&e))?;
-    Ok(EngineHost {
-        sim: AppSim::boot_world(),
+    // The authoring world is the boot document with no script context. The
+    // boot script is validated in a sandbox like a project script; the host
+    // never evaluates it on the world it shows.
+    let (engine, _report) =
+        EngineWorld::from_scene_document(session::boot_document(), DEFAULT_SEED, LAYER_MASK_ALL)
+            .expect("the built-in boot scene loads");
+    let mut host = EngineHost {
+        sim: AppSim::without_script(engine),
         script: ScriptSource::Boot,
+        script_check: ScriptCheck::default(),
         parked: None,
         play_view: true,
         last_play_camera: None,
@@ -339,7 +349,10 @@ async fn create_host_on(
         script_error: None,
         script_metrics: ScriptMetrics::default(),
         ui_frame_ms: 0.0,
-    })
+    };
+    host.script_check = host.validate_script(BOOT_JS);
+    host.script_error = host.script_check.error.clone();
+    Ok(host)
 }
 
 /// One entity's details as a JS object; `null` when it cannot be serialized
@@ -960,9 +973,10 @@ impl EngineHost {
         self.sim.engine.borrow().next_node_id()
     }
 
-    /// A play session runs a copy of the authoring world: nothing may edit the
-    /// document, replace the world or export it until the session ends. The
-    /// call is refused with English text and the worlds stay as they are.
+    /// A play session runs its own world, assembled from the document:
+    /// nothing may edit the document, replace the world or export it until
+    /// the session ends. The call is refused with English text and the worlds
+    /// stay as they are.
     fn require_authoring(&self, call: &str) -> Result<(), JsValue> {
         if self.parked.is_some() {
             return Err(JsValue::from_str(&format!(
@@ -1554,11 +1568,19 @@ impl EngineHost {
     /// `pressed` are the pointer targets; `events` and `eventDrops` are the
     /// queued pointer actions; `visible` says whether the frame draws the
     /// layer (a play session does, authoring does not); `errors` keeps the
-    /// newest reasons a command or a frame failed.
+    /// newest reasons a command or a frame failed. In a play session those
+    /// are the running tree's; in the authoring view they are the last
+    /// sandbox validation's, since the document world has no script-built
+    /// tree.
     pub fn ui_report(&self) -> String {
         let counts = self.ui.counts();
         let (commands, refused) = self.ui.commands();
         let (events, event_drops) = self.sim.ui_event_counts();
+        let errors = if self.parked.is_some() {
+            self.ui.errors()
+        } else {
+            self.script_check.ui_errors.clone()
+        };
         serde_json::json!({
             "nodes": counts.nodes,
             "panels": counts.panels,
@@ -1576,7 +1598,7 @@ impl EngineHost {
             "scale": self.ui.scale(),
             "visible": self.parked.is_some(),
             "frameMs": self.ui_frame_ms,
-            "errors": self.ui.errors(),
+            "errors": errors,
         })
         .to_string()
     }
@@ -1774,12 +1796,16 @@ impl EngineHost {
         }
     }
 
-    /// Replace the running world with the nodes of one scene file (prefabs
+    /// Replace the authoring world with the nodes of one scene file (prefabs
     /// resolve against an empty library, so a prefab node loads as an empty
     /// node with a warning). The new world is built first and swapped in only
     /// when the file loads; on failure the current world is untouched. The
-    /// visibility mask carries over to the new world. A scene file carries no
-    /// script, so the new world runs without one.
+    /// visibility mask carries over to the new world.
+    ///
+    /// The new world is a document: no script is evaluated on it. An open
+    /// project script stays the current source and is re-validated in a
+    /// sandbox against the new document; a failure leaves the scene loaded
+    /// and reports a soft warning.
     /// Returns `{"ok":true,"nodes":<n>,"warnings":[…]}` or
     /// `{"ok":false,"error":"…"}` — never throws.
     pub fn load_scene(&mut self, json: &str) -> String {
@@ -1792,92 +1818,109 @@ impl EngineHost {
         // A new document replaces the current world; the current world
         // stays valid when the load fails.
         let mask = self.sim.engine.borrow().layer_mask();
+        let seed = self.sim.engine.borrow().seed();
         let project = match &self.script {
             ScriptSource::Project(source) => Some(source.clone()),
             _ => None,
         };
-        let mut sim = AppSim::boot_with_seed("", DEFAULT_SEED);
-        let loaded =
-            sim.engine
-                .borrow_mut()
-                .spawn_scene_file(json, AssetGuid::nil(), &PrefabLibrary::new());
-        match loaded {
-            Ok(mut report) => {
-                sim.engine.borrow_mut().set_layer_mask(mask);
-                if let Some(source) = project {
-                    // A scene file carries no script, but an open project does:
-                    // evaluate it on the new world without `init` (the scene
-                    // already composed the world). A broken script leaves the
-                    // scene loaded and reports a soft warning.
-                    match sim.reload_script(&source) {
-                        Ok(()) => self.script_error = None,
-                        Err(error) => {
-                            report
-                                .warnings
-                                .push(format!("project script not loaded: {error}"));
-                            self.script_error = Some(error);
-                        }
-                    }
-                    self.script = ScriptSource::Project(source);
-                } else {
-                    self.script = ScriptSource::None;
+        let file = match SceneFile::from_json_str(json) {
+            Ok(file) => file,
+            Err(err) => return inspect::load_error_json(&err),
+        };
+        let (engine, mut report) = match EngineWorld::from_scene_document(file, seed, mask) {
+            Ok(assembled) => assembled,
+            Err(err) => return inspect::load_error_json(&err),
+        };
+        // The load succeeded: the old document is gone, and the new one never
+        // runs a script.
+        self.sim = AppSim::without_script(engine);
+        self.ui.reset();
+        self.reset_ui_input();
+        self.selected = None;
+        self.apply_texture_slots();
+        self.apply_clip_table();
+        match project {
+            Some(source) => {
+                // A scene file carries no script, but an open project does:
+                // validate it against the new document, in a sandbox.
+                let check = self.validate_script(&source);
+                if let Some(error) = &check.error {
+                    report
+                        .warnings
+                        .push(format!("project script not loaded: {error}"));
                 }
-                // The load succeeded: the old document is gone.
-                self.sim = sim;
-                self.ui.reset();
-                self.reset_ui_input();
-                self.selected = None;
-                self.apply_texture_slots();
-                self.apply_clip_table();
-                inspect::load_report_json(&report)
+                self.script_error = check.error.clone();
+                self.script_check = check;
+                self.script = ScriptSource::Project(source);
             }
-            Err(err) => inspect::load_error_json(&err),
+            None => {
+                self.script = ScriptSource::None;
+                self.script_error = None;
+                self.script_check = ScriptCheck::default();
+            }
         }
+        inspect::load_report_json(&report)
     }
 
-    /// Replace the running world with the built-in boot world (the boot scene
-    /// document plus the boot script); the visibility mask carries over.
+    /// Replace the authoring world with the built-in boot world (the boot
+    /// scene document, no script context); the visibility mask carries over.
+    /// The boot script is validated in a sandbox like a project script.
     /// Refused while a play session runs.
     pub fn reset_scene(&mut self) -> Result<(), JsValue> {
         self.require_authoring("reset_scene")?;
         let mask = self.sim.engine.borrow().layer_mask();
-        self.sim = AppSim::boot_world();
+        let (engine, _report) =
+            EngineWorld::from_scene_document(session::boot_document(), DEFAULT_SEED, mask)
+                .map_err(|error| {
+                    JsValue::from_str(&format!("the boot scene does not load: {error}"))
+                })?;
+        self.sim = AppSim::without_script(engine);
         self.script = ScriptSource::Boot;
-        self.script_error = None;
         self.ui.reset();
         self.reset_ui_input();
-        self.sim.engine.borrow_mut().set_layer_mask(mask);
         self.selected = None;
         self.apply_texture_slots();
         self.apply_clip_table();
+        let check = self.validate_script(BOOT_JS);
+        self.script_error = check.error.clone();
+        self.script_check = check;
         Ok(())
     }
 
-    /// Replace the running project script on the current world (the editor's
-    /// save/hot-reload path). The new source is evaluated without `init`; a
-    /// failure keeps the old VM and the old script, records the English text
-    /// and does not count toward the game fuse. Refused while a play session
-    /// runs — the editor re-applies after Stop Play.
+    /// Replace the authoring project script source (the editor's save /
+    /// hot-reload path). The source is never evaluated on the authoring world:
+    /// the document is exported, a throwaway world is assembled from it and
+    /// the source runs there. A failure keeps the old source, records the
+    /// English text for the next validation report and does not touch the
+    /// authoring world. Refused while a play session runs — the editor
+    /// re-applies after Stop Play.
     pub fn set_script(&mut self, src: &str) -> Result<(), JsValue> {
         self.require_authoring("set_script")?;
         if let Err(error) = limits::check_script_source(src) {
             self.script_error = Some(error.clone());
             return Err(JsValue::from_str(&error));
         }
-        match self.sim.reload_script(src) {
-            Ok(()) => {
+        // The record follows the source the host holds: a refused source
+        // leaves it describing the held one, and only its text is the red line.
+        let (check, error) = session::adopt(self.validate_script(src), &self.script_check);
+        self.script_error = error.clone();
+        match error {
+            Some(error) => Err(JsValue::from_str(&error)),
+            None => {
+                self.script_check = check;
                 self.script = ScriptSource::Project(src.to_owned());
                 self.script_applies += 1;
-                self.script_error = None;
-                self.ui.reset();
-                self.reset_ui_input();
                 Ok(())
             }
-            Err(error) => {
-                self.script_error = Some(error.clone());
-                Err(JsValue::from_str(&error))
-            }
         }
+    }
+
+    /// Validate `src` against the document the authoring world exports, in a
+    /// throwaway sandbox world (see [`crate::session`]). The authoring world
+    /// is only read; the sandbox and its VM are dropped before this returns.
+    fn validate_script(&self, src: &str) -> ScriptCheck {
+        let engine = self.sim.engine.borrow();
+        session::check_world(&engine, &self.registry, src)
     }
 
     /// Script state for the shell and the smoke gate, as JSON text:
@@ -1889,8 +1932,14 @@ impl EngineHost {
             ScriptSource::None => "none",
             ScriptSource::Project(_) => "project",
         };
-        let engine = self.sim.engine.borrow();
-        let (state_fields, state_hash) = match engine.script_state() {
+        // A play session reads the live context; the authoring world has no
+        // VM, so its declared state is the last sandbox validation's snapshot.
+        let state = if self.parked.is_some() {
+            self.sim.engine.borrow().script_state().cloned()
+        } else {
+            self.script_check.state.clone()
+        };
+        let (state_fields, state_hash) = match state {
             Some(state) => {
                 let fields = state
                     .fields()
@@ -1956,23 +2005,26 @@ impl EngineHost {
         self.save_requests.extend(requests);
     }
 
-    /// Start a play session. The authoring simulation is parked whole; the
-    /// host then runs a snapshot of the authoring world in a fresh script
-    /// context that evaluates the same script source without calling `init`
-    /// (the world was already composed). Per-entity digests of the authoring
-    /// world, the renderer's GPU counts and the number of texture assets
-    /// holding a slot are taken now, for `exit_play` to reconcile against.
+    /// Start a play session. The authoring document is exported and a fresh
+    /// session world is assembled from it at the authoring seed and visibility
+    /// mask; the host then runs that world in a fresh script context that
+    /// evaluates the same script source without calling `init` (the document
+    /// already composed the world). Per-entity digests of the authoring world,
+    /// the renderer's GPU counts and the number of texture assets holding a
+    /// slot are taken now, for `exit_play` to reconcile against.
     /// Nothing is journaled here: a session is the host's transient state. The
     /// host selection is cleared (it named an entity of the parked world).
     ///
-    /// Every session starts from the current authoring world: a session that
-    /// exited before leaves nothing behind to resume.
+    /// Every session is assembled from the current authoring document: a
+    /// session that exited before leaves nothing behind to resume, and
+    /// entities the authoring world generated at runtime have no document row
+    /// and never enter a session.
     ///
-    /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — the count and the
-    /// ten-thousand-entity warning describe the world the session runs — or
+    /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — the session
+    /// world's audited entity count and the ten-thousand-entity warning — or
     /// `{"ok":false,"error":"…"}` when a session already runs or the authoring
-    /// world cannot be hashed or copied. A refusal leaves the world untouched.
-    /// Never throws.
+    /// document cannot be hashed, exported or assembled. A refusal leaves the
+    /// world untouched. Never throws.
     pub fn enter_play(&mut self) -> String {
         if self.parked.is_some() {
             return play_failure_json(&PlayFailure {
@@ -1980,13 +2032,13 @@ impl EngineHost {
                 error: "a play session is already running".to_owned(),
             });
         }
-        // The session starts from the authoring view and restores it on exit;
-        // A script camera target latched in the authoring world belongs to
+        // The session starts from the authoring view and restores it on
+        // exit. A script camera target latched in the authoring world belongs to
         // that world, not the session: the parked sim resumes without it.
         let camera = self.camera.current();
         self.sim.clear_script_camera();
         // The authoring digests are taken for every session: exit reconciles
-        // the parked world against them whether this session resumed or copied.
+        // the parked world against them, and a session never edits it.
         let entry = {
             let engine = self.sim.engine.borrow();
             match entity_hashes(engine.world()) {
@@ -1999,48 +2051,43 @@ impl EngineHost {
                 }
             }
         };
-        let mut world = match self.sim.engine.borrow().snapshot_world() {
+        // The session world is assembled from the exported document, not
+        // copied from the authoring world: only document nodes enter, and its
+        // script top level runs on a world that was never edited in place.
+        let world = match session::session_world(
+            &self.sim.engine.borrow(),
+            &self.registry,
+            self.clips.sprite_keys(),
+        ) {
             Ok(world) => world,
             Err(error) => {
-                return play_failure_json(&PlayFailure {
-                    ok: false,
-                    error: format!("the authoring world does not copy: {error}"),
-                })
+                return play_failure_json(&PlayFailure { ok: false, error });
             }
         };
-        // The session's script top level runs inside `AppSim::resume` and may
-        // already call `engine.spawn_sprite`; the key table must be in the
-        // session world before that. Everything else the host installs can
-        // wait until after the resume.
-        world.world_mut().insert_resource(self.clips.sprite_keys());
-        // The audited count and the soft limit describe the world the session
-        // actually runs, not the parked authoring world.
-        let entities = entry.len();
+        // The audited count describes the world the session runs, the same
+        // metric the entry digests use; an entity the authoring world
+        // generated at runtime has no document row and is not in it.
+        let entities = entity_hashes(world.world()).map_or(entry.len(), |hashes| hashes.len());
         let warnings = enter_warnings(entities);
         let gpu = self.view.gpu_counts();
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();
         let session = AppSim::resume(world, self.script.src());
         // Input is host data: a key held before Play must not reach the new
-        // session (the copy does not carry `InputState` either).
+        // session (the assembly does not carry `InputState`).
         session.engine.borrow_mut().clear_input();
         // The session's script evaluates from the top, so it builds its own
-        // panel layer: the authoring one is parked with its simulation, and
-        // the session starts from an empty tree at the same scale. Pointer
-        // state and both input queues park empty, so no click from before the
+        // panel layer: every session starts from an empty tree at the same
+        // scale, and pointer state parks empty so no click from before the
         // session lands in it.
-        let scale = f64::from(self.ui.scale());
-        let mut ui = std::mem::take(&mut self.ui);
-        ui.clear_pointer();
+        self.ui.reset();
         self.sim.clear_ui_events();
-        self.ui.set_scale(scale);
         self.parked = Some(Parked {
             sim: std::mem::replace(&mut self.sim, session),
             entry,
             gpu,
             textures,
             text_atlas,
-            ui,
             camera,
         });
         // Every session starts in the Game view with no recorded target: the
@@ -2060,17 +2107,19 @@ impl EngineHost {
 
     /// End the play session. The play simulation is dropped and the parked
     /// authoring simulation is swapped back in — whatever the reconciliation
-    /// says, the host never keeps showing the play copy. Then the authoring
-    /// world's per-entity digests and the renderer's GPU counts are compared
-    /// with the readings taken on entry.
+    /// says, the host never keeps showing the session world. Then the
+    /// authoring world's per-entity digests and the renderer's GPU counts are
+    /// compared with the readings taken on entry.
     ///
     /// A session may upload textures through the host, and those objects are
     /// legitimately new: the entry reading is shifted by the host's net upload
     /// count before the comparison, so one texture, view, sampler and bind
     /// group per new asset reconcile while every other difference still fails.
     ///
-    /// The play world is dropped whole: the next session starts from the
-    /// authoring world again, so no session state outlives Stop.
+    /// The session world is dropped whole and its panel layer with it: the
+    /// authoring view starts from an empty tree at the current scale, and the
+    /// next session is assembled from the authoring document again, so no
+    /// session state outlives Stop.
     ///
     /// Returns `{"ok":true,"entities":<n>,"gpu_enter":{…},"gpu_exit":{…}}` —
     /// `gpu_enter` is the shifted entry reading — or `{"ok":false,"error":"…"}`
@@ -2083,14 +2132,12 @@ impl EngineHost {
                 error: "no play session is running".to_owned(),
             });
         };
-        // The surface may have moved to a display of another density while
-        // the session ran; the ratio the host last set stays authoritative.
-        let scale = f64::from(self.ui.scale());
         self.sim = parked.sim;
         // Keys held in the play session (or before it) do not survive Stop.
         self.sim.engine.borrow_mut().clear_input();
-        self.ui = parked.ui;
-        self.ui.set_scale(scale);
+        // The authoring document has no script-built tree: the panel layer is
+        // a fresh empty tree, at the scale the host last set.
+        self.ui.reset();
         self.reset_ui_input();
         self.selected = None;
         self.apply_texture_slots();
@@ -2134,7 +2181,7 @@ impl EngineHost {
     /// The export is pure; the editor commits it through `commit_scene_save`
     /// only after the file write succeeds. A failure is its English text;
     /// document content never throws. Refused while a play session runs (the
-    /// play copy is not the document).
+    /// session world is not the document).
     pub fn save_scene(&self) -> Result<String, JsValue> {
         self.require_authoring("save_scene")?;
         self.sim
@@ -2380,17 +2427,31 @@ impl EngineHost {
         Ok(obj.into())
     }
 
-    /// Evaluate a snippet in the running QuickJS context (`engine.*` available).
+    /// Evaluate a snippet in the running session's QuickJS context
+    /// (`engine.*` available). Only a play session has a script context: in
+    /// the authoring view the call is refused with one line of English.
     /// Tooling surface: errors surface to the caller but do not count toward
     /// the script fuse; success resets it (hot-swap recovery). A source over
     /// the `set_script` cap is refused and leaves the context untouched.
     pub fn eval(&mut self, src: &str) -> Result<(), JsValue> {
+        if self.parked.is_none() {
+            return Err(JsValue::from_str(
+                "eval: enter Play first; the authoring document has no script context",
+            ));
+        }
         limits::eval_script(&mut self.sim, src).map_err(|msg: String| JsValue::from_str(&msg))
     }
 
-    /// Call a script function defined in the running context (e.g. "report").
-    /// Game callback: counts toward the script fuse.
+    /// Call a script function defined in the running session's context (e.g.
+    /// "report"). Game callback: counts toward the script fuse. Outside a play
+    /// session nothing runs; one English line goes to the script log (the same
+    /// channel `engine.log` uses).
     pub fn call_script(&mut self, name: &str) {
+        if self.parked.is_none() {
+            let line = format!("call_script: enter Play first; '{name}' was not called");
+            self.sim.engine.borrow_mut().api_log(&line);
+            return;
+        }
         self.sim.call_script(name);
     }
 
@@ -2500,8 +2561,34 @@ impl EngineHost {
     /// `StatsPayload`: counters, script state, the time controls, whether a
     /// play session runs, and the renderer's live GPU objects. Never throws;
     /// a payload that cannot be serialized degrades to an empty object.
+    ///
+    /// The script readings follow the active context: a play session reads
+    /// its live VM; the authoring view reads the last sandbox validation,
+    /// because the document world runs no script. The per-frame meters are
+    /// zero while authoring.
     pub fn stats(&self) -> JsValue {
         let engine = self.sim.engine.borrow();
+        let playing = self.parked.is_some();
+        let (script_available, script_errors, fuse_tripped, script_error) = if playing {
+            (
+                self.sim.script_available(),
+                self.sim.script_error_count(),
+                self.sim.fuse_tripped(),
+                self.sim.last_script_error().map(str::to_owned),
+            )
+        } else {
+            (
+                self.script_check.available,
+                self.script_check.errors,
+                self.script_check.fuse,
+                self.script_check.error.clone(),
+            )
+        };
+        let metrics = if playing {
+            self.script_metrics
+        } else {
+            ScriptMetrics::default()
+        };
         let payload = StatsPayload {
             entities: engine.entity_count() as f64,
             monsters: engine.count_monsters() as f64,
@@ -2509,23 +2596,23 @@ impl EngineHost {
             sprites: engine.sprites().len() as f64,
             visible: self.view.visible_sprites() as f64,
             structure: engine.structure_rev() as f64,
-            script_available: self.sim.script_available(),
+            script_available,
             elapsed: engine.elapsed(),
             frames: self.frames as f64,
             paused: self.paused,
-            playing: self.parked.is_some(),
+            playing,
             arena_w: ARENA_W,
             arena_h: ARENA_H,
             frame_ms: self.last_frame_ms,
-            script_errors: self.sim.script_error_count(),
-            fuse_tripped: self.sim.fuse_tripped(),
-            script_error: self.sim.last_script_error().map(str::to_owned),
-            script_entity_calls: self.script_metrics.entity_calls as f64,
-            script_frame_ms: self.script_metrics.frame_ms,
-            script_allocs: self.script_metrics.allocs as f64,
-            collision_queries: self.script_metrics.collision_queries as f64,
-            collision_pair_tests: self.script_metrics.collision_pair_tests as f64,
-            collision_ms: self.script_metrics.collision_ms,
+            script_errors,
+            fuse_tripped,
+            script_error,
+            script_entity_calls: metrics.entity_calls as f64,
+            script_frame_ms: metrics.frame_ms,
+            script_allocs: metrics.allocs as f64,
+            collision_queries: metrics.collision_queries as f64,
+            collision_pair_tests: metrics.collision_pair_tests as f64,
+            collision_ms: metrics.collision_ms,
             gpu: self.view.gpu_counts(),
         };
         to_js(&payload).unwrap_or_else(|| js_sys::Object::new().into())

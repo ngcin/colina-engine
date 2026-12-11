@@ -347,7 +347,21 @@ impl EngineWorld {
         scene_guid: AssetGuid,
         prefabs: &PrefabLibrary,
     ) -> Result<SceneLoadReport, SceneError> {
-        let file = SceneFile::from_json_str(json)?;
+        self.spawn_scene_document(SceneFile::from_json_str(json)?, scene_guid, prefabs)
+    }
+
+    /// Spawn one already parsed scene document: the in-memory form of
+    /// [`spawn_scene_file`](Self::spawn_scene_file), for a host that holds the
+    /// [`SceneFile`] and must not round-trip it through JSON text.
+    ///
+    /// A resolution failure leaves the world untouched, the same rule as the
+    /// text entry point.
+    pub fn spawn_scene_document(
+        &mut self,
+        file: SceneFile,
+        scene_guid: AssetGuid,
+        prefabs: &PrefabLibrary,
+    ) -> Result<SceneLoadReport, SceneError> {
         let next_local_id = file.next_local_id;
         let resolved = match file.resolve(scene_guid, prefabs) {
             Ok(resolved) => resolved,
@@ -370,6 +384,41 @@ impl EngineWorld {
         })
     }
 
+    /// A world assembled from one scene document: `seed` seeds the simulation
+    /// RNG and `mask` is the visibility mask. The one way a host, a sandbox or
+    /// a test builds a world from a document; no script context is created.
+    ///
+    /// A resolution failure is the error: the world returned either holds the
+    /// whole document or is not returned at all.
+    pub fn from_scene_document(
+        file: SceneFile,
+        seed: u64,
+        mask: u32,
+    ) -> Result<(Self, SceneLoadReport), SceneError> {
+        let mut world = Self::with_seed(seed);
+        let report = world.spawn_scene_document(file, AssetGuid::nil(), &PrefabLibrary::new())?;
+        // The mask follows the spawn, the order a host load has always used;
+        // it is read at column refresh and picking, not during the spawn.
+        world.set_layer_mask(mask);
+        Ok((world, report))
+    }
+
+    /// The current world as an authoring document: the source document with
+    /// live edits applied, plus every authoring node the source does not hold.
+    ///
+    /// The in-memory form of [`export_scene_text`](Self::export_scene_text):
+    /// the same export, without the JSON text round trip. Pure; the source
+    /// and its tombstones move only through [`commit_scene_text`](Self::commit_scene_text).
+    pub fn export_scene_file(&self, registry: &ComponentRegistry) -> Result<SceneFile, SceneError> {
+        crate::scene_export::export_scene_file_with_deleted(
+            self.world(),
+            registry,
+            self.scene_source.as_ref(),
+            self.scene_asset,
+            &self.deleted,
+        )
+    }
+
     /// Authoring text of the current world: the document it was loaded from
     /// (an empty scene when it never loaded one) with live edits applied.
     /// Pretty JSON plus one trailing newline.
@@ -378,14 +427,7 @@ impl EngineWorld {
     /// when the host commits the written text through [`Self::commit_scene_text`].
     /// A failed write therefore leaves the previous base and undo intact.
     pub fn export_scene_text(&self, registry: &ComponentRegistry) -> Result<String, SceneError> {
-        let file = crate::scene_export::export_scene_file_with_deleted(
-            self.world(),
-            registry,
-            self.scene_source.as_ref(),
-            self.scene_asset,
-            &self.deleted,
-        )?;
-        let mut text = file.to_json_string_pretty()?;
+        let mut text = self.export_scene_file(registry)?.to_json_string_pretty()?;
         text.push('\n');
         Ok(text)
     }
@@ -1005,6 +1047,18 @@ mod tests {
         );
         world.world_mut().insert_resource(slots);
         (world, guid)
+    }
+
+    #[test]
+    fn a_world_from_a_document_carries_its_seed_and_mask() {
+        let document =
+            SceneFile::from_json_str(crate::boot_scene::BOOT_SCENE).expect("the boot scene parses");
+        let (world, report) = EngineWorld::from_scene_document(document, 7, 0x1)
+            .expect("the boot document assembles");
+        assert_eq!(report.nodes, 122, "61 roots plus one Hitbox child each");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(world.seed(), 7);
+        assert_eq!(world.layer_mask(), 0x1);
     }
 
     #[test]
