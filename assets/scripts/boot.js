@@ -9,6 +9,8 @@
 //   engine.log(msg)
 //   engine.rand(domain, key) -> number in [0, 1)
 //   engine.tick() -> number
+//   engine.positions() -> [x, y, id]   (read-only Float64Array views; id matches engine.spawn)
+//   Call it again after a structural change; the old views are stale and throw.
 //   Date is disabled (constructor and now); use engine.tick() for simulation time.
 //
 // Declarative game state (stored by the engine, part of the state digest;

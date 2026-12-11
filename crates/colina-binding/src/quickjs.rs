@@ -18,7 +18,8 @@ use std::ptr;
 use std::rc::Rc;
 
 use colina_engine::{
-    CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue, UiEdit, UserValue,
+    pack_save, script_digest, CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue,
+    UiEdit, UserValue,
 };
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
@@ -27,6 +28,7 @@ use rquickjs::{
     Result as JsResult, Runtime, Type, Value,
 };
 
+use crate::app::{SaveRequest, SaveSlotInfo, SaveState, MAX_SAVE_LABEL_BYTES, MAX_SAVE_REQUESTS};
 use crate::soa::positions_impl;
 
 /// JS `Number.MAX_SAFE_INTEGER` (2^53 - 1): every integer of this magnitude
@@ -77,6 +79,51 @@ fn node_id(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<u32, JsError> {
             &format!("engine.ui: {name} must be an integer node id"),
         ))
     }
+}
+
+/// A `engine.save` slot argument as the `u32` the channel takes. The shim
+/// already checks the shape; this keeps a value that reaches the native
+/// another way from wrapping onto a slot outside 1..=8.
+fn save_slot(ctx: &Ctx<'_>, value: f64, call: &str) -> Result<u32, JsError> {
+    if value.is_finite() && value.fract() == 0.0 && (1.0..=8.0).contains(&value) {
+        Ok(value as u32)
+    } else {
+        Err(Exception::throw_message(
+            ctx,
+            &format!("{call}: slot must be an integer in 1..8"),
+        ))
+    }
+}
+
+/// The host-pushed slot table as the JSON text `engine.save.list()` parses.
+/// Labels are script strings, so quotes and control characters are escaped
+/// here; the native keeps the array shape in one place.
+fn save_slots_json(slots: &[SaveSlotInfo]) -> String {
+    let mut out = String::from("[");
+    for (index, entry) in slots.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"slot\":");
+        out.push_str(&entry.slot.to_string());
+        out.push_str(",\"label\":\"");
+        for ch in entry.label.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                control if (control as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", control as u32));
+                }
+                other => out.push(other),
+            }
+        }
+        out.push_str("\"}");
+    }
+    out.push(']');
+    out
 }
 
 /// The typed readers share one error shape: a field of another kind or a
@@ -485,6 +532,33 @@ const USER_SHIM: &str = r#"{
             throw new Error("engine.user.set: value must be a number, a boolean or a string, got " + kindOf(value));
         return setNative(id, name, field, value);
     };
+}
+"#;
+
+/// `engine.save.*`: the public table over the three save natives. The shim
+/// checks argument shapes (slot is an integer in 1..8, label is a string) as
+/// English throws; a store the channel refuses (over-long label, a second
+/// store in the same tick, a full queue, an engine that cannot save) answers
+/// `false` with one `engine.save.store:` log line. `load` answers whether the
+/// request was accepted, not whether the load succeeded (the apply happens at
+/// the next tick boundary); `list` returns the host-confirmed slot table.
+const SAVE_SHIM: &str = r#"{
+    const save = engine.save;
+    const storeNative = save._store, loadNative = save._load, listNative = save._list;
+    delete save._store;
+    delete save._load;
+    delete save._list;
+    const slot = (value, call) => {
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 8)
+            throw new Error("engine.save." + call + ": slot must be an integer in 1..8");
+        return value;
+    };
+    save.store = (value, label) => {
+        if (typeof label !== "string") throw new Error("engine.save.store: label must be a string");
+        return storeNative(slot(value, "store"), label);
+    };
+    save.load = (value) => loadNative(slot(value, "load"));
+    save.list = () => JSON.parse(listNative());
 }
 "#;
 
@@ -1620,6 +1694,123 @@ impl QuickJsVm {
             ctx.eval::<(), _>(SPRITE_SHIM)?;
             ctx.eval::<(), _>(COLLISION_SHIM)?;
             ctx.eval::<(), _>(USER_SHIM)?;
+            Ok(())
+        })
+    }
+
+    /// Bind `engine.save.*` to the AppSim's save channel. A separate entry
+    /// from [`QuickJsVm::bind_api`] because the channel is host state, not
+    /// world state: the store native snapshots the world it borrows, and
+    /// `load` only queues (the binding applies the bytes at a tick boundary).
+    /// Every native charges the same watchdog steps as a structural call,
+    /// refusals included.
+    pub(crate) fn bind_save(
+        &self,
+        engine: &Rc<RefCell<EngineWorld>>,
+        save: Rc<RefCell<SaveState>>,
+    ) -> Result<(), JsError> {
+        self.enter(|ctx| {
+            let table = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(engine);
+                let steps = Rc::clone(&self.steps_used);
+                let save = Rc::clone(&save);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, slot: f64, label: String| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let slot = save_slot(&ctx, slot, "engine.save.store")?;
+                        if label.len() > MAX_SAVE_LABEL_BYTES {
+                            api.borrow_mut().api_log(&format!(
+                                "engine.save.store: label is {} bytes (limit {MAX_SAVE_LABEL_BYTES})",
+                                label.len()
+                            ));
+                            return Ok(false);
+                        }
+                        let mut state = save.borrow_mut();
+                        let tick = api.borrow().api_tick();
+                        if state.last_store_tick == Some(tick) {
+                            api.borrow_mut().api_log("engine.save.store: one save per tick");
+                            return Ok(false);
+                        }
+                        if state.requests.len() >= MAX_SAVE_REQUESTS {
+                            api.borrow_mut().api_log(&format!(
+                                "engine.save.store: the request queue is full (limit {MAX_SAVE_REQUESTS})"
+                            ));
+                            return Ok(false);
+                        }
+                        let Some(src) = state.script_src.clone() else {
+                            api.borrow_mut()
+                                .api_log("engine.save.store: no script source to digest");
+                            return Ok(false);
+                        };
+                        // One synchronous body generation: the world as this
+                        // callback sees it, packed with the running script's
+                        // digest. The host only moves the bytes.
+                        let body = match api.borrow().save_body() {
+                            Ok(body) => body,
+                            Err(err) => {
+                                api.borrow_mut().api_log(&format!("engine.save.store: {err}"));
+                                return Ok(false);
+                            }
+                        };
+                        let bytes = match pack_save(&body, script_digest(&src)) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                api.borrow_mut().api_log(&format!("engine.save.store: {err}"));
+                                return Ok(false);
+                            }
+                        };
+                        state.requests.push(SaveRequest::Store {
+                            slot,
+                            label,
+                            bytes,
+                        });
+                        state.last_store_tick = Some(tick);
+                        Ok(true)
+                    },
+                )?;
+                table.set("_store", f)?;
+            }
+            {
+                let api = Rc::clone(engine);
+                let steps = Rc::clone(&self.steps_used);
+                let save = Rc::clone(&save);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, slot: f64| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let slot = save_slot(&ctx, slot, "engine.save.load")?;
+                        let mut state = save.borrow_mut();
+                        if !state.slots.iter().any(|entry| entry.slot == slot) {
+                            api.borrow_mut()
+                                .api_log(&format!("engine.save.load: slot {slot} is empty"));
+                            return Ok(false);
+                        }
+                        if state.requests.len() >= MAX_SAVE_REQUESTS {
+                            api.borrow_mut().api_log(&format!(
+                                "engine.save.load: the request queue is full (limit {MAX_SAVE_REQUESTS})"
+                            ));
+                            return Ok(false);
+                        }
+                        state.requests.push(SaveRequest::Load { slot });
+                        Ok(true)
+                    },
+                )?;
+                table.set("_load", f)?;
+            }
+            {
+                let steps = Rc::clone(&self.steps_used);
+                let save = Rc::clone(&save);
+                let f = Function::new(ctx.clone(), move || -> String {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    save_slots_json(&save.borrow().slots)
+                })?;
+                table.set("_list", f)?;
+            }
+            let engine_table: Object = ctx.globals().get("engine")?;
+            engine_table.set("save", table)?;
+            ctx.eval::<(), _>(SAVE_SHIM)?;
             Ok(())
         })
     }

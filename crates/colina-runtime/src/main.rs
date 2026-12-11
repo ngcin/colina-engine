@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
@@ -6,6 +7,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use colina_binding::app::{SaveRequest, SaveSlotInfo};
 use colina_binding::AppSim;
 use colina_engine::SpriteCols;
 use colina_render::{Renderer, Target};
@@ -153,6 +155,46 @@ impl RenderErrorLog {
     }
 }
 
+/// The script save store: `<cwd>/saves/slot-<n>.cln`, one file per slot. The
+/// shell has no UI, so the label is display data it never shows.
+fn saves_dir() -> PathBuf {
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("saves")
+}
+
+/// Slot number of a `slot-<n>.cln` file name; anything else is not a save.
+fn slot_of_name(name: &str) -> Option<u32> {
+    let slot = name.strip_prefix("slot-")?.strip_suffix(".cln")?;
+    slot.parse::<u32>()
+        .ok()
+        .filter(|slot| (1..=8).contains(slot))
+}
+
+/// The slots on disk, ascending: the table the binding's `engine.save.list`
+/// answers from. Labels are unknown after a restart, so a scanned slot lists
+/// with an empty one.
+fn scan_save_slots() -> Vec<SaveSlotInfo> {
+    let mut slots: Vec<SaveSlotInfo> = std::fs::read_dir(saves_dir())
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let slot = slot_of_name(name.to_str()?)?;
+                    Some(SaveSlotInfo {
+                        slot,
+                        label: String::new(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    slots.sort_by_key(|entry| entry.slot);
+    slots.dedup_by_key(|entry| entry.slot);
+    slots
+}
+
 struct WindowApp {
     window: Option<&'static Window>,
     viewport: Option<Viewport>,
@@ -160,6 +202,9 @@ struct WindowApp {
     last_frame: Instant,
     frame: u64,
     render_errors: RenderErrorLog,
+    /// The host-side save slot table; a load resumes a fresh `AppSim` with an
+    /// empty cache, so it is re-pushed every frame.
+    save_slots: Vec<SaveSlotInfo>,
     /// Rendering setup failure; the event loop stops and `main` exits non-zero.
     fatal: Option<String>,
 }
@@ -171,6 +216,8 @@ impl WindowApp {
         // host-side `script_frame_ms` meter.
         let start = Instant::now();
         sim.set_clock(Box::new(move || start.elapsed().as_secs_f64() * 1000.0));
+        let save_slots = scan_save_slots();
+        sim.set_save_slots(&save_slots);
         Self {
             window: None,
             viewport: None,
@@ -178,7 +225,55 @@ impl WindowApp {
             last_frame: Instant::now(),
             frame: 0,
             render_errors: RenderErrorLog::default(),
+            save_slots,
             fatal: None,
+        }
+    }
+
+    /// Run the script's save requests against the disk: a store renames the
+    /// old file to `.bak` and writes the new bytes, a load hands the bytes
+    /// back to the binding, whose container and digest gates decide. Every
+    /// failure is one stderr line; the shell never waits on the disk.
+    fn apply_save_requests(&mut self) {
+        self.sim.set_save_slots(&self.save_slots);
+        for request in self.sim.take_save_requests() {
+            match request {
+                SaveRequest::Store { slot, label, bytes } => {
+                    let dir = saves_dir();
+                    let path = dir.join(format!("slot-{slot}.cln"));
+                    let written = std::fs::create_dir_all(&dir).and_then(|()| {
+                        if path.exists() {
+                            let backup = path.with_extension("cln.bak");
+                            // A stale backup must not block the rename on Windows.
+                            let _ = std::fs::remove_file(&backup);
+                            std::fs::rename(&path, backup)?;
+                        }
+                        std::fs::write(&path, bytes)
+                    });
+                    match written {
+                        Ok(()) => {
+                            match self.save_slots.iter_mut().find(|entry| entry.slot == slot) {
+                                Some(entry) => entry.label = label,
+                                None => {
+                                    self.save_slots.push(SaveSlotInfo { slot, label });
+                                    self.save_slots.sort_by_key(|entry| entry.slot);
+                                }
+                            }
+                            self.sim.set_save_slots(&self.save_slots);
+                        }
+                        Err(error) => eprintln!("save store failed: {error}"),
+                    }
+                }
+                SaveRequest::Load { slot } => {
+                    let path = saves_dir().join(format!("slot-{slot}.cln"));
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            self.sim.deliver_save_bytes(slot, &bytes);
+                        }
+                        Err(error) => eprintln!("save load failed: {}: {error}", path.display()),
+                    }
+                }
+            }
         }
     }
 
@@ -245,10 +340,6 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let (Some(viewport), Some(window)) = (self.viewport.as_mut(), self.window.as_ref())
-                else {
-                    return;
-                };
                 let now = Instant::now();
                 let gap = (now - self.last_frame).as_secs_f64();
                 self.last_frame = now;
@@ -261,6 +352,7 @@ impl ApplicationHandler for WindowApp {
                 let dt = (gap as f32).min(0.05);
 
                 self.sim.advance(dt);
+                self.apply_save_requests();
                 // No panel layer in this shell: a script's UI commands are
                 // taken and dropped, so the queue never fills up.
                 let _ = self.sim.drain_ui_commands();
@@ -275,6 +367,10 @@ impl ApplicationHandler for WindowApp {
                     );
                 }
 
+                let (Some(viewport), Some(window)) = (self.viewport.as_mut(), self.window.as_ref())
+                else {
+                    return;
+                };
                 if let Err(error) = self.sim.with_sprite_columns(|cols| viewport.render(cols)) {
                     if self.render_errors.is_new(&error) {
                         eprintln!("render error: {error}");

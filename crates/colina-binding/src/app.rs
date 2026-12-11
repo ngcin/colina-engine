@@ -3,13 +3,61 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use colina_engine::{
-    state_hash, EngineWorld, Refresh, SpriteCols, StateDigest, StateHashError, UiCommand, UiHover,
-    UiPointerKind, UiScroll, DEFAULT_SEED,
+    script_digest, state_hash, unpack_save, AnimSetTable, ClipTable, EngineWorld, Refresh,
+    ScriptApi, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TextureSlots, UiCommand,
+    UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
+
+/// Most save requests one host drain may have to carry. A script that stores
+/// on every tick fills this in four ticks; past it a request is refused with
+/// red text instead of growing host memory without bound.
+pub const MAX_SAVE_REQUESTS: usize = 4;
+/// Longest save label in bytes (a display name, never a timestamp).
+pub const MAX_SAVE_LABEL_BYTES: usize = 64;
+
+/// One script save request for the host: write these bytes to a slot, or
+/// read a slot's bytes back. The slot range is 1..=8 on the script surface;
+/// the host keeps its own table (a display cache, not script state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveRequest {
+    Store {
+        slot: u32,
+        label: String,
+        bytes: Vec<u8>,
+    },
+    Load {
+        slot: u32,
+    },
+}
+
+/// One row of the host-pushed save slot table: `label` is the name the script
+/// gave the slot when it stored; the host confirms the write before listing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveSlotInfo {
+    pub slot: u32,
+    pub label: String,
+}
+
+/// The save channel shared by `AppSim` and its VM natives: the running script
+/// source (digest gate), the host-bound request queue, the delivered world
+/// waiting for the next tick, and the host's slot table. A `resume` builds a
+/// fresh one along with the fresh VM (the four caches deliberately start
+/// empty; the host re-pushes the slot table).
+#[derive(Default)]
+pub(crate) struct SaveState {
+    pub(crate) script_src: Option<Arc<str>>,
+    pub(crate) requests: Vec<SaveRequest>,
+    pub(crate) pending_deliver: Option<(u32, Vec<u8>)>,
+    pub(crate) slots: Vec<SaveSlotInfo>,
+    /// Engine tick the last accepted `store` ran on: a second store in the
+    /// same tick is refused (one `save_body` + zstd is a real frame stall).
+    pub(crate) last_store_tick: Option<u32>,
+}
 
 pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
 pub const STEP: f32 = 1.0 / colina_engine::TICK_HZ as f32;
@@ -101,6 +149,8 @@ pub struct AppSim {
     pub frames: u64,
     counters: Rc<ScriptCounters>,
     script_ms: f64,
+    /// Save channel shared with the VM natives (see [`SaveState`]).
+    save: Rc<RefCell<SaveState>>,
 }
 
 impl Default for AppSim {
@@ -150,6 +200,10 @@ impl AppSim {
     /// with `src` evaluated and no callback called yet.
     fn with_context(engine: Rc<RefCell<EngineWorld>>, src: &str) -> Self {
         let counters = Rc::new(ScriptCounters::default());
+        let save = Rc::new(RefCell::new(SaveState {
+            script_src: Some(Arc::from(src)),
+            ..SaveState::default()
+        }));
         let mut sim = Self {
             engine,
             vm: None,
@@ -159,6 +213,7 @@ impl AppSim {
             frames: 0,
             counters: Rc::clone(&counters),
             script_ms: 0.0,
+            save: Rc::clone(&save),
         };
         if let Some(violation) = sim.engine.borrow().sim_order_violation() {
             let line =
@@ -177,6 +232,10 @@ impl AppSim {
             // Bind failure keeps the VM (REPL still works); callbacks then trip the fuse for lack of the engine table.
             sim.fuse
                 .record(format!("[colina] engine.* bind failed: {err:?}"));
+        }
+        if let Err(err) = vm.bind_save(&sim.engine, Rc::clone(&save)) {
+            sim.fuse
+                .record(format!("[colina] engine.save bind failed: {err:?}"));
         }
         if let Err(err) = vm.bind_positions(&sim.engine) {
             sim.fuse
@@ -235,7 +294,22 @@ impl AppSim {
 
     fn reload_script_inner(&mut self, src: &str) -> Result<(), String> {
         let was_lent = self.engine.borrow().sprites().lent();
-        let new_vm = Self::build_script_vm(&self.engine, src, was_lent, &self.counters)?;
+        // The digest gate follows the script the VM runs: publish the new
+        // source while the new VM evaluates it, and put the old one back (with
+        // the old queue) when the reload is refused.
+        let previous_src = self.save.borrow().script_src.clone();
+        let queued = self.save.borrow().requests.len();
+        self.save.borrow_mut().script_src = Some(Arc::from(src));
+        let new_vm =
+            match Self::build_script_vm(&self.engine, src, was_lent, &self.counters, &self.save) {
+                Ok(vm) => vm,
+                Err(err) => {
+                    let mut save = self.save.borrow_mut();
+                    save.script_src = previous_src;
+                    save.requests.truncate(queued);
+                    return Err(err);
+                }
+            };
         if was_lent {
             self.detach_lent_columns();
         }
@@ -253,11 +327,14 @@ impl AppSim {
         src: &str,
         was_lent: bool,
         counters: &Rc<ScriptCounters>,
+        save: &Rc<RefCell<SaveState>>,
     ) -> Result<QuickJsVm, String> {
         let vm = QuickJsVm::new(Rc::clone(counters))
             .map_err(|err| format!("[colina] QuickJS runtime creation failed: {err:?}"))?;
         vm.bind_api(Rc::clone(engine))
             .map_err(|err| format!("[colina] engine.* bind failed: {err:?}"))?;
+        vm.bind_save(engine, Rc::clone(save))
+            .map_err(|err| format!("[colina] engine.save bind failed: {err:?}"))?;
         vm.bind_positions(engine)
             .map_err(|err| format!("[colina] engine.positions bind failed: {err:?}"))?;
         match vm.eval(src) {
@@ -294,6 +371,122 @@ impl AppSim {
     /// first, plus the number dropped since then.
     pub fn drain_script_events(&mut self) -> (Vec<colina_engine::ScriptEvent>, u64) {
         self.engine.borrow_mut().drain_script_events()
+    }
+
+    /// Take the script's save requests since the last drain, oldest first.
+    /// The host writes each `Store` and fetches bytes for each `Load`.
+    pub fn take_save_requests(&mut self) -> Vec<SaveRequest> {
+        std::mem::take(&mut self.save.borrow_mut().requests)
+    }
+
+    /// Hand the host's bytes for `slot` to the binding: decode the container
+    /// and compare its script digest with the running script source. Only a
+    /// clean pair is parked for the next tick; anything else is red text and
+    /// leaves the world exactly as it is. A second delivery while one already
+    /// waits is refused (`false`), never silently replaced.
+    pub fn deliver_save_bytes(&mut self, slot: u32, bytes: &[u8]) -> bool {
+        if self.save.borrow().pending_deliver.is_some() {
+            self.log_save("save load failed: a saved world is already pending");
+            return false;
+        }
+        if !(1..=8).contains(&slot) {
+            self.log_save("save load failed: slot must be 1..8");
+            return false;
+        }
+        let Some(src) = self.save.borrow().script_src.clone() else {
+            self.log_save("save load failed: no script source");
+            return false;
+        };
+        let container = match unpack_save(bytes) {
+            Ok(container) => container,
+            Err(err) => {
+                self.log_save(&format!("save load failed: {err}"));
+                return false;
+            }
+        };
+        if container.script != script_digest(&src) {
+            self.log_save("save load failed: script digest mismatch");
+            return false;
+        }
+        self.save.borrow_mut().pending_deliver = Some((slot, bytes.to_vec()));
+        true
+    }
+
+    /// Refresh the host-pushed slot table (a display cache; it enters no
+    /// script state and no save). Rows are sorted by slot so `save.list()`
+    /// always answers ascending.
+    pub fn set_save_slots(&mut self, slots: &[SaveSlotInfo]) {
+        let mut next = slots.to_vec();
+        next.sort_by_key(|entry| entry.slot);
+        self.save.borrow_mut().slots = next;
+    }
+
+    /// Write one red-text save line: `engine.save` and delivery failures are
+    /// visible in the engine's ScriptLog (and a native shell's stdout).
+    fn log_save(&mut self, line: &str) {
+        self.engine.borrow_mut().api_log(line);
+    }
+
+    /// Apply a delivered save at the tick boundary, before the engine steps.
+    /// The order copies `enter_play`: the sprite key table goes into the
+    /// loaded world before the script runs (its top level may spawn sprites),
+    /// the host's texture and clip tables are re-installed after the resume.
+    /// Any failure before the swap is red text and drops the pending world.
+    fn apply_pending_load(&mut self) {
+        let Some((_slot, bytes)) = self.save.borrow_mut().pending_deliver.take() else {
+            return;
+        };
+        let Some(src) = self.save.borrow().script_src.clone() else {
+            self.log_save("save load failed: no script source");
+            return;
+        };
+        let container = match unpack_save(&bytes) {
+            Ok(container) => container,
+            Err(err) => {
+                self.log_save(&format!("save load failed: {err}"));
+                return;
+            }
+        };
+        let loaded = match EngineWorld::load_body(container.version, &container.body) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                self.log_save(&format!("save load failed: {err}"));
+                return;
+            }
+        };
+        let (keys, textures, clips, sets) = {
+            let old = self.engine.borrow();
+            let world = old.world();
+            (
+                world.get_resource::<SpriteKeyTable>().cloned(),
+                world.get_resource::<TextureSlots>().cloned(),
+                world.get_resource::<ClipTable>().cloned(),
+                world.get_resource::<AnimSetTable>().cloned(),
+            )
+        };
+        let mut loaded = loaded;
+        if let Some(keys) = keys {
+            loaded.world_mut().insert_resource(keys);
+        }
+        let mut resumed = AppSim::resume(loaded, &src);
+        {
+            let mut engine = resumed.engine.borrow_mut();
+            let world = engine.world_mut();
+            if let Some(textures) = textures {
+                world.insert_resource(textures);
+            }
+            if let Some(clips) = clips {
+                world.insert_resource(clips);
+            }
+            if let Some(sets) = sets {
+                world.insert_resource(sets);
+            }
+        }
+        // A world swap is a discontinuity: refresh the columns and draw the
+        // loaded tick exactly, like the host's texture-slot reinstall.
+        resumed.sync_after_edit();
+        resumed.engine.borrow_mut().api_log("save loaded");
+        *self = resumed;
     }
 
     /// Take the `engine.ui.*` commands queued since the last call, oldest
@@ -450,6 +643,9 @@ impl AppSim {
 
     /// One deterministic engine tick + one script `update(dt)` callback.
     pub fn tick(&mut self, dt: f32) {
+        // A generated save delivered by the host swaps the whole world here,
+        // before the step: the tick that follows runs on the loaded state.
+        self.apply_pending_load();
         // A real tick opens a fresh interpolation window; an edit that lands
         // inside the tick's script callback sets the flag again below.
         self.draw_current = false;
