@@ -85,10 +85,11 @@ globalThis.__colina_view = (col) => {
         throw new Error(`SoA column unavailable: ${col}${e ? " (reclaimed after reallocation, call engine.positions() again)" : " (does not exist)"}`);
     return e.view;
 };
-// JS wrapper: the native callback only lends (returns 0/throws); view assembly stays in JS (no value copies)
+// JS wrapper: the native callback only lends (returns 0/throws); view assembly stays in JS (no value copies).
+// The third view is the entity id column, the same ids engine.spawn / find / kill use.
 engine.positions = () => {
     __colina_positions_impl();
-    return [__colina_view('x'), __colina_view('y')];
+    return [__colina_view('x'), __colina_view('y'), __colina_view('id')];
 };
 // Tombstone: the only signal invalidating all old views after reallocation (handles cleared)
 globalThis.__colina_dead = (col, generation) => {
@@ -107,10 +108,29 @@ pub(crate) fn install_shim(ctx: &Ctx<'_>) -> Result<(), rquickjs::Error> {
     Ok(())
 }
 
+/// One row's entity id (the `engine.spawn` / `find` / `kill` encoding) in
+/// column order. `SpriteSoa` maps an entity to its row, so the reverse is one
+/// pass over the world; a row whose entity is no longer live keeps id 0 and
+/// is skipped by a script's rebind loop.
+fn row_ids(engine: &EngineWorld) -> Vec<f64> {
+    let sprites = engine.sprites();
+    let mut ids = vec![0.0; sprites.len()];
+    for entity in engine.world().iter_entities() {
+        let entity = entity.id();
+        if let Some(row) = sprites.row_of(entity) {
+            if let Some(id) = ids.get_mut(row as usize) {
+                *id = entity.to_bits() as i64 as f64;
+            }
+        }
+    }
+    ids
+}
+
 /// Native half of `engine.positions()`: lend (or reuse) and register views; view assembly is done
 /// by the shim's JS wrapper. No engine borrow is held across the lend steps (eval runs JS; nested
 /// callbacks could re-enter the RefCell). On failure, roll back via `restore_xy` with empty columns
-/// (the engine self-heals next tick), losing no column (review R1-2).
+/// (the engine self-heals next tick), losing no column (review R1-2). Three columns are lent: x, y
+/// and the entity id column.
 pub(crate) fn positions_impl(
     ctx: Ctx<'_>,
     engine: &Rc<RefCell<EngineWorld>>,
@@ -120,9 +140,11 @@ pub(crate) fn positions_impl(
         (eng.sprites().generation(), eng.sprites().lent())
     };
     if !lent {
-        let taken = {
+        let (taken, ids) = {
             let mut eng = engine.borrow_mut();
-            eng.api_soa_take_xy()
+            let ids = row_ids(&eng);
+            let taken = eng.api_soa_take_xy();
+            (taken, ids)
         };
         let Some((xv, yv)) = taken else {
             return Err(rquickjs::Exception::throw_message(
@@ -138,13 +160,17 @@ pub(crate) fn positions_impl(
             let ab_y = ArrayBuffer::from_source(ctx.clone(), F64Source(yv))?;
             ctx.globals().set("__colina_ab_tmp", ab_y)?;
             ctx.eval::<f64, _>(format!("globalThis.__colina_mkview('y', {gen})"))?;
+            let ab_id = ArrayBuffer::from_source(ctx.clone(), F64Source(ids))?;
+            ctx.globals().set("__colina_ab_tmp", ab_id)?;
+            ctx.eval::<f64, _>(format!("globalThis.__colina_mkview('id', {gen})"))?;
             Ok(())
         };
         if let Err(err) = lend() {
             let _ = ctx.catch();
             // Tombstone + engine rollback (empty columns self-heal next tick), then red-text rethrow.
-            let _ = ctx.eval::<f64, _>(format!("globalThis.__colina_dead('x', {gen})"));
-            let _ = ctx.eval::<f64, _>(format!("globalThis.__colina_dead('y', {gen})"));
+            for col in ["x", "y", "id"] {
+                let _ = ctx.eval::<f64, _>(format!("globalThis.__colina_dead('{col}', {gen})"));
+            }
             let _ = ctx.catch();
             engine
                 .borrow_mut()
@@ -214,9 +240,9 @@ pub(crate) fn write_lent_xy<'js>(
         .map_err(|need| format!("SoA write window too short (need {need})"))
 }
 
-/// Structural-change cleanup: detach x2 + tombstones (engine's new generation).
+/// Structural-change cleanup: detach x2 + id + tombstones (engine's new generation).
 pub(crate) fn detach_lent(js: &Ctx<'_>, new_gen: u64) -> Result<(), String> {
-    for col in ["x", "y"] {
+    for col in ["x", "y", "id"] {
         if let Ok(mut ab) = lent_ab(js, col) {
             ab.detach();
         }

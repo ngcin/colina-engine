@@ -38,9 +38,10 @@ use colina_engine::{
     UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 use glam::Vec2;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
+use colina_binding::app::{SaveRequest, SaveSlotInfo};
 use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS};
 use colina_render::TextureFilter;
 use colina_ui::{UiImage, UiImageRef};
@@ -78,6 +79,56 @@ fn to_js<T: Serialize>(value: &T) -> Option<JsValue> {
                 .serialize_large_number_types_as_bigints(true),
         )
         .ok()
+}
+
+/// A save body as a JS `Uint8Array`: the default serializer copies bytes into
+/// one instead of the JSON-compatible array of numbers, which a 32 MiB body
+/// would make a slow, memory-hungry round trip.
+struct SaveBytes<'a>(&'a [u8]);
+
+impl Serialize for SaveBytes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+/// One script save request as the editor's mirror receives it:
+/// `{type:"store",slot,label,bytes}` (bytes a `Uint8Array`) or
+/// `{type:"load",slot}`.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum SaveRequestJs<'a> {
+    Store {
+        slot: u32,
+        label: &'a str,
+        bytes: SaveBytes<'a>,
+    },
+    Load {
+        slot: u32,
+    },
+}
+
+/// One row of the editor-pushed slot table: `{slot,label}`.
+#[derive(Deserialize)]
+struct SaveSlotJs {
+    slot: u32,
+    label: String,
+}
+
+/// One save request in the editor's payload shape; `null` when it cannot be
+/// serialized (an unrepresentable request reads as no request, never a throw).
+fn save_request_to_js(request: &SaveRequest) -> JsValue {
+    let payload = match request {
+        SaveRequest::Store { slot, label, bytes } => SaveRequestJs::Store {
+            slot: *slot,
+            label,
+            bytes: SaveBytes(bytes),
+        },
+        SaveRequest::Load { slot } => SaveRequestJs::Load { slot: *slot },
+    };
+    payload
+        .serialize(&serde_wasm_bindgen::Serializer::new())
+        .unwrap_or(JsValue::NULL)
 }
 
 /// Script source of the running simulation. A play session evaluates the same
@@ -178,6 +229,13 @@ pub struct EngineHost {
     script_events: VecDeque<ScriptEvent>,
     /// Events the engine queue or this ring dropped since the last report/drain.
     script_events_dropped: u64,
+    /// Save requests the script queued, waiting for the host's frame drain.
+    save_requests: Vec<SaveRequest>,
+    /// The last slot table the editor pushed. A resume (Play entry, a loaded
+    /// world) builds a fresh save channel with an empty table, so the host
+    /// re-pushes this one after each advanced tick; the editor only sends it
+    /// when a write is confirmed.
+    save_slots: Vec<SaveSlotInfo>,
     /// Successful `set_script` calls (the first load included).
     script_applies: u64,
     /// Last failed `set_script` text; a host call, not a game throw.
@@ -275,6 +333,8 @@ async fn create_host_on(
         last_frame_ms: 0.0,
         script_events: VecDeque::new(),
         script_events_dropped: 0,
+        save_requests: Vec::new(),
+        save_slots: Vec::new(),
         script_applies: 0,
         script_error: None,
         script_metrics: ScriptMetrics::default(),
@@ -417,6 +477,11 @@ impl EngineHost {
         if !self.paused {
             self.sim.advance(dt.clamp(0.0, 0.1));
             self.frames += 1;
+            // A load applied at the tick boundary replaces the whole
+            // simulation, and a fresh save channel starts with an empty slot
+            // table. The host owns the last table the editor pushed, so it
+            // re-installs it before the script's next callbacks.
+            self.sim.set_save_slots(&self.save_slots);
         } else {
             // A paused document stands still: draw the current tick, never a
             // stale interpolation share. Authoring edits show up immediately.
@@ -433,6 +498,7 @@ impl EngineHost {
         // Host events are display data: take them after the sim step, before
         // the draw, so a future UI consumer sees one batch per frame.
         self.absorb_script_events();
+        self.absorb_save_requests();
 
         let sel = self.selected;
         let selection_ring = self.selection_ring;
@@ -1797,6 +1863,13 @@ impl EngineHost {
         }
     }
 
+    /// Move the save requests the script queued into the host's outbox. The
+    /// editor drains them after the frame and owns the disk side.
+    fn absorb_save_requests(&mut self) {
+        let requests = self.sim.take_save_requests();
+        self.save_requests.extend(requests);
+    }
+
     /// Start a play session. The authoring simulation is parked whole; the
     /// host then runs a snapshot of the authoring world in a fresh script
     /// context that evaluates the same script source without calling `init`
@@ -2287,6 +2360,47 @@ impl EngineHost {
             set("uv", js_sys::Float32Array::from(uv.as_slice()).into());
         });
         obj.into()
+    }
+
+    /// Take the script's save requests since the last call, oldest first:
+    /// `[{type:"store",slot,label,bytes:Uint8Array} | {type:"load",slot}]`.
+    /// The editor writes a store through the main process and fetches a load's
+    /// bytes the same way; the host never touches the disk.
+    pub fn drain_save_requests(&mut self) -> JsValue {
+        self.absorb_save_requests();
+        let requests: Vec<SaveRequest> = std::mem::take(&mut self.save_requests);
+        let array = js_sys::Array::new();
+        for request in &requests {
+            array.push(&save_request_to_js(request));
+        }
+        array.into()
+    }
+
+    /// Hand the bytes the editor read for `slot` to the simulation. The
+    /// binding decodes the container and checks the script digest; only a
+    /// clean pair is applied at the next tick boundary, and every failure is
+    /// red text with the world untouched. `false` = refused (already logged).
+    pub fn deliver_save_bytes(&mut self, slot: u32, bytes: Vec<u8>) -> bool {
+        self.sim.deliver_save_bytes(slot, &bytes)
+    }
+
+    /// Replace the host's save slot table (the display cache behind
+    /// `engine.save.list`): `[{slot,label}]`, as the main process confirmed
+    /// write acks. Malformed input is an English throw and leaves the table.
+    pub fn sync_save_slots(&mut self, slots: JsValue) -> Result<(), JsValue> {
+        let rows: Vec<SaveSlotJs> = serde_wasm_bindgen::from_value(slots)
+            .map_err(|error| JsValue::from_str(&format!("sync_save_slots: {error}")))?;
+        let mut table: Vec<SaveSlotInfo> = rows
+            .into_iter()
+            .map(|row| SaveSlotInfo {
+                slot: row.slot,
+                label: row.label,
+            })
+            .collect();
+        table.sort_by_key(|entry| entry.slot);
+        self.sim.set_save_slots(&table);
+        self.save_slots = table;
+        Ok(())
     }
 
     /// Take the `engine.log` lines the script wrote since the last call,
