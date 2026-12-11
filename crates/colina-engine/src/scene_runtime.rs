@@ -23,13 +23,15 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, UserFields,
+    Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene::{ResolvedScene, SceneWarning};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
+use crate::user::UserFieldEntries;
 
 /// Authoring identity of a scene-file node, carried by its live entity — the
 /// projection source for node tables and local handles.
@@ -93,7 +95,7 @@ pub fn spawn_resolved_scene(
     for node in &resolved.nodes {
         let loaded = load_node_state(&node.components, node.source_id);
         report.warnings.extend(loaded.warnings().iter().cloned());
-        let bundle = *loaded.bundle();
+        let bundle = loaded.bundle();
         // A hidden ancestor hides the whole subtree; the node's own eye state
         // is what the hierarchy shows, the derived flag is what drawing reads.
         let parent_hidden = node
@@ -142,6 +144,14 @@ pub fn spawn_resolved_scene(
         if let Some(collider) = bundle.collider {
             entity.insert(collider);
         }
+        // The user component is data-plane state: only a block that loaded at
+        // least one value attaches it, so an empty or degraded block leaves no
+        // component behind.
+        if let Some(fields) = &bundle.user_fields {
+            if !fields.entries.is_empty() {
+                entity.insert(fields.clone());
+            }
+        }
         if bundle.player {
             entity.insert(Player);
         }
@@ -176,8 +186,9 @@ pub fn spawn_resolved_scene(
     report
 }
 
-/// Runtime patch harvested from one node's authoring component map.
-#[derive(Clone, Copy, Default)]
+/// Runtime patch harvested from one node's authoring component map. Not
+/// `Copy`: the user-component block carries maps.
+#[derive(Clone, Default)]
 struct NodeBundle {
     local: LocalTransform,
     render_order: RenderOrder,
@@ -189,6 +200,7 @@ struct NodeBundle {
     sprite_texture: Option<SpriteTexture>,
     animator: Option<Animator>,
     collider: Option<Collider>,
+    user_fields: Option<UserFields>,
     player: bool,
     monster: bool,
     hitbox: bool,
@@ -232,6 +244,10 @@ const COLLIDER_ID: &str = "Collider";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
 const HITBOX_ID: &str = "Hitbox";
+/// Authoring id of the per-entity user-component block. It has its own load /
+/// export branch: the schema is dynamic, so it cannot live in the static
+/// [`COMPONENT_SPECS`] table.
+pub(crate) const USER_FIELDS_ID: &str = "UserFields";
 
 /// Every authoring component the loader understands, in the loader's own
 /// dispatch order.
@@ -352,6 +368,10 @@ pub(crate) enum LoadedState {
 pub(crate) struct LoadedNode {
     bundle: NodeBundle,
     states: BTreeMap<&'static str, LoadedState>,
+    /// The `"UserFields"` block as loaded, schema -> field -> value. `None`
+    /// when the file declared no block; a declared-but-degraded block is an
+    /// empty map. The exporter diffs live values against this copy.
+    user_fields: Option<UserFieldEntries>,
     warnings: Vec<SceneWarning>,
 }
 
@@ -362,6 +382,11 @@ impl LoadedNode {
 
     pub(crate) fn state(&self, id: &str) -> Option<&LoadedState> {
         self.states.get(id)
+    }
+
+    /// The loaded copy of the node's user-component block.
+    pub(crate) fn user_fields(&self) -> Option<&UserFieldEntries> {
+        self.user_fields.as_ref()
     }
 
     pub(crate) fn warnings(&self) -> &[SceneWarning] {
@@ -376,7 +401,34 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
     let mut states = BTreeMap::new();
     let mut warnings = Vec::new();
 
+    // The user-component block is schema-driven, so it has its own branch
+    // outside the static spec table. Any invalid leaf degrades the whole block
+    // to an empty map plus one warning (the loader cannot report per-field
+    // problems through the `Result<(), String>` apply shape); the file text is
+    // kept verbatim until the block is edited.
+    let mut user_fields = None;
+    if let Some(value) = components.get(USER_FIELDS_ID) {
+        let entries = match crate::user::parse_user_fields_block(value) {
+            Ok(entries) => entries,
+            Err(message) => {
+                warnings.push(SceneWarning::MalformedComponent {
+                    node,
+                    component: USER_FIELDS_ID.to_owned(),
+                    message,
+                });
+                BTreeMap::new()
+            }
+        };
+        bundle.user_fields = Some(UserFields {
+            entries: entries.clone(),
+        });
+        user_fields = Some(entries);
+    }
+
     for (component, value) in components {
+        if component == USER_FIELDS_ID {
+            continue;
+        }
         let Some(spec) = component_spec(component) else {
             warnings.push(SceneWarning::UnknownComponent {
                 node,
@@ -468,6 +520,7 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
     LoadedNode {
         bundle,
         states,
+        user_fields,
         warnings,
     }
 }
@@ -685,6 +738,10 @@ fn json_value(value: &FieldValue) -> Value {
             .unwrap_or(Value::Null),
         // JSON has no non-finite numbers; the host sees the null slot.
         FieldValue::F32(_) => Value::Null,
+        // A user-component number is already f64: its own shortest round-trip
+        // text is the canonical JSON form.
+        FieldValue::F64(number) if number.is_finite() => Value::from(*number),
+        FieldValue::F64(_) => Value::Null,
         FieldValue::Bool(value) => Value::from(*value),
         FieldValue::I32(value) => Value::from(*value),
         FieldValue::I16(value) => Value::from(*value),
@@ -1263,6 +1320,7 @@ pub(crate) fn parse_velocity(value: &Value) -> Result<Velocity, String> {
 mod tests {
     use super::*;
     use crate::component::{ComponentRegistry, FieldValue};
+    use crate::components::UserValue;
     use crate::identity::{AssetGuid, EntityHandle};
     use crate::scene::{PrefabLibrary, SceneFile};
     use crate::world::EngineWorld;
@@ -1453,5 +1511,121 @@ mod tests {
         assert_eq!(collider["half"], json!([8.0, 40.0]));
         assert!(collider.get("radius").is_none(), "{collider}");
         assert_eq!(collider["offset"], json!([0.0, 0.0]));
+    }
+
+    /// A one-node scene whose component map is `Transform` plus `user`, in
+    /// either the bare `"UserFields"` block form or an invalid shape.
+    fn user_scene(user: &str) -> String {
+        format!(
+            r#"{{
+                "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+                "nodes": [
+                    {{ "id": 1, "parent": null, "order": 0, "name": "Hero",
+                       "components": {{ "Transform": {{ "translation": [0, 0] }}{user} }} }}
+                ]
+            }}"#
+        )
+    }
+
+    fn load_user_scene(user: &str) -> (EngineWorld, Vec<String>) {
+        let mut world = EngineWorld::new();
+        let report = world
+            .spawn_scene_file(&user_scene(user), AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("the scene loads");
+        (world, report.warnings)
+    }
+
+    fn local_entity(world: &EngineWorld) -> Entity {
+        crate::pick::resolve_handle(world.world(), EntityHandle::Local(1)).expect("node 1 is live")
+    }
+
+    #[test]
+    fn scene_user_fields_load_every_kind_and_an_unknown_schema() {
+        let (world, warnings) = load_user_scene(
+            r#", "UserFields": {
+                "hero": { "score": 700, "tenth": 0.1, "alive": true, "name": "run" },
+                "undeclared": { "n": -0.0 }
+            }"#,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let entity = local_entity(&world);
+        let fields = world
+            .world()
+            .get::<UserFields>(entity)
+            .expect("the block attaches the component");
+        assert_eq!(fields.entries["hero"]["score"], UserValue::Number(700.0));
+        assert_eq!(fields.entries["hero"]["tenth"], UserValue::Number(0.1));
+        assert_eq!(fields.entries["hero"]["alive"], UserValue::Bool(true));
+        assert_eq!(
+            fields.entries["hero"]["name"],
+            UserValue::String("run".into())
+        );
+        assert!(
+            matches!(
+                fields.entries["undeclared"]["n"],
+                UserValue::Number(value) if value == 0.0 && !value.is_sign_negative()
+            ),
+            "a script-less schema still loads and -0 reads as +0"
+        );
+    }
+
+    #[test]
+    fn a_malformed_user_fields_block_degrades_whole_and_warns() {
+        let too_long_string = format!(r#"{{ "hero": {{ "name": "{}" }} }}"#, "x".repeat(1025));
+        let too_long_name = format!(r#"{{ "{}": {{ "n": 1 }} }}"#, "s".repeat(65));
+        let too_many_fields = format!(
+            "{{ \"hero\": {{ {} }} }}",
+            (0..65)
+                .map(|index| format!("\"f{index}\": 1"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for block in [
+            r#"{"hero": {"score": [700]}}"#,
+            r#"{"hero": {"score": {"n": 1}}}"#,
+            r#"{"hero": {"score": null}}"#,
+            r#"[]"#,
+            r#"{"hero": []}"#,
+            r#"{"": {"score": 1}}"#,
+            r#"{"hero": {"": 1}}"#,
+            &too_long_string,
+            &too_long_name,
+            &too_many_fields,
+        ] {
+            let user = format!(r#", "UserFields": {block}"#);
+            let (world, warnings) = load_user_scene(&user);
+            let entity = local_entity(&world);
+            assert!(
+                world.world().get::<UserFields>(entity).is_none(),
+                "{block} must degrade the whole block"
+            );
+            assert_eq!(warnings.len(), 1, "{block}: {warnings:?}");
+            assert!(
+                warnings[0].contains("UserFields"),
+                "{block} degrades with a UserFields warning: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_user_fields_enter_the_state_digest() {
+        let digest = |user: &str| {
+            crate::state_hash::state_hash(load_user_scene(user).0.world())
+                .expect("the scene world hashes")
+                .to_hex()
+        };
+        let without = digest("");
+        let with_one = digest(r#", "UserFields": {"hero": {"score": 1}}"#);
+        let with_two = digest(r#", "UserFields": {"hero": {"score": 2}}"#);
+        assert_ne!(
+            without, with_one,
+            "a scene-loaded block is simulation state"
+        );
+        assert_ne!(with_one, with_two, "a value change moves the digest");
+        assert_eq!(
+            with_one,
+            digest(r#", "UserFields": {"hero": {"score": 1}}"#),
+            "the same scene hashes bit for bit"
+        );
     }
 }

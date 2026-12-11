@@ -19,8 +19,11 @@
 use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
+use serde_json::Value;
 
 use crate::components::{UserFields, UserValue};
+use crate::identity::EntityHandle;
+use crate::pick::resolve_handle;
 use crate::script::script_entity;
 use crate::script_state::StateKind;
 use crate::world::EngineWorld;
@@ -37,6 +40,11 @@ pub const MAX_USER_NAME_BYTES: usize = 64;
 pub const MAX_USER_STRING_BYTES: usize = 1024;
 /// Longest declaration JSON accepted from a script, in bytes.
 pub const MAX_USER_DECLARE_BYTES: usize = 256 * 1024;
+
+/// One entity's user-component values: schema -> field -> value. Byte order is
+/// canonical, so the digest, the save and a host report never depend on
+/// attachment order.
+pub(crate) type UserFieldEntries = BTreeMap<Box<str>, BTreeMap<Box<str>, UserValue>>;
 
 /// One field of a declared schema: its kind and the default an attach fills.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,6 +198,70 @@ fn live_entity(world: &World, id: i64) -> Result<Entity, String> {
         return Err(format!("{id} is not a live entity"));
     }
     Ok(entity)
+}
+
+/// Parse one scene-file `"UserFields"` block: `schema -> field -> value`.
+///
+/// The block is external data: one bad field refuses the whole block with
+/// English text (the scene loader degrades it to an empty map plus a warning).
+/// A JSON number is stored as f64, a string must stay inside the string bound
+/// and every name inside the name bound; `-0` becomes `+0`, so a loaded value
+/// has the same form a script write produces.
+pub(crate) fn parse_user_fields_block(value: &Value) -> Result<UserFieldEntries, String> {
+    let schemas = value.as_object().ok_or_else(|| {
+        format!(
+            "\"UserFields\" must be an object of schemas, got {}",
+            json_kind(value)
+        )
+    })?;
+    if schemas.len() > MAX_ENTITY_SCHEMAS {
+        return Err(format!(
+            "\"UserFields\" carries {} schemas (limit {MAX_ENTITY_SCHEMAS})",
+            schemas.len()
+        ));
+    }
+    let mut entries = BTreeMap::new();
+    for (schema, fields) in schemas {
+        validate_user_name(schema).map_err(|error| format!("schema \"{schema}\": {error}"))?;
+        let fields = fields.as_object().ok_or_else(|| {
+            format!(
+                "schema \"{schema}\" must be an object of fields, got {}",
+                json_kind(fields)
+            )
+        })?;
+        if fields.len() > MAX_USER_FIELDS {
+            return Err(format!(
+                "schema \"{schema}\" carries {} fields (limit {MAX_USER_FIELDS})",
+                fields.len()
+            ));
+        }
+        let mut values = BTreeMap::new();
+        for (field, raw) in fields {
+            validate_user_name(field)
+                .map_err(|error| format!("field \"{schema}.{field}\": {error}"))?;
+            let value = match raw {
+                Value::Number(number) => {
+                    let number = number
+                        .as_f64()
+                        .ok_or_else(|| format!("field \"{schema}.{field}\" is not a number"))?;
+                    UserValue::Number(number)
+                }
+                Value::Bool(flag) => UserValue::Bool(*flag),
+                Value::String(text) => UserValue::String(text.as_str().into()),
+                other => {
+                    return Err(format!(
+                    "field \"{schema}.{field}\" is {}; use a finite number, a boolean or a string",
+                    json_kind(other)
+                ))
+                }
+            };
+            validate_user_value(field, &value)
+                .map_err(|error| format!("schema \"{schema}\": {error}"))?;
+            values.insert(field.as_str().into(), value.canonical());
+        }
+        entries.insert(schema.as_str().into(), values);
+    }
+    Ok(entries)
 }
 
 impl EngineWorld {
@@ -394,6 +466,68 @@ impl EngineWorld {
             .entries
             .get_mut(name)
             .ok_or_else(|| format!("entity {id} has no schema '{name}'"))?;
+        entry.insert(field.into(), value);
+        Ok(())
+    }
+
+    /// Read every user schema and field attached to one live entity, with each
+    /// value's kind. This is the data plane: `UserSchemas` is never consulted,
+    /// so a value loaded from a scene or kept after its declaration was
+    /// dropped stays visible. `None` when the handle names no live entity; a
+    /// live entity without user components reads an empty component.
+    pub fn user_fields(&self, handle: EntityHandle) -> Option<&UserFields> {
+        static EMPTY: UserFields = UserFields {
+            entries: BTreeMap::new(),
+        };
+        let entity = resolve_handle(self.world(), handle)?;
+        Some(self.world().get::<UserFields>(entity).unwrap_or(&EMPTY))
+    }
+
+    /// Write one user leaf through the authoring host: no declaration is
+    /// consulted and a missing schema entry is created. The value must be a
+    /// finite number, a boolean or a string inside the name, string and count
+    /// bounds; a refused write changes nothing.
+    pub fn set_user_field(
+        &mut self,
+        handle: EntityHandle,
+        schema: &str,
+        field: &str,
+        value: UserValue,
+    ) -> Result<(), String> {
+        validate_user_name(schema)?;
+        validate_user_name(field)?;
+        validate_user_value(field, &value)?;
+        let value = value.canonical();
+        let entity = resolve_handle(self.world(), handle)
+            .ok_or_else(|| format!("no live entity for handle \"{}\"", handle.to_text()))?;
+        let world = self.world_mut();
+        if world.get::<UserFields>(entity).is_none() {
+            world.entity_mut(entity).insert(UserFields::default());
+        }
+        let mut fields = world
+            .get_mut::<UserFields>(entity)
+            .expect("the component was just inserted");
+        let entry = match fields.entries.get_mut(schema) {
+            Some(entry) => entry,
+            None => {
+                if fields.entries.len() >= MAX_ENTITY_SCHEMAS {
+                    return Err(format!(
+                        "entity \"{}\" already has {MAX_ENTITY_SCHEMAS} user schemas",
+                        handle.to_text()
+                    ));
+                }
+                fields.entries.insert(schema.into(), BTreeMap::new());
+                fields
+                    .entries
+                    .get_mut(schema)
+                    .expect("the entry was just inserted")
+            }
+        };
+        if !entry.contains_key(field) && entry.len() >= MAX_USER_FIELDS {
+            return Err(format!(
+                "schema '{schema}' already has {MAX_USER_FIELDS} fields"
+            ));
+        }
         entry.insert(field.into(), value);
         Ok(())
     }
@@ -788,5 +922,103 @@ mod tests {
             .declare("bad", vec![("n".into(), number(f64::NAN))])
             .is_err());
         assert!(schemas.schemas.is_empty());
+    }
+
+    #[test]
+    fn the_data_plane_reads_and_writes_without_a_declaration() {
+        use crate::identity::EntityId;
+
+        let mut world = EngineWorld::new();
+        let entity = world.spawn_monster(1.0, 2.0);
+        let handle = EntityHandle::Runtime(EntityId::from_entity(entity));
+        assert!(
+            world.user_fields(handle).expect("live").entries.is_empty(),
+            "an entity without user components reads an empty component"
+        );
+
+        // No `set_user_schema` / `user_attach`: the inspector path creates both
+        // the schema entry and the component.
+        world
+            .set_user_field(handle, "hero", "score", number(0.1))
+            .expect("an undeclared schema and field are created");
+        assert_eq!(
+            world.user_fields(handle).expect("live").entries["hero"]["score"],
+            number(0.1),
+            "the f64 value keeps its precision"
+        );
+        world
+            .set_user_field(handle, "hero", "name", text("run"))
+            .expect("write");
+        world
+            .set_user_field(handle, "hero", "alive", UserValue::Bool(true))
+            .expect("write");
+        world
+            .set_user_field(handle, "cold", "zero", number(-0.0))
+            .expect("write");
+        let fields = world.user_fields(handle).expect("live");
+        assert!(matches!(
+            fields.entries["cold"]["zero"],
+            UserValue::Number(value) if value == 0.0 && !value.is_sign_negative()
+        ));
+
+        // A refused write is atomic.
+        let before = world.world().get::<UserFields>(entity).cloned();
+        for bad in [
+            number(f64::NAN),
+            number(f64::INFINITY),
+            text(&"x".repeat(MAX_USER_STRING_BYTES + 1)),
+        ] {
+            assert!(
+                world.set_user_field(handle, "hero", "score", bad).is_err(),
+                "an invalid value is refused"
+            );
+        }
+        assert!(world
+            .set_user_field(
+                handle,
+                "hero",
+                &"f".repeat(MAX_USER_NAME_BYTES + 1),
+                number(1.0)
+            )
+            .is_err());
+        assert!(world
+            .set_user_field(handle, "", "score", number(1.0))
+            .is_err());
+        assert_eq!(
+            world.world().get::<UserFields>(entity).cloned(),
+            before,
+            "a refused write changes nothing"
+        );
+
+        // The caps keep a scene-written component saveable.
+        let capped = world.spawn_monster(3.0, 4.0);
+        let capped = EntityHandle::Runtime(EntityId::from_entity(capped));
+        for index in 0..MAX_ENTITY_SCHEMAS {
+            world
+                .set_user_field(capped, &format!("s{index}"), "n", number(1.0))
+                .expect("the eighth schema fits");
+        }
+        assert!(world
+            .set_user_field(capped, "overflow", "n", number(1.0))
+            .is_err());
+        for index in 1..MAX_USER_FIELDS {
+            world
+                .set_user_field(capped, "s0", &format!("f{index}"), number(1.0))
+                .expect("the field limit itself fits");
+        }
+        assert!(world
+            .set_user_field(capped, "s0", "overflow", number(1.0))
+            .is_err());
+        world
+            .set_user_field(capped, "s0", "f1", number(2.0))
+            .expect("overwriting a present field is not a new one");
+
+        // Dead and unknown handles are errors, and the read answers `None`.
+        assert!(world.user_fields(EntityHandle::Local(9)).is_none());
+        world.kill(entity.to_bits() as i64);
+        assert!(world.user_fields(handle).is_none());
+        assert!(world
+            .set_user_field(handle, "hero", "score", number(1.0))
+            .is_err());
     }
 }

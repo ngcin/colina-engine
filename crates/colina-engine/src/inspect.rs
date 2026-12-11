@@ -14,6 +14,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::component::{ComponentCategory, ComponentRegistry, FieldKind, FieldSchema, FieldValue};
+use crate::components::{UserFields, UserValue};
 use crate::identity::{EntityHandle, EntityId, OrderSerial};
 use crate::layers::LAYERS;
 use crate::pick;
@@ -52,6 +53,22 @@ pub struct ComponentValues {
     /// Leaf path (`"translation.x"`) -> value; the outer `null` is the host's
     /// absent-value slot (a non-finite float serializes as `null`).
     pub fields: BTreeMap<String, Option<FieldValue>>,
+}
+
+/// One field of a user component as a host reads it: the value's kind word
+/// (`number` / `boolean` / `string`, the script kind ids) and the bare value.
+#[derive(Serialize)]
+pub struct UserFieldValues {
+    pub kind: &'static str,
+    pub value: FieldValue,
+}
+
+/// One user schema attached to a live entity; `fields` keeps the component's
+/// byte order.
+#[derive(Serialize)]
+pub struct UserSchemaValues {
+    pub schema: String,
+    pub fields: BTreeMap<String, UserFieldValues>,
 }
 
 /// Serialization-failure fallback: an empty node table.
@@ -195,6 +212,35 @@ pub fn entity_components_json(
 ) -> Option<String> {
     let components = entity_components(world, registry, handle)?;
     Some(serde_json::to_string(&components).unwrap_or_else(|_| "[]".to_owned()))
+}
+
+/// JSON form of one entity's user components for the Inspector:
+/// `[{"schema":"hero","fields":{"score":{"kind":"number","value":700.0}}}]`.
+/// Schemas and fields keep the component's `BTreeMap` byte order (the maps are
+/// serialized directly); an entity without user components reads `[]`.
+pub fn user_fields_json(fields: &UserFields) -> String {
+    let payload: Vec<UserSchemaValues> = fields
+        .entries
+        .iter()
+        .map(|(schema, entries)| UserSchemaValues {
+            schema: schema.to_string(),
+            fields: entries
+                .iter()
+                .map(|(field, value)| (field.to_string(), user_field_value(value)))
+                .collect(),
+        })
+        .collect();
+    serde_json::to_string(&payload).unwrap_or_else(|_| "[]".to_owned())
+}
+
+fn user_field_value(value: &UserValue) -> UserFieldValues {
+    let kind = value.kind().as_str();
+    let value = match value {
+        UserValue::Number(number) => FieldValue::F64(*number),
+        UserValue::Bool(flag) => FieldValue::Bool(*flag),
+        UserValue::String(text) => FieldValue::String(text.to_string()),
+    };
+    UserFieldValues { kind, value }
 }
 
 /// JSON form of a scene load that succeeded: `{"ok":true,"nodes":<n>,"warnings":[…]}`.

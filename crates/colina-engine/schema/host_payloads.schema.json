@@ -137,6 +137,11 @@
           "type": "number"
         },
         {
+          "description": "A user-component number; `f32` would narrow a stored `f64` value.",
+          "format": "double",
+          "type": "number"
+        },
+        {
           "type": "boolean"
         },
         {

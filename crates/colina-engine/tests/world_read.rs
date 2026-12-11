@@ -8,7 +8,7 @@ use colina_engine::pick::resolve_handle;
 use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     inspect, AssetGuid, ComponentValues, EngineWorld, EntityHandle, EntityId, FieldValue, NodeRow,
-    SceneError, SceneLoadReport,
+    SceneError, SceneLoadReport, UserValue,
 };
 use serde_json::{json, Value};
 
@@ -520,4 +520,42 @@ fn load_error_json_round_trips() {
         inspect::load_error_json(&SceneError::UnsupportedVersion(7)),
         r#"{"ok":false,"error":"unsupported scene version 7"}"#
     );
+}
+
+#[test]
+fn user_fields_payload_orders_by_bytes_and_round_trips_f64() {
+    let mut world = EngineWorld::new();
+    load_sample(&mut world);
+    let handle = EntityHandle::Local(5);
+    world
+        .set_user_field(handle, "zeta", "b", UserValue::String("run".into()))
+        .expect("a string leaf writes");
+    world
+        .set_user_field(handle, "alpha", "z", UserValue::Bool(true))
+        .expect("a boolean leaf writes");
+    world
+        .set_user_field(handle, "alpha", "a", UserValue::Number(0.1))
+        .expect("a number leaf writes");
+
+    let text = inspect::user_fields_json(world.user_fields(handle).expect("the node is live"));
+    assert_eq!(
+        text,
+        r#"[{"schema":"alpha","fields":{"a":{"kind":"number","value":0.1},"z":{"kind":"boolean","value":true}}},{"schema":"zeta","fields":{"b":{"kind":"string","value":"run"}}}]"#,
+        "schema and field order are the component's byte order, kind and value travel together"
+    );
+    let parsed: Value = serde_json::from_str(&text).expect("the payload is JSON");
+    assert_eq!(
+        parsed[0]["fields"]["a"]["value"].as_f64(),
+        Some(0.1),
+        "the f64 value survives the payload"
+    );
+    assert_eq!(parsed[0]["fields"]["a"]["kind"], json!("number"));
+
+    // A live entity without user components reads an empty list.
+    assert_eq!(
+        inspect::user_fields_json(world.user_fields(EntityHandle::Local(2)).expect("live")),
+        "[]"
+    );
+    // An unlive handle reads nothing at all.
+    assert!(world.user_fields(EntityHandle::Local(99)).is_none());
 }

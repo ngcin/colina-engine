@@ -48,7 +48,7 @@ use colina_ui::{UiImage, UiImageRef};
 
 use crate::camera_state::{fit_from_code, CameraState};
 use crate::clip_state::ClipState;
-use crate::field_value::{to_field_value, LeafInput};
+use crate::field_value::{to_field_value, to_user_value, LeafInput};
 use crate::limits;
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
@@ -667,6 +667,21 @@ impl EngineHost {
         inspect::entity_components_json(engine.world(), &self.registry, handle)
     }
 
+    /// User components of one live entity as JSON text for the Inspector:
+    /// `[{"schema":"hero","fields":{"score":{"kind":"number","value":700.0}}}]`,
+    /// schema and field order straight from the component's byte order.
+    /// `None` when the arguments name no handle or no live entity; an entity
+    /// without user components reads `[]`.
+    pub fn entity_user_fields(
+        &self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+    ) -> Option<String> {
+        let handle = handle_from_args(local_id, entity_id)?;
+        let engine = self.sim.engine.borrow();
+        engine.user_fields(handle).map(inspect::user_fields_json)
+    }
+
     /// Make the entity behind a handle the current selection, without a hit
     /// test (a hierarchy row click, or a host restoring a saved selection).
     /// Exactly one of the two slots names the handle; returns the selection
@@ -708,6 +723,32 @@ impl EngineHost {
     ) -> Result<(), JsValue> {
         self.require_authoring("set_component_field")?;
         self.write_component_field(local_id, entity_id, component, field, value)
+    }
+
+    /// Write one field of a user component on the entity behind a handle. The
+    /// JS value's shape picks the kind (number / boolean / string); the name,
+    /// value and count bounds are the engine data plane's, so a refused write
+    /// changes nothing and reads as English text. Refused while a play session
+    /// runs, like every authoring edit.
+    pub fn set_user_field(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        schema: &str,
+        field: &str,
+        value: &JsValue,
+    ) -> Result<(), JsValue> {
+        self.require_authoring("set_user_field")?;
+        let handle = required_handle(local_id, entity_id)?;
+        let value =
+            to_user_value(leaf_input(value)).map_err(|message| JsValue::from_str(&message))?;
+        let outcome = self
+            .sim
+            .engine
+            .borrow_mut()
+            .set_user_field(handle, schema, field, value)
+            .map_err(EditError::Write);
+        self.after_edit(outcome)
     }
 
     /// Write one writable leaf of a component on an entity of the running

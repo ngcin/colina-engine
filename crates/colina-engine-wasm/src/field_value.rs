@@ -7,6 +7,7 @@
 //! returns as red text; nothing here panics.
 
 use colina_engine::component::{FieldKind, FieldValue};
+use colina_engine::components::UserValue;
 
 /// A host value reduced to the shapes one field write can carry. Everything
 /// else keeps a short label so the rejection can name what arrived.
@@ -61,6 +62,24 @@ pub(crate) fn to_field_value(kind: FieldKind, input: LeafInput) -> Result<FieldV
             "field kind \"vec2\" has no writable leaf: write one axis (\"<name>.x\" / \"<name>.y\")"
                 .to_owned(),
         ),
+    }
+}
+
+/// Convert one host input to a user-component value. The JS shape picks the
+/// kind: a number (finite), a boolean or a string. The name, string-length and
+/// count bounds are the engine data plane's, applied when the write lands.
+pub(crate) fn to_user_value(input: LeafInput) -> Result<UserValue, String> {
+    match input {
+        LeafInput::Number(value) if value.is_finite() => Ok(UserValue::Number(value)),
+        LeafInput::Number(value) => Err(format!(
+            "a user field number must be finite, got {}",
+            number_text(value)
+        )),
+        LeafInput::Bool(value) => Ok(UserValue::Bool(value)),
+        LeafInput::String(value) => Ok(UserValue::String(value.into_boxed_str())),
+        LeafInput::Other(label) => Err(format!(
+            "a user field takes a finite number, a boolean or a string, got {label}"
+        )),
     }
 }
 
@@ -332,5 +351,34 @@ mod tests {
                 expected: Err("no writable leaf"),
             },
         ]);
+    }
+
+    #[test]
+    fn user_values_take_the_input_kind_and_reject_the_rest() {
+        assert_eq!(
+            to_user_value(LeafInput::Number(0.1)),
+            Ok(UserValue::Number(0.1)),
+            "a user number keeps its f64 precision"
+        );
+        assert_eq!(
+            to_user_value(LeafInput::Bool(true)),
+            Ok(UserValue::Bool(true))
+        );
+        assert_eq!(
+            to_user_value(LeafInput::String("run".to_owned())),
+            Ok(UserValue::String("run".into()))
+        );
+        for (input, fragment) in [
+            (LeafInput::Number(f64::NAN), "must be finite"),
+            (LeafInput::Number(f64::INFINITY), "must be finite"),
+            (LeafInput::Other("null"), "got null"),
+            (LeafInput::Other("an array"), "got an array"),
+        ] {
+            let message = to_user_value(input).expect_err("the input must be rejected");
+            assert!(
+                message.contains(fragment),
+                "rejection {message:?} should contain {fragment:?}"
+            );
+        }
     }
 }

@@ -405,6 +405,8 @@ fn ordered_puts_categories_first_then_ids() {
 fn value_kind(value: &FieldValue) -> FieldKind {
     match value {
         FieldValue::F32(_) => FieldKind::F32,
+        // No builtin read produces a user-component number.
+        FieldValue::F64(_) => panic!("a builtin read must not produce an f64 leaf"),
         FieldValue::Bool(_) => FieldKind::Bool,
         FieldValue::I32(_) => FieldKind::I32,
         FieldValue::I16(_) => FieldKind::I16,
@@ -603,6 +605,11 @@ fn field_values_serialize_to_json_scalars() {
         json!(1.5)
     );
     assert_eq!(
+        serde_json::to_value(FieldValue::F64(0.1)).expect("finite f64 serializes"),
+        json!(0.1),
+        "a user number keeps its f64 precision"
+    );
+    assert_eq!(
         serde_json::to_value(FieldValue::Bool(false)).expect("bool serializes"),
         json!(false)
     );
@@ -625,6 +632,13 @@ fn field_values_serialize_to_json_scalars() {
     for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(
             serde_json::to_value(FieldValue::F32(value)).expect("non-finite float serializes"),
+            Value::Null,
+            "{value} has no JSON number"
+        );
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            serde_json::to_value(FieldValue::F64(value)).expect("non-finite f64 serializes"),
             Value::Null,
             "{value} has no JSON number"
         );
