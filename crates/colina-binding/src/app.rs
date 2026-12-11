@@ -325,6 +325,10 @@ impl AppSim {
         if was_lent {
             self.detach_lent_columns();
         }
+        // A world accepted against the old script belongs to it; the new
+        // script must not apply it at the next tick (it is dropped here
+        // instead of surfacing as a digest-mismatch red line a tick later).
+        self.save.borrow_mut().pending_deliver = None;
         self.vm = Some(new_vm);
         self.fuse.reset();
         Ok(())

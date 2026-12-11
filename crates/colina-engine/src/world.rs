@@ -404,11 +404,17 @@ impl EngineWorld {
     /// Re-spawn one deleted authoring subtree from the export base, keeping its
     /// node ids, component values, prefab reference and sibling order. The id
     /// must exist in the source document and be free in the live world.
-    pub fn restore_node(&mut self, handle: EntityHandle) -> Result<SceneLoadReport, EditError> {
+    /// `prefabs` expands the rows' prefab references; a missing target degrades
+    /// to a placeholder like a scene load does.
+    pub fn restore_node(
+        &mut self,
+        handle: EntityHandle,
+        prefabs: &PrefabLibrary,
+    ) -> Result<SceneLoadReport, EditError> {
         let EntityHandle::Local(root_id) = handle else {
             return Err(EditError::NoLiveEntity(handle));
         };
-        if resolve_handle(self.world(), handle).is_some() {
+        if resolve_handle_in(self.world(), self.scene_asset, handle).is_some() {
             return Err(EditError::NodeIdInUse(root_id));
         }
         let source = self.scene_source.as_ref().ok_or_else(|| {
@@ -424,10 +430,12 @@ impl EngineWorld {
 
         // The restored subtree keeps the source rows as they were; the root
         // becomes a root row in the temporary file and is reattached to its
-        // live parent after spawning.
+        // live parent after spawning. Only rows the open file declares count:
+        // a prefab-internal node that shares an id must not block the restore.
         let ids = source_subtree_ids(source, root_id);
         for id in &ids {
-            if resolve_handle(self.world(), EntityHandle::Local(*id)).is_some() {
+            if resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(*id)).is_some()
+            {
                 return Err(EditError::NodeIdInUse(*id));
             }
         }
@@ -449,7 +457,7 @@ impl EngineWorld {
             .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
 
         let resolved = file
-            .resolve(self.scene_asset, &PrefabLibrary::new())
+            .resolve(self.scene_asset, prefabs)
             .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
         let spawned = self.spawn_resolved_scene(&resolved);
         self.observe_local_id(max_id.saturating_add(1));

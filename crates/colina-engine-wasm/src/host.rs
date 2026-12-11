@@ -934,7 +934,7 @@ impl EngineHost {
             .sim
             .engine
             .borrow_mut()
-            .restore_node(handle)
+            .restore_node(handle, &PrefabLibrary::new())
             .map(|_| ());
         self.after_edit(outcome)
     }

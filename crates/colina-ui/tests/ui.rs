@@ -419,6 +419,46 @@ fn labels_are_measured_and_wrap_in_the_width_they_are_given() {
 }
 
 #[test]
+fn a_wrapped_label_far_from_the_origin_wraps_in_its_own_width() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "width": 200, "height": 100, "direction": "column",
+            "padding": [0, 0, 0, 120]
+        }),
+    );
+    add_label(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({ "width": 40, "px": 10, "lineHeight": 1, "wrap": true }),
+        "abcdefgh",
+    );
+    let mut text = FakeText::new();
+    let quads = paint(&mut tree, &mut text);
+    assert_eq!(
+        tree.rect(UiNode(2)),
+        Some([120.0, 0.0, 40.0, 20.0]),
+        "the measured height counts two lines in the full label width"
+    );
+    assert_eq!(quads.len(), 8);
+    for (index, quad) in quads.iter().enumerate() {
+        let line = (index / 4) as f32 * 10.0;
+        assert_eq!(quad.rect[1], line, "glyph {index} starts its line");
+        assert_eq!(quad.rect[3], line + 10.0, "glyph {index} fills its line");
+        assert!(
+            quad.rect[0] >= 120.0 && quad.rect[2] <= 160.0,
+            "glyph {index} stays in the content box, got {:?}",
+            quad.rect
+        );
+    }
+}
+
+#[test]
 fn a_dirty_tree_is_measured_once_per_layout_at_most() {
     let mut tree = UiTree::new();
     tree.set_viewport(200.0, 100.0);

@@ -5,13 +5,15 @@
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::world::{EntityRef, EntityWorldMut, World};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use colina_engine::component::{
     ComponentCategory, ComponentDescriptor, ComponentRegistry, FieldKind, FieldSchema, FieldValue,
 };
-use colina_engine::pick::resolve_handle;
-use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind};
+use colina_engine::pick::{resolve_handle, resolve_handle_in};
+use colina_engine::scene::{
+    PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, MAX_RESOLVED_NODES,
+};
 use colina_engine::{
     inspect, state_hash, AssetGuid, ComponentValues, EditError, EngineWorld, EntityHandle,
     EntityId, GlobalTransform, LocalTransform, NewNode, NodeRow, SceneNodeMeta, StateDigest,
@@ -1207,7 +1209,9 @@ fn despawn_tombstones_source_rows_and_restore_brings_the_subtree_back() {
     assert!(resolve_handle(world.world(), EntityHandle::Local(5)).is_none());
 
     // Undo before any save: the source document still declares the subtree.
-    world.restore_node(arena).expect("the subtree restores");
+    world
+        .restore_node(arena, &PrefabLibrary::new())
+        .expect("the subtree restores");
     assert!(resolve_handle(world.world(), arena).is_some());
     assert_eq!(
         f32_leaf(&world, &registry, arena, "Transform", "scale.x"),
@@ -1387,12 +1391,137 @@ fn restore_recomputes_the_restored_subtrees_globals() {
         .despawn_node(EntityHandle::Local(2))
         .expect("the arena subtree despawns");
     world
-        .restore_node(EntityHandle::Local(2))
+        .restore_node(EntityHandle::Local(2), &PrefabLibrary::new())
         .expect("the arena subtree restores");
     let after = global_position(&world, turret);
     assert!(
         (after.0 - before.0).abs() < 1e-3 && (after.1 - before.1).abs() < 1e-3,
         "the restored child sits where it did: {after:?} vs {before:?}"
+    );
+}
+
+#[test]
+fn restore_expands_a_prefab_instance_from_the_library() {
+    let registry = ComponentRegistry::with_builtins();
+    let (library, prefab_guid) = prefab_library();
+    let scene = format!(
+        concat!(
+            r#"{{"format":"colina","version":1,"kind":"scene","next_local_id":4,"#,
+            r#""nodes":["#,
+            r#"{{"id":3,"parent":null,"order":0,"name":"Instance","components":{{}},"#,
+            r#""prefab":{{"guid":"{guid}"}}}}]}}"#,
+        ),
+        guid = prefab_guid,
+    );
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(&scene, AssetGuid::nil(), &library)
+        .expect("the scene loads");
+    world
+        .despawn_node(EntityHandle::Local(3))
+        .expect("the instance despawns");
+    let report = world
+        .restore_node(EntityHandle::Local(3), &library)
+        .expect("the instance restores");
+    assert_eq!(report.nodes, 2, "the prefab root and its child come back");
+    assert_eq!(
+        f32_leaf(
+            &world,
+            &registry,
+            EntityHandle::Local(2),
+            "Transform",
+            "translation.x"
+        ),
+        3.0,
+        "the restored instance holds the prefab child, not a placeholder"
+    );
+}
+
+#[test]
+fn restore_of_a_scene_row_ignores_a_prefab_child_with_the_same_id() {
+    let (library, prefab_guid) = prefab_library();
+    let scene = format!(
+        concat!(
+            r#"{{"format":"colina","version":1,"kind":"scene","next_local_id":4,"#,
+            r#""nodes":["#,
+            r#"{{"id":1,"parent":null,"order":0,"name":"Keep","components":{{}}}},"#,
+            r#"{{"id":2,"parent":null,"order":1,"name":"Arena","components":{{}}}},"#,
+            r#"{{"id":3,"parent":null,"order":2,"name":"Instance","components":{{}},"#,
+            r#""prefab":{{"guid":"{guid}"}}}}]}}"#,
+        ),
+        guid = prefab_guid,
+    );
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(&scene, AssetGuid::nil(), &library)
+        .expect("the scene loads");
+    let entity = resolve_handle_in(world.world(), AssetGuid::nil(), EntityHandle::Local(2))
+        .expect("the scene row 2 is live");
+    // Despawn through the entity: the id-only lookup is ambiguous while the
+    // prefab child that also declares id 2 is alive.
+    world
+        .despawn_node(EntityHandle::Runtime(EntityId::from_entity(entity)))
+        .expect("the scene row despawns");
+    assert!(
+        resolve_handle(world.world(), EntityHandle::Local(2)).is_some(),
+        "the prefab child still holds id 2"
+    );
+    world
+        .restore_node(EntityHandle::Local(2), &library)
+        .expect("the scene row restores despite the prefab child id");
+    assert!(
+        resolve_handle_in(world.world(), AssetGuid::nil(), EntityHandle::Local(2)).is_some(),
+        "the restored row is the scene's own node again"
+    );
+}
+
+#[test]
+fn branchy_prefab_expansion_stops_at_the_resolved_node_limit() {
+    const LEVELS: usize = 18;
+    let guids: Vec<AssetGuid> = (0..=LEVELS)
+        .map(|level| {
+            AssetGuid::from_u128(0x018f_0000_0000_7000_8000_0000_0000_0001 + level as u128)
+        })
+        .collect();
+    let mut library = PrefabLibrary::new();
+    for level in 0..LEVELS {
+        let mut prefab = SceneFile::new(SceneKind::Prefab);
+        let root = prefab.add_root(format!("Root{level}"));
+        for side in 0..2 {
+            let child = prefab.add_child(root, format!("Branch{level}-{side}"));
+            prefab.node_mut(child).expect("the child row exists").prefab = Some(PrefabRef {
+                guid: guids[level + 1],
+                overrides: Vec::new(),
+                extra: Map::new(),
+            });
+        }
+        library
+            .insert(guids[level], prefab)
+            .expect("the branching prefab registers");
+    }
+    let mut leaf = SceneFile::new(SceneKind::Prefab);
+    leaf.add_root("Leaf");
+    library
+        .insert(guids[LEVELS], leaf)
+        .expect("the leaf prefab registers");
+
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    let root = scene.add_root("Root");
+    scene.node_mut(root).expect("the root row exists").prefab = Some(PrefabRef {
+        guid: guids[0],
+        overrides: Vec::new(),
+        extra: Map::new(),
+    });
+
+    let errors = scene
+        .resolve(AssetGuid::nil(), &library)
+        .expect_err("the branch count would exceed the node budget");
+    assert_eq!(
+        errors,
+        vec![SceneError::TooManyNodes {
+            limit: MAX_RESOLVED_NODES
+        }],
+        "the expansion stops at the budget instead of growing exponentially"
     );
 }
 
@@ -1509,7 +1638,7 @@ fn export_is_pure_until_commit() {
     assert!(file.node(2).is_none(), "the export drops the tombstone");
     // The export alone did not move the base, so undo still restores.
     world
-        .restore_node(arena)
+        .restore_node(arena, &PrefabLibrary::new())
         .expect("the old base still declares the row");
     world.despawn_node(arena).expect("the arena despawns again");
     let text = world
@@ -1519,7 +1648,7 @@ fn export_is_pure_until_commit() {
         .commit_scene_text(&text)
         .expect("the written text commits");
     assert!(
-        world.restore_node(arena).is_err(),
+        world.restore_node(arena, &PrefabLibrary::new()).is_err(),
         "the committed base dropped the row"
     );
 }
@@ -1607,6 +1736,6 @@ fn a_bad_commit_keeps_the_old_export_base() {
         .expect("the arena despawns");
     assert!(world.commit_scene_text("{").is_err());
     world
-        .restore_node(EntityHandle::Local(2))
+        .restore_node(EntityHandle::Local(2), &PrefabLibrary::new())
         .expect("the old base still declares the row");
 }

@@ -29,6 +29,11 @@ pub const MAX_SCENE_DEPTH: usize = 256;
 /// [`SceneWarning::ResolveDepthExceeded`] warning.
 pub const MAX_RESOLVED_DEPTH: usize = 512;
 
+/// Most nodes one [`SceneFile::resolve`] may expand to, prefab expansion
+/// included. A branching prefab graph could otherwise grow exponentially;
+/// past this limit the resolve fails with [`SceneError::TooManyNodes`].
+pub const MAX_RESOLVED_NODES: usize = 65_536;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneKind {
@@ -321,7 +326,11 @@ impl SceneFile {
         let mut roots = Vec::new();
         for &root_id in index.roots() {
             if let Some(root) = index.node(root_id) {
-                roots.push(resolver.expand_declared(scene_guid, &index, root, None, &[], 0));
+                roots.push(
+                    resolver
+                        .expand_declared(scene_guid, &index, root, None, &[], 0)
+                        .map_err(|error| vec![error])?,
+                );
             }
         }
 
@@ -614,6 +623,10 @@ pub enum SceneError {
         node: u32,
         depth: usize,
     },
+    /// Prefab expansion would produce more than [`MAX_RESOLVED_NODES`] nodes.
+    TooManyNodes {
+        limit: usize,
+    },
     NextLocalIdTooSmall {
         next_local_id: u32,
         max_id: u32,
@@ -653,6 +666,9 @@ impl fmt::Display for SceneError {
                 f,
                 "node {node}: parent chain depth {depth} exceeds the limit of {MAX_SCENE_DEPTH}"
             ),
+            SceneError::TooManyNodes { limit } => {
+                write!(f, "scene expansion exceeded the limit of {limit} nodes")
+            }
             SceneError::NextLocalIdTooSmall {
                 next_local_id,
                 max_id,
@@ -769,10 +785,15 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    fn alloc_local_id(&mut self) -> u32 {
+    fn alloc_local_id(&mut self) -> Result<u32, SceneError> {
+        if self.nodes.len() >= MAX_RESOLVED_NODES {
+            return Err(SceneError::TooManyNodes {
+                limit: MAX_RESOLVED_NODES,
+            });
+        }
         let local_id = self.next_local_id;
         self.next_local_id = self.next_local_id.saturating_add(1);
-        local_id
+        Ok(local_id)
     }
 
     fn node_mut(&mut self, local_id: u32) -> Option<&mut ResolvedNode> {
@@ -787,7 +808,8 @@ impl Resolver<'_> {
     ///
     /// `depth` counts expansion nesting. At [`MAX_RESOLVED_DEPTH`] the node
     /// degrades to one placeholder and its subtree is skipped, so hostile
-    /// nesting cannot exhaust the call stack.
+    /// nesting cannot exhaust the call stack. Past [`MAX_RESOLVED_NODES`] the
+    /// expansion stops with [`SceneError::TooManyNodes`] instead of growing.
     fn expand_declared(
         &mut self,
         file_guid: AssetGuid,
@@ -796,20 +818,20 @@ impl Resolver<'_> {
         parent: Option<u32>,
         chain: &[AssetGuid],
         depth: usize,
-    ) -> u32 {
+    ) -> Result<u32, SceneError> {
         if depth >= MAX_RESOLVED_DEPTH {
-            let local_id = self.push_placeholder(file_guid, node, parent, chain);
+            let local_id = self.push_placeholder(file_guid, node, parent, chain)?;
             self.warnings.push(SceneWarning::ResolveDepthExceeded {
                 node: node.id,
                 depth,
             });
-            return local_id;
+            return Ok(local_id);
         }
         if node.prefab.is_some() {
             return self.expand_instance(file_guid, index, node, parent, chain, depth);
         }
 
-        let local_id = self.alloc_local_id();
+        let local_id = self.alloc_local_id()?;
         self.nodes.push(ResolvedNode {
             local_id,
             source_id: node.id,
@@ -822,8 +844,8 @@ impl Resolver<'_> {
             components: node.components.clone(),
             prefab_path: chain.to_vec(),
         });
-        self.expand_declared_children(file_guid, index, node, local_id, chain, depth);
-        local_id
+        self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+        Ok(local_id)
     }
 
     fn expand_declared_children(
@@ -834,7 +856,7 @@ impl Resolver<'_> {
         parent_local: u32,
         chain: &[AssetGuid],
         depth: usize,
-    ) {
+    ) -> Result<(), SceneError> {
         for &child_id in index.children_of(node.id) {
             if let Some(child) = index.node(child_id) {
                 self.expand_declared(
@@ -844,9 +866,10 @@ impl Resolver<'_> {
                     Some(parent_local),
                     chain,
                     depth + 1,
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     /// A node whose prefab cannot be expanded stays as one placeholder node;
@@ -857,8 +880,8 @@ impl Resolver<'_> {
         node: &SceneNode,
         parent: Option<u32>,
         chain: &[AssetGuid],
-    ) -> u32 {
-        let local_id = self.alloc_local_id();
+    ) -> Result<u32, SceneError> {
+        let local_id = self.alloc_local_id()?;
         self.nodes.push(ResolvedNode {
             local_id,
             source_id: node.id,
@@ -871,7 +894,7 @@ impl Resolver<'_> {
             components: node.components.clone(),
             prefab_path: chain.to_vec(),
         });
-        local_id
+        Ok(local_id)
     }
 
     fn expand_instance(
@@ -882,7 +905,7 @@ impl Resolver<'_> {
         parent: Option<u32>,
         chain: &[AssetGuid],
         depth: usize,
-    ) -> u32 {
+    ) -> Result<u32, SceneError> {
         let Some(prefab_ref) = node.prefab.as_ref() else {
             return self.expand_declared(file_guid, index, node, parent, chain, depth);
         };
@@ -891,26 +914,26 @@ impl Resolver<'_> {
         // A guid already on the chain would recurse forever: stop at one
         // placeholder and keep the explicit children of the instance.
         if chain.contains(&target) {
-            let local_id = self.push_placeholder(file_guid, node, parent, chain);
+            let local_id = self.push_placeholder(file_guid, node, parent, chain)?;
             self.warnings.push(SceneWarning::PrefabCycle {
                 guid: target,
                 node: node.id,
             });
-            self.expand_declared_children(file_guid, index, node, local_id, chain, depth);
-            return local_id;
+            self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            return Ok(local_id);
         }
 
         // Copy the shared library reference so the target file borrow does not
         // conflict with `&mut self` during expansion.
         let prefabs: &PrefabLibrary = self.prefabs;
         let Some(prefab_file) = prefabs.get(target) else {
-            let local_id = self.push_placeholder(file_guid, node, parent, chain);
+            let local_id = self.push_placeholder(file_guid, node, parent, chain)?;
             self.warnings.push(SceneWarning::MissingPrefab {
                 guid: target,
                 node: node.id,
             });
-            self.expand_declared_children(file_guid, index, node, local_id, chain, depth);
-            return local_id;
+            self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            return Ok(local_id);
         };
 
         let prefab_index = NodeIndex::build(prefab_file);
@@ -921,13 +944,13 @@ impl Resolver<'_> {
         else {
             // `PrefabLibrary::insert` rejects root-less files; degrade the same
             // way as a missing prefab instead of panicking.
-            let local_id = self.push_placeholder(file_guid, node, parent, chain);
+            let local_id = self.push_placeholder(file_guid, node, parent, chain)?;
             self.warnings.push(SceneWarning::MissingPrefab {
                 guid: target,
                 node: node.id,
             });
-            self.expand_declared_children(file_guid, index, node, local_id, chain, depth);
-            return local_id;
+            self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            return Ok(local_id);
         };
 
         let mut nested_chain = chain.to_vec();
@@ -943,7 +966,7 @@ impl Resolver<'_> {
             parent,
             &nested_chain,
             depth + 1,
-        );
+        )?;
 
         // Prefab-local id -> resolved id, built before the root provenance is
         // rewritten. Only nodes declared by the target file qualify.
@@ -990,8 +1013,8 @@ impl Resolver<'_> {
 
         // Children declared on the instance node live in the current file, so
         // they keep the current chain (without the target guid).
-        self.expand_declared_children(file_guid, index, node, root_local, chain, depth);
-        root_local
+        self.expand_declared_children(file_guid, index, node, root_local, chain, depth)?;
+        Ok(root_local)
     }
 }
 

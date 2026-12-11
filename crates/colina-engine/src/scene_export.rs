@@ -304,8 +304,9 @@ fn export_user_fields(
 }
 
 /// Writes the leaves that differ from the loaded copy into the source block,
-/// preserving the author's shape and unknown schemas / fields; `false` when a
-/// schema slot is not an object and cannot take a dynamic key.
+/// drops schemas the live component lost, and preserves the author's shape and
+/// unknown fields; `false` when a schema slot is not an object and cannot take
+/// a dynamic key.
 fn edit_user_fields(source: &mut Value, load: &UserFieldEntries, live: &UserFieldEntries) -> bool {
     let Value::Object(schemas) = source else {
         return false;
@@ -317,6 +318,13 @@ fn edit_user_fields(source: &mut Value, load: &UserFieldEntries, live: &UserFiel
                 continue;
             }
             ok &= write_user_leaf(schemas, schema, field, value);
+        }
+    }
+    // A schema the file declared and the live component lost leaves the block;
+    // schemas and fields still live stay as the author wrote them.
+    for schema in load.keys() {
+        if !live.contains_key(schema) {
+            schemas.remove(schema.as_ref());
         }
     }
     ok
