@@ -274,6 +274,45 @@ fn a_damaged_container_is_red_and_leaves_the_world_alone() {
     assert_eq!(digest(&sim), digest(&control));
 }
 
+/// A world delivered for the running script is dropped by a successful
+/// reload: the replacement script must never apply a save that was validated
+/// against the old one. The old pending bytes are not carried over to the next
+/// tick where they would surface as a digest-mismatch red line.
+#[test]
+fn a_successful_reload_drops_a_save_delivered_for_the_old_script() {
+    let bytes = packed_save(SCRIPT, SAVE_TICK);
+    let mut sim = AppSim::resume(world(), SCRIPT);
+    assert!(
+        sim.deliver_save_bytes(1, &bytes),
+        "the delivery matches the running script"
+    );
+
+    let next = "function update(dt) {}";
+    sim.reload_script(next).expect("the replacement evaluates");
+    sim.tick(STEP);
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+
+    let mut control = AppSim::resume(world(), SCRIPT);
+    control
+        .reload_script(next)
+        .expect("the control replacement evaluates");
+    control.tick(STEP);
+    assert_eq!(
+        digest(&sim),
+        digest(&control),
+        "the old script's pending world must not land on the new one"
+    );
+    let lines = sim.drain_script_log();
+    assert!(
+        !lines.iter().any(|line| line.contains("save loaded")),
+        "nothing was applied: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("save load failed")),
+        "the stale delivery is dropped at the reload, not reported a tick later: {lines:?}"
+    );
+}
+
 #[test]
 fn slot_argument_shape_errors_are_english_throws() {
     let mut sim = AppSim::boot("function update(dt) {}");
