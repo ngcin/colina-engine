@@ -839,6 +839,44 @@ fn a_removed_user_component_leaves_the_file() {
 }
 
 #[test]
+fn a_detached_user_schema_leaves_the_file_and_stays_gone() {
+    let registry = registry();
+    let block = r#"{ "hero": { "score": 1 }, "loot": { "value": 2 } }"#;
+    let source = SceneFile::from_json_str(&user_scene(block)).expect("the source parses");
+    let mut world = load_user_scene(block);
+    let entity = resolve_handle(world.world(), EntityHandle::Local(1)).expect("node 1 is live");
+    world
+        .user_detach(entity.to_bits() as i64, "hero")
+        .expect("the hero schema detaches");
+    let exported = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&exported, 1, "UserFields"),
+        &json!({ "loot": { "value": 2 } }),
+        "the detached schema leaves the block, the live one stays"
+    );
+
+    let text = exported
+        .to_json_string_pretty()
+        .expect("the exported document serializes");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the exported scene reloads");
+    let fields = reloaded
+        .user_fields(EntityHandle::Local(1))
+        .expect("the reloaded node keeps a block");
+    assert!(
+        !fields.entries.contains_key("hero"),
+        "the detached schema does not come back on load"
+    );
+    assert_eq!(
+        fields.entries["loot"]["value"],
+        UserValue::Number(2.0),
+        "the live schema's value survives the round trip"
+    );
+}
+
+#[test]
 fn a_new_node_writes_its_user_block_canonically() {
     let registry = registry();
     let mut world = EngineWorld::new();
