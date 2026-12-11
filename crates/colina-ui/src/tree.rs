@@ -1121,7 +1121,7 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
         let content = content_box(rect, border_width, padding);
         let content_phys = physical_rect(content, self.scale);
         let max_width = if wrap {
-            Some((content[2] - content[0]).max(0.0))
+            Some(content[2].max(0.0))
         } else {
             None
         };
