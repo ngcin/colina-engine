@@ -12,7 +12,7 @@ use colina_engine::component::{
 };
 use colina_engine::pick::{resolve_handle, resolve_handle_in};
 use colina_engine::scene::{
-    PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind,
+    PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, MAX_RESOLVED_NODES,
 };
 use colina_engine::{
     inspect, state_hash, AssetGuid, ComponentValues, EditError, EngineWorld, EntityHandle,
@@ -1472,6 +1472,56 @@ fn restore_of_a_scene_row_ignores_a_prefab_child_with_the_same_id() {
     assert!(
         resolve_handle_in(world.world(), AssetGuid::nil(), EntityHandle::Local(2)).is_some(),
         "the restored row is the scene's own node again"
+    );
+}
+
+#[test]
+fn branchy_prefab_expansion_stops_at_the_resolved_node_limit() {
+    const LEVELS: usize = 18;
+    let guids: Vec<AssetGuid> = (0..=LEVELS)
+        .map(|level| {
+            AssetGuid::from_u128(0x018f_0000_0000_7000_8000_0000_0000_0001 + level as u128)
+        })
+        .collect();
+    let mut library = PrefabLibrary::new();
+    for level in 0..LEVELS {
+        let mut prefab = SceneFile::new(SceneKind::Prefab);
+        let root = prefab.add_root(format!("Root{level}"));
+        for side in 0..2 {
+            let child = prefab.add_child(root, format!("Branch{level}-{side}"));
+            prefab.node_mut(child).expect("the child row exists").prefab = Some(PrefabRef {
+                guid: guids[level + 1],
+                overrides: Vec::new(),
+                extra: Map::new(),
+            });
+        }
+        library
+            .insert(guids[level], prefab)
+            .expect("the branching prefab registers");
+    }
+    let mut leaf = SceneFile::new(SceneKind::Prefab);
+    leaf.add_root("Leaf");
+    library
+        .insert(guids[LEVELS], leaf)
+        .expect("the leaf prefab registers");
+
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    let root = scene.add_root("Root");
+    scene.node_mut(root).expect("the root row exists").prefab = Some(PrefabRef {
+        guid: guids[0],
+        overrides: Vec::new(),
+        extra: Map::new(),
+    });
+
+    let errors = scene
+        .resolve(AssetGuid::nil(), &library)
+        .expect_err("the branch count would exceed the node budget");
+    assert_eq!(
+        errors,
+        vec![SceneError::TooManyNodes {
+            limit: MAX_RESOLVED_NODES
+        }],
+        "the expansion stops at the budget instead of growing exponentially"
     );
 }
 
