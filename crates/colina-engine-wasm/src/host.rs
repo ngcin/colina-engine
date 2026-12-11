@@ -475,7 +475,18 @@ impl EngineHost {
             self.sim.set_clock(performance_clock());
         }
         if !self.paused {
+            // A delivered save applies at the tick boundary and replaces the
+            // whole script context: the new `engine.ui.*` ids restart at 1,
+            // so the old panel tree and its pointer state must go with it.
+            // Comparing the counter before and after the step (instead of
+            // keeping a baseline) leaves Play entry/exit alone: those swap
+            // the sim and the ui together, so neither side sees a load.
+            let loads = self.sim.load_count();
             self.sim.advance(dt.clamp(0.0, 0.1));
+            if self.sim.load_count() != loads {
+                self.ui.reset();
+                self.reset_ui_input();
+            }
             self.frames += 1;
             // A load applied at the tick boundary replaces the whole
             // simulation, and a fresh save channel starts with an empty slot

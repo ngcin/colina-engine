@@ -147,6 +147,10 @@ pub struct AppSim {
     /// the next real tick resumes interpolation.
     draw_current: bool,
     pub frames: u64,
+    /// Delivered saves applied as a whole-world swap, counted here only:
+    /// never in the world, the state hash or a save body. A host compares it
+    /// across a step to learn that the running context was replaced.
+    loads: u64,
     counters: Rc<ScriptCounters>,
     script_ms: f64,
     /// Save channel shared with the VM natives (see [`SaveState`]).
@@ -221,6 +225,7 @@ impl AppSim {
             accumulator: 0.0,
             draw_current: false,
             frames: 0,
+            loads: 0,
             counters: Rc::clone(&counters),
             script_ms: 0.0,
             save: Rc::clone(&save),
@@ -501,8 +506,16 @@ impl AppSim {
         // A world swap is a discontinuity: refresh the columns and draw the
         // loaded tick exactly, like the host's texture-slot reinstall.
         resumed.sync_after_edit();
+        resumed.loads = self.loads + 1;
         resumed.engine.borrow_mut().api_log("save loaded");
         *self = resumed;
+    }
+
+    /// Successful tick-boundary world swaps so far: one per delivered save
+    /// that was applied. A refused delivery never counts, and the counter is
+    /// host-facing state only (it enters no world, hash or save).
+    pub fn load_count(&self) -> u64 {
+        self.loads
     }
 
     /// Take the `engine.ui.*` commands queued since the last call, oldest

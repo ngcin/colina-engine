@@ -250,6 +250,40 @@ fn a_script_digest_mismatch_is_red_and_leaves_the_world_alone() {
 }
 
 #[test]
+fn load_count_counts_only_applied_world_swaps() {
+    let bytes = packed_save(SCRIPT, SAVE_TICK);
+    let other = format!("{SCRIPT}\n// a different source");
+    let mut refused = AppSim::resume(world(), &other);
+    assert_eq!(
+        refused.load_count(),
+        0,
+        "a fresh session has applied no load"
+    );
+    assert!(
+        !refused.deliver_save_bytes(1, &bytes),
+        "a save written under another script is refused"
+    );
+    refused.tick(STEP);
+    assert_eq!(refused.load_count(), 0, "a refused delivery must not count");
+
+    let mut sim = AppSim::resume(world(), SCRIPT);
+    assert_eq!(sim.load_count(), 0, "a fresh session has applied no load");
+    assert!(
+        sim.deliver_save_bytes(1, &bytes),
+        "the matching digest is accepted"
+    );
+    assert_eq!(
+        sim.load_count(),
+        0,
+        "delivery alone does not swap the world"
+    );
+    sim.tick(STEP);
+    assert_eq!(sim.load_count(), 1, "the applied swap counts exactly once");
+    sim.tick(STEP);
+    assert_eq!(sim.load_count(), 1, "later ticks do not count again");
+}
+
+#[test]
 fn a_damaged_container_is_red_and_leaves_the_world_alone() {
     let good = packed_save(SCRIPT, SAVE_TICK);
     let mut sim = AppSim::resume(world(), SCRIPT);
