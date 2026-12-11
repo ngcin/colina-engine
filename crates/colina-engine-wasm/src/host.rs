@@ -313,7 +313,7 @@ async fn create_host_on(
         .await
         .map_err(|e| JsValue::from_str(&e))?;
     Ok(EngineHost {
-        sim: AppSim::new(),
+        sim: AppSim::boot_world(),
         script: ScriptSource::Boot,
         parked: None,
         play_view: true,
@@ -1835,12 +1835,13 @@ impl EngineHost {
         }
     }
 
-    /// Replace the running world with the built-in boot world; the visibility
-    /// mask carries over. Refused while a play session runs.
+    /// Replace the running world with the built-in boot world (the boot scene
+    /// document plus the boot script); the visibility mask carries over.
+    /// Refused while a play session runs.
     pub fn reset_scene(&mut self) -> Result<(), JsValue> {
         self.require_authoring("reset_scene")?;
         let mask = self.sim.engine.borrow().layer_mask();
-        self.sim = AppSim::new();
+        self.sim = AppSim::boot_world();
         self.script = ScriptSource::Boot;
         self.script_error = None;
         self.ui.reset();

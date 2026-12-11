@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use colina_engine::{
-    script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget, ClipTable, EngineWorld,
-    Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TextureSlots,
-    UiCommand, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    script_digest, state_hash, unpack_save, AnimSetTable, AssetGuid, CameraTarget, ClipTable,
+    EngineWorld, PrefabLibrary, Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest,
+    StateHashError, TextureSlots, UiCommand, UiHover, UiPointerKind, UiScroll, BOOT_SCENE,
+    DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -182,6 +183,23 @@ impl AppSim {
     /// Construct with the given boot source; every failure is red-text logged and degraded, never panics.
     pub fn boot(src: &str) -> Self {
         Self::boot_with_seed(src, DEFAULT_SEED)
+    }
+
+    /// The built-in start world a host shows: the boot scene document composed
+    /// through the scene path, then the boot script mounted without `init` (the
+    /// document already composed the world, so the construction hook must not
+    /// compose it a second time). Both inputs are first-party data pinned by
+    /// tests, so a failure to load either is a build defect, not a runtime
+    /// condition a host could recover from.
+    pub fn boot_world() -> Self {
+        let mut sim = Self::boot_with_seed("", DEFAULT_SEED);
+        sim.engine
+            .borrow_mut()
+            .spawn_scene_file(BOOT_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("the built-in boot scene loads");
+        sim.reload_script(BOOT_JS)
+            .expect("the boot script evaluates");
+        sim
     }
 
     /// Like [`AppSim::boot`], with an explicit simulation seed.

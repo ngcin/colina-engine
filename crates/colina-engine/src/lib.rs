@@ -7,6 +7,7 @@
 
 pub mod anim;
 pub mod assets;
+pub mod boot_scene;
 pub mod camera;
 pub mod collision;
 pub mod component;
@@ -45,6 +46,7 @@ pub use anim::{
     MAX_ANIM_SPEED, TICK_HZ,
 };
 pub use assets::{SpriteKeyTable, SpriteTexture, TextureBinding, TextureSlots};
+pub use boot_scene::BOOT_SCENE;
 pub use camera::{Camera2d, CameraTarget, Fit, Framing, Rect};
 pub use collision::{CollisionError, CollisionMeters, MAX_COLLISION_CELLS, MAX_COLLISION_PAIRS};
 pub use component::{
