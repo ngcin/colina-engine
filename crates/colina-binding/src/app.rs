@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use colina_engine::{
-    script_digest, state_hash, unpack_save, AnimSetTable, ClipTable, EngineWorld, Refresh,
-    ScriptApi, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TextureSlots, UiCommand,
-    UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget, ClipTable, EngineWorld,
+    Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TextureSlots,
+    UiCommand, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -151,6 +151,16 @@ pub struct AppSim {
     script_ms: f64,
     /// Save channel shared with the VM natives (see [`SaveState`]).
     save: Rc<RefCell<SaveState>>,
+    /// The script camera target of the previous tick; `None` until the
+    /// second latched tick (or after [`AppSim::clear_script_camera`]).
+    camera_from: Option<CameraTarget>,
+    /// The script camera target of the current (latest) tick, latched at the
+    /// tick boundary. The frame draws the camera between the two by
+    /// [`AppSim::draw_alpha`], the same window the sprite columns draw
+    /// across: taking the newest target per *frame* instead would lose the
+    /// middle of a frame that ran several ticks, and the camera would swing
+    /// across two ticks while the sprites swing across one.
+    camera_to: Option<CameraTarget>,
 }
 
 impl Default for AppSim {
@@ -214,6 +224,8 @@ impl AppSim {
             counters: Rc::clone(&counters),
             script_ms: 0.0,
             save: Rc::clone(&save),
+            camera_from: None,
+            camera_to: None,
         };
         if let Some(violation) = sim.engine.borrow().sim_order_violation() {
             let line =
@@ -652,6 +664,15 @@ impl AppSim {
         let outcome = self.engine.borrow_mut().tick(dt);
         self.follow_lent(outcome);
         self.call_callback("update", f64::from(dt));
+        // Latch the tick's script camera target: the frame blends between
+        // this tick and the previous one by the sprite share, so the camera
+        // and the sprites always span the same two ticks (a per-frame take
+        // would drop every target but the last on a frame that ran several).
+        let target = self.engine.borrow_mut().take_camera_target();
+        self.camera_from = self.camera_to;
+        if target.is_some() {
+            self.camera_to = target;
+        }
         // A script may rebind sprites after its tick's column refresh
         // (`engine.anim.play`); one more read shows the frame this tick.
         if self.engine.borrow().bindings_dirty() {
@@ -779,6 +800,50 @@ impl AppSim {
         self.engine.borrow_mut().drain_script_log()
     }
 
+    /// The share this frame draws between the previous tick and the current
+    /// one: the fixed-step accumulator's leftover fraction, or exactly `1`
+    /// when the host asked for the current pose (paused / after an edit).
+    /// Every per-frame display value that follows tick-quantized state — the
+    /// sprite columns, a script camera — must use this one number, or the
+    /// two parts of the picture drift apart within a tick.
+    pub fn draw_alpha(&self) -> f32 {
+        if self.draw_current {
+            1.0
+        } else {
+            (self.accumulator / STEP).clamp(0.0, 1.0)
+        }
+    }
+
+    /// The script camera this frame draws with: the last two tick targets
+    /// blended by [`AppSim::draw_alpha`], the same window the sprite columns
+    /// draw across. The first latched target (no previous tick) reads exactly,
+    /// and a tick without a target holds the camera still.
+    pub fn draw_script_camera(&self) -> Option<CameraTarget> {
+        let target = self.camera_to?;
+        let Some(previous) = self.camera_from else {
+            return Some(target);
+        };
+        let alpha = self.draw_alpha();
+        Some(CameraTarget {
+            center: previous.center + (target.center - previous.center) * alpha,
+            zoom: target.zoom,
+        })
+    }
+
+    /// The newest latched script camera target, unblended: what a host keeps
+    /// as "where the session camera last aimed".
+    pub fn latest_script_camera(&self) -> Option<CameraTarget> {
+        self.camera_to
+    }
+
+    /// Forget both latched script camera targets. A host parking this
+    /// simulation clears them so a resumed authoring world never replays a
+    /// target from before the session.
+    pub fn clear_script_camera(&mut self) {
+        self.camera_from = None;
+        self.camera_to = None;
+    }
+
     /// The only channel for rendering and host UI to consume the column store (column-store dual-channel
     /// rule: one bulk call, no per-entity traffic).
     ///
@@ -790,11 +855,7 @@ impl AppSim {
         // Render interpolation rides on the fixed-step accumulator: the frame
         // draws between the previous tick and the current one by this share.
         // An edit / paused host draws the current tick exactly instead.
-        let alpha = if self.draw_current {
-            1.0
-        } else {
-            (self.accumulator / STEP).clamp(0.0, 1.0)
-        };
+        let alpha = self.draw_alpha();
         let Some(vm) = &self.vm else {
             let mut engine = self.engine.borrow_mut();
             let soa = engine.sprites_mut();
@@ -990,6 +1051,84 @@ mod tests {
             sim.eval_script_f64("ticks").expect("the callback ran"),
             sim.frames as f64,
             "one script update per accepted tick"
+        );
+    }
+
+    #[test]
+    fn draw_alpha_is_the_accumulator_share_and_one_when_forced() {
+        let mut sim = AppSim::boot(UPDATE_JS);
+        assert_eq!(
+            sim.draw_alpha(),
+            0.0,
+            "a fresh frame sits at the current tick"
+        );
+        sim.advance(STEP * 0.75);
+        let alpha = sim.draw_alpha();
+        assert!(
+            (alpha - 0.75).abs() < 1e-5,
+            "a 3/4-step frame draws 3/4 of the way: {alpha}"
+        );
+        sim.advance(STEP * 0.5);
+        let alpha = sim.draw_alpha();
+        assert_eq!(sim.frames, 1, "the half step landed a tick");
+        assert!(
+            (alpha - 0.25).abs() < 1e-5,
+            "the leftover after the tick is the share: {alpha}"
+        );
+        sim.set_draw_current(true);
+        assert_eq!(sim.draw_alpha(), 1.0, "a forced current pose reads exactly");
+    }
+
+    const CAMERA_JS: &str =
+        "globalThis.calls = 0; function update(dt) { globalThis.calls += 1; engine.camera.set(globalThis.calls * 100, 0, 7); }";
+
+    #[test]
+    fn the_script_camera_blends_across_the_last_two_ticks() {
+        let mut sim = AppSim::boot(CAMERA_JS);
+        sim.tick(STEP);
+        assert_eq!(
+            sim.draw_script_camera().map(|target| target.center.x),
+            Some(100.0),
+            "the first latched target reads exactly (no previous tick)"
+        );
+        sim.tick(STEP);
+        sim.accumulator = 0.0;
+        assert_eq!(
+            sim.draw_script_camera().map(|target| target.center.x),
+            Some(100.0),
+            "alpha 0 draws the previous tick's target, like the sprites"
+        );
+        sim.accumulator = STEP * 0.5;
+        let mid = sim.draw_script_camera().expect("a target is latched");
+        assert!(
+            (mid.center.x - 150.0).abs() < 1e-3,
+            "halfway between the two ticks: {}",
+            mid.center.x
+        );
+        assert_eq!(mid.zoom, Some(7.0));
+        sim.set_draw_current(true);
+        assert_eq!(
+            sim.draw_script_camera().map(|target| target.center.x),
+            Some(200.0),
+            "a forced current pose reads the newest target"
+        );
+        sim.clear_script_camera();
+        assert!(sim.draw_script_camera().is_none());
+        assert!(sim.latest_script_camera().is_none());
+    }
+
+    #[test]
+    fn a_tick_without_a_camera_target_holds_the_last_one() {
+        let mut sim = AppSim::boot(
+            "globalThis.calls = 0; function update(dt) { globalThis.calls += 1; if (globalThis.calls === 1) engine.camera.set(100, 0); }",
+        );
+        sim.tick(STEP);
+        sim.tick(STEP);
+        sim.accumulator = STEP * 0.5;
+        let drawn = sim.draw_script_camera().expect("the first target holds");
+        assert_eq!(
+            drawn.center.x, 100.0,
+            "a tick without a target holds the camera still instead of replaying"
         );
     }
 }

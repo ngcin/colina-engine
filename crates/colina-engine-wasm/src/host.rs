@@ -517,10 +517,32 @@ impl EngineHost {
                             && snap.height > 0.0
                             && engine.entity_layer_visible(entity) =>
                     {
+                        // The snapshot is the current tick's pose while the
+                        // sprite draws interpolated: a ring left at the tick
+                        // pose would shiver against its own sprite. Place it
+                        // on the same previous -> current window as the
+                        // sprite columns, by the one sprite share.
+                        let sprites = engine.sprites();
+                        let (x, y) = match sprites.row_of(entity) {
+                            Some(row) => {
+                                let row = row as usize;
+                                let alpha = self.sim.draw_alpha();
+                                let blend = |now: f32, prev: Option<&f64>| match prev {
+                                    Some(prev) => *prev as f32 + (now - *prev as f32) * alpha,
+                                    None => now,
+                                };
+                                (
+                                    blend(snap.x, sprites.prev_x().get(row)),
+                                    blend(snap.y, sprites.prev_y().get(row)),
+                                )
+                            }
+                            // Not a sprite row: the tick pose is all there is.
+                            None => (snap.x, snap.y),
+                        };
                         (
                             Some(OverlayQuad {
-                                x: snap.x,
-                                y: snap.y,
+                                x,
+                                y,
                                 linear: engine.global_linear(entity).unwrap_or_default(),
                                 size: Vec2::new(snap.width * 1.9, snap.height * 1.9),
                                 team: SELECTION_TEAM,
@@ -1711,21 +1733,24 @@ impl EngineHost {
         self.sim.engine.borrow_mut().set_layer_mask(mask);
     }
 
-    /// Take the camera target the running script queued, if any, and keep it
-    /// as [`EngineHost::last_play_camera`]. In the Game view the stored camera
-    /// and the renderer move together, so the pointer inverse and the picture
-    /// never disagree; a target with no stored camera is dropped (a host
-    /// always sets one before a session). The Scene view only records the
-    /// target: the host owns the camera there.
+    /// Keep the newest script camera target the tick loop latched and — in
+    /// the Game view — show the blended one. The sim blends between the last
+    /// two tick targets by the sprite interpolation share, so the camera and
+    /// the sprites always span the same two ticks: a target applied at its
+    /// own tick runs one tick ahead of the drawn world, and a target taken
+    /// once per frame drops the middle of a frame that ran several ticks.
+    /// The Scene view only records the target: the host owns the camera there.
     fn apply_script_camera(&mut self) {
-        let Some(target) = self.sim.engine.borrow_mut().take_camera_target() else {
-            return;
-        };
-        self.last_play_camera = Some(target);
+        if let Some(latest) = self.sim.latest_script_camera() {
+            self.last_play_camera = Some(latest);
+        }
         if !self.play_view {
             return;
         }
-        if let Some((camera, fit)) = self.camera.retarget(target.center, target.zoom) {
+        let Some(drawn) = self.sim.draw_script_camera() else {
+            return;
+        };
+        if let Some((camera, fit)) = self.camera.retarget(drawn.center, drawn.zoom) {
             self.view.set_camera(camera, fit);
         }
     }
@@ -1936,10 +1961,10 @@ impl EngineHost {
             });
         }
         // The session starts from the authoring view and restores it on exit;
-        // a camera target the authoring script queued but the host had not
-        // applied belongs to the authoring world, not the session.
+        // A script camera target latched in the authoring world belongs to
+        // that world, not the session: the parked sim resumes without it.
         let camera = self.camera.current();
-        self.sim.engine.borrow_mut().take_camera_target();
+        self.sim.clear_script_camera();
         // The authoring digests are taken for every session: exit reconciles
         // the parked world against them whether this session resumed or copied.
         let entry = {
@@ -2158,10 +2183,11 @@ impl EngineHost {
         if !game {
             return;
         }
-        let Some(target) = self.last_play_camera else {
+        let drawn = self.sim.draw_script_camera().or(self.last_play_camera);
+        let Some(drawn) = drawn else {
             return;
         };
-        if let Some((camera, fit)) = self.camera.retarget(target.center, target.zoom) {
+        if let Some((camera, fit)) = self.camera.retarget(drawn.center, drawn.zoom) {
             self.view.set_camera(camera, fit);
         }
     }
