@@ -183,6 +183,35 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_skips_a_sidecar_with_the_nil_guid() {
+        let nil = write_meta(&AssetMeta::texture(
+            AssetGuid::nil(),
+            TextureFilterSetting::Nearest,
+        ));
+        let rebuild = AssetIndex::rebuild([
+            ("assets/nil.png".to_owned(), nil),
+            ("assets/ok.png".to_owned(), meta(4)),
+        ]);
+        assert_eq!(rebuild.index.len(), 1, "the nil entry is not indexed");
+        assert!(rebuild.index.get_by_guid(AssetGuid::nil()).is_none());
+        assert!(
+            rebuild.index.get_by_path("assets/nil.png").is_none(),
+            "its path is not indexed either"
+        );
+        assert_eq!(rebuild.errors.len(), 1, "{:?}", rebuild.errors);
+        assert!(
+            rebuild.errors[0].starts_with("assets/nil.png: "),
+            "{:?}",
+            rebuild.errors
+        );
+        assert!(
+            rebuild.errors[0].contains("nil UUID"),
+            "{:?}",
+            rebuild.errors
+        );
+    }
+
+    #[test]
     fn sprite_keys_cover_texture_rows_with_their_cells_and_names() {
         let mut named = AssetMeta::texture(AssetGuid::from_u128(3), TextureFilterSetting::Nearest);
         named.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {

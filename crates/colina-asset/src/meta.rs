@@ -328,6 +328,8 @@ pub enum MetaError {
     Atlas(String),
     /// The import block declares an unusable pack group name.
     Pack(String),
+    /// The sidecar GUID is the all-zero UUID, which is never an identity.
+    NilGuid,
 }
 
 impl std::fmt::Display for MetaError {
@@ -343,6 +345,7 @@ impl std::fmt::Display for MetaError {
             ),
             Self::Atlas(err) => write!(f, ".meta atlas settings are invalid: {err}"),
             Self::Pack(err) => write!(f, ".meta pack settings are invalid: {err}"),
+            Self::NilGuid => write!(f, ".meta guid is the nil UUID"),
         }
     }
 }
@@ -386,6 +389,9 @@ pub fn parse_meta(text: &str) -> Result<AssetMeta, MetaError> {
     serde_json::from_value(value)
         .map_err(|err| MetaError::Json(err.to_string()))
         .and_then(|meta: AssetMeta| {
+            if meta.guid == AssetGuid::nil() {
+                return Err(MetaError::NilGuid);
+            }
             if let Some(import) = meta.import.as_ref() {
                 if let Some(atlas) = import.atlas.as_ref() {
                     AtlasGrid::check_axes(atlas.grid.columns, atlas.grid.rows)
@@ -655,6 +661,29 @@ mod tests {
             parse_meta(&foreign_with_bad_guid.to_string()),
             Err(MetaError::WrongFormat(_))
         ));
+    }
+
+    #[test]
+    fn a_nil_guid_sidecar_is_refused() {
+        let nil = json!({
+            "format": "colina", "version": 1,
+            "guid": "00000000-0000-0000-0000-000000000000", "kind": "texture",
+        });
+        let err = parse_meta(&nil.to_string()).expect_err("the nil GUID is not an identity");
+        assert!(matches!(err, MetaError::NilGuid), "{err:?}");
+        assert!(err.to_string().contains("nil UUID"), "{err}");
+
+        // A non-v7 GUID still parses: identity only rules out the nil UUID.
+        let non_v7 = json!({
+            "format": "colina", "version": 1,
+            "guid": "00000000-0000-0000-0000-000000000001", "kind": "texture",
+        });
+        assert_eq!(
+            parse_meta(&non_v7.to_string())
+                .expect("a non-v7 GUID parses")
+                .guid,
+            guid(1)
+        );
     }
 
     #[test]
