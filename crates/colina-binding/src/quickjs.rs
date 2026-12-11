@@ -38,7 +38,11 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 /// Script-surface keys must be safe integers. Truncation, saturation and
 /// modulo conversion would each alias distinct keys onto the same stream, so
 /// the binding rejects everything else instead of silently picking one.
-fn safe_integer_key(ctx: &Ctx<'_>, key: Value<'_>) -> Result<i64, JsError> {
+fn safe_integer_key(
+    ctx: &Ctx<'_>,
+    key: Value<'_>,
+    interrupted: &Cell<bool>,
+) -> Result<i64, JsError> {
     if let Some(number) = key.as_number() {
         if number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER {
             return Ok(number as i64);
@@ -47,9 +51,15 @@ fn safe_integer_key(ctx: &Ctx<'_>, key: Value<'_>) -> Result<i64, JsError> {
     // JS `String(value)` form; a value whose conversion throws (symbols, …)
     // falls back to a placeholder instead of failing the guard itself. The
     // value's own context is the one it can be coerced in.
-    let shown = Coerced::<std::string::String>::from_js(key.ctx(), key.clone())
-        .map(|shown| shown.to_string())
-        .unwrap_or_else(|_| "<unprintable>".to_string());
+    let shown = match Coerced::<std::string::String>::from_js(key.ctx(), key.clone()) {
+        Ok(shown) => shown.to_string(),
+        // A conversion cut by the watchdog is an uncatchable interrupt, not a
+        // failed guard: hand it back untouched so the cut propagates to the
+        // entry and fuses it. Turning it into the ordinary key error would let
+        // a surrounding try/catch swallow the cut and loop forever.
+        Err(err) if interrupted.get() => return Err(err),
+        Err(_) => "<unprintable>".to_string(),
+    };
     let kind = key.type_of();
     let suffix = match kind {
         Type::Int | Type::Float => String::new(),
@@ -985,9 +995,12 @@ impl QuickJsVm {
     /// without any poll, and an ordinary throw that then happens must not be
     /// reported (and fused) as a watchdog cut.
     ///
-    /// `describe_exception` is a script eval, which a spent budget would cut
-    /// again, so the description runs on a widened budget; the real budget is
-    /// restored so the next entry keeps its watchdog.
+    /// `describe_exception` is a script eval, and one that reads the thrown
+    /// value can loop on its own (a `message` getter). It gets one fixed poll
+    /// window from where the entry stopped, not the whole budget: a hostile
+    /// throw must cost a cut, not a hang. A description cut inside that window
+    /// yields the placeholder text and is not attributed to this failure: the
+    /// budget and the cut flag are put back as they were.
     fn failure(&self, ctx: &Ctx<'_>, err: JsError) -> ScriptError {
         if self.interrupted.get() {
             let _ = ctx.catch();
@@ -999,9 +1012,13 @@ impl QuickJsVm {
                 watchdog: true,
             };
         }
-        let budget = self.step_budget.replace(u64::MAX);
+        let budget = self.step_budget.get();
+        let interrupted = self.interrupted.get();
+        self.step_budget
+            .set(self.steps_used.get().saturating_add(POLL_STEPS));
         let message = describe_err(ctx, err);
         self.step_budget.set(budget);
+        self.interrupted.set(interrupted);
         ScriptError {
             message,
             watchdog: false,
@@ -1093,12 +1110,13 @@ impl QuickJsVm {
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
+                let interrupted = Rc::clone(&self.interrupted);
                 let f = Function::new(
                     ctx.clone(),
                     move |ctx: Ctx<'_>, domain: String, key: Value<'_>| -> Result<f64, JsError> {
                         // Native calls are charged even when they only read.
                         steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
-                        let key = safe_integer_key(&ctx, key)?;
+                        let key = safe_integer_key(&ctx, key, &interrupted)?;
                         Ok(api.borrow().api_rand(&domain, key))
                     },
                 )?;

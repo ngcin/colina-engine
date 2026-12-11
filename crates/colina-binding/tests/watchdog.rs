@@ -375,3 +375,70 @@ fn structural_calls_are_charged_against_the_budget() {
         );
     }
 }
+
+/// A throw whose description never ends must not hang the entry: the
+/// description eval gets one fixed poll window, is cut inside it, and the
+/// failure is reported with the placeholder text. The description's cut is
+/// not attributed to the throw (no watchdog fuse from one ordinary throw).
+#[test]
+fn a_thrown_exception_with_a_looping_message_is_cut_and_reported_as_a_placeholder() {
+    let _guard = hang_guard("looping exception message");
+    let mut sim = watchdog_sim(
+        "function update(dt) {
+            throw { get message() { while (true) {} } };
+        }",
+    );
+    sim.tick(STEP); // returns: the description window cut the getter
+    let line = sim.last_script_error().expect("the throw is red text");
+    assert!(
+        line.contains("<exception not printable>"),
+        "a cut description leaves the placeholder: {line}"
+    );
+    assert!(
+        !line.contains("step budget"),
+        "the description's cut must not be attributed to this throw: {line}"
+    );
+    assert_eq!(
+        sim.script_error_count(),
+        1,
+        "one ordinary throw, one strike"
+    );
+    assert!(!sim.fuse_tripped(), "one ordinary throw must not fuse");
+
+    // The description's cut did not poison the context or the next entry.
+    sim.eval_script("globalThis.after = 1")
+        .expect("the VM still evaluates after a cut description");
+    assert_eq!(sim.eval_script_f64("globalThis.after").unwrap(), 1.0);
+}
+
+/// `engine.rand` coercion runs user code (`toString`); a cut inside it must
+/// stay the uncatchable interrupt and not become the ordinary key error.
+/// Otherwise a surrounding `try/catch` swallows the cut, counts it, and loops
+/// the callback forever.
+#[test]
+fn a_rand_key_whose_to_string_loops_is_cut_and_cannot_be_caught() {
+    let _guard = hang_guard("looping rand key");
+    let mut sim = watchdog_sim(
+        "const key = { toString() { while (true) {} } };
+         function update(dt) {
+             try {
+                 for (;;) engine.rand('x', key);
+             } catch (e) {
+                 globalThis.caught = (globalThis.caught ?? 0) + 1;
+             }
+         }",
+    );
+    sim.tick(STEP); // returns: the cut is not catchable
+    assert!(
+        sim.fuse_tripped(),
+        "the cut must fuse at once, last error: {:?}",
+        sim.last_script_error()
+    );
+    let line = sim.last_script_error().expect("the cut is red text");
+    assert!(line.contains("step budget"), "{line}");
+    assert_eq!(
+        sim.eval_script_f64("globalThis.caught ?? 0").unwrap(),
+        0.0,
+        "the try/catch must not see the cut"
+    );
+}
