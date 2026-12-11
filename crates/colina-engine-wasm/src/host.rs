@@ -577,7 +577,8 @@ impl EngineHost {
         // — before the upload — the panel layer applies what the script
         // queued and paints its labels against the same pages, which is what
         // keeps a page a UI label uses from being recycled. The upload
-        // follows, then the draw: world, world text, panel layer.
+        // follows, then the draw: world, world text, and — in a play session
+        // only — the panel layer.
         let text_error = {
             let Self {
                 sim,
@@ -616,6 +617,10 @@ impl EngineHost {
             })
             .err()
         };
+        // The panel layer is the running game's UI: a play session draws it,
+        // the authoring viewport keeps to the world. Layout, hover and the
+        // reports above still run, so `ui_rect` and `ui input` do not care.
+        let in_play = self.parked.is_some();
         let Self {
             sim,
             view,
@@ -626,7 +631,7 @@ impl EngineHost {
             ..
         } = self;
         let text_cols = text.cols();
-        let ui_cols = ui.cols();
+        let ui_cols = if in_play { ui.cols() } else { None };
         let rendered =
             sim.with_sprite_columns(|cols| view.render(cols, overlay, text_cols, ui_cols));
         *last_frame_ms = js_sys::Date::now() - t0;
@@ -1543,11 +1548,13 @@ impl EngineHost {
     /// The panel layer's state for host UI and the gates, as JSON text:
     /// `{"nodes":n,"panels":n,"labels":n,"images":n,"depth":n,"quads":n,
     /// "glyphs":n,"commands":n,"refused":n,"hover":id|null,"pressed":id|null,
-    /// "events":n,"eventDrops":n,"scale":s,"frameMs":f,"errors":[…]}`.
-    /// The counts describe the last frame; `commands` and `refused` count
-    /// since the running script context started; `hover` and `pressed` are
-    /// the pointer targets; `events` and `eventDrops` are the queued pointer
-    /// actions; `errors` keeps the newest reasons a command or a frame failed.
+    /// "events":n,"eventDrops":n,"scale":s,"visible":bool,"frameMs":f,
+    /// "errors":[…]}`. The counts describe the last frame; `commands` and
+    /// `refused` count since the running script context started; `hover` and
+    /// `pressed` are the pointer targets; `events` and `eventDrops` are the
+    /// queued pointer actions; `visible` says whether the frame draws the
+    /// layer (a play session does, authoring does not); `errors` keeps the
+    /// newest reasons a command or a frame failed.
     pub fn ui_report(&self) -> String {
         let counts = self.ui.counts();
         let (commands, refused) = self.ui.commands();
@@ -1567,6 +1574,7 @@ impl EngineHost {
             "events": events,
             "eventDrops": event_drops,
             "scale": self.ui.scale(),
+            "visible": self.parked.is_some(),
             "frameMs": self.ui_frame_ms,
             "errors": self.ui.errors(),
         })
