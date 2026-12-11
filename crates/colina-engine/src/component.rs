@@ -118,6 +118,8 @@ impl ComponentCategory {
 #[ts(type = "number | boolean | string")]
 pub enum FieldValue {
     F32(f32),
+    /// A user-component number; `f32` would narrow a stored `f64` value.
+    F64(f64),
     Bool(bool),
     I32(i32),
     I16(i16),
@@ -134,6 +136,8 @@ impl serde::Serialize for FieldValue {
             Self::F32(value) if value.is_finite() => serializer.serialize_f32(*value),
             // A non-finite float has no JSON number; the host sees "no value".
             Self::F32(_) => serializer.serialize_none(),
+            Self::F64(value) if value.is_finite() => serializer.serialize_f64(*value),
+            Self::F64(_) => serializer.serialize_none(),
             Self::Bool(value) => serializer.serialize_bool(*value),
             Self::I32(value) => serializer.serialize_i32(*value),
             Self::I16(value) => serializer.serialize_i16(*value),
@@ -960,16 +964,18 @@ fn read_scene_node(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static s
     })
 }
 
-/// Kind of a leaf value as it travels through the write plane. A vector field
-/// writes one axis at a time, so `Vec2` has no leaf form here.
-fn value_kind(value: &FieldValue) -> FieldKind {
+/// Stable id of a leaf value as it travels through the write plane. A vector
+/// field writes one axis at a time, so `Vec2` has no leaf form here; an f64 is
+/// a user-component number and no builtin leaf kind names it.
+fn value_kind(value: &FieldValue) -> &'static str {
     match value {
-        FieldValue::F32(_) => FieldKind::F32,
-        FieldValue::Bool(_) => FieldKind::Bool,
-        FieldValue::I32(_) => FieldKind::I32,
-        FieldValue::I16(_) => FieldKind::I16,
-        FieldValue::U8(_) => FieldKind::U8,
-        FieldValue::String(_) => FieldKind::String,
+        FieldValue::F32(_) => FieldKind::F32.as_str(),
+        FieldValue::F64(_) => "f64",
+        FieldValue::Bool(_) => FieldKind::Bool.as_str(),
+        FieldValue::I32(_) => FieldKind::I32.as_str(),
+        FieldValue::I16(_) => FieldKind::I16.as_str(),
+        FieldValue::U8(_) => FieldKind::U8.as_str(),
+        FieldValue::String(_) => FieldKind::String.as_str(),
     }
 }
 
@@ -1019,7 +1025,7 @@ fn kind_mismatch(id: &'static str, field: &str, expected: FieldKind, got: &Field
     format!(
         "field \"{field}\" of component \"{id}\" expects {}, got {}",
         expected.as_str(),
-        value_kind(got).as_str()
+        value_kind(got)
     )
 }
 

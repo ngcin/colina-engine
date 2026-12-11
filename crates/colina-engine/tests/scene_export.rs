@@ -11,7 +11,7 @@ use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind, SceneNode};
 use colina_engine::{
     export_scene_file, AssetGuid, EngineWorld, EntityHandle, LocalIdAllocator, LocalTransform,
-    NewNode, SceneError,
+    NewNode, SceneError, UserValue,
 };
 
 const FIXTURE: &str = include_str!("fixtures/scene_roundtrip.scene");
@@ -725,5 +725,171 @@ fn a_scene_row_wins_over_a_prefab_internal_id_on_export() {
         component(&exported, 2, "Transform")["translation"][0],
         json!(10.0),
         "the row carries the scene entity's live transform"
+    );
+}
+
+/// A one-node scene with a user-component block (`block` is the bare JSON of
+/// the block).
+fn user_scene(block: &str) -> String {
+    format!(
+        r#"{{
+            "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+            "nodes": [
+                {{ "id": 1, "parent": null, "order": 0, "name": "Hero",
+                   "components": {{ "Transform": {{ "translation": [0, 0] }},
+                                    "UserFields": {block} }} }}
+            ]
+        }}"#
+    )
+}
+
+fn load_user_scene(block: &str) -> EngineWorld {
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(&user_scene(block), AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the user scene loads");
+    world
+}
+
+#[test]
+fn user_fields_round_trip_verbatim_and_edit_only_the_changed_leaf() {
+    let registry = registry();
+    let source_text = user_scene(
+        r#"{ "hero": { "score": 1, "name": "run" }, "future": { "n": 4, "flag": true } }"#,
+    );
+    let source = SceneFile::from_json_str(&source_text).expect("the source parses");
+    let mut world = load_user_scene(
+        r#"{ "hero": { "score": 1, "name": "run" }, "future": { "n": 4, "flag": true } }"#,
+    );
+    let untouched = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&untouched, 1, "UserFields"),
+        component(&source, 1, "UserFields"),
+        "an untouched block stays verbatim, unknown schemas included"
+    );
+
+    world
+        .set_user_field(
+            EntityHandle::Local(1),
+            "hero",
+            "score",
+            UserValue::Number(2.5),
+        )
+        .expect("the user leaf writes");
+    let edited = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&edited, 1, "UserFields"),
+        &json!({
+            "hero": { "score": 2.5, "name": "run" },
+            "future": { "n": 4, "flag": true },
+        }),
+        "only the changed leaf moves; the sibling values and unknown schemas stay"
+    );
+}
+
+#[test]
+fn a_degraded_user_block_survives_a_save_and_repairs_on_edit() {
+    let registry = registry();
+    let source_text = user_scene(r#"{ "hero": { "score": [700] } }"#);
+    let source = SceneFile::from_json_str(&source_text).expect("the source parses");
+    let mut world = load_user_scene(r#"{ "hero": { "score": [700] } }"#);
+
+    let untouched = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&untouched, 1, "UserFields"),
+        &json!({ "hero": { "score": [700] } }),
+        "the bad block the loader degraded is kept verbatim on save"
+    );
+
+    world
+        .set_user_field(
+            EntityHandle::Local(1),
+            "hero",
+            "score",
+            UserValue::Number(5.5),
+        )
+        .expect("the repaired leaf writes");
+    let edited = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&edited, 1, "UserFields"),
+        &json!({ "hero": { "score": 5.5 } }),
+        "editing the block rewrites the bad leaf in place"
+    );
+}
+
+#[test]
+fn a_removed_user_component_leaves_the_file() {
+    let registry = registry();
+    let block = r#"{ "hero": { "score": 1 }, "loot": { "value": 2 } }"#;
+    let source = SceneFile::from_json_str(&user_scene(block)).expect("the source parses");
+    let mut world = load_user_scene(block);
+    let entity = resolve_handle(world.world(), EntityHandle::Local(1)).expect("node 1 is live");
+    let id = entity.to_bits() as i64;
+    world
+        .user_detach(id, "hero")
+        .expect("the first schema detaches");
+    world
+        .user_detach(id, "loot")
+        .expect("the last schema removes the component");
+    let exported = export_source(&world, &registry, &source);
+    assert!(
+        !components(&exported, 1).contains_key("UserFields"),
+        "a component the file declared and the live entity lost removes its key"
+    );
+}
+
+#[test]
+fn a_new_node_writes_its_user_block_canonically() {
+    let registry = registry();
+    let mut world = EngineWorld::new();
+    world
+        .spawn_node(
+            NewNode {
+                id: 1,
+                name: "Generated".to_owned(),
+                prefab: None,
+            },
+            &PrefabLibrary::new(),
+        )
+        .expect("the generated node spawns");
+    world
+        .set_user_field(
+            EntityHandle::Local(1),
+            "alpha",
+            "beta",
+            UserValue::Number(12.0),
+        )
+        .expect("the user leaf writes");
+    world
+        .set_user_field(
+            EntityHandle::Local(1),
+            "alpha",
+            "run",
+            UserValue::Bool(true),
+        )
+        .expect("a second leaf writes");
+
+    let exported = export_scene_file(world.world(), &registry, None, AssetGuid::nil())
+        .expect("the source-less export succeeds");
+    assert_eq!(
+        component(&exported, 1, "UserFields"),
+        &json!({ "alpha": { "beta": 12.0, "run": true } }),
+        "a generated node writes its block in canonical shape"
+    );
+
+    // The exported text reads back into the same component.
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the export text succeeds");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the exported scene loads");
+    assert_eq!(
+        reloaded
+            .user_fields(EntityHandle::Local(1))
+            .expect("the node is live")
+            .entries["alpha"]["beta"],
+        UserValue::Number(12.0)
     );
 }

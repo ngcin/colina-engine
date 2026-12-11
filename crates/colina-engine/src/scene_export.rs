@@ -18,10 +18,12 @@ use bevy_ecs::world::EntityRef;
 use serde_json::{Map, Value};
 
 use crate::component::{ComponentRegistry, FieldValue};
+use crate::components::{UserFields, UserValue};
 use crate::identity::{AssetGuid, EntityHandle};
 use crate::pick::resolve_handle_in;
 use crate::scene::{SceneError, SceneFile, SceneKind, SceneNode};
-use crate::scene_runtime::{self, LoadedState, SceneNodeMeta};
+use crate::scene_runtime::{self, LoadedState, SceneNodeMeta, USER_FIELDS_ID};
+use crate::user::UserFieldEntries;
 use crate::world::LocalIdAllocator;
 
 /// Writable leaf values keyed by leaf path.
@@ -79,6 +81,7 @@ pub fn export_scene_file_with_deleted(
         }
         let loaded = scene_runtime::load_node_state(&node.components, node.id);
         export_components(world, registry, &entity_ref, &loaded, &mut node.components);
+        export_user_fields(&entity_ref, &loaded, &mut node.components);
     }
 
     let new_nodes = collect_new_nodes(world, asset, &source_ids);
@@ -250,6 +253,116 @@ fn export_components(
     }
 }
 
+/// Rewrite one node's `"UserFields"` block from the live component.
+///
+/// The block is schema-driven (dynamic keys), so it has its own branch outside
+/// the static spec table. The loaded copy is the comparison base: an equal
+/// live map leaves the source text alone (a degraded block therefore survives
+/// a save verbatim), a differing one rewrites only the changed leaves in
+/// place, a component the file declared and the live entity lost removes the
+/// key, and a component the file never declared is written canonically.
+fn export_user_fields(
+    entity: &EntityRef,
+    loaded: &scene_runtime::LoadedNode,
+    components: &mut Map<String, Value>,
+) {
+    let empty = UserFieldEntries::new();
+    let live = entity
+        .get::<UserFields>()
+        .map(|fields| &fields.entries)
+        .unwrap_or(&empty);
+    let Some(load) = loaded.user_fields() else {
+        // The file declared no block: only an edit can put one there.
+        if !live.is_empty() {
+            components.insert(USER_FIELDS_ID.to_owned(), canonical_user_fields(live));
+        }
+        return;
+    };
+    if live.is_empty() {
+        if !load.is_empty() {
+            // The file declared values and the live component was removed.
+            components.remove(USER_FIELDS_ID);
+        }
+        // An empty or degraded block that was never edited stays verbatim:
+        // unknown data outlives a degraded load.
+        return;
+    }
+    if load == live {
+        // Nothing changed: keep the author's block, unknown schemas and a
+        // degraded bad block included.
+        return;
+    }
+    let Some(source) = components.get_mut(USER_FIELDS_ID) else {
+        components.insert(USER_FIELDS_ID.to_owned(), canonical_user_fields(live));
+        return;
+    };
+    if !edit_user_fields(source, load, live) {
+        // A source shape that cannot take a dynamic key: fall back to the
+        // canonical block so the live value still lands.
+        components.insert(USER_FIELDS_ID.to_owned(), canonical_user_fields(live));
+    }
+}
+
+/// Writes the leaves that differ from the loaded copy into the source block,
+/// preserving the author's shape and unknown schemas / fields; `false` when a
+/// schema slot is not an object and cannot take a dynamic key.
+fn edit_user_fields(source: &mut Value, load: &UserFieldEntries, live: &UserFieldEntries) -> bool {
+    let Value::Object(schemas) = source else {
+        return false;
+    };
+    let mut ok = true;
+    for (schema, fields) in live {
+        for (field, value) in fields {
+            if load.get(schema).and_then(|loaded| loaded.get(field)) == Some(value) {
+                continue;
+            }
+            ok &= write_user_leaf(schemas, schema, field, value);
+        }
+    }
+    ok
+}
+
+fn write_user_leaf(
+    schemas: &mut Map<String, Value>,
+    schema: &str,
+    field: &str,
+    value: &UserValue,
+) -> bool {
+    let entry = schemas
+        .entry(schema.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(fields) = entry else {
+        return false;
+    };
+    fields.insert(field.to_owned(), user_value_json(value));
+    true
+}
+
+/// The user block in canonical shape: empty tables plus every live leaf.
+fn canonical_user_fields(entries: &UserFieldEntries) -> Value {
+    let mut schemas = Map::new();
+    for (schema, fields) in entries {
+        let mut out = Map::new();
+        for (field, value) in fields {
+            out.insert(field.to_string(), user_value_json(value));
+        }
+        schemas.insert(schema.to_string(), Value::Object(out));
+    }
+    Value::Object(schemas)
+}
+
+/// JSON form of one user value. A non-finite number has no JSON number and
+/// writes the loader's null slot instead of panicking; validated paths never
+/// store one.
+fn user_value_json(value: &UserValue) -> Value {
+    match value {
+        UserValue::Number(number) if number.is_finite() => Value::from(*number),
+        UserValue::Number(_) => Value::Null,
+        UserValue::Bool(flag) => Value::from(*flag),
+        UserValue::String(text) => Value::from(text.to_string()),
+    }
+}
+
 /// Live writable leaves in registry leaf order; derived (read-only) leaves such
 /// as `world_*` never reach a file.
 fn writable_leaves(
@@ -314,6 +427,16 @@ pub(crate) fn canonical_components(
             spec.id.to_owned(),
             canonical_component(registry, spec, &live),
         );
+    }
+    // The user block has no registry descriptor, so it is written here as its
+    // own canonical shape: an empty table plus every live leaf.
+    if let Some(fields) = entity.get::<UserFields>() {
+        if !fields.entries.is_empty() {
+            components.insert(
+                USER_FIELDS_ID.to_owned(),
+                canonical_user_fields(&fields.entries),
+            );
+        }
     }
     components
 }
