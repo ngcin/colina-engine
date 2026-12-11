@@ -32,19 +32,22 @@ function update(dt) {
         assert_eq!(sim.eval_script_f64(name).unwrap(), 0.0, "{name} is refused");
     }
     let target = sim
-        .engine
-        .borrow_mut()
-        .take_camera_target()
-        .expect("the last valid call queues a target");
+        .latest_script_camera()
+        .expect("the tick latches the last valid call");
     assert_eq!(
         (target.center.x, target.center.y, target.zoom),
         (30.0, 40.0, None),
         "the last valid call wins and an omitted zoom stays absent"
     );
     assert_eq!(
+        sim.draw_script_camera().map(|target| target.center.x),
+        Some(30.0),
+        "the first latched target reads exactly (no previous tick)"
+    );
+    assert_eq!(
         sim.engine.borrow_mut().take_camera_target(),
         None,
-        "a target is handed to the host once"
+        "the tick loop already latched the target for the frame"
     );
     let lines = sim.engine.borrow_mut().drain_script_log();
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -65,7 +68,7 @@ fn wrong_argument_types_throw_english_errors() {
         assert!(error.contains(expected), "{source}: {error}");
     }
     assert_eq!(
-        sim.engine.borrow_mut().take_camera_target(),
+        sim.latest_script_camera(),
         None,
         "a thrown call queues nothing"
     );
@@ -88,11 +91,7 @@ function update(dt) {
     let quiet = state_hash(without.engine.borrow().world()).expect("the world hashes");
     assert_eq!(hashed, quiet);
     assert!(
-        with_camera
-            .engine
-            .borrow_mut()
-            .take_camera_target()
-            .is_some(),
-        "the camera write still reached the host queue"
+        with_camera.latest_script_camera().is_some(),
+        "the camera write still reached the host latch"
     );
 }
