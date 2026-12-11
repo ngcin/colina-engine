@@ -179,10 +179,20 @@ impl TextureLibrary {
     }
 
     /// Start refreshing a bound texture. The slot and the previous regions
-    /// stay in place until `finish` succeeds; a failed reload keeps them.
+    /// stay in place until `finish` succeeds; a failed reload keeps them. A
+    /// texture that shares its slot with pack members is refused: a single
+    /// upload would overwrite the upload the pack draws from.
     pub fn reload(&mut self, guid: AssetGuid) -> Result<(), String> {
         match self.state(guid) {
             LoadState::Ready => {
+                if let Some(slot) = self.entries.get(&guid).and_then(|entry| entry.slot) {
+                    if let Some(other) = self.shared_slot_owner(guid, slot) {
+                        return Err(format!(
+                            "texture {guid} is a pack member sharing slot {slot} with {other}; \
+                             reload the pack with reload_pack"
+                        ));
+                    }
+                }
                 let entry = self.entries.entry(guid).or_default();
                 entry.state = LoadState::Importing;
                 entry.error = None;
@@ -211,6 +221,16 @@ impl TextureLibrary {
             ));
         }
         let previous_slot = self.entries.get(&guid).and_then(|entry| entry.slot);
+        if let Some(slot) = previous_slot {
+            if let Some(other) = self.shared_slot_owner(guid, slot) {
+                let reason = format!(
+                    "texture {guid} is a pack member sharing slot {slot} with {other}; \
+                     finish the pack with finish_pack"
+                );
+                self.fail_after(guid, previous_slot, reason.clone());
+                return Err(reason);
+            }
+        }
         let texture = match decode_baked(baked) {
             Ok(texture) => texture,
             Err(err) => {
@@ -508,6 +528,15 @@ impl TextureLibrary {
             }
         }
         entry.error = Some(reason);
+    }
+
+    /// Another tracked asset that draws from `slot`, if any: the GUID proves
+    /// the slot is a shared pack upload a single-texture call must not touch.
+    fn shared_slot_owner(&self, guid: AssetGuid, slot: u32) -> Option<AssetGuid> {
+        self.entries
+            .iter()
+            .find(|(other, entry)| **other != guid && entry.slot == Some(slot))
+            .map(|(other, _)| *other)
     }
 
     fn alloc_slot(&mut self) -> Result<u32, String> {
@@ -1017,6 +1046,48 @@ mod tests {
         assert_eq!(library.state(b), LoadState::Ready);
         assert_eq!(library.bindings().collect::<Vec<_>>(), before);
         assert!(library.error(a).is_some());
+    }
+
+    #[test]
+    fn a_pack_member_cannot_start_a_single_reload_or_finish() {
+        let mut library = TextureLibrary::new();
+        let (a, b) = (guid(1), guid(2));
+        library.begin_pack(&[a, b]).expect("begin");
+        library
+            .finish_pack(&[a, b], &pack_bake(a, b), upload)
+            .expect("finish");
+        let slot = library.slot(a).expect("slot");
+        assert_eq!(library.slot(b), Some(slot), "the pack shares one slot");
+
+        let refused = library.reload(a);
+        assert!(
+            matches!(&refused, Err(reason) if reason.contains("pack member")
+                && reason.contains("reload_pack")),
+            "{refused:?}"
+        );
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.state(b), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(slot));
+        assert_eq!(library.slot(b), Some(slot));
+
+        // A single `finish` during an in-flight pack refresh is refused before
+        // the upload, so one sibling's pixels cannot overwrite the shared slot.
+        library.reload_pack(&[a, b]).expect("reload pack");
+        let refused = library.finish(a, &baked(), upload);
+        assert!(
+            matches!(&refused, Err(reason) if reason.contains("pack member")
+                && reason.contains("finish_pack")),
+            "{refused:?}"
+        );
+        assert_eq!(library.state(a), LoadState::Ready);
+        assert_eq!(library.slot(a), Some(slot));
+        assert_eq!(library.slot(b), Some(slot));
+
+        // The pack still unloads whole.
+        library.fail_pack(&[a, b], "abandoned refresh");
+        assert_eq!(library.unload(&[a, b]), Ok(slot));
+        assert_eq!(library.state(a), LoadState::Unloaded);
+        assert_eq!(library.state(b), LoadState::Unloaded);
     }
 
     #[test]
