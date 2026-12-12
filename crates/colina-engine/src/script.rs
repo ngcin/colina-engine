@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
+use crate::audio::{AudioBus, AudioCommand, AudioCommands, AudioPlayOptions};
 use crate::camera::ScriptCamera;
 use crate::components::{SpriteColor, Team, UserValue};
 use crate::fx::{validate_burst, FxBurst, FxBurstOptions, FxCommands, FX_BURST_CAPACITY};
@@ -301,6 +302,22 @@ pub trait ScriptApi {
     /// with one `engine.fx.burst:` log line. Display data only — a burst never
     /// enters ECS state, the digest or a save.
     fn api_fx_burst(&mut self, x: f64, y: f64, opts: Option<FxBurstOptions>) -> bool;
+    /// `engine.audio.play(path, opts?) -> handle`: queue one one-shot sound.
+    /// Argument types are checked by the binding (English throws); a value the
+    /// engine refuses answers `0` with one `engine.audio.play:` log line, and a
+    /// full queue answers `0` silently. Audio is display data only — a command
+    /// never enters ECS state, the digest or a save.
+    fn api_audio_play(&mut self, path: &str, opts: Option<AudioPlayOptions>) -> u32;
+    /// `engine.audio.bgm(path) -> handle`: queue one looping track on the
+    /// `bgm` bus; `0` refused as for [`api_audio_play`](Self::api_audio_play).
+    fn api_audio_bgm(&mut self, path: &str) -> u32;
+    /// `engine.audio.stop(handle) -> bool`: queue a stop for one handle the
+    /// script still holds. `false` for zero, a handle never issued, one
+    /// already stopped, or a full queue (silently).
+    fn api_audio_stop(&mut self, handle: f64) -> bool;
+    /// `engine.audio.bus(bus, volume) -> bool`: queue one bus gain. A bad bus
+    /// name or volume answers `false` with one `engine.audio.bus:` log line.
+    fn api_audio_bus(&mut self, bus: &str, volume: f64) -> bool;
     /// `engine.kill(id)`
     fn api_kill(&mut self, id: i64);
     /// `engine.count(kind) -> n`
@@ -534,6 +551,81 @@ impl ScriptApi for EngineWorld {
             ));
         }
         pushed
+    }
+
+    fn api_audio_play(&mut self, path: &str, opts: Option<AudioPlayOptions>) -> u32 {
+        let tick = self.sim_tick().tick;
+        let queued = {
+            let mut commands = self
+                .world_mut()
+                .get_resource_or_insert_with(AudioCommands::default);
+            commands.play(tick, path, opts)
+        };
+        match queued {
+            Ok(handle) => handle,
+            Err(reason) => {
+                self.api_log(&format!("engine.audio.play: {reason}"));
+                0
+            }
+        }
+    }
+
+    fn api_audio_bgm(&mut self, path: &str) -> u32 {
+        let tick = self.sim_tick().tick;
+        let queued = {
+            let mut commands = self
+                .world_mut()
+                .get_resource_or_insert_with(AudioCommands::default);
+            commands.bgm(tick, path)
+        };
+        match queued {
+            Ok(handle) => handle,
+            Err(reason) => {
+                self.api_log(&format!("engine.audio.bgm: {reason}"));
+                0
+            }
+        }
+    }
+
+    fn api_audio_stop(&mut self, handle: f64) -> bool {
+        if !handle.is_finite()
+            || handle.fract() != 0.0
+            || handle <= 0.0
+            || handle > f64::from(u32::MAX)
+        {
+            self.api_log(&format!(
+                "engine.audio.stop: handle must be a positive integer, got {handle}"
+            ));
+            return false;
+        }
+        let tick = self.sim_tick().tick;
+        let mut commands = self
+            .world_mut()
+            .get_resource_or_insert_with(AudioCommands::default);
+        commands.stop(tick, handle as u32)
+    }
+
+    fn api_audio_bus(&mut self, bus: &str, volume: f64) -> bool {
+        let Some(bus) = AudioBus::from_name(bus) else {
+            self.api_log(&format!(
+                "engine.audio.bus: bus must be \"bgm\", \"sfx\" or \"ui\", got \"{bus}\""
+            ));
+            return false;
+        };
+        let tick = self.sim_tick().tick;
+        let queued = {
+            let mut commands = self
+                .world_mut()
+                .get_resource_or_insert_with(AudioCommands::default);
+            commands.bus(tick, bus, volume)
+        };
+        match queued {
+            Ok(queued) => queued,
+            Err(reason) => {
+                self.api_log(&format!("engine.audio.bus: {reason}"));
+                false
+            }
+        }
     }
 
     fn api_kill(&mut self, id: i64) {
@@ -879,6 +971,16 @@ fn sprite_channel(value: f64, name: &str) -> Result<u8, String> {
 }
 
 impl EngineWorld {
+    /// Take the `engine.audio.*` commands the running script queued since the
+    /// last drain, oldest first, plus the number dropped by a full queue.
+    /// Display data: never part of the digest, a save or a snapshot.
+    pub fn take_audio_commands(&mut self) -> (Vec<AudioCommand>, u64) {
+        self.world_mut()
+            .get_resource_mut::<AudioCommands>()
+            .map(|mut queue| queue.drain())
+            .unwrap_or_default()
+    }
+
     /// Take the `engine.fx.burst` requests the running script queued since
     /// the last drain, oldest first, plus the particle count dropped by a full
     /// queue. Display data: never part of the digest, a save or a snapshot.

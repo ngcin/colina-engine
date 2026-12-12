@@ -1,0 +1,20 @@
+[package]
+name = "colina-audio"
+version = "0.1.0"
+edition = "2021"
+description = "colina audio policy: deterministic voice ledger over engine commands, silent sink"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_audio"
+path = "src/lib.rs"
+
+[dependencies]
+colina-engine = { path = "../colina-engine" }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[lints]
+workspace = true
