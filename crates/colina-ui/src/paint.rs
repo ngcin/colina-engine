@@ -33,10 +33,14 @@ pub struct PaintQuad {
     pub texture: PaintTexture,
 }
 
-/// Where the host found an image: a texture slot and the rectangle of it to
-/// sample, normalized.
+/// Where the host found an image: a texture slot, the rectangle of it to
+/// sample, normalized, and the source pixel size of that rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiImageRef {
     pub slot: u32,
     pub uv: [f32; 4],
+    /// Pixel width and height of the sampled source region. A sliced image
+    /// needs them to turn its four slice lines into geometry; a plain image
+    /// ignores them.
+    pub region_pixels: [f32; 2],
 }

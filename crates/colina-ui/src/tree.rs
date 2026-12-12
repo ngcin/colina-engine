@@ -13,7 +13,7 @@ use taffy::{AvailableSpace, Layout, NodeId, TaffyTree};
 use crate::paint::{PaintQuad, PaintTexture, UiImageRef};
 use crate::style::{
     check_image, UiAlign, UiColor, UiDirection, UiEdges, UiImage, UiJustify, UiKind, UiNodeAdd,
-    UiPosition, UiStyle, UiStylePatch, UiVal,
+    UiPosition, UiStateStyle, UiStyle, UiStylePatch, UiVal,
 };
 use crate::text::{UiContent, UiSpan, UiText, UiTextOut, UiTextSpec};
 
@@ -64,6 +64,17 @@ pub struct UiHit {
     pub node: UiNode,
     /// `node` first, then its ancestors; the root is excluded.
     pub path: Vec<UiNode>,
+}
+
+/// The drawing fields one node paints with. The node's base style with its
+/// `hover` patch applied while the pointer is over it or a descendant, then
+/// its `active` patch while it or a descendant is the press target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiPaintStyle {
+    pub bg: UiColor,
+    pub border: UiColor,
+    pub radius: f32,
+    pub color: UiColor,
 }
 
 /// One wheel step applied to a scroll container.
@@ -117,6 +128,9 @@ struct Node {
     laid_out: bool,
     /// Whether the text stack refused to lay this label out.
     text_failed: bool,
+    /// Whether an oversized slice has already been reported for this image;
+    /// the reason is recorded once, not once per frame.
+    slice_warned: bool,
 }
 
 /// The retained node tree.
@@ -219,22 +233,30 @@ impl UiTree {
             Ok(kind) => kind,
             Err(error) => return self.reject(error),
         };
-        if let Err(error) = add.style.check(kind) {
+        let UiNodeAdd {
+            mut style,
+            text,
+            image,
+        } = add;
+        for reason in style.take_invalid_states() {
+            self.push_error(format!("node {}: {reason}", id.0));
+        }
+        if let Err(error) = style.check(kind) {
             return self.reject(error);
         }
         if kind == UiKind::Label && self.counts.labels >= MAX_LABELS {
             return self.reject(format!("the tree holds at most {MAX_LABELS} labels"));
         }
-        let content = match Self::prepare_content(kind, add.text, add.image) {
+        let content = match Self::prepare_content(kind, text, image) {
             Ok(content) => content,
             Err(error) => return self.reject(error),
         };
         let slot = self.free.last().copied();
         let index = slot.unwrap_or(self.nodes.len());
-        let style = taffy_style(&add.style, kind);
+        let taffy_style = taffy_style(&style, kind);
         let taffy_node = match kind {
-            UiKind::Label => self.taffy.new_leaf_with_context(style, index),
-            _ => self.taffy.new_leaf(style),
+            UiKind::Label => self.taffy.new_leaf_with_context(taffy_style, index),
+            _ => self.taffy.new_leaf(taffy_style),
         };
         let taffy_node = match taffy_node {
             Ok(node) => node,
@@ -253,7 +275,7 @@ impl UiTree {
             parent,
             taffy: taffy_node,
             content,
-            style: add.style,
+            style,
             children: Vec::new(),
             depth,
             rect: [0.0; 4],
@@ -262,6 +284,7 @@ impl UiTree {
             visible: false,
             laid_out: false,
             text_failed: false,
+            slice_warned: false,
         };
         if let Some(slot) = slot {
             let popped = self.free.pop();
@@ -288,10 +311,13 @@ impl UiTree {
 
     /// Merge `patch` into the node's style. The patch is checked whole and
     /// applied whole; a failed one changes nothing.
-    pub fn set_style(&mut self, id: UiNode, patch: UiStylePatch) -> Result<(), String> {
+    pub fn set_style(&mut self, id: UiNode, mut patch: UiStylePatch) -> Result<(), String> {
         let Some(index) = self.live_index(id) else {
             return self.reject(format!("node {} is not live", id.0));
         };
+        for reason in patch.take_invalid_states() {
+            self.push_error(format!("node {}: {reason}", id.0));
+        }
         let kind = self.nodes[index].content.kind();
         if let Err(error) = patch.check(kind) {
             return self.reject(error);
@@ -338,6 +364,7 @@ impl UiTree {
             return self.reject(error);
         }
         self.nodes[index].content = NodeContent::Image(image);
+        self.nodes[index].slice_warned = false;
         self.dirty = true;
         Ok(())
     }
@@ -502,13 +529,21 @@ impl UiTree {
     /// children already carry its offset in their rectangles. A label's lines
     /// start at the top-left of its content box, sit in it by `textAlign`, and
     /// are always cut off at it; each icon span paints `image` where the text
-    /// left a box for it, as `images` resolved it. Paint stops at
-    /// [`MAX_QUADS`].
+    /// left a box for it, as `images` resolved it. A sliced image paints nine
+    /// quads: the corners 1:1, the edges stretched along one axis, the centre
+    /// along both.
+    ///
+    /// `hover` and `pressed` are hit chains (a node first, then its
+    /// ancestors): every node on a chain paints with its own `hover` /
+    /// `active` patch applied, hover first. The patches only replace drawing
+    /// fields — layout is untouched. Paint stops at [`MAX_QUADS`].
     pub fn paint(
         &mut self,
         scale: f32,
         text: &mut impl UiText,
         images: &mut impl FnMut(&UiImage) -> Option<UiImageRef>,
+        hover: Option<&[UiNode]>,
+        pressed: Option<&[UiNode]>,
         out: &mut Vec<PaintQuad>,
     ) {
         self.counts.quads = 0;
@@ -525,6 +560,8 @@ impl UiTree {
         } else {
             1.0
         };
+        let hover = hover.unwrap_or(&[]);
+        let pressed = pressed.unwrap_or(&[]);
         let start = out.len();
         let (produced, glyphs, stopped) = {
             let mut pass = PaintPass {
@@ -534,6 +571,8 @@ impl UiTree {
                 scale,
                 start,
                 stopped: false,
+                hover,
+                pressed,
             };
             pass.paint_root(self);
             let produced = pass.out.len() - start;
@@ -696,6 +735,23 @@ impl UiTree {
         self.counts
     }
 
+    /// The drawing fields a live node paints with, after the `hover` and
+    /// `active` patches on its position in `hover` / `pressed` apply. `None`
+    /// for the root and unknown ids. Hit-testing and layout are untouched.
+    pub fn paint_style(
+        &self,
+        id: UiNode,
+        hover: Option<&[UiNode]>,
+        pressed: Option<&[UiNode]>,
+    ) -> Option<UiPaintStyle> {
+        let index = self.live_index(id)?;
+        Some(paint_style_of(
+            &self.nodes[index],
+            hover.is_some_and(|path| path.contains(&id)),
+            pressed.is_some_and(|path| path.contains(&id)),
+        ))
+    }
+
     /// The errors kept so far, oldest first.
     pub fn errors(&self) -> &[String] {
         &self.errors
@@ -784,6 +840,7 @@ impl UiTree {
         self.nodes[index].visible = false;
         self.nodes[index].laid_out = false;
         self.nodes[index].text_failed = false;
+        self.nodes[index].slice_warned = false;
         // The slot is empty: the next add reuses it, so churn does not grow
         // `nodes` without bound.
         self.free.push(index);
@@ -983,6 +1040,10 @@ struct PaintPass<'a, T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> {
     scale: f32,
     start: usize,
     stopped: bool,
+    /// The hovered node first, then its ancestors.
+    hover: &'a [UiNode],
+    /// The press target first, then its ancestors.
+    pressed: &'a [UiNode],
 }
 
 impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
@@ -1002,32 +1063,31 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
         let Some(index) = tree.by_id.get(&id).copied() else {
             return true;
         };
-        if !tree.nodes[index].visible || !tree.nodes[index].laid_out {
-            return true;
-        }
-        let (rect, fill, border, border_width, radius, clips, has_children) = {
+        let (rect, style, clips, has_children, kind) = {
             let node = &tree.nodes[index];
+            if !node.visible || !node.laid_out {
+                return true;
+            }
             (
                 node.rect,
-                node.style.bg(),
-                node.style.border_color(),
-                node.style.border_width(),
-                node.style.radius(),
+                paint_style_of(node, self.hover.contains(&id), self.pressed.contains(&id)),
                 node.style.clips_children(),
                 !node.children.is_empty(),
+                node.content.kind(),
             )
         };
         let phys = physical_rect(rect, self.scale);
-        let phys_radius = (radius * self.scale).round();
+        let phys_radius = (style.radius * self.scale).round();
+        let border_width = tree.nodes[index].style.border_width();
         let phys_border = (border_width * self.scale).round();
-        let visible_fill = fill.0[3] > 0.0;
-        let visible_border = border.0[3] > 0.0 && border_width > 0.0;
+        let visible_fill = style.bg.0[3] > 0.0;
+        let visible_border = style.border.0[3] > 0.0 && border_width > 0.0;
         if has_children {
             if visible_fill
                 && !self.push(PaintQuad {
                     rect: phys,
                     clip,
-                    fill: fill.0,
+                    fill: style.bg.0,
                     border: UiColor::CLEAR.0,
                     radius: phys_radius,
                     border_width: 0.0,
@@ -1061,7 +1121,7 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
                     rect: phys,
                     clip,
                     fill: UiColor::CLEAR.0,
-                    border: border.0,
+                    border: style.border.0,
                     radius: phys_radius,
                     border_width: phys_border,
                     texture: PaintTexture::White,
@@ -1075,9 +1135,9 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
             && !self.push(PaintQuad {
                 rect: phys,
                 clip,
-                fill: fill.0,
+                fill: style.bg.0,
                 border: if visible_border {
-                    border.0
+                    style.border.0
                 } else {
                     UiColor::CLEAR.0
                 },
@@ -1088,9 +1148,9 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
         {
             return false;
         }
-        match tree.nodes[index].content.kind() {
-            UiKind::Label => self.paint_label(tree, index, clip, rect, border_width),
-            UiKind::Image => self.paint_image(tree, index, clip, rect, border_width),
+        match kind {
+            UiKind::Label => self.paint_label(tree, index, clip, rect, border_width, style.color),
+            UiKind::Image => self.paint_image(tree, index, clip, rect, border_width, style.radius),
             UiKind::Panel => true,
         }
     }
@@ -1102,16 +1162,16 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
         clip: [f32; 4],
         rect: [f32; 4],
         border_width: f32,
+        color: UiColor,
     ) -> bool {
         if tree.nodes[index].text_failed {
             return true;
         }
-        let (id, px, color, line_height, align, wrap, padding) = {
+        let (id, px, line_height, align, wrap, padding) = {
             let node = &tree.nodes[index];
             (
                 node.id,
                 node.style.text_px(),
-                node.style.text_color(),
                 node.style.line_height(),
                 node.style.text_align(),
                 node.style.wraps_text(),
@@ -1195,8 +1255,9 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
         clip: [f32; 4],
         rect: [f32; 4],
         border_width: f32,
+        radius: f32,
     ) -> bool {
-        let (image_ref, tint, padding, radius) = {
+        let (id, slice, tint, padding, warned, image_ref) = {
             let node = &tree.nodes[index];
             let NodeContent::Image(image) = &node.content else {
                 return true;
@@ -1205,25 +1266,181 @@ impl<T: UiText, F: FnMut(&UiImage) -> Option<UiImageRef>> PaintPass<'_, T, F> {
                 return true;
             };
             (
-                image_ref,
+                node.id,
+                image.slice,
                 image.tint,
                 node.style.padding.unwrap_or_default(),
-                node.style.radius(),
+                node.slice_warned,
+                image_ref,
             )
         };
-        let content_phys = physical_rect(content_box(rect, border_width, padding), self.scale);
-        self.push(PaintQuad {
-            rect: content_phys,
-            clip,
-            fill: tint.0,
-            border: UiColor::CLEAR.0,
-            radius: (radius * self.scale).round(),
-            border_width: 0.0,
-            texture: PaintTexture::Image {
-                slot: image_ref.slot,
-                uv: image_ref.uv,
-            },
-        })
+        let content = content_box(rect, border_width, padding);
+        let sliced = slice.is_some_and(|slice| slice.iter().any(|edge| *edge > 0.0));
+        if !sliced {
+            return self.push(PaintQuad {
+                rect: physical_rect(content, self.scale),
+                clip,
+                fill: tint.0,
+                border: UiColor::CLEAR.0,
+                radius: (radius * self.scale).round(),
+                border_width: 0.0,
+                texture: PaintTexture::Image {
+                    slot: image_ref.slot,
+                    uv: image_ref.uv,
+                },
+            });
+        }
+        // A sliced image never takes the rounded-corner mask: the corners are
+        // the texture's own and a mask would cut them.
+        let plain = |pass: &mut Self| {
+            pass.push(PaintQuad {
+                rect: physical_rect(content, pass.scale),
+                clip,
+                fill: tint.0,
+                border: UiColor::CLEAR.0,
+                radius: -1.0,
+                border_width: 0.0,
+                texture: PaintTexture::Image {
+                    slot: image_ref.slot,
+                    uv: image_ref.uv,
+                },
+            })
+        };
+        let slice = slice.unwrap_or([0.0; 4]);
+        let [top, right, bottom, left] = slice;
+        let [source_width, source_height] = image_ref.region_pixels;
+        let width = content[2].max(0.0);
+        let height = content[3].max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return true;
+        }
+        if !(source_width.is_finite()
+            && source_height.is_finite()
+            && source_width > 0.0
+            && source_height > 0.0)
+        {
+            // Without the source region's pixel size the lines cannot be
+            // placed; the host hands one over for every ready sliced texture,
+            // so this is a plain fallback, never a panic.
+            return plain(self);
+        }
+        let oversized = left + right > source_width || top + bottom > source_height;
+        if oversized && !warned {
+            tree.nodes[index].slice_warned = true;
+            tree.push_error(format!(
+                "image {}: slice lines exceed the {source_width}x{source_height} source region; scaled down",
+                id.0
+            ));
+        }
+        // One ratio shrinks the four lines to fit both the node and the
+        // source region: the corners stay square and the node too small for
+        // its slices scales them down instead of hiding a corner.
+        let mut k = 1.0f32;
+        if left + right > 0.0 {
+            k = k
+                .min(width / (left + right))
+                .min(source_width / (left + right));
+        }
+        if top + bottom > 0.0 {
+            k = k
+                .min(height / (top + bottom))
+                .min(source_height / (top + bottom));
+        }
+        let k = if k.is_finite() && k > 0.0 {
+            k.min(1.0)
+        } else {
+            0.0
+        };
+        if k == 0.0 {
+            return true;
+        }
+        let left = left * k;
+        let right = right * k;
+        let top = top * k;
+        let bottom = bottom * k;
+        let x0 = content[0];
+        let x1 = x0 + width;
+        let y0 = content[1];
+        let y1 = y0 + height;
+
+        // Each column and row is `[dst start, dst end, src start, src end]`.
+        // Columns and rows share their boundary values, so rounding each
+        // boundary once makes neighbouring quads meet exactly on the surface.
+        let mut columns = [[0.0f32; 4]; 3];
+        let mut column_count = 0;
+        if left > 0.0 {
+            columns[column_count] = [x0, x0 + left, 0.0, left];
+            column_count += 1;
+        }
+        columns[column_count] = [x0 + left, x1 - right, left, source_width - right];
+        column_count += 1;
+        if right > 0.0 {
+            columns[column_count] = [x1 - right, x1, source_width - right, source_width];
+            column_count += 1;
+        }
+        let mut rows = [[0.0f32; 4]; 3];
+        let mut row_count = 0;
+        if top > 0.0 {
+            rows[row_count] = [y0, y0 + top, 0.0, top];
+            row_count += 1;
+        }
+        rows[row_count] = [y0 + top, y1 - bottom, top, source_height - bottom];
+        row_count += 1;
+        if bottom > 0.0 {
+            rows[row_count] = [y1 - bottom, y1, source_height - bottom, source_height];
+            row_count += 1;
+        }
+
+        let [u0, v0, u1, v1] = image_ref.uv;
+        let half_u = (u1 - u0) * 0.5 / source_width;
+        let half_v = (v1 - v0) * 0.5 / source_height;
+        for row in &rows[..row_count] {
+            let py0 = (row[0] * self.scale).round();
+            let py1 = (row[1] * self.scale).round();
+            if py1 <= py0 {
+                continue;
+            }
+            let v_from = v0 + (v1 - v0) * row[2] / source_height + half_v;
+            let v_to = v0 + (v1 - v0) * row[3] / source_height - half_v;
+            let (v_from, v_to) = if v_from <= v_to {
+                (v_from, v_to)
+            } else {
+                ((v_from + v_to) * 0.5, (v_from + v_to) * 0.5)
+            };
+            for column in &columns[..column_count] {
+                let px0 = (column[0] * self.scale).round();
+                let px1 = (column[1] * self.scale).round();
+                // Only a zero target block disappears. A source middle span
+                // that k collapsed to zero still fills its target block: the
+                // uv midpoint rule above stretches one source line across it,
+                // so an oversized slice leaves no hole in the panel.
+                if px1 <= px0 {
+                    continue;
+                }
+                let u_from = u0 + (u1 - u0) * column[2] / source_width + half_u;
+                let u_to = u0 + (u1 - u0) * column[3] / source_width - half_u;
+                let (u_from, u_to) = if u_from <= u_to {
+                    (u_from, u_to)
+                } else {
+                    ((u_from + u_to) * 0.5, (u_from + u_to) * 0.5)
+                };
+                if !self.push(PaintQuad {
+                    rect: [px0, py0, px1, py1],
+                    clip,
+                    fill: tint.0,
+                    border: UiColor::CLEAR.0,
+                    radius: -1.0,
+                    border_width: 0.0,
+                    texture: PaintTexture::Image {
+                        slot: image_ref.slot,
+                        uv: [u_from, v_from, u_to, v_to],
+                    },
+                }) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Append a quad unless this paint already produced [`MAX_QUADS`].
@@ -1446,6 +1663,9 @@ fn prepare_label(content: UiContent) -> Result<Vec<UiSpan>, String> {
             }
             UiSpan::Icon { image, size } => {
                 icons += 1;
+                if image.slice.is_some() {
+                    return Err("icon: slice belongs to an image node, not a span".to_owned());
+                }
                 check_image(&image)?;
                 if !size.is_finite() || size <= 0.0 {
                     return Err("icon size: must be positive and finite".to_owned());
@@ -1533,6 +1753,44 @@ fn content_box(rect: [f32; 4], border_width: f32, padding: UiEdges) -> [f32; 4] 
 /// A `x0, y0, x1, y1` clip contains the point.
 fn clip_contains(clip: [f32; 4], point: (f32, f32)) -> bool {
     point.0 >= clip[0] && point.0 < clip[2] && point.1 >= clip[1] && point.1 < clip[3]
+}
+
+/// The drawing fields a node paints with: its own, then the `hover` patch,
+/// then the `active` one. Only the four fields are touched; nothing is
+/// cloned and no layout value is read or written.
+fn paint_style_of(node: &Node, hovered: bool, pressed: bool) -> UiPaintStyle {
+    let mut style = UiPaintStyle {
+        bg: node.style.bg(),
+        border: node.style.border_color(),
+        radius: node.style.radius(),
+        color: node.style.text_color(),
+    };
+    if hovered {
+        if let Some(state) = node.style.hover {
+            apply_state_style(&mut style, state);
+        }
+    }
+    if pressed {
+        if let Some(state) = node.style.active {
+            apply_state_style(&mut style, state);
+        }
+    }
+    style
+}
+
+fn apply_state_style(style: &mut UiPaintStyle, state: UiStateStyle) {
+    if let Some(bg) = state.bg {
+        style.bg = bg;
+    }
+    if let Some(border) = state.border {
+        style.border = border;
+    }
+    if let Some(radius) = state.radius {
+        style.radius = radius;
+    }
+    if let Some(color) = state.color {
+        style.color = color;
+    }
 }
 
 /// Whether a node paints anything: a panel with a visible fill or border, a

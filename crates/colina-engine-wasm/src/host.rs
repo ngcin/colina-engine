@@ -284,23 +284,40 @@ fn performance_clock() -> Box<dyn FnMut() -> f64> {
     })
 }
 
-/// Where a panel-layer image draws from: its asset's slot and the rectangle
-/// it names. An asset that holds no slot yet (not loaded, or a failed bake)
-/// draws the white texture until it does; an asset name that is not a GUID
-/// draws nothing.
+/// Where a panel-layer image draws from: its asset's slot, the rectangle it
+/// names and that rectangle's source pixel size. An asset that holds no slot
+/// yet (not loaded, or a failed bake) draws the white texture until it does —
+/// except a sliced image, which has no region size to place its lines with and
+/// draws nothing. An asset name that is not a GUID draws nothing.
 fn resolve_ui_image(textures: &TextureLibrary, image: &UiImage) -> Option<UiImageRef> {
     let guid = AssetGuid::parse(&image.asset).ok()?;
-    let Some((slot, regions, _)) = textures.binding(guid) else {
-        return Some(UiImageRef {
+    let sliced = image
+        .slice
+        .is_some_and(|slice| slice.iter().any(|edge| *edge > 0.0));
+    let Some((slot, regions, region_pixels)) = textures.binding(guid) else {
+        return (!sliced).then_some(UiImageRef {
             slot: 0,
             uv: FULL_UV,
+            region_pixels: [0.0; 2],
         });
     };
+    let region = image.region as usize;
     let uv = image
         .uv
-        .or_else(|| regions.get(image.region as usize).copied())
+        .or_else(|| regions.get(region).copied())
         .unwrap_or(FULL_UV);
-    Some(UiImageRef { slot, uv })
+    let region_pixels = region_pixels
+        .get(region)
+        .map(|pixels| [pixels[2] as f32, pixels[3] as f32])
+        .unwrap_or([0.0; 2]);
+    if sliced && (region_pixels[0] <= 0.0 || region_pixels[1] <= 0.0) {
+        return None;
+    }
+    Some(UiImageRef {
+        slot,
+        uv,
+        region_pixels,
+    })
 }
 
 /// Build the host + viewport. Async because wgpu's adapter/device request is.
@@ -1693,16 +1710,17 @@ impl EngineHost {
     /// The panel layer's state for host UI and the gates, as JSON text:
     /// `{"nodes":n,"panels":n,"labels":n,"images":n,"depth":n,"quads":n,
     /// "glyphs":n,"commands":n,"refused":n,"hover":id|null,"pressed":id|null,
-    /// "events":n,"eventDrops":n,"scale":s,"visible":bool,"frameMs":f,
-    /// "errors":[…]}`. The counts describe the last frame; `commands` and
-    /// `refused` count since the running script context started; `hover` and
-    /// `pressed` are the pointer targets; `events` and `eventDrops` are the
-    /// queued pointer actions; `visible` says whether the frame draws the
-    /// layer (a play session does, authoring does not); `errors` keeps the
-    /// newest reasons a command or a frame failed. In a play session those
-    /// are the running tree's; in the authoring view they are the last
-    /// sandbox validation's, since the document world has no script-built
-    /// tree.
+    /// "hoverBg":[r,g,b,a]|null,"events":n,"eventDrops":n,"scale":s,
+    /// "visible":bool,"frameMs":f,"errors":[…]}`. The counts describe the
+    /// last frame; `commands` and `refused` count since the running script
+    /// context started; `hover` and `pressed` are the pointer targets;
+    /// `hoverBg` is the hovered node's effective linear RGBA background after
+    /// its hover/active patches; `events` and `eventDrops` are the queued
+    /// pointer actions; `visible` says whether the frame draws the layer (a
+    /// play session does, authoring does not); `errors` keeps the newest
+    /// reasons a command or a frame failed. In a play session those are the
+    /// running tree's; in the authoring view they are the last sandbox
+    /// validation's, since the document world has no script-built tree.
     pub fn ui_report(&self) -> String {
         let counts = self.ui.counts();
         let (commands, refused) = self.ui.commands();
@@ -1724,6 +1742,7 @@ impl EngineHost {
             "refused": refused,
             "hover": self.ui.hover_node(),
             "pressed": self.ui.pressed_node(),
+            "hoverBg": self.ui.hover_bg(),
             "events": events,
             "eventDrops": event_drops,
             "scale": self.ui.scale(),
