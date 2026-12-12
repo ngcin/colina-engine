@@ -552,7 +552,7 @@ const AUDIO_SHIM: &str = r#"{
             throw new Error("engine.audio.play: pitch must be a number");
         if (bus !== undefined && typeof bus !== "string")
             throw new Error("engine.audio.play: bus must be a string");
-        return playNative(path, volume, pitch, bus);
+        return playNative(path, opts);
     };
     audio.bgm = (path) => {
         if (typeof path !== "string") throw new Error("engine.audio.bgm: path must be a string");
@@ -1275,16 +1275,20 @@ impl QuickJsVm {
                 let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(
                     ctx.clone(),
-                    move |path: String,
-                          volume: Opt<f64>,
-                          pitch: Opt<f64>,
-                          bus: Opt<String>|
-                          -> u32 {
+                    move |_ctx: Ctx<'_>, path: String, opts: Opt<Object<'_>>| -> u32 {
                         steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let number = |name: &str| {
+                            opts.0.as_ref().and_then(|object| {
+                                object.get::<_, Option<f64>>(name).ok().flatten()
+                            })
+                        };
+                        let bus = opts.0.as_ref().and_then(|object| {
+                            object.get::<_, Option<String>>("bus").ok().flatten()
+                        });
                         let options = colina_engine::AudioPlayOptions {
-                            volume: volume.0,
-                            pitch: pitch.0,
-                            bus: bus.0.map(Into::into),
+                            volume: number("volume"),
+                            pitch: number("pitch"),
+                            bus: bus.map(Into::into),
                         };
                         api.borrow_mut().api_audio_play(&path, Some(options))
                     },
