@@ -4,7 +4,7 @@
 //! the QuickJS runtime VM (all platforms; tooling runs on the host (wasm) side,
 //! and game scripts stay on this single VM for fidelity).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::Resource;
@@ -14,12 +14,12 @@ use serde::Serialize;
 use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
 use crate::camera::ScriptCamera;
-use crate::components::UserValue;
+use crate::components::{SpriteColor, Team, UserValue};
 use crate::identity::AssetGuid;
 use crate::input::InputState;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
-use crate::soa::BindingsDirty;
+use crate::soa::{BindingsDirty, SpriteSoa};
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -141,6 +141,137 @@ impl ScriptEvents {
     }
 }
 
+/// Longest accepted `engine.sprite.flash` duration, in seconds.
+pub const MAX_SPRITE_FLASH_SECONDS: f32 = 2.0;
+
+/// Requests `engine.sprite.flash` queued for the host's own flash timers.
+///
+/// Display data: never part of the state digest, a save or a snapshot. Bounded
+/// so a script loop cannot grow the queue without limit.
+#[derive(Resource, Default)]
+pub struct SpriteFlashQueue {
+    requests: Vec<(Entity, f32)>,
+}
+
+impl SpriteFlashQueue {
+    /// Requests kept between two host frames.
+    pub const CAPACITY: usize = 256;
+
+    fn push(&mut self, entity: Entity, seconds: f32) -> bool {
+        if self.requests.len() == Self::CAPACITY {
+            return false;
+        }
+        self.requests.push((entity, seconds));
+        true
+    }
+
+    fn drain(&mut self) -> Vec<(Entity, f32)> {
+        std::mem::take(&mut self.requests)
+    }
+}
+
+/// One sprite's white flash: seconds left and the duration the script asked
+/// for. `remaining / total` is the amount written to the sprite column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpriteFlash {
+    remaining: f32,
+    total: f32,
+}
+
+/// The host's white-flash timers, keyed by entity bits.
+///
+/// A script request enters through `engine.sprite.flash`; the host advances the
+/// timers by its frame delta (except while paused) and publishes the amounts
+/// into the sprite column before drawing. The table tracks the rows it wrote
+/// so the next publish can zero them first: a flash that expired must not keep
+/// its last brightness. Display state, never part of a world.
+#[derive(Clone, Debug, Default)]
+pub struct SpriteFlashTable {
+    timers: BTreeMap<u64, SpriteFlash>,
+    rows: Vec<u32>,
+}
+
+impl SpriteFlashTable {
+    /// Whether a flash is still running.
+    pub fn is_empty(&self) -> bool {
+        self.timers.is_empty()
+    }
+
+    /// Running flashes.
+    pub fn len(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// Advance every timer by `dt`; a flash that ran out leaves the table.
+    fn advance(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        for timer in self.timers.values_mut() {
+            timer.remaining -= dt;
+        }
+        self.timers.retain(|_, timer| timer.remaining > 0.0);
+    }
+
+    /// Start or restart one entity's flash at full brightness.
+    fn start(&mut self, entity_bits: u64, seconds: f32) {
+        self.timers.insert(
+            entity_bits,
+            SpriteFlash {
+                remaining: seconds,
+                total: seconds,
+            },
+        );
+    }
+
+    /// Zero the rows written last time, then write `remaining / total` for
+    /// every timer whose entity still has a sprite row. Rows are stable
+    /// between structure rebuilds; a stale row index is harmless because every
+    /// live timer is rewritten right after the zero pass.
+    fn publish(&mut self, sprites: &mut SpriteSoa) {
+        for row in std::mem::take(&mut self.rows) {
+            sprites.set_flash(row, 0.0);
+        }
+        for (bits, timer) in &self.timers {
+            let Some(entity) = Entity::try_from_bits(*bits) else {
+                continue;
+            };
+            let Some(row) = sprites.row_of(entity) else {
+                continue;
+            };
+            let amount = if timer.total > 0.0 {
+                (timer.remaining / timer.total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            sprites.set_flash(row, amount);
+            self.rows.push(row);
+        }
+    }
+
+    /// One host frame: advance the running timers by `dt` (`None` while the
+    /// document is paused freezes them), start the requests this frame queued
+    /// at full brightness, then publish every amount into the column.
+    pub fn frame(&mut self, sprites: &mut SpriteSoa, dt: Option<f32>, requests: &[(u64, f32)]) {
+        if let Some(dt) = dt {
+            self.advance(dt);
+        }
+        for &(entity_bits, seconds) in requests {
+            self.start(entity_bits, seconds);
+        }
+        self.publish(sprites);
+    }
+
+    /// Drop every timer and zero the rows already published. Play entry, Stop
+    /// and a loaded save each clear the table: a flash belongs to one session.
+    pub fn clear(&mut self, sprites: &mut SpriteSoa) {
+        for row in std::mem::take(&mut self.rows) {
+            sprites.set_flash(row, 0.0);
+        }
+        self.timers.clear();
+    }
+}
+
 pub trait ScriptApi {
     /// `engine.spawn(kind, x, y) -> id`
     fn api_spawn(&mut self, kind: &str, x: f32, y: f32) -> i64;
@@ -149,6 +280,20 @@ pub trait ScriptApi {
     /// refused path, region or position answers `0` and logs one
     /// `engine.spawn_sprite:` line; the entity count does not change.
     fn api_spawn_sprite(&mut self, path: &str, region: &str, x: f32, y: f32) -> i64;
+    /// `engine.sprite.color(id) -> [r, g, b, a] | null`: the entity's
+    /// authoring color; `null` for an unknown entity or one without the
+    /// component.
+    fn api_sprite_color(&self, id: i64) -> Option<[u8; 4]>;
+    /// `engine.sprite.set_color(id, r, g, b, a) -> bool`: attach or replace
+    /// one sprite's color. A channel that is not an integer in `0..=255`, an
+    /// unknown entity or an entity without `Team` (not a sprite) answers
+    /// `false` with one `engine.sprite:` log line; the component is untouched.
+    fn api_sprite_set_color(&mut self, id: i64, r: f64, g: f64, b: f64, a: f64) -> bool;
+    /// `engine.sprite.flash(id, seconds) -> bool`: queue a white flash for the
+    /// host's own timers; a second call restarts it. `seconds` must be finite,
+    /// positive and at most [`MAX_SPRITE_FLASH_SECONDS`]; an unknown entity or
+    /// one without `Team` is refused the same way.
+    fn api_sprite_flash(&mut self, id: i64, seconds: f32) -> bool;
     /// `engine.kill(id)`
     fn api_kill(&mut self, id: i64);
     /// `engine.count(kind) -> n`
@@ -299,6 +444,69 @@ impl ScriptApi for EngineWorld {
                 0
             }
         }
+    }
+
+    fn api_sprite_color(&self, id: i64) -> Option<[u8; 4]> {
+        let entity = script_entity(id)?;
+        self.world()
+            .get::<SpriteColor>(entity)
+            .map(|color| [color.r, color.g, color.b, color.a])
+    }
+
+    fn api_sprite_set_color(&mut self, id: i64, r: f64, g: f64, b: f64, a: f64) -> bool {
+        let entity = match sprite_entity(self.world(), id) {
+            Ok(entity) => entity,
+            Err(reason) => return sprite_refused(self, &reason),
+        };
+        let mut channels = [0u8; 4];
+        for (slot, (value, name)) in
+            channels
+                .iter_mut()
+                .zip([(r, "r"), (g, "g"), (b, "b"), (a, "a")])
+        {
+            match sprite_channel(value, name) {
+                Ok(channel) => *slot = channel,
+                Err(reason) => return sprite_refused(self, &reason),
+            }
+        }
+        self.world_mut().entity_mut(entity).insert(SpriteColor {
+            r: channels[0],
+            g: channels[1],
+            b: channels[2],
+            a: channels[3],
+        });
+        true
+    }
+
+    fn api_sprite_flash(&mut self, id: i64, seconds: f32) -> bool {
+        let entity = match sprite_entity(self.world(), id) {
+            Ok(entity) => entity,
+            Err(reason) => return sprite_refused(self, &reason),
+        };
+        if !seconds.is_finite() || seconds <= 0.0 || seconds > MAX_SPRITE_FLASH_SECONDS {
+            return sprite_refused(
+                self,
+                &format!(
+                    "seconds must be a finite number in (0, {MAX_SPRITE_FLASH_SECONDS}], got {seconds}"
+                ),
+            );
+        }
+        let pushed = {
+            let mut queue = self
+                .world_mut()
+                .get_resource_or_insert_with(SpriteFlashQueue::default);
+            queue.push(entity, seconds)
+        };
+        if !pushed {
+            return sprite_refused(
+                self,
+                &format!(
+                    "flash request queue is full ({})",
+                    SpriteFlashQueue::CAPACITY
+                ),
+            );
+        }
+        true
     }
 
     fn api_kill(&mut self, id: i64) {
@@ -612,7 +820,48 @@ fn anim_refused(world: &mut EngineWorld, call: &str, id: i64, reason: &str) -> b
     false
 }
 
+/// A `engine.sprite` argument the engine refuses: `false` and one
+/// `engine.sprite:` log line. Never a throw.
+fn sprite_refused(world: &mut EngineWorld, reason: &str) -> bool {
+    world.api_log(&format!("engine.sprite: {reason}"));
+    false
+}
+
+/// The live sprite one script id names: a legal entity id, a live entity and
+/// a `Team` (which marks a node as a sprite). Anything else is refused.
+fn sprite_entity(world: &bevy_ecs::world::World, id: i64) -> Result<Entity, String> {
+    let entity = script_entity(id).ok_or_else(|| format!("{id} is not an entity id"))?;
+    if world.get_entity(entity).is_err() {
+        return Err(format!("{id} is not a live entity"));
+    }
+    if world.get::<Team>(entity).is_none() {
+        return Err(format!("{id} is not a sprite (no Team)"));
+    }
+    Ok(entity)
+}
+
+/// One channel of `engine.sprite.set_color` as the byte the component takes.
+fn sprite_channel(value: f64, name: &str) -> Result<u8, String> {
+    if value.is_finite() && value.fract() == 0.0 && (0.0..=255.0).contains(&value) {
+        Ok(value as u8)
+    } else {
+        Err(format!(
+            "channel {name} must be an integer in 0..=255, got {value}"
+        ))
+    }
+}
+
 impl EngineWorld {
+    /// Take the `engine.sprite.flash` requests the running script queued since
+    /// the last drain, oldest first. Display data for the host's own timers:
+    /// never part of the digest, a save or a snapshot.
+    pub fn take_sprite_flash_requests(&mut self) -> Vec<(Entity, f32)> {
+        self.world_mut()
+            .get_resource_mut::<SpriteFlashQueue>()
+            .map(|mut queue| queue.drain())
+            .unwrap_or_default()
+    }
+
     /// The entity's animator and the clip it plays; `None` without either.
     fn anim_state(&self, entity: Entity) -> Option<(Animator, &ClipDef)> {
         let animator = *self.world().get_entity(entity).ok()?.get::<Animator>()?;
@@ -675,5 +924,175 @@ mod tests {
         assert!(!events.push("ok", &"p".repeat(ScriptEvents::MAX_PAYLOAD_BYTES + 1)));
         assert!(events.push("ok", "null"));
         assert_eq!(events.counts(), (1, 3));
+    }
+
+    #[test]
+    fn sprite_set_color_reads_back_and_refuses_with_one_log_line() {
+        let mut world = EngineWorld::new();
+        let sprite = world.spawn_monster(4.0, 4.0);
+        let id = sprite.to_bits() as i64;
+        assert_eq!(world.api_sprite_color(id), None, "no color before the set");
+        assert!(world.api_sprite_set_color(id, 10.0, 20.0, 30.0, 40.0));
+        assert_eq!(world.api_sprite_color(id), Some([10, 20, 30, 40]));
+        assert!(
+            world.api_sprite_set_color(id, 1.0, 2.0, 3.0, 4.0),
+            "a second call replaces the color"
+        );
+        assert_eq!(world.api_sprite_color(id), Some([1, 2, 3, 4]));
+
+        for (channels, needle) in [
+            ((256.0, 0.0, 0.0, 0.0), "channel r must be an integer"),
+            ((0.0, 1.5, 0.0, 0.0), "channel g must be an integer"),
+            ((0.0, 0.0, -1.0, 0.0), "channel b must be an integer"),
+            ((0.0, 0.0, 0.0, f64::NAN), "channel a must be an integer"),
+        ] {
+            assert!(
+                !world.api_sprite_set_color(id, channels.0, channels.1, channels.2, channels.3),
+                "{channels:?} must be refused"
+            );
+            let lines = world.drain_script_log();
+            assert_eq!(lines.len(), 1, "{channels:?}: one log line, got {lines:?}");
+            assert!(
+                lines[0].starts_with("engine.sprite: ") && lines[0].contains(needle),
+                "{channels:?}: {lines:?}"
+            );
+        }
+        assert_eq!(
+            world.api_sprite_color(id),
+            Some([1, 2, 3, 4]),
+            "a refused set leaves the color untouched"
+        );
+
+        let bare = world.spawn_monster(4.0, 4.0);
+        world.world_mut().entity_mut(bare).remove::<Team>();
+        assert!(!world.api_sprite_set_color(bare.to_bits() as i64, 1.0, 2.0, 3.0, 4.0));
+        let lines = world.drain_script_log();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("is not a sprite (no Team)"), "{lines:?}");
+
+        let dead = world.spawn_monster(8.0, 8.0);
+        world.world_mut().entity_mut(dead).despawn();
+        assert!(!world.api_sprite_set_color(dead.to_bits() as i64, 1.0, 2.0, 3.0, 4.0));
+        let lines = world.drain_script_log();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("is not a live entity"), "{lines:?}");
+    }
+
+    #[test]
+    fn sprite_flash_queues_valid_requests_and_refuses_bad_values() {
+        let mut world = EngineWorld::new();
+        let sprite = world.spawn_monster(4.0, 4.0);
+        let id = sprite.to_bits() as i64;
+        assert!(world.api_sprite_flash(id, 0.12));
+        assert_eq!(
+            world.take_sprite_flash_requests(),
+            vec![(sprite, 0.12)],
+            "the host drains the request by entity"
+        );
+        assert!(world.api_sprite_flash(id, MAX_SPRITE_FLASH_SECONDS));
+        let _ = world.take_sprite_flash_requests();
+
+        for seconds in [0.0, -0.5, 2.5, f32::NAN, f32::INFINITY] {
+            assert!(
+                !world.api_sprite_flash(id, seconds),
+                "{seconds} seconds must be refused"
+            );
+            let lines = world.drain_script_log();
+            assert_eq!(lines.len(), 1, "{seconds}: one log line, got {lines:?}");
+            assert!(
+                lines[0].starts_with("engine.sprite: ") && lines[0].contains("seconds must be"),
+                "{seconds}: {lines:?}"
+            );
+        }
+
+        let bare = world.spawn_monster(6.0, 6.0);
+        world.world_mut().entity_mut(bare).remove::<Team>();
+        assert!(!world.api_sprite_flash(bare.to_bits() as i64, 0.1));
+        assert!(world
+            .drain_script_log()
+            .iter()
+            .any(|line| line.contains("is not a sprite (no Team)")));
+        assert!(world.take_sprite_flash_requests().is_empty());
+    }
+
+    #[test]
+    fn sprite_flash_timers_freeze_expire_and_zero_their_rows() {
+        let mut world = EngineWorld::new();
+        let entity = world.spawn_monster(4.0, 4.0);
+        world.refresh_sprites();
+        let row = world
+            .sprites()
+            .row_of(entity)
+            .expect("the sprite has a row") as usize;
+        let bits = entity.to_bits();
+        let mut table = SpriteFlashTable::default();
+
+        table.frame(world.sprites_mut(), Some(0.03), &[(bits, 0.12)]);
+        assert_eq!(
+            world.sprites().cols().flash[row],
+            1.0,
+            "a new flash starts full"
+        );
+
+        // A paused frame passes `None`: the amount stays exactly where it was.
+        table.frame(world.sprites_mut(), None, &[]);
+        assert_eq!(
+            world.sprites().cols().flash[row],
+            1.0,
+            "a paused flash is frozen"
+        );
+
+        table.frame(world.sprites_mut(), Some(0.03), &[]);
+        let three_quarters = world.sprites().cols().flash[row];
+        assert!(
+            (three_quarters - 0.75).abs() < 1e-6,
+            "0.09s of 0.12s is 0.75, got {three_quarters}"
+        );
+        table.frame(world.sprites_mut(), None, &[]);
+        assert_eq!(
+            world.sprites().cols().flash[row],
+            three_quarters,
+            "the paused amount does not move"
+        );
+
+        table.frame(world.sprites_mut(), Some(0.09), &[]);
+        assert!(table.is_empty(), "the flash ran out");
+        assert_eq!(
+            world.sprites().cols().flash[row],
+            0.0,
+            "an expired flash zeroes the row it last wrote"
+        );
+    }
+
+    #[test]
+    fn sprite_flash_restarts_at_full_and_clear_zeroes_the_column() {
+        let mut world = EngineWorld::new();
+        let entity = world.spawn_monster(4.0, 4.0);
+        world.refresh_sprites();
+        let row = world
+            .sprites()
+            .row_of(entity)
+            .expect("the sprite has a row") as usize;
+        let bits = entity.to_bits();
+        let mut table = SpriteFlashTable::default();
+
+        table.frame(world.sprites_mut(), None, &[(bits, 0.5)]);
+        table.frame(world.sprites_mut(), Some(0.2), &[]);
+        let partial = world.sprites().cols().flash[row];
+        assert!((partial - 0.6).abs() < 1e-6, "got {partial}");
+        table.frame(world.sprites_mut(), None, &[(bits, 0.5)]);
+        assert_eq!(
+            world.sprites().cols().flash[row],
+            1.0,
+            "a second call restarts the timer"
+        );
+
+        table.clear(world.sprites_mut());
+        assert!(table.is_empty(), "Stop clears every timer");
+        assert_eq!(
+            world.sprites().cols().flash[row],
+            0.0,
+            "clearing zeroes the rows the table wrote"
+        );
     }
 }

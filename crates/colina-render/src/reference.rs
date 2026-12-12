@@ -20,6 +20,7 @@ use std::f32::consts::FRAC_PI_4;
 use colina_engine::{LocalTransform, OverlayQuad, SpriteCols};
 use glam::{Affine2, Mat2, Vec2};
 
+use crate::palette::team_color_linear;
 use crate::renderer::{Renderer, TextureFilter};
 
 /// Width of the captured frame in pixels.
@@ -461,7 +462,15 @@ impl RefFrame {
             team.push(quad.team);
             texture.push(quad.texture);
             uv.push(quad.uv);
-            tint.push([1.0, 1.0, 1.0, 1.0]);
+            // The tint column carries the final colour: a solid row (slot 0)
+            // paints its team color, a textured row stays white.
+            let color = if quad.texture == 0 {
+                let (r, g, b) = team_color_linear(quad.team);
+                [r, g, b, 1.0]
+            } else {
+                [1.0, 1.0, 1.0, 1.0]
+            };
+            tint.push(color);
         }
 
         // The inverse of ROW_ORDER: draw position -> storage row.
@@ -508,6 +517,7 @@ impl RefFrame {
             uv: &self.uv,
             anchor: &[],
             tint: &self.tint,
+            flash: &[],
             render_index: &self.render_index,
             generation: 0,
             alpha: ALPHA,

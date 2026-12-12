@@ -330,6 +330,104 @@ fn assert_close_axes(got: Mat2, x_axis: Vec2, y_axis: Vec2) {
     assert!((got.y_axis - y_axis).length() < 1e-5, "y axis is {got:?}");
 }
 
+/// The tint column carries the final linear colour of every row, and the
+/// flash column starts at zero with a clamped host write.
+#[test]
+fn tint_is_the_final_linear_color_and_flash_starts_at_zero() {
+    use colina_engine::color::{sprite_color_linear, team_color_linear};
+    use colina_engine::components::SpriteColor;
+    use colina_engine::{AssetGuid, SpriteTexture, TextureSlots};
+
+    let mut w = EngineWorld::new();
+    let solid = w.spawn_monster(10.0, 10.0);
+    let textured = w.spawn_monster(30.0, 10.0);
+    let guid = AssetGuid::from_u128(9);
+    w.world_mut()
+        .entity_mut(textured)
+        .insert(SpriteTexture { guid, region: 0 });
+    let mut slots = TextureSlots::new();
+    slots.set(guid, 2);
+    w.world_mut().insert_resource(slots);
+    assert!(matches!(w.refresh_sprites(), Refresh::Structural(_)));
+
+    let cols = w.sprites().cols();
+    let solid_row = w.sprites().row_of(solid).expect("solid row") as usize;
+    let textured_row = w.sprites().row_of(textured).expect("textured row") as usize;
+    let (r, g, b) = team_color_linear(1);
+    assert_eq!(
+        cols.tint[solid_row],
+        [r, g, b, 1.0],
+        "a solid row paints the team color"
+    );
+    assert_eq!(
+        cols.tint[textured_row],
+        [1.0, 1.0, 1.0, 1.0],
+        "a textured row without a color stays white"
+    );
+    assert!(
+        cols.flash.iter().all(|amount| *amount == 0.0),
+        "no sprite flashes by default"
+    );
+
+    let color = SpriteColor {
+        r: 64,
+        g: 128,
+        b: 255,
+        a: 128,
+    };
+    w.world_mut().entity_mut(solid).insert(color);
+    assert!(matches!(w.refresh_sprites(), Refresh::Steady(_)));
+    let cols = w.sprites().cols();
+    assert_eq!(
+        cols.tint[solid_row],
+        sprite_color_linear(color),
+        "the component replaces the team color on a solid row"
+    );
+
+    w.sprites_mut().set_flash(solid_row as u32, 0.5);
+    assert_eq!(w.sprites().cols().flash[solid_row], 0.5);
+    w.sprites_mut().set_flash(solid_row as u32, 4.0);
+    assert_eq!(w.sprites().cols().flash[solid_row], 1.0, "clamped");
+    w.sprites_mut().set_flash(solid_row as u32, f32::NAN);
+    assert_eq!(w.sprites().cols().flash[solid_row], 0.0, "no flash");
+}
+
+/// A textured sprite multiplies its sampled texture by the component, so its
+/// tint is the component's linear color rather than the white default.
+#[test]
+fn a_textured_row_takes_its_tint_from_the_component() {
+    use colina_engine::color::sprite_color_linear;
+    use colina_engine::components::SpriteColor;
+    use colina_engine::{AssetGuid, SpriteTexture, TextureSlots};
+
+    let mut w = EngineWorld::new();
+    let entity = w.spawn_monster(10.0, 10.0);
+    let guid = AssetGuid::from_u128(11);
+    w.world_mut()
+        .entity_mut(entity)
+        .insert(SpriteTexture { guid, region: 0 });
+    let mut slots = TextureSlots::new();
+    slots.set(guid, 3);
+    w.world_mut().insert_resource(slots);
+    let color = SpriteColor {
+        r: 255,
+        g: 128,
+        b: 0,
+        a: 255,
+    };
+    w.world_mut().entity_mut(entity).insert(color);
+    assert!(matches!(w.refresh_sprites(), Refresh::Structural(_)));
+
+    let row = w.sprites().row_of(entity).expect("the entity has a row") as usize;
+    let cols = w.sprites().cols();
+    assert_ne!(cols.texture[row], 0, "the row samples its uploaded texture");
+    assert_eq!(
+        cols.tint[row],
+        sprite_color_linear(color),
+        "a textured row multiplies the component color"
+    );
+}
+
 /// The owned steady path moves the previous tick into `prev` before the new
 /// values land, so a frame can interpolate between the two.
 #[test]

@@ -525,6 +525,15 @@ fn added_components_start_at_their_defaults() {
         ),
         ("Team", &[("value", FieldValue::U8(1))]),
         (
+            "SpriteColor",
+            &[
+                ("r", FieldValue::U8(255)),
+                ("g", FieldValue::U8(255)),
+                ("b", FieldValue::U8(255)),
+                ("a", FieldValue::U8(255)),
+            ],
+        ),
+        (
             "Health",
             &[
                 ("current", FieldValue::F32(10.0)),

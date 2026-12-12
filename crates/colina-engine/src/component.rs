@@ -18,14 +18,15 @@ use ts_rs::TS;
 use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, Velocity,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
+    Velocity,
 };
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
-    parse_animator, parse_collider, parse_health, parse_sprite_anchor, parse_team, parse_velocity,
-    SceneNodeMeta,
+    parse_animator, parse_collider, parse_health, parse_sprite_anchor, parse_sprite_color,
+    parse_team, parse_velocity, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -224,6 +225,7 @@ impl ComponentRegistry {
             render_order_descriptor(),
             visibility_layer_descriptor(),
             team_descriptor(),
+            sprite_color_descriptor(),
             health_descriptor(),
             velocity_descriptor(),
             collider_descriptor(),
@@ -537,6 +539,51 @@ fn team_descriptor() -> ComponentDescriptor {
         write: write_team,
         insert: Some(insert_team),
         remove: Some(remove_team),
+        migrate: None,
+    }
+}
+
+/// Authoring sprite color: four display sRGB bytes. A solid sprite trades its
+/// team color for this one; a textured sprite multiplies its texture by it.
+fn sprite_color_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "SpriteColor",
+        version: 1,
+        default: || serde_json::json!({ "r": 255, "g": 255, "b": 255, "a": 255 }),
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "r",
+                    kind: FieldKind::U8,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "g",
+                    kind: FieldKind::U8,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "b",
+                    kind: FieldKind::U8,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "a",
+                    kind: FieldKind::U8,
+                    required: true,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Render,
+        read: read_sprite_color,
+        write: write_sprite_color,
+        insert: Some(insert_sprite_color),
+        remove: Some(remove_sprite_color),
         migrate: None,
     }
 }
@@ -868,6 +915,20 @@ fn read_team(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, Fi
         .map(|team| vec![("value", FieldValue::U8(team.0))])
 }
 
+fn read_sprite_color(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<SpriteColor>().map(|color| {
+        vec![
+            ("r", FieldValue::U8(color.r)),
+            ("g", FieldValue::U8(color.g)),
+            ("b", FieldValue::U8(color.b)),
+            ("a", FieldValue::U8(color.a)),
+        ]
+    })
+}
+
 fn read_health(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<Health>().map(|health| {
         vec![
@@ -1166,6 +1227,26 @@ fn write_team(entity: &mut EntityWorldMut, field: &str, value: FieldValue) -> Re
     Ok(())
 }
 
+fn write_sprite_color(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&sprite_color_descriptor(), field)?;
+    let value = expect_u8("SpriteColor", field, value)?;
+    let mut color = entity
+        .get_mut::<SpriteColor>()
+        .ok_or_else(|| absent_component("SpriteColor"))?;
+    match field {
+        "r" => color.r = value,
+        "g" => color.g = value,
+        "b" => color.b = value,
+        "a" => color.a = value,
+        other => return Err(unknown_leaf("SpriteColor", other)),
+    }
+    Ok(())
+}
+
 fn write_health(entity: &mut EntityWorldMut, field: &str, value: FieldValue) -> Result<(), String> {
     accept_writable_leaf(&health_descriptor(), field)?;
     let value = expect_f32("Health", field, value)?;
@@ -1410,6 +1491,12 @@ fn insert_team(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_sprite_color(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let color = parse_sprite_color(&(sprite_color_descriptor().default)())?;
+    entity.insert(color);
+    Ok(())
+}
+
 fn insert_health(entity: &mut EntityWorldMut) -> Result<(), String> {
     let health = parse_health(&(health_descriptor().default)())?;
     entity.insert(health);
@@ -1454,6 +1541,10 @@ fn remove_sprite_anchor(entity: &mut EntityWorldMut) {
 
 fn remove_team(entity: &mut EntityWorldMut) {
     entity.remove::<Team>();
+}
+
+fn remove_sprite_color(entity: &mut EntityWorldMut) {
+    entity.remove::<SpriteColor>();
 }
 
 fn remove_health(entity: &mut EntityWorldMut) {

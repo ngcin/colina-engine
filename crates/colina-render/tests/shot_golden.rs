@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use glam::{Mat2, Vec2};
 
 use colina_engine::{SpriteCols, TextCols, TextQuad, UiCols, UiQuad, UiTexture};
-use colina_render::palette::{team_color, unorm8, CLEAR_COLOR};
+use colina_render::palette::{team_color, team_color_linear, unorm8, CLEAR_COLOR};
 use colina_render::reference::{
     upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, MOVER_CURRENT, MOVER_SPRITE,
     PROBES, RING, SPRITES, VIEW,
@@ -221,9 +221,11 @@ fn native_end_texture_slots() {
         "releasing the slot returns the ledger to its baseline"
     );
 
-    // A sprite still naming the released slot falls back to the white texture:
-    // the quad is painted with its team colour, not skipped or panicked.
+    // A sprite still naming the released slot falls back to the white texture;
+    // the tint column already carries the colour, so the quad keeps the team
+    // colour it would have had as a solid sprite.
     renderer.set_view(0.0, 0.0, 32.0, 32.0, 0.0, 0.0, 32.0, 32.0);
+    let (tint_r, tint_g, tint_b) = team_color_linear(0);
     let cols = SpriteCols {
         x: &[16.0],
         y: &[16.0],
@@ -236,7 +238,8 @@ fn native_end_texture_slots() {
         texture: &[1],
         uv: &[[0.0, 0.0, 1.0, 1.0]],
         anchor: &[],
-        tint: &[[1.0, 1.0, 1.0, 1.0]],
+        tint: &[[tint_r, tint_g, tint_b, 1.0]],
+        flash: &[],
         render_index: &[0],
         generation: 0,
         alpha: 1.0,
@@ -316,6 +319,7 @@ fn native_end_text_draws_above_sprites() {
         uv: &[[0.0, 0.0, 1.0, 1.0]],
         anchor: &[],
         tint: &[[1.0, 1.0, 1.0, 1.0]],
+        flash: &[],
         render_index: &[0],
         generation: 0,
         alpha: 1.0,
@@ -592,6 +596,7 @@ fn empty_cols() -> SpriteCols<'static> {
         uv: &[],
         anchor: &[],
         tint: &[],
+        flash: &[],
         render_index: &[],
         generation: 0,
         alpha: 1.0,

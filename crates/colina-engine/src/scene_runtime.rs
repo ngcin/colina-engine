@@ -23,8 +23,8 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, UserFields,
-    Velocity,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
+    UserFields, Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
@@ -129,6 +129,9 @@ pub fn spawn_resolved_scene(
         if let Some(anchor) = bundle.sprite_anchor {
             entity.insert(anchor);
         }
+        if let Some(color) = bundle.sprite_color {
+            entity.insert(color);
+        }
         if let Some(health) = bundle.health {
             entity.insert(health);
         }
@@ -194,6 +197,7 @@ struct NodeBundle {
     render_order: RenderOrder,
     visibility_layer: VisibilityLayer,
     sprite_anchor: Option<SpriteAnchor>,
+    sprite_color: Option<SpriteColor>,
     team: Option<Team>,
     health: Option<Health>,
     velocity: Option<Velocity>,
@@ -236,6 +240,7 @@ const SPRITE_ANCHOR_ID: &str = "SpriteAnchor";
 const RENDER_ORDER_ID: &str = "RenderOrder";
 const VISIBILITY_LAYER_ID: &str = "VisibilityLayer";
 const TEAM_ID: &str = "Team";
+const SPRITE_COLOR_ID: &str = "SpriteColor";
 const HEALTH_ID: &str = "Health";
 const VELOCITY_ID: &str = "Velocity";
 const SPRITE_TEXTURE_ID: &str = "SpriteTexture";
@@ -285,6 +290,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_team,
         leaves: team_leaves,
         write_leaf: write_bare_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: SPRITE_COLOR_ID,
+        apply: apply_sprite_color,
+        leaves: sprite_color_leaves,
+        write_leaf: write_sprite_color_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -479,6 +491,14 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(SPRITE_ANCHOR_ID, LoadedState::Degraded(Some(leaves)));
     }
 
+    // A malformed color degrades to opaque white, which leaves the node still
+    // carrying the component so an edit can repair it.
+    if let Some(LoadedState::Degraded(_)) = states.get(SPRITE_COLOR_ID) {
+        bundle.sprite_color = Some(SpriteColor::default());
+        let leaves = sprite_color_leaves(&bundle);
+        states.insert(SPRITE_COLOR_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
     // A malformed collider degrades to the default 16 x 16 box, so the node
     // still carries the component and an edit can repair it.
     if let Some(LoadedState::Degraded(_)) = states.get(COLLIDER_ID) {
@@ -547,6 +567,11 @@ fn apply_visibility_layer(value: &Value, bundle: &mut NodeBundle) -> Result<(), 
 
 fn apply_team(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.team = Some(parse_team(value)?);
+    Ok(())
+}
+
+fn apply_sprite_color(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.sprite_color = Some(parse_sprite_color(value)?);
     Ok(())
 }
 
@@ -645,6 +670,18 @@ fn visibility_layer_leaves(bundle: &NodeBundle) -> ComponentLeaves {
 fn team_leaves(bundle: &NodeBundle) -> ComponentLeaves {
     match bundle.team {
         Some(team) => vec![("value", FieldValue::U8(team.0))],
+        None => Vec::new(),
+    }
+}
+
+fn sprite_color_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.sprite_color {
+        Some(color) => vec![
+            ("r", FieldValue::U8(color.r)),
+            ("g", FieldValue::U8(color.g)),
+            ("b", FieldValue::U8(color.b)),
+            ("a", FieldValue::U8(color.a)),
+        ],
         None => Vec::new(),
     }
 }
@@ -858,6 +895,25 @@ fn write_bare_leaf(target: &mut Value, path: &str, value: &FieldValue, _leaves: 
     }
     *target = json_value(value);
     true
+}
+
+/// One channel of the object-shaped sprite color.
+fn write_sprite_color_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if !matches!(path, "r" | "g" | "b" | "a") {
+        return false;
+    }
+    match target {
+        Value::Object(map) => {
+            map.insert(path.to_owned(), json_value(value));
+            true
+        }
+        _ => false,
+    }
 }
 
 fn write_health_leaf(
@@ -1296,6 +1352,31 @@ pub(crate) fn parse_team(value: &Value) -> Result<Team, String> {
     Ok(Team(team))
 }
 
+/// `{ "r": 255, "g": 255, "b": 255, "a": 255 }`: all four channels are
+/// display sRGB bytes, so a non-integer or a value outside `0..=255` is
+/// malformed.
+pub(crate) fn parse_sprite_color(value: &Value) -> Result<SpriteColor, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with four channels, got {value}"))?;
+    let channel = |name: &str| -> Result<u8, String> {
+        let raw = map
+            .get(name)
+            .ok_or_else(|| format!("SpriteColor is missing \"{name}\""))?;
+        let number = raw
+            .as_i64()
+            .ok_or_else(|| format!("SpriteColor.{name} expects an integer, got {raw}"))?;
+        u8::try_from(number)
+            .map_err(|_| format!("SpriteColor.{name} {number} is outside the u8 range"))
+    };
+    Ok(SpriteColor {
+        r: channel("r")?,
+        g: channel("g")?,
+        b: channel("b")?,
+        a: channel("a")?,
+    })
+}
+
 pub(crate) fn parse_health(value: &Value) -> Result<Health, String> {
     match value {
         Value::Array(items) if items.len() == 2 => {
@@ -1376,6 +1457,56 @@ mod tests {
         ] {
             assert!(parse_collider(&bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[test]
+    fn parse_sprite_color_takes_four_bytes_and_rejects_bad_channels() {
+        assert_eq!(
+            parse_sprite_color(&json!({ "r": 1, "g": 2, "b": 3, "a": 4 })),
+            Ok(SpriteColor {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 4,
+            })
+        );
+        for bad in [
+            json!([1, 2, 3, 4]),
+            json!({ "r": 1, "g": 2, "b": 3 }),
+            json!({ "r": 1.5, "g": 2, "b": 3, "a": 4 }),
+            json!({ "r": -1, "g": 2, "b": 3, "a": 4 }),
+            json!({ "r": 256, "g": 2, "b": 3, "a": 4 }),
+            json!({ "r": "1", "g": 2, "b": 3, "a": 4 }),
+        ] {
+            assert!(parse_sprite_color(&bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_malformed_sprite_color_degrades_to_white_and_warns() {
+        let loaded = load_node_state(
+            &collider_components(json!({
+                "SpriteColor": { "r": 300, "g": 0, "b": 0, "a": 255 }
+            })),
+            7,
+        );
+        assert_eq!(
+            loaded.bundle().sprite_color,
+            Some(SpriteColor::default()),
+            "the node keeps an opaque white component"
+        );
+        match loaded.state("SpriteColor") {
+            Some(LoadedState::Degraded(Some(leaves))) => assert_eq!(
+                leaves,
+                &sprite_color_leaves(loaded.bundle()),
+                "the degraded state is the default white the spawner installs"
+            ),
+            _ => panic!("expected a degraded sprite color state"),
+        }
+        assert!(loaded.warnings().iter().any(|warning| matches!(
+            warning,
+            SceneWarning::MalformedComponent { component, .. } if component == "SpriteColor"
+        )));
     }
 
     #[test]

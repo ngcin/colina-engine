@@ -32,7 +32,8 @@ use bevy_ecs::prelude::*;
 use glam::Mat2;
 
 use crate::assets::{resolve_sprite_rect, SpriteTexture, TextureSlots};
-use crate::components::{SpriteAnchor, SpriteRect, Team};
+use crate::color::{sprite_color_linear, team_color_linear};
+use crate::components::{SpriteAnchor, SpriteColor, SpriteRect, Team};
 use crate::identity::OrderSerial;
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
@@ -72,9 +73,7 @@ pub struct SpriteCols<'a> {
     pub width: &'a [f32],
     pub height: &'a [f32],
     pub team: &'a [u8],
-    /// Texture slot per row. Slot 0 is the built-in white texture, which the
-    /// renderer paints in the sprite's team colour; a slice shorter than the
-    /// rows (including an empty one) means slot 0 for the missing rows.
+    /// Texture slot per row. Slot 0 is the built-in white texture.
     pub texture: &'a [u32],
     /// Texture rectangle per row (`u0`, `v0`, `u1`, `v1`). A missing row means
     /// the full texture.
@@ -83,9 +82,13 @@ pub struct SpriteCols<'a> {
     /// quad the entity position sits on, y growing downward like the texture.
     /// A missing row means the centre (`[0.5, 0.5]`).
     pub anchor: &'a [[f32; 2]],
-    /// Linear RGBA tint per row, used by textured sprites. A missing row means
-    /// white; solid sprites keep their team colour.
+    /// Final linear RGBA tint per row: the authoring color when the entity
+    /// carries one, white for a textured row without one, and the team color
+    /// for a solid row. A missing row means white.
     pub tint: &'a [[f32; 4]],
+    /// White-flash amount per row in `0..=1`, display state the host writes
+    /// each frame from its own timers. A missing row means no flash.
+    pub flash: &'a [f32],
     pub render_index: &'a [u32],
     pub generation: u64,
     /// How far this frame draws between the previous tick and the current one:
@@ -116,25 +119,39 @@ impl Refresh {
 const CENTER_ANCHOR: [f32; 2] = [0.5, 0.5];
 
 /// The default texture rectangle and tint of a column row: the whole texture,
-/// untinted. Solid sprites (slot 0) never read either value.
+/// untinted. A solid row (slot 0) paints the team color instead of the white
+/// tint; a missing flash column reads as no flash.
 const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
-/// Resolve one row's texture binding: the slot and the region rectangle come
-/// from the host's table via the entity's asset identity; an unmapped (or
-/// absent) GUID draws slot 0 with the whole image.
+/// Resolve one row's texture binding and final linear tint: the slot and the
+/// region rectangle come from the host's table via the entity's asset
+/// identity, an unmapped (or absent) GUID draws slot 0 with the whole image,
+/// and the tint is the entity's [`SpriteColor`] when present, white for a
+/// textured row without one, the team color for a solid one.
 fn resolve_texture(
     slots: Option<&TextureSlots>,
     texture: Option<&SpriteTexture>,
+    color: Option<&SpriteColor>,
+    team: u8,
 ) -> (u32, [f32; 4], [f32; 4]) {
-    match texture.and_then(|texture| {
+    let (slot, uv) = match texture.and_then(|texture| {
         slots
             .and_then(|slots| slots.get(texture.guid))
             .map(|binding| (binding, texture.region))
     }) {
-        Some((binding, region)) => (binding.slot, binding.uv(region), WHITE_TINT),
-        None => (0, FULL_UV, WHITE_TINT),
-    }
+        Some((binding, region)) => (binding.slot, binding.uv(region)),
+        None => (0, FULL_UV),
+    };
+    let tint = match color {
+        Some(color) => sprite_color_linear(*color),
+        None if slot == 0 => {
+            let (r, g, b) = team_color_linear(team);
+            [r, g, b, 1.0]
+        }
+        None => WHITE_TINT,
+    };
+    (slot, uv, tint)
 }
 
 /// One row's values gathered from the ECS before a structural rebuild.
@@ -151,6 +168,7 @@ struct RowEntry {
     uv: [f32; 4],
     anchor: [f32; 2],
     tint: [f32; 4],
+    flash: f32,
     visibility: VisibilityLayer,
     order: RenderOrder,
     serial: OrderSerial,
@@ -171,6 +189,7 @@ pub struct SpriteSoa {
     uv: Vec<[f32; 4]>,
     anchor: Vec<[f32; 2]>,
     tint: Vec<[f32; 4]>,
+    flash: Vec<f32>,
     visibility: Vec<VisibilityLayer>,
     render_index: Vec<u32>,
     order: Vec<RenderOrder>,
@@ -224,6 +243,7 @@ impl SpriteSoa {
             uv: &self.uv,
             anchor: &self.anchor,
             tint: &self.tint,
+            flash: &self.flash,
             render_index: &self.render_index,
             generation: self.generation,
             alpha: 1.0,
@@ -275,16 +295,29 @@ impl SpriteSoa {
             Option<&VisibilityLayer>,
             Option<&SpriteTexture>,
             Option<&SpriteAnchor>,
+            Option<&SpriteColor>,
             Option<&SceneNodeMeta>,
         )>();
         query
             .iter(world)
-            .filter(|(_, _, _, _, _, _, _, _, _, meta)| !meta.is_some_and(|meta| meta.hidden))
+            .filter(|(_, _, _, _, _, _, _, _, _, _, meta)| !meta.is_some_and(|meta| meta.hidden))
             .map(
-                |(entity, global, rect, team, order, serial, visibility, texture, anchor, _)| {
+                |(
+                    entity,
+                    global,
+                    rect,
+                    team,
+                    order,
+                    serial,
+                    visibility,
+                    texture,
+                    anchor,
+                    color,
+                    _,
+                )| {
                     let translation = global.translation();
                     let base = resolve_sprite_rect(texture, rect, slots);
-                    let (texture, uv, tint) = resolve_texture(slots, texture);
+                    let (texture, uv, tint) = resolve_texture(slots, texture, color, team.0);
                     RowEntry {
                         entity,
                         x: translation.x as f64,
@@ -297,6 +330,7 @@ impl SpriteSoa {
                         uv,
                         anchor: anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array()),
                         tint,
+                        flash: 0.0,
                         visibility: visibility.copied().unwrap_or_default(),
                         order: *order,
                         serial: *serial,
@@ -348,6 +382,7 @@ impl SpriteSoa {
         self.uv.clear();
         self.anchor.clear();
         self.tint.clear();
+        self.flash.clear();
         self.visibility.clear();
         self.order.clear();
         self.serial.clear();
@@ -366,6 +401,7 @@ impl SpriteSoa {
             self.uv.push(entry.uv);
             self.anchor.push(entry.anchor);
             self.tint.push(entry.tint);
+            self.flash.push(entry.flash);
             self.visibility.push(entry.visibility);
             self.order.push(entry.order);
             self.serial.push(entry.serial);
@@ -402,8 +438,9 @@ impl SpriteSoa {
             Option<&VisibilityLayer>,
             Option<&SpriteTexture>,
             Option<&SpriteAnchor>,
+            Option<&SpriteColor>,
         )>();
-        for (entity, global, rect, team, order, serial, visibility, texture, anchor) in
+        for (entity, global, rect, team, order, serial, visibility, texture, anchor, color) in
             query.iter(world)
         {
             let Some(row) = self.row_of.get(&entity).copied() else {
@@ -418,7 +455,7 @@ impl SpriteSoa {
             self.width[row] = base.width;
             self.height[row] = base.height;
             self.team[row] = team.0;
-            let (texture, uv, tint) = resolve_texture(slots, texture);
+            let (texture, uv, tint) = resolve_texture(slots, texture, color, team.0);
             self.texture[row] = texture;
             self.uv[row] = uv;
             self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
@@ -452,8 +489,9 @@ impl SpriteSoa {
             Option<&VisibilityLayer>,
             Option<&SpriteTexture>,
             Option<&SpriteAnchor>,
+            Option<&SpriteColor>,
         )>();
-        for (entity, global, rect, team, order, serial, visibility, texture, anchor) in
+        for (entity, global, rect, team, order, serial, visibility, texture, anchor, color) in
             query.iter(world)
         {
             let Some(row) = self.row_of.get(&entity).copied() else {
@@ -465,7 +503,7 @@ impl SpriteSoa {
             self.width[row] = base.width;
             self.height[row] = base.height;
             self.team[row] = team.0;
-            let (texture, uv, tint) = resolve_texture(slots, texture);
+            let (texture, uv, tint) = resolve_texture(slots, texture, color, team.0);
             self.texture[row] = texture;
             self.uv[row] = uv;
             self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
@@ -600,5 +638,20 @@ impl SpriteSoa {
     /// Stable SoA row of an entity; `None` once it left the sprite set.
     pub fn row_of(&self, entity: Entity) -> Option<u32> {
         self.row_of.get(&entity).copied()
+    }
+
+    /// Write one row's white-flash amount: presentation state the host derives
+    /// from its own timers, never simulation state. Rows are stable between
+    /// structure rebuilds; a row outside the table is ignored and the amount
+    /// clamps to `0..=1` (a non-finite value reads as no flash).
+    pub fn set_flash(&mut self, row: u32, amount: f32) {
+        let Some(slot) = self.flash.get_mut(row as usize) else {
+            return;
+        };
+        *slot = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 }

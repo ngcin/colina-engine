@@ -27,8 +27,8 @@ const TEXTURE_BINDING: u32 = 0;
 const SAMPLER_BINDING: u32 = 1;
 const MAX_INSTANCES: u64 = 1 << 16;
 /// Floats per instance: centre (2), the two axis vectors (4), width and height
-/// (2), colour (4), uv (4).
-const INSTANCE_FLOATS: usize = 16;
+/// (2), colour (4), uv (4), white-flash amount (1).
+const INSTANCE_FLOATS: usize = 17;
 const STRIDE: u64 = INSTANCE_FLOATS as u64 * 4;
 /// Slot 0 is the built-in white texture every solid sprite samples.
 const DEFAULT_TEXTURE_SLOT: u32 = 0;
@@ -250,6 +250,7 @@ impl Renderer {
                             2 => Float32x2,
                             3 => Float32x4,
                             4 => Float32x4,
+                            5 => Float32,
                         ],
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -633,6 +634,7 @@ impl Renderer {
                     o.size,
                     [r, g, b, 1.0],
                     FULL_UV,
+                    0.0,
                 );
             }
             // Visible rows in draw order: `render_index` filtered by the
@@ -648,12 +650,11 @@ impl Renderer {
                         .unwrap_or(DEFAULT_TEXTURE_SLOT),
                 );
                 let uv = cols.uv.get(row).copied().unwrap_or(FULL_UV);
-                let color = if texture == DEFAULT_TEXTURE_SLOT {
-                    let (r, g, b) = palette::team_color_linear(cols.team[row]);
-                    [r, g, b, 1.0]
-                } else {
-                    cols.tint.get(row).copied().unwrap_or(WHITE_TINT)
-                };
+                // The tint column already carries the final linear colour:
+                // the authoring color, white for a textured sprite without
+                // one, the team color for a solid sprite.
+                let color = cols.tint.get(row).copied().unwrap_or(WHITE_TINT);
+                let flash = flash_amount(cols.flash.get(row).copied().unwrap_or(0.0));
                 let start = self.pack.len() as u32 / INSTANCE_FLOATS as u32;
                 match self.runs.last() {
                     Some((last, _)) if *last == texture => {}
@@ -668,6 +669,7 @@ impl Renderer {
                     Vec2::new(cols.width[row], cols.height[row]),
                     color,
                     uv,
+                    flash,
                 );
             }
             self.cull = cull;
@@ -704,6 +706,7 @@ impl Renderer {
                         quad.atlas[2] / page_w,
                         quad.atlas[3] / page_h,
                     ],
+                    0.0,
                 );
             }
             count = (self.pack.len() / INSTANCE_FLOATS) as u32;
@@ -989,6 +992,7 @@ fn make_texture(
 
 /// Append one instance: the quad of full `size` (width, height) centred on
 /// `(x, y)`, its corners placed by `linear`, the global linear transform.
+#[allow(clippy::too_many_arguments)]
 fn push_instance(
     pack: &mut Vec<f32>,
     x: f32,
@@ -997,6 +1001,7 @@ fn push_instance(
     size: Vec2,
     color: [f32; 4],
     uv: [f32; 4],
+    flash: f32,
 ) {
     pack.extend_from_slice(&[
         x,
@@ -1015,7 +1020,18 @@ fn push_instance(
         uv[1],
         uv[2],
         uv[3],
+        flash,
     ]);
+}
+
+/// The frame's white-flash amount: finite values clamp to `0..=1`; anything
+/// else reads as no flash, so a hostile column cannot extrapolate the mix.
+fn flash_amount(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// The frame's interpolation factor: finite values clamp to the one-tick
@@ -1304,6 +1320,7 @@ mod tests {
             uv: &[],
             anchor: &[],
             tint: &[],
+            flash: &[],
             render_index: &[],
             generation: 0,
             alpha,
@@ -1449,6 +1466,33 @@ mod tests {
         assert_eq!(frame_alpha(-2.0), 0.0);
         assert_eq!(frame_alpha(3.0), 1.0);
         assert_eq!(frame_alpha(0.25), 0.25);
+    }
+
+    #[test]
+    fn an_instance_carries_the_white_flash_amount_last() {
+        let mut pack = Vec::new();
+        push_instance(
+            &mut pack,
+            1.0,
+            2.0,
+            Mat2::IDENTITY,
+            Vec2::splat(4.0),
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            0.5,
+        );
+        assert_eq!(pack.len(), INSTANCE_FLOATS);
+        assert_eq!(INSTANCE_FLOATS, 17);
+        assert_eq!(pack.last(), Some(&0.5), "the flash is the last float");
+    }
+
+    #[test]
+    fn a_hostile_flash_amount_reads_as_no_flash() {
+        assert_eq!(flash_amount(f32::NAN), 0.0);
+        assert_eq!(flash_amount(f32::INFINITY), 0.0);
+        assert_eq!(flash_amount(-2.0), 0.0);
+        assert_eq!(flash_amount(3.0), 1.0);
+        assert_eq!(flash_amount(0.25), 0.25);
     }
 
     fn arena() -> WorldRect {

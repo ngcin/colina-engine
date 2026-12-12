@@ -435,9 +435,11 @@ const INPUT_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.spawn_sprite(path, region, x, y)`: argument types are English
-/// throws, like `engine.find` / `engine.velocity`; a value the engine refuses
-/// answers `0` with one log line instead of a throw.
+/// `engine.spawn_sprite(path, region, x, y)` and `engine.sprite.*`:
+/// argument types are English throws, like `engine.find` / `engine.velocity`.
+/// A value the engine refuses answers `0` (spawn), `false` (set_color /
+/// flash) or `null` (color) with one `engine.sprite:` log line instead of a
+/// throw.
 const SPRITE_SHIM: &str = r#"{
     const spawnSprite = engine._spawn_sprite;
     delete engine._spawn_sprite;
@@ -447,6 +449,31 @@ const SPRITE_SHIM: &str = r#"{
         if (typeof x !== "number") throw new Error("engine.spawn_sprite: x must be a number");
         if (typeof y !== "number") throw new Error("engine.spawn_sprite: y must be a number");
         return spawnSprite(path, region, x, y);
+    };
+    const colorNative = engine._sprite_color, setColorNative = engine._sprite_set_color;
+    const flashNative = engine._sprite_flash;
+    delete engine._sprite_color;
+    delete engine._sprite_set_color;
+    delete engine._sprite_flash;
+    const sprite = {};
+    engine.sprite = sprite;
+    sprite.color = (id) => {
+        if (typeof id !== "number") throw new Error("engine.sprite.color: id must be a number");
+        const value = colorNative(id);
+        return value === undefined ? null : value;
+    };
+    sprite.set_color = (id, r, g, b, a) => {
+        if (typeof id !== "number") throw new Error("engine.sprite.set_color: id must be a number");
+        if (typeof r !== "number") throw new Error("engine.sprite.set_color: r must be a number");
+        if (typeof g !== "number") throw new Error("engine.sprite.set_color: g must be a number");
+        if (typeof b !== "number") throw new Error("engine.sprite.set_color: b must be a number");
+        if (typeof a !== "number") throw new Error("engine.sprite.set_color: a must be a number");
+        return setColorNative(id, r, g, b, a);
+    };
+    sprite.flash = (id, seconds) => {
+        if (typeof id !== "number") throw new Error("engine.sprite.flash: id must be a number");
+        if (typeof seconds !== "number") throw new Error("engine.sprite.flash: seconds must be a number");
+        return flashNative(id, seconds);
     };
 }
 "#;
@@ -1061,6 +1088,56 @@ impl QuickJsVm {
                     },
                 )?;
                 table.set("_spawn_sprite", f)?;
+            }
+            {
+                // `engine.sprite.*`: one color read, one color write and the
+                // flash request. The shim checks argument shapes; a bad value
+                // is the engine's false (or null) plus one log line.
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64| -> Result<Option<Vec<u8>>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.sprite.color")?;
+                        Ok(api.borrow().api_sprite_color(id).map(|color| color.to_vec()))
+                    },
+                )?;
+                table.set("_sprite_color", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          id: f64,
+                          r: f64,
+                          g: f64,
+                          b: f64,
+                          a: f64|
+                          -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.sprite.set_color")?;
+                        Ok(api
+                            .borrow_mut()
+                            .api_sprite_set_color(id, r, g, b, a))
+                    },
+                )?;
+                table.set("_sprite_set_color", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64, seconds: f64| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.sprite.flash")?;
+                        Ok(api.borrow_mut().api_sprite_flash(id, seconds as f32))
+                    },
+                )?;
+                table.set("_sprite_flash", f)?;
             }
             {
                 let api = Rc::clone(&api);
@@ -1942,6 +2019,9 @@ fn describe_exception(js: &Ctx<'_>) -> String {
 mod tests {
     use super::*;
 
+    use crate::app::AppSim;
+    use colina_engine::components::Team;
+
     /// The range check alone admits fractions while the error text promises an
     /// integer; the native rejects them even when the shim is bypassed.
     #[test]
@@ -1960,5 +2040,129 @@ mod tests {
                 let _ = ctx.catch();
             }
         });
+    }
+
+    #[test]
+    fn sprite_surface_rejects_argument_types_with_english_throws() {
+        let mut sim = AppSim::boot("globalThis.hero = engine.spawn('player', 100, 100);");
+        for (snippet, needle) in [
+            (
+                "engine.sprite.color('7')",
+                "engine.sprite.color: id must be a number",
+            ),
+            (
+                "engine.sprite.color(1.5)",
+                "engine.sprite.color: id must be an integer",
+            ),
+            (
+                "engine.sprite.set_color(hero, '1', 2, 3, 4)",
+                "engine.sprite.set_color: r must be a number",
+            ),
+            (
+                "engine.sprite.set_color(hero, 1, 2, 3, '4')",
+                "engine.sprite.set_color: a must be a number",
+            ),
+            (
+                "engine.sprite.flash(hero, '0.1')",
+                "engine.sprite.flash: seconds must be a number",
+            ),
+            (
+                "engine.sprite.flash(1.5, 0.1)",
+                "engine.sprite.flash: id must be an integer",
+            ),
+        ] {
+            let error = sim.eval_script(snippet).expect_err(snippet);
+            assert!(error.contains(needle), "{snippet}: {error}");
+        }
+        assert_eq!(
+            sim.script_error_count(),
+            0,
+            "REPL type errors must not count toward the fuse"
+        );
+    }
+
+    #[test]
+    fn sprite_surface_refuses_values_with_false_and_one_log_line() {
+        let mut sim = AppSim::boot("globalThis.hero = engine.spawn('player', 100, 100);");
+        assert_eq!(
+            sim.eval_script_f64("engine.sprite.color(hero) === null ? 1 : 0")
+                .expect("the read answers"),
+            1.0,
+            "a sprite without the component reads null"
+        );
+        for (snippet, needle) in [
+            (
+                "engine.sprite.set_color(hero, 256, 0, 0, 0)",
+                "channel r must be an integer in 0..=255",
+            ),
+            (
+                "engine.sprite.set_color(hero, 0, 1.5, 0, 0)",
+                "channel g must be an integer in 0..=255",
+            ),
+            (
+                "engine.sprite.set_color(0, 0, 0, 0, 0)",
+                "0 is not an entity id",
+            ),
+            (
+                "engine.sprite.flash(hero, 0)",
+                "seconds must be a finite number",
+            ),
+            (
+                "engine.sprite.flash(hero, 2.5)",
+                "seconds must be a finite number",
+            ),
+            ("engine.sprite.flash(0, 0.1)", "0 is not an entity id"),
+        ] {
+            let accepted = sim
+                .eval_script_f64(&format!("({snippet}) ? 1 : 0"))
+                .unwrap_or_else(|error| panic!("{snippet}: {error}"));
+            assert_eq!(accepted, 0.0, "{snippet} must answer false");
+            let lines = sim.drain_script_log();
+            assert_eq!(lines.len(), 1, "{snippet}: one log line, got {lines:?}");
+            assert!(
+                lines[0].starts_with("engine.sprite: ") && lines[0].contains(needle),
+                "{snippet}: {lines:?}"
+            );
+        }
+
+        let accepted = sim
+            .eval_script_f64("engine.sprite.set_color(hero, 10, 20, 30, 40) ? 1 : 0")
+            .expect("a valid color answers");
+        assert_eq!(accepted, 1.0);
+        assert_eq!(
+            sim.eval_script_f64("engine.sprite.color(hero).join(',') === '10,20,30,40' ? 1 : 0")
+                .expect("the read answers"),
+            1.0,
+            "the four channels read back"
+        );
+        assert_eq!(
+            sim.eval_script_f64("engine.sprite.flash(hero, 0.12) ? 1 : 0")
+                .expect("a valid flash answers"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn sprite_surface_refuses_an_entity_that_is_not_a_sprite() {
+        let mut world = EngineWorld::new();
+        let bare = world.spawn_monster(4.0, 4.0);
+        world.world_mut().entity_mut(bare).remove::<Team>();
+        let bits = bare.to_bits();
+        let mut sim = AppSim::resume(world, "function update(dt) {}");
+        for call in [
+            format!("engine.sprite.set_color({bits}, 1, 2, 3, 4)"),
+            format!("engine.sprite.flash({bits}, 0.1)"),
+        ] {
+            let accepted = sim
+                .eval_script_f64(&format!("({call}) ? 1 : 0"))
+                .unwrap_or_else(|error| panic!("{call}: {error}"));
+            assert_eq!(accepted, 0.0, "{call} must answer false");
+            let lines = sim.drain_script_log();
+            assert_eq!(lines.len(), 1, "{call}: one log line, got {lines:?}");
+            assert!(
+                lines[0].contains("is not a sprite (no Team)"),
+                "{call}: {lines:?}"
+            );
+        }
     }
 }

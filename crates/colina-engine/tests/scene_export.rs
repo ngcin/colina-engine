@@ -329,6 +329,57 @@ fn unknown_data_survives_an_edit() {
 }
 
 #[test]
+fn a_sprite_color_round_trips_and_writes_each_channel() {
+    const COLOR_SCENE: &str = r#"{
+      "format": "colina",
+      "version": 1,
+      "kind": "scene",
+      "next_local_id": 2,
+      "nodes": [
+        {
+          "id": 1,
+          "parent": null,
+          "order": 0,
+          "name": "Tinted",
+          "components": {
+            "Transform": { "translation": [3, 4] },
+            "SpriteColor": { "r": 10, "g": 20, "b": 30, "a": 40 }
+          }
+        }
+      ]
+    }"#;
+    let registry = registry();
+    let source = SceneFile::from_json_str(COLOR_SCENE).expect("the color scene parses");
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(COLOR_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the color scene loads");
+
+    let untouched = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&untouched, 1, "SpriteColor"),
+        &json!({ "r": 10, "g": 20, "b": 30, "a": 40 }),
+        "all four fields read back from the scene file"
+    );
+
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SpriteColor",
+            "a",
+            FieldValue::U8(128),
+        )
+        .expect("the alpha channel writes");
+    let edited = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&edited, 1, "SpriteColor"),
+        &json!({ "r": 10, "g": 20, "b": 30, "a": 128 }),
+        "an edit rewrites exactly the changed channel"
+    );
+}
+
+#[test]
 fn malformed_source_values_stay_verbatim_until_edited() {
     let registry = registry();
     let source = SceneFile::from_json_str(MALFORMED).expect("the malformed fixture parses");

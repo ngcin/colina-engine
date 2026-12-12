@@ -1,44 +1,18 @@
 //! The fixed colours every colina viewport paints with.
+//!
+//! The sRGB transfer functions and the team colours live in the engine core
+//! (`colina_engine::color`); this module forwards them so a renderer keeps one
+//! import for the palette and the clear colour.
+
+pub use colina_engine::color::{
+    srgb_to_linear, srgb_to_linear_channel, team_color, team_color_linear,
+};
 
 /// Framebuffer clear colour (`r`, `g`, `b`, `a`) as `wgpu::Color` takes it.
 /// The value is #19191B — the editor's canvas token — so the viewport stage
 /// matches the panels around it; the same bytes land on an unorm target and
 /// on an sRGB target (linearized here, encoded back by the hardware).
 pub const CLEAR_COLOR: (f64, f64, f64, f64) = (25.0 / 255.0, 25.0 / 255.0, 27.0 / 255.0, 1.0);
-
-/// `team` -> rgb. Team 0 is blue, team 1 red, and every other team is the
-/// yellow the selection ring uses.
-pub fn team_color(team: u8) -> (f32, f32, f32) {
-    match team {
-        0 => (0.212, 0.541, 0.867),
-        1 => (0.886, 0.294, 0.290),
-        _ => (1.0, 0.827, 0.239),
-    }
-}
-
-/// `team` -> linear rgb, the space the shader multiplies and blends in.
-pub fn team_color_linear(team: u8) -> (f32, f32, f32) {
-    srgb_to_linear(team_color(team))
-}
-
-/// One sRGB channel -> linear. Exact IEEE ops plus `libm::powf`, so native
-/// and wasm pack the same bits (redline 4).
-pub fn srgb_to_linear_channel(channel: f32) -> f32 {
-    if channel <= 0.04045 {
-        channel / 12.92
-    } else {
-        libm::powf((channel + 0.055) / 1.055, 2.4)
-    }
-}
-
-/// sRGB rgb -> linear rgb.
-pub fn srgb_to_linear(rgb: (f32, f32, f32)) -> (f32, f32, f32) {
-    (
-        srgb_to_linear_channel(rgb.0),
-        srgb_to_linear_channel(rgb.1),
-        srgb_to_linear_channel(rgb.2),
-    )
-}
 
 /// The clear colour in linear space, for a target whose format is sRGB (the
 /// hardware encodes it back to [`CLEAR_COLOR`]).

@@ -197,6 +197,32 @@ pub struct UserFields {
     pub entries: BTreeMap<Box<str>, BTreeMap<Box<str>, UserValue>>,
 }
 
+/// Authoring sRGB color and opacity of one sprite, 8 bits per channel.
+///
+/// A textured sprite multiplies its sampled texture by this color in linear
+/// space; a solid sprite paints it instead of its team color. A sprite without
+/// the component keeps the picture every pre-color scene had: white for a
+/// textured sprite, the team color for a solid one.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpriteColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Default for SpriteColor {
+    /// Opaque white, the identity tint a sprite always multiplied by.
+    fn default() -> Self {
+        Self {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        }
+    }
+}
+
 /// 0 = player side, 1 = monster side. Renderer maps this to colors.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct Team(pub u8);

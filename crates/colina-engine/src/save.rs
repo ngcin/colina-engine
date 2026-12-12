@@ -25,8 +25,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, Team, UserFields,
-    UserValue, Velocity,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
+    UserFields, UserValue, Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -643,6 +643,8 @@ enum SavedExtension {
     /// The entity's script-attached user component: both maps in canonical
     /// name order.
     UserFields(SavedUserFields),
+    /// The authoring sprite color: four display sRGB bytes, alpha as opacity.
+    SpriteColor(SavedColor),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -666,6 +668,38 @@ struct SavedAnimSet {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedAnchor {
     anchor: [f32; 2],
+}
+
+/// The authoring sprite color in wire form. Every channel is a byte, so a
+/// decoded record can never be out of range.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedColor {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+impl From<SpriteColor> for SavedColor {
+    fn from(color: SpriteColor) -> Self {
+        Self {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+            a: color.a,
+        }
+    }
+}
+
+impl From<SavedColor> for SpriteColor {
+    fn from(saved: SavedColor) -> Self {
+        Self {
+            r: saved.r,
+            g: saved.g,
+            b: saved.b,
+            a: saved.a,
+        }
+    }
 }
 
 /// The collider shape in wire form: one variant per shape, each carrying only
@@ -1367,6 +1401,11 @@ impl SavedEntity {
                     .get::<UserFields>(entity)
                     .map(|fields| SavedExtension::UserFields(SavedUserFields::from(fields))),
             )
+            .chain(
+                world
+                    .get::<SpriteColor>(entity)
+                    .map(|color| SavedExtension::SpriteColor(SavedColor::from(*color))),
+            )
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1429,6 +1468,9 @@ impl SavedEntity {
                     }
                 }
                 SavedExtension::UserFields(saved) => saved.validate(row)?,
+                // A byte channel has no invalid wire value; the duplicate
+                // check below still keeps a row to one color record.
+                SavedExtension::SpriteColor(_) => {}
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1460,6 +1502,9 @@ impl SavedEntity {
                 }
                 SavedExtension::UserFields(saved) => {
                     entity.insert(saved.clone().into_fields());
+                }
+                SavedExtension::SpriteColor(saved) => {
+                    entity.insert(SpriteColor::from(*saved));
                 }
             }
         }
@@ -1944,7 +1989,7 @@ mod tests {
 
         // A variant index this build does not know is a decode error, never a
         // skipped record. The animator is 0, the anchor 1, the set 2, the
-        // collider 3 and the user component 4, so 5 is unknown.
+        // collider 3, the user component 4 and the color 5, so 6 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -1968,7 +2013,15 @@ mod tests {
         }))
         .expect("a user component record serializes");
         assert_eq!(user[0], 4, "the user component is the appended variant 4");
-        assert!(postcard::from_bytes::<SavedExtension>(&[5, 0]).is_err());
+        let color = postcard::to_stdvec(&SavedExtension::SpriteColor(SavedColor {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 4,
+        }))
+        .expect("a color record serializes");
+        assert_eq!(color[0], 5, "the color is the appended variant 5");
+        assert!(postcard::from_bytes::<SavedExtension>(&[6, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -2074,6 +2127,36 @@ mod tests {
             restored.save_body().expect("the restored world saves"),
             body,
             "save -> load -> save keeps both shape records"
+        );
+    }
+
+    #[test]
+    fn a_sprite_color_round_trips_as_an_extension_record() {
+        let color = SpriteColor {
+            r: 12,
+            g: 200,
+            b: 3,
+            a: 128,
+        };
+        let mut source = saved_world();
+        let entity = source.spawn_monster(70.0, 80.0);
+        source.world_mut().entity_mut(entity).insert(color);
+        let body = source.save_body().expect("the world saves");
+        let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        let colors: Vec<SpriteColor> = {
+            let mut query = restored.world_mut().query::<&SpriteColor>();
+            query.iter(restored.world()).copied().collect()
+        };
+        assert_eq!(colors, vec![color], "all four channels travel");
+        assert_eq!(
+            state_hash(restored.world()).expect("the restored world hashes"),
+            state_hash(source.world()).expect("the source hashes"),
+            "the color block hashes on both sides"
+        );
+        assert_eq!(
+            restored.save_body().expect("the restored world saves"),
+            body,
+            "save -> load -> save keeps the color record"
         );
     }
 

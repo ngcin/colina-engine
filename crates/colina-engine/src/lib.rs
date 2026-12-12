@@ -10,6 +10,7 @@ pub mod assets;
 pub mod boot_scene;
 pub mod camera;
 pub mod collision;
+pub mod color;
 pub mod component;
 pub mod components;
 pub mod det;
@@ -53,7 +54,9 @@ pub use component::{
     ComponentCategory, ComponentDescriptor, ComponentError, ComponentRegistry, FieldKind,
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,
 };
-pub use components::{Collider, ColliderShape, EntityKind, OverlayQuad, UserFields, UserValue};
+pub use components::{
+    Collider, ColliderShape, EntityKind, OverlayQuad, SpriteColor, UserFields, UserValue,
+};
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
     ENGINE_10K_CHECKPOINTS, ENGINE_10K_MONSTERS, ENGINE_ANIM_CHECKPOINTS, ENGINE_ANIM_ENTITIES,
@@ -88,7 +91,9 @@ pub use scene::{
 };
 pub use scene_export::{export_scene_file, export_scene_file_with_deleted};
 pub use scene_runtime::{SceneLoadReport, SceneNodeMeta, SpawnedScene};
-pub use script::{ScriptApi, ScriptEvent, ScriptEvents};
+pub use script::{
+    ScriptApi, ScriptEvent, ScriptEvents, SpriteFlashTable, MAX_SPRITE_FLASH_SECONDS,
+};
 pub use script_state::{
     ScriptState, StateError, StateField, StateKind, StateValue, MAX_DECLARE_BYTES, MAX_FIELDS,
     MAX_NAME_BYTES, MAX_STRING_BYTES, SCRIPT_STATE_FORMAT,

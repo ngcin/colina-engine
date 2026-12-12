@@ -34,8 +34,8 @@ use colina_engine::scene::PrefabLibrary;
 use colina_engine::{
     engine_10k, engine_anim, entity_hashes, AssetGuid, Camera2d, CameraTarget, EditError,
     EngineWorld, EntityHash, EntitySnapshot, Fit, GpuCounts, NewNode, OverlayQuad, SceneFile,
-    ScriptApi, ScriptEvent, SnapshotPayload, SpriteTexture, StatsPayload, StructureRev,
-    TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    ScriptApi, ScriptEvent, SnapshotPayload, SpriteFlashTable, SpriteTexture, StatsPayload,
+    StructureRev, TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -218,6 +218,11 @@ pub struct EngineHost {
     /// same kind of host display data, and it belongs to one script context —
     /// a new context starts an empty tree.
     ui: UiState,
+    /// White-flash timers the running script started through
+    /// `engine.sprite.flash`, keyed by entity bits. Display state: it never
+    /// enters a world, a save or the digest, and Play entry, Stop and a loaded
+    /// save each clear it.
+    flashes: SpriteFlashTable,
     paused: bool,
     frames: u64,
     last_error: Option<String>,
@@ -335,6 +340,7 @@ async fn create_host_on(
         clips: ClipState::default(),
         text: TextState::new(),
         ui: UiState::new(),
+        flashes: SpriteFlashTable::default(),
         paused: false,
         frames: 0,
         last_error: None,
@@ -499,6 +505,9 @@ impl EngineHost {
             if self.sim.load_count() != loads {
                 self.ui.reset();
                 self.reset_ui_input();
+                // A loaded world has different entity bits: a flash from the
+                // replaced world has nothing left to name.
+                self.clear_sprite_flash();
             }
             self.frames += 1;
             // A load applied at the tick boundary replaces the whole
@@ -516,6 +525,9 @@ impl EngineHost {
         // script callback that spawns after its tick's refresh); bring the
         // columns up to date so this frame draws the world as it is now.
         self.sim.refresh_columns();
+        // White flashes are display data too: advance the host timers (frozen
+        // while paused) and publish their amounts for this frame's draw.
+        self.update_sprite_flash(dt);
         // A script camera target is display data too: apply the last one the
         // step queued before anything reads the camera or draws.
         self.apply_script_camera();
@@ -1796,6 +1808,38 @@ impl EngineHost {
         }
     }
 
+    /// Advance the host's white-flash timers and publish their amounts into the
+    /// sprite column this frame draws. A paused document passes no delta, so
+    /// the flash holds its brightness; a request queued during the tick starts
+    /// at full after the tick's own advance. The frame's `dt` is clamped like
+    /// the simulation step, and a non-finite value counts as no time.
+    fn update_sprite_flash(&mut self, dt: f32) {
+        let requests: Vec<(u64, f32)> = self
+            .sim
+            .engine
+            .borrow_mut()
+            .take_sprite_flash_requests()
+            .into_iter()
+            .map(|(entity, seconds)| (entity.to_bits(), seconds))
+            .collect();
+        let dt = if self.paused {
+            None
+        } else if dt.is_finite() {
+            Some(dt.clamp(0.0, 0.1))
+        } else {
+            Some(0.0)
+        };
+        let mut engine = self.sim.engine.borrow_mut();
+        self.flashes.frame(engine.sprites_mut(), dt, &requests);
+    }
+
+    /// Drop every white flash and zero the column rows it wrote. Play entry,
+    /// Stop and a loaded save each call this: a flash belongs to one session.
+    fn clear_sprite_flash(&mut self) {
+        let mut engine = self.sim.engine.borrow_mut();
+        self.flashes.clear(engine.sprites_mut());
+    }
+
     /// Replace the authoring world with the nodes of one scene file (prefabs
     /// resolve against an empty library, so a prefab node loads as an empty
     /// node with a warning). The new world is built first and swapped in only
@@ -2037,6 +2081,9 @@ impl EngineHost {
         // that world, not the session: the parked sim resumes without it.
         let camera = self.camera.current();
         self.sim.clear_script_camera();
+        // A white flash belongs to the document that started it: the session
+        // starts with no timer and the authoring picture returns clean.
+        self.clear_sprite_flash();
         // The authoring digests are taken for every session: exit reconciles
         // the parked world against them, and a session never edits it.
         let entry = {
@@ -2132,6 +2179,9 @@ impl EngineHost {
                 error: "no play session is running".to_owned(),
             });
         };
+        // The session's flashes end with it; the authoring world comes back
+        // with the column it had, which Play entry already cleared.
+        self.clear_sprite_flash();
         self.sim = parked.sim;
         // Keys held in the play session (or before it) do not survive Stop.
         self.sim.engine.borrow_mut().clear_input();

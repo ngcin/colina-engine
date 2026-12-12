@@ -15,7 +15,7 @@ use colina_engine::component::{
     FieldSchema, FieldValue,
 };
 use colina_engine::components::{
-    Collider, ColliderShape, Health, Hitbox, Player, SpriteAnchor, Team, Velocity,
+    Collider, ColliderShape, Health, Hitbox, Player, SpriteAnchor, SpriteColor, Team, Velocity,
 };
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
@@ -205,6 +205,12 @@ fn spawn_full_entity(world: &mut EngineWorld) -> Entity {
                 y_sort: false,
             },
             VisibilityLayer(2),
+            SpriteColor {
+                r: 40,
+                g: 80,
+                b: 120,
+                a: 200,
+            },
             Player,
         ))
         .id()
@@ -245,6 +251,10 @@ fn builtin_defaults_are_stable() {
     );
     assert_eq!(registry.default_value("VisibilityLayer"), Some(json!(0)));
     assert_eq!(registry.default_value("Team"), Some(json!(1)));
+    assert_eq!(
+        registry.default_value("SpriteColor"),
+        Some(json!({ "r": 255, "g": 255, "b": 255, "a": 255 }))
+    );
     assert_eq!(registry.default_value("Health"), Some(json!([10.0, 10.0])));
     assert_eq!(registry.default_value("Velocity"), Some(json!([0.0, 0.0])));
     assert_eq!(
@@ -281,6 +291,7 @@ fn builtin_defaults_are_stable() {
         "Health",
         "Velocity",
         "Collider",
+        "SpriteColor",
         "Player",
         "Monster",
         "Hitbox",
@@ -388,6 +399,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("render", "Animator"),
             ("render", "RenderOrder"),
             ("render", "SpriteAnchor"),
+            ("render", "SpriteColor"),
             ("render", "SpriteTexture"),
             ("render", "VisibilityLayer"),
             ("physics", "Collider"),
@@ -471,9 +483,15 @@ fn builtin_reads_match_their_field_tables() {
         Animator::default(),
         SpriteAnchor(Vec2::new(0.5, 1.0)),
         Collider::default(),
+        SpriteColor {
+            r: 10,
+            g: 20,
+            b: 30,
+            a: 40,
+        },
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 14, "all builtins take part");
+    assert_eq!(descriptors.len(), 15, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -518,6 +536,19 @@ fn builtin_reads_match_their_field_tables() {
     // An animator without a loaded clip shows no frame, and without a set
     // reads the nil binding.
     let monster_ref = world.world().get_entity(monster).expect("monster is alive");
+    let color = registry
+        .get("SpriteColor")
+        .expect("SpriteColor is registered");
+    assert_eq!(
+        (color.read)(world.world(), &monster_ref),
+        Some(vec![
+            ("r", FieldValue::U8(10)),
+            ("g", FieldValue::U8(20)),
+            ("b", FieldValue::U8(30)),
+            ("a", FieldValue::U8(40)),
+        ]),
+        "all four channels read from the live component"
+    );
     let animator = registry.get("Animator").expect("Animator is registered");
     assert_eq!(
         (animator.read)(world.world(), &monster_ref),
@@ -825,6 +856,15 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
         ),
         ("Team", vec![("value", FieldValue::U8(1))]),
         (
+            "SpriteColor",
+            vec![
+                ("r", FieldValue::U8(255)),
+                ("g", FieldValue::U8(255)),
+                ("b", FieldValue::U8(255)),
+                ("a", FieldValue::U8(255)),
+            ],
+        ),
+        (
             "Health",
             vec![
                 ("current", FieldValue::F32(10.0)),
@@ -913,6 +953,7 @@ fn builtin_descriptors_agree_on_attachable() {
         ("Monster", true),
         ("Player", true),
         ("Team", true),
+        ("SpriteColor", true),
         ("Velocity", true),
         ("Collider", true),
         ("SpriteTexture", true),
@@ -1082,6 +1123,7 @@ fn write_rejects_an_absent_component_without_touching_the_world() {
         ("RenderOrder", "z", FieldValue::I32(1)),
         ("Transform", "translation.x", FieldValue::F32(1.0)),
         ("VisibilityLayer", "value", FieldValue::U8(3)),
+        ("SpriteColor", "a", FieldValue::U8(3)),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;
         let mut entity_mut = world.world_mut().entity_mut(entity);
@@ -1112,6 +1154,8 @@ fn write_rejects_a_value_kind_mismatch_without_touching_the_world() {
         ("RenderOrder", "y_sort", FieldValue::U8(1)),
         ("SpriteAnchor", "anchor.x", FieldValue::Bool(true)),
         ("Team", "value", FieldValue::F32(1.0)),
+        ("SpriteColor", "r", FieldValue::F32(1.0)),
+        ("SpriteColor", "a", FieldValue::I32(1)),
         ("VisibilityLayer", "value", FieldValue::I32(1)),
         ("Health", "current", FieldValue::String("full".to_owned())),
         ("Velocity", "value.y", FieldValue::Bool(false)),
@@ -1187,6 +1231,10 @@ fn write_changes_only_the_targeted_leaf() {
         ("SpriteAnchor", "anchor.x", FieldValue::F32(0.25)),
         ("SpriteAnchor", "anchor.y", FieldValue::F32(1.0)),
         ("Team", "value", FieldValue::U8(3)),
+        ("SpriteColor", "r", FieldValue::U8(7)),
+        ("SpriteColor", "g", FieldValue::U8(8)),
+        ("SpriteColor", "b", FieldValue::U8(9)),
+        ("SpriteColor", "a", FieldValue::U8(10)),
         ("VisibilityLayer", "value", FieldValue::U8(1)),
         ("Health", "current", FieldValue::F32(2.5)),
         ("Health", "max", FieldValue::F32(11.0)),
