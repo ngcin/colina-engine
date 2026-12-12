@@ -11,11 +11,17 @@
 //! the sprites, so text draws on top of every sprite without a second shader,
 //! pipeline or buffer.
 //!
+//! Particles (`ParticleCols`) are one more run between sprites and text: the
+//! same shader, layout and instance buffer, drawn through a second pipeline
+//! whose blend state adds light instead of covering what is under it.
+//!
 //! The renderer creates no surface and requests no adapter. A host acquires a
 //! device, a queue and a target, then hands them in: the surface frame of a
 //! window or canvas, or an offscreen texture for a capture.
 
-use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols, UiCols};
+use colina_engine::{
+    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, SpriteCols, TextCols, UiCols,
+};
 use glam::{Mat2, Mat4, Vec2};
 
 use crate::ledger::{GpuKind, GpuLedger, Tracked};
@@ -38,6 +44,21 @@ const MAX_TEXTURE_SLOTS: u32 = 1 << 12;
 const MAX_TEXT_PAGES: u32 = 64;
 const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+/// Particle blend: rgb adds in proportion to the source alpha, so a fading
+/// particle fades out instead of covering with black; the destination alpha
+/// is left alone, so the canvas composite is not disturbed.
+const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
 
 /// How a texture is sampled. Per texture for now; an atlas page owns one
 /// sampler, so a page never mixes filter modes.
@@ -114,6 +135,9 @@ pub struct Renderer {
     /// it lives, so a host can tell that nothing leaks across a play session.
     ledger: GpuLedger,
     pipeline: Tracked<wgpu::RenderPipeline>,
+    /// The same quad pipeline with the additive blend state particles draw
+    /// through; sprites keep the alpha-blended pipeline.
+    additive_pipeline: Tracked<wgpu::RenderPipeline>,
     camera: Tracked<wgpu::Buffer>,
     camera_bind_group: Tracked<wgpu::BindGroup>,
     /// Kept so uploaded textures can create their bind groups after `new`.
@@ -276,6 +300,49 @@ impl Renderer {
             }),
         );
 
+        let additive_pipeline = ledger.clone().track(
+            GpuKind::RenderPipeline,
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("particle pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: STRIDE,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x2,
+                            1 => Float32x4,
+                            2 => Float32x2,
+                            3 => Float32x4,
+                            4 => Float32x4,
+                            5 => Float32,
+                        ],
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(ADDITIVE_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                cache: None,
+                multiview_mask: None,
+            }),
+        );
+
         let camera = ledger.clone().track(
             GpuKind::Buffer,
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -328,6 +395,7 @@ impl Renderer {
             format,
             ledger,
             pipeline,
+            additive_pipeline,
             camera,
             camera_bind_group,
             texture_layout,
@@ -546,15 +614,18 @@ impl Renderer {
     /// same placement as its sprite, covered by it, leaving the outline).
     /// Sprites come only from `render_index` (visible rows in draw order), filtered by
     /// the frame's world rectangle before packing — culling never reorders, so the
-    /// visible set keeps the order the index gave it. Text and UI quads are not culled.
+    /// visible set keeps the order the index gave it. Text, UI quads and particles
+    /// are not culled.
     /// An empty index draws no sprites while the overlay still draws, and out-of-range
     /// rows are skipped.
     ///
     /// Sprites with different textures are not re-sorted: the draw list is split
     /// into contiguous runs at each texture change, so overlapping sprites keep
-    /// the order `render_index` gave them. Text quads follow every sprite run,
-    /// split into contiguous runs at each glyph page change, so text draws on
-    /// top in quad order; quads whose page is not uploaded are skipped.
+    /// the order `render_index` gave them. Particles follow every sprite run as
+    /// one additive run on the built-in white texture, so they add light over
+    /// the sprites without hiding them. Text quads follow the particles, split
+    /// into contiguous runs at each glyph page change, so text draws on top in
+    /// quad order; quads whose page is not uploaded are skipped.
     ///
     /// UI quads come last, over the whole surface: the viewport and scissor
     /// go back to the full target, so the letterbox stops at the world and a
@@ -565,6 +636,7 @@ impl Renderer {
         target: Target<'_>,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
         ui: Option<UiCols<'_>>,
     ) -> Result<(), String> {
@@ -587,9 +659,18 @@ impl Renderer {
         // Resolve the view before packing: culling filters rows against its
         // world rectangle, and the draw below uses the same frame.
         let frame = resolve_view(self.view, &mut self.last_frame, target.width, target.height);
+        let particle_rows = particles.map_or(0, |particles| {
+            particles
+                .x
+                .len()
+                .min(particles.y.len())
+                .min(particles.size.len())
+                .min(particles.color.len())
+        });
         let text_quads = text.map_or(&[][..], |text| text.quads);
         let ui_quads = ui.map_or(&[][..], |ui| ui.quads);
-        let upper = (n + usize::from(overlay.is_some())) as u64 + text_quads.len() as u64;
+        let upper =
+            (n + usize::from(overlay.is_some()) + particle_rows) as u64 + text_quads.len() as u64;
         if upper > self.capacity {
             let capacity = upper.next_power_of_two();
             let size = capacity * STRIDE;
@@ -618,6 +699,8 @@ impl Renderer {
 
         let mut count = 0u32;
         let mut sprite_count = 0u32;
+        let mut particle_start = 0u32;
+        let mut particle_count = 0u32;
         if upper > 0 {
             self.pack.clear();
             self.runs.clear();
@@ -674,6 +757,36 @@ impl Renderer {
             }
             self.cull = cull;
             sprite_count = (self.pack.len() / INSTANCE_FLOATS) as u32;
+            // Particles are one contiguous run after every sprite and before
+            // the text: axis-aligned white-textured quads whose colour fades
+            // with age. A row whose centre, size or colour is not finite is
+            // skipped, the same rule out-of-range sprite rows follow.
+            particle_start = sprite_count;
+            if let Some(particles) = particles {
+                for row in 0..particle_rows {
+                    let (x, y) = (particles.x[row], particles.y[row]);
+                    let size = particles.size[row];
+                    let color = particles.color[row];
+                    let finite = x.is_finite()
+                        && y.is_finite()
+                        && size.is_finite()
+                        && color.iter().all(|channel| channel.is_finite());
+                    if !finite {
+                        continue;
+                    }
+                    push_instance(
+                        &mut self.pack,
+                        x,
+                        y,
+                        Mat2::IDENTITY,
+                        Vec2::splat(size),
+                        color,
+                        FULL_UV,
+                        0.0,
+                    );
+                    particle_count += 1;
+                }
+            }
             for quad in text_quads {
                 // A quad whose page is not uploaded is skipped; it must not
                 // leave an empty run or make the next run start in the gap.
@@ -802,6 +915,17 @@ impl Renderer {
                         pass.set_bind_group(1, &*entry.bind_group, &[]);
                         pass.draw(0..6, start..end);
                     }
+                }
+                if particle_count > 0 {
+                    // The particle run adds over the sprites on the built-in
+                    // white texture: rebind slot 0, switch to the additive
+                    // pipeline, draw, then come back for the text runs.
+                    pass.set_pipeline(&self.additive_pipeline);
+                    if let Some(entry) = self.texture_entry(DEFAULT_TEXTURE_SLOT) {
+                        pass.set_bind_group(1, &*entry.bind_group, &[]);
+                        pass.draw(0..6, particle_start..particle_start + particle_count);
+                    }
+                    pass.set_pipeline(&self.pipeline);
                 }
                 for (index, &(page, start)) in self.text_runs.iter().enumerate() {
                     // Text runs sit after every sprite and are contiguous, so

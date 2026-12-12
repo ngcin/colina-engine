@@ -635,6 +635,18 @@
           "format": "double",
           "type": "number"
         },
+        "particles_alive": {
+          "description": "Particles the running pool holds this frame (display data; not part of the world hash).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "particles_dropped": {
+          "description": "Particles dropped this session by the pool cap or a full burst queue.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "paused": {
           "type": "boolean"
         },
@@ -712,6 +724,8 @@
         "collision_queries",
         "collision_pair_tests",
         "collision_ms",
+        "particles_alive",
+        "particles_dropped",
         "gpu"
       ],
       "type": "object"

@@ -6,7 +6,9 @@
 //! `colina_render::Renderer`, so the canvas viewport and the native shell
 //! cannot drift apart.
 
-use colina_engine::{Camera2d, Fit, GpuCounts, OverlayQuad, SpriteCols, TextCols, UiCols};
+use colina_engine::{
+    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, SpriteCols, TextCols, UiCols,
+};
 use colina_render::{Renderer, Target, TextureFilter};
 use web_sys::HtmlCanvasElement;
 
@@ -274,6 +276,7 @@ impl CanvasRenderer {
         &mut self,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
         ui: Option<UiCols<'_>>,
     ) -> Result<(), String> {
@@ -294,6 +297,7 @@ impl CanvasRenderer {
                 },
                 cols,
                 overlay,
+                particles,
                 text,
                 ui,
             )?;

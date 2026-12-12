@@ -29,4 +29,12 @@ script_allocs: number,
 /**
  * Collision query meters for the last host frame (display data; not part of the world hash).
  */
-collision_queries: number, collision_pair_tests: number, collision_ms: number, gpu: GpuCounts, };
+collision_queries: number, collision_pair_tests: number, collision_ms: number, 
+/**
+ * Particles the running pool holds this frame (display data; not part of the world hash).
+ */
+particles_alive: number, 
+/**
+ * Particles dropped this session by the pool cap or a full burst queue.
+ */
+particles_dropped: number, gpu: GpuCounts, };

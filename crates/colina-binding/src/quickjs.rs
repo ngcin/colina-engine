@@ -488,6 +488,42 @@ const SPRITE_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.fx.burst(x, y, opts?)`: the presentation particle command.
+/// Argument types are English throws; a value the engine refuses answers
+/// `false` with one `engine.fx.burst:` log line. Omitted options are passed
+/// to the native as undefined so the engine core fills its defaults.
+const FX_SHIM: &str = r#"{
+    const burst = engine._fx_burst;
+    delete engine._fx_burst;
+    const fx = {};
+    engine.fx = fx;
+    fx.burst = (x, y, opts) => {
+        if (typeof x !== "number") throw new Error("engine.fx.burst: x must be a number");
+        if (typeof y !== "number") throw new Error("engine.fx.burst: y must be a number");
+        if (opts === undefined) return burst(x, y);
+        if (opts === null || typeof opts !== "object" || Array.isArray(opts))
+            throw new Error("engine.fx.burst: opts must be an object");
+        const { count, color, speed, life, size } = opts;
+        if (count !== undefined && typeof count !== "number")
+            throw new Error("engine.fx.burst: count must be a number");
+        if (speed !== undefined && typeof speed !== "number")
+            throw new Error("engine.fx.burst: speed must be a number");
+        if (life !== undefined && typeof life !== "number")
+            throw new Error("engine.fx.burst: life must be a number");
+        if (size !== undefined && typeof size !== "number")
+            throw new Error("engine.fx.burst: size must be a number");
+        if (color !== undefined) {
+            if (!Array.isArray(color) || color.length !== 4)
+                throw new Error("engine.fx.burst: color must be an array of four numbers");
+            for (const channel of color)
+                if (typeof channel !== "number")
+                    throw new Error("engine.fx.burst: color must be an array of four numbers");
+        }
+        return burst(x, y, opts);
+    };
+}
+"#;
+
 /// `engine.collider(id, shape, a?, b?)`, `engine.overlaps()` and
 /// `engine.overlaps_with(id)`: argument types are English throws. A value the
 /// engine refuses answers `false` with one log line for `collider`; a query
@@ -1150,6 +1186,41 @@ impl QuickJsVm {
                 table.set("_sprite_flash", f)?;
             }
             {
+                // `engine.fx.burst`: one display write. The shim checked the
+                // argument types; the native reads the options the call
+                // carried (an omitted field is undefined and reads as None),
+                // and the value rules and defaults live in the engine core.
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |_ctx: Ctx<'_>, x: f64, y: f64, opts: Opt<Object<'_>>| -> bool {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let number = |name: &str| {
+                            opts.0.as_ref().and_then(|object| {
+                                object.get::<_, Option<f64>>(name).ok().flatten()
+                            })
+                        };
+                        let color = opts.0.as_ref().and_then(|object| {
+                            object
+                                .get::<_, Option<Vec<f64>>>("color")
+                                .ok()
+                                .flatten()
+                                .and_then(|channels| <[f64; 4]>::try_from(channels.as_slice()).ok())
+                        });
+                        let options = colina_engine::FxBurstOptions {
+                            count: number("count"),
+                            color,
+                            speed: number("speed"),
+                            life: number("life"),
+                            size: number("size"),
+                        };
+                        api.borrow_mut().api_fx_burst(x, y, Some(options))
+                    },
+                )?;
+                table.set("_fx_burst", f)?;
+            }
+            {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
                 let counters = Rc::clone(&self.counters);
@@ -1797,6 +1868,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(CAMERA_SHIM)?;
             ctx.eval::<(), _>(INPUT_SHIM)?;
             ctx.eval::<(), _>(SPRITE_SHIM)?;
+            ctx.eval::<(), _>(FX_SHIM)?;
             ctx.eval::<(), _>(COLLISION_SHIM)?;
             ctx.eval::<(), _>(USER_SHIM)?;
             Ok(())
@@ -2207,6 +2279,124 @@ mod tests {
             assert!(
                 lines[0].contains("is not a sprite (no Team)"),
                 "{call}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fx_burst_checks_argument_types_with_english_throws() {
+        let mut sim = AppSim::boot("function update(dt) {}");
+        for (snippet, needle) in [
+            (
+                "engine.fx.burst('1', 2)",
+                "engine.fx.burst: x must be a number",
+            ),
+            (
+                "engine.fx.burst(1, '2')",
+                "engine.fx.burst: y must be a number",
+            ),
+            (
+                "engine.fx.burst(1, 2, 3)",
+                "engine.fx.burst: opts must be an object",
+            ),
+            (
+                "engine.fx.burst(1, 2, { count: '16' })",
+                "engine.fx.burst: count must be a number",
+            ),
+            (
+                "engine.fx.burst(1, 2, { speed: '1' })",
+                "engine.fx.burst: speed must be a number",
+            ),
+            (
+                "engine.fx.burst(1, 2, { color: [1, 2, 3] })",
+                "engine.fx.burst: color must be an array of four numbers",
+            ),
+            (
+                "engine.fx.burst(1, 2, { color: [1, 2, 3, '4'] })",
+                "engine.fx.burst: color must be an array of four numbers",
+            ),
+        ] {
+            let error = sim.eval_script(snippet).expect_err(snippet);
+            assert!(error.contains(needle), "{snippet}: {error}");
+        }
+        assert_eq!(
+            sim.script_error_count(),
+            0,
+            "REPL type errors must not count toward the fuse"
+        );
+    }
+
+    #[test]
+    fn fx_burst_fills_defaults_and_passes_values_to_the_engine() {
+        let mut sim = AppSim::boot("function update(dt) {}");
+        assert_eq!(
+            sim.eval_script_f64("engine.fx.burst(10, 20) ? 1 : 0")
+                .expect("a default burst answers"),
+            1.0
+        );
+        let (bursts, dropped) = sim.engine.borrow_mut().take_fx_bursts();
+        assert_eq!(dropped, 0);
+        assert_eq!(bursts.len(), 1);
+        let burst = bursts[0];
+        assert_eq!((burst.x, burst.y), (10.0, 20.0));
+        assert_eq!(burst.count, colina_engine::FX_DEFAULT_COUNT);
+        assert_eq!(burst.speed, colina_engine::FX_DEFAULT_SPEED);
+        assert_eq!(burst.life, colina_engine::FX_DEFAULT_LIFE);
+        assert_eq!(burst.size, colina_engine::FX_DEFAULT_SIZE);
+        assert_eq!(burst.color, [1.0, 1.0, 1.0, 1.0], "default white");
+
+        assert_eq!(
+            sim.eval_script_f64(
+                "engine.fx.burst(1, 2, { count: 4, color: [0, 128, 255, 128], speed: 100, life: 0.25, size: 9 }) ? 1 : 0",
+            )
+            .expect("an explicit burst answers"),
+            1.0
+        );
+        let (bursts, _) = sim.engine.borrow_mut().take_fx_bursts();
+        assert_eq!(bursts.len(), 1);
+        let burst = bursts[0];
+        assert_eq!(burst.count, 4);
+        assert_eq!(burst.speed, 100.0);
+        assert_eq!(burst.life, 0.25);
+        assert_eq!(burst.size, 9.0);
+        assert_eq!(
+            burst.color,
+            [
+                colina_engine::color::srgb8_to_linear(0),
+                colina_engine::color::srgb8_to_linear(128),
+                colina_engine::color::srgb8_to_linear(255),
+                128.0 / 255.0,
+            ],
+            "the engine converts sRGB bytes to linear color"
+        );
+    }
+
+    #[test]
+    fn fx_burst_refuses_bad_values_with_false_and_one_log_line() {
+        let mut sim = AppSim::boot("function update(dt) {}");
+        for (snippet, needle) in [
+            ("engine.fx.burst(1, 2, { count: 0 })", "count must be in"),
+            ("engine.fx.burst(1, 2, { count: 257 })", "count must be in"),
+            (
+                "engine.fx.burst(1, 2, { color: [256, 0, 0, 0] })",
+                "color channel r must be in",
+            ),
+            ("engine.fx.burst(1, 2, { life: 0 })", "life must be"),
+            ("engine.fx.burst(1, 2, { size: -1 })", "size must be"),
+        ] {
+            let accepted = sim
+                .eval_script_f64(&format!("({snippet}) ? 1 : 0"))
+                .unwrap_or_else(|error| panic!("{snippet}: {error}"));
+            assert_eq!(accepted, 0.0, "{snippet} must answer false");
+            let lines = sim.drain_script_log();
+            assert_eq!(lines.len(), 1, "{snippet}: one log line, got {lines:?}");
+            assert!(
+                lines[0].starts_with("engine.fx.burst: ") && lines[0].contains(needle),
+                "{snippet}: {lines:?}"
+            );
+            assert!(
+                sim.engine.borrow_mut().take_fx_bursts().0.is_empty(),
+                "{snippet} must not queue a burst"
             );
         }
     }

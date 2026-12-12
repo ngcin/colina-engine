@@ -59,5 +59,9 @@ pub struct StatsPayload {
     pub collision_queries: f64,
     pub collision_pair_tests: f64,
     pub collision_ms: f64,
+    /// Particles the running pool holds this frame (display data; not part of the world hash).
+    pub particles_alive: u32,
+    /// Particles dropped this session by the pool cap or a full burst queue.
+    pub particles_dropped: u32,
     pub gpu: GpuCounts,
 }

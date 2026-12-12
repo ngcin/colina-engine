@@ -23,6 +23,10 @@ mod camera_state;
 mod clip_state;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod field_value;
+/// The session's particle pool is display data with no target dependency, so
+/// native tests can pin draining, stepping and rebuilding.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod fx_state;
 /// Caps on the host's direct-call debug helpers, testable natively.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod limits;

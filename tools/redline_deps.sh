@@ -14,6 +14,9 @@
 #       pure data and pure Rust; hosts own IO and the GPU).
 #   (k) colina-ui's closure bans engine/render/VM/wasm/editor crates (the panel layer
 #       is a leaf; it knows taffy and its own paint commands, nothing else).
+#   (l) colina-fx's closure bans render/VM/runtime-UI/wasm boundaries (the
+#       presentation particle pool knows the engine's burst shape and addressed
+#       RNG, nothing above the core).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -93,6 +96,7 @@ check_closure colina-render      "$VM_DENY|$UI_DENY|$PANEL_DENY"    h
 check_closure colina-asset       "$VM_DENY|$UPPER_DENY|$PANEL_DENY" i
 check_closure colina-text        "$VM_DENY|$UPPER_DENY|$PANEL_DENY" j
 check_closure colina-ui          "$PANEL_ISOLATION_DENY"            k
+check_closure colina-fx          "$VM_DENY|$UPPER_DENY|$PANEL_DENY"  l
 
 # (e) colina-engine must not depend on RNG / entropy crates directly. The full
 #     closure cannot be checked: bevy pulls fastrand (bevy_tasks) and getrandom

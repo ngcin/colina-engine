@@ -944,6 +944,7 @@ dependencies = [
  "colina-asset",
  "colina-binding",
  "colina-engine",
+ "colina-fx",
  "colina-render",
  "colina-text",
  "colina-ui",
@@ -958,6 +959,14 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
+]
+
+[[package]]
+name = "colina-fx"
+version = "0.1.0"
+dependencies = [
+ "colina-engine",
+ "libm",
 ]
 
 [[package]]
