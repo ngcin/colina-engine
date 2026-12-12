@@ -45,6 +45,10 @@ struct SpanInput {
     region: Option<u32>,
     #[serde(default)]
     uv: Option<[f32; 4]>,
+    /// Parsed so an icon that tries to slice is refused with a reason instead
+    /// of as an unknown field; never valid on a span.
+    #[serde(default)]
+    slice: Option<[f32; 4]>,
 }
 
 impl<'de> Deserialize<'de> for UiSpan {
@@ -60,6 +64,9 @@ impl<'de> Deserialize<'de> for UiSpan {
                         "size, region and uv belong to an icon span",
                     ));
                 }
+                if input.slice.is_some() {
+                    return Err(D::Error::custom("slice belongs to an image node"));
+                }
                 Ok(Self::Text {
                     text,
                     px: input.px,
@@ -72,6 +79,11 @@ impl<'de> Deserialize<'de> for UiSpan {
                         "px belongs to a text span; an icon takes size",
                     ));
                 }
+                if input.slice.is_some() {
+                    return Err(D::Error::custom(
+                        "slice belongs to an image node; an icon span cannot be sliced",
+                    ));
+                }
                 let Some(size) = input.size else {
                     return Err(D::Error::custom("an icon span needs size"));
                 };
@@ -80,6 +92,7 @@ impl<'de> Deserialize<'de> for UiSpan {
                         asset,
                         region: input.region.unwrap_or(0),
                         uv: input.uv,
+                        slice: None,
                         tint: input.color.unwrap_or(UiColor::WHITE),
                     },
                     size,

@@ -153,15 +153,58 @@ fn label_style() -> serde_json::Value {
     serde_json::json!({ "px": 10, "lineHeight": 1 })
 }
 
+fn add_image(tree: &mut UiTree, id: u32, parent: u32, style: serde_json::Value, image: UiImage) {
+    tree.add(
+        UiNode(id),
+        UiNode(parent),
+        UiNodeAdd {
+            style: patch(style),
+            image: Some(image),
+            ..UiNodeAdd::default()
+        },
+    )
+    .expect("image added");
+}
+
+fn white_image(asset: &str, slice: Option<[f32; 4]>) -> UiImage {
+    UiImage {
+        asset: asset.to_owned(),
+        region: 0,
+        uv: None,
+        slice,
+        tint: UiColor::WHITE,
+    }
+}
+
 fn paint(tree: &mut UiTree, text: &mut FakeText) -> Vec<PaintQuad> {
     let mut out = Vec::new();
     let mut images = |_image: &UiImage| {
         Some(UiImageRef {
             slot: 1,
             uv: [0.1; 4],
+            region_pixels: [0.0; 2],
         })
     };
-    tree.paint(1.0, text, &mut images, &mut out);
+    tree.paint(1.0, text, &mut images, None, None, &mut out);
+    out
+}
+
+/// Paint with explicit hover and pressed hit chains.
+fn paint_with_hits(
+    tree: &mut UiTree,
+    text: &mut FakeText,
+    hover: Option<&[UiNode]>,
+    pressed: Option<&[UiNode]>,
+) -> Vec<PaintQuad> {
+    let mut out = Vec::new();
+    let mut images = |_image: &UiImage| {
+        Some(UiImageRef {
+            slot: 1,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [0.0; 2],
+        })
+    };
+    tree.paint(1.0, text, &mut images, hover, pressed, &mut out);
     out
 }
 
@@ -694,6 +737,7 @@ fn label_and_span_limits_refuse_the_payload() {
             asset: "icon".to_owned(),
             region: 0,
             uv: None,
+            slice: None,
             tint: UiColor::WHITE,
         },
         size: 10.0,
@@ -917,6 +961,7 @@ fn images_are_checked_and_painted_with_their_tint_and_uv() {
         asset: "icon".to_owned(),
         region: 2,
         uv: Some([0.25, 0.25, 0.5, 0.5]),
+        slice: None,
         tint: UiColor::srgb_hex("#808080").unwrap(),
     };
     tree.add(
@@ -936,10 +981,11 @@ fn images_are_checked_and_painted_with_their_tint_and_uv() {
         Some(UiImageRef {
             slot: 7,
             uv: [0.25, 0.25, 0.5, 0.5],
+            region_pixels: [0.0; 2],
         })
     };
     let mut quads = Vec::new();
-    tree.paint(1.0, &mut text, &mut images, &mut quads);
+    tree.paint(1.0, &mut text, &mut images, None, None, &mut quads);
     assert_eq!(seen.as_ref(), Some(&image));
     assert_eq!(quads.len(), 1);
     assert_eq!(quads[0].rect, [0.0, 0.0, 20.0, 20.0]);
@@ -960,6 +1006,7 @@ fn images_are_checked_and_painted_with_their_tint_and_uv() {
                 asset: String::new(),
                 region: 0,
                 uv: None,
+                slice: None,
                 tint: UiColor::WHITE,
             },
         )
@@ -971,6 +1018,7 @@ fn images_are_checked_and_painted_with_their_tint_and_uv() {
                 asset: "icon".to_owned(),
                 region: 0,
                 uv: Some([0.0, 0.0, 1.5, 1.0]),
+                slice: None,
                 tint: UiColor::WHITE,
             },
         )
@@ -982,10 +1030,543 @@ fn images_are_checked_and_painted_with_their_tint_and_uv() {
                 asset: "a".repeat(257),
                 region: 0,
                 uv: None,
+                slice: None,
                 tint: UiColor::WHITE,
             },
         )
         .is_err());
+}
+
+#[test]
+fn a_nine_slice_image_paints_a_stretched_grid() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_image(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 80, "radius": 6 }),
+        white_image("panel", Some([10.0, 10.0, 10.0, 10.0])),
+    );
+    let mut text = FakeText::new();
+    let mut images = |_: &UiImage| {
+        Some(UiImageRef {
+            slot: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [40.0, 40.0],
+        })
+    };
+    let mut quads = Vec::new();
+    tree.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(quads.len(), 9, "the image splits into nine blocks");
+    let rects: Vec<[f32; 4]> = quads.iter().map(|quad| quad.rect).collect();
+    assert_eq!(
+        rects,
+        vec![
+            [0.0, 0.0, 10.0, 10.0],
+            [10.0, 0.0, 90.0, 10.0],
+            [90.0, 0.0, 100.0, 10.0],
+            [0.0, 10.0, 10.0, 70.0],
+            [10.0, 10.0, 90.0, 70.0],
+            [90.0, 10.0, 100.0, 70.0],
+            [0.0, 70.0, 10.0, 80.0],
+            [10.0, 70.0, 90.0, 80.0],
+            [90.0, 70.0, 100.0, 80.0],
+        ],
+        "corners stay 1:1, edges stretch on one axis, the centre on both"
+    );
+    assert!(
+        quads.iter().all(|quad| quad.radius == -1.0),
+        "a sliced image never takes the rounded-corner mask: {quads:?}"
+    );
+    // Half a texel of a 40 px region is 0.0125 in uv; every block insets by it.
+    let half = 0.5 / 40.0;
+    let uv = |quad: &PaintQuad| match quad.texture {
+        PaintTexture::Image { uv, .. } => uv,
+        other => panic!("not an image quad: {other:?}"),
+    };
+    assert_eq!(uv(&quads[0]), [half, half, 0.25 - half, 0.25 - half]);
+    assert_eq!(
+        uv(&quads[4]),
+        [0.25 + half, 0.25 + half, 0.75 - half, 0.75 - half]
+    );
+
+    let mut plain = UiTree::new();
+    plain.set_viewport(200.0, 100.0);
+    add_image(
+        &mut plain,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 80, "radius": 6 }),
+        white_image("panel", Some([0.0; 4])),
+    );
+    let mut out = Vec::new();
+    let mut images = |_: &UiImage| {
+        Some(UiImageRef {
+            slot: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [40.0, 40.0],
+        })
+    };
+    plain.paint(1.0, &mut text, &mut images, None, None, &mut out);
+    assert_eq!(out.len(), 1, "four zero lines paint one plain quad");
+    assert_eq!(out[0].radius, 6.0);
+}
+
+#[test]
+fn nine_slice_blocks_meet_on_whole_surface_pixels() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(400.0, 200.0);
+    add_image(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 101, "height": 50 }),
+        white_image("panel", Some([9.0, 11.0, 13.0, 7.0])),
+    );
+    let mut text = FakeText::new();
+    let mut images = |_: &UiImage| {
+        Some(UiImageRef {
+            slot: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [40.0, 40.0],
+        })
+    };
+    let mut quads = Vec::new();
+    tree.paint(1.5, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(quads.len(), 9);
+    // Row-major: within a row each block starts where the previous ended;
+    // across rows each block starts where the block above ended.
+    for row in 0..3 {
+        let base = row * 3;
+        assert_eq!(quads[base].rect[2], quads[base + 1].rect[0]);
+        assert_eq!(quads[base + 1].rect[2], quads[base + 2].rect[0]);
+        assert!(quads[base].rect[0] < quads[base].rect[2]);
+        assert!(quads[base].rect[1] < quads[base].rect[3]);
+        if row > 0 {
+            for column in 0..3 {
+                assert_eq!(
+                    quads[base - 3 + column].rect[3],
+                    quads[base + column].rect[1]
+                );
+            }
+        }
+    }
+    assert_eq!(quads[0].rect, [0.0, 0.0, 11.0, 14.0]);
+    assert_eq!(quads[2].rect[2], 152.0, "101 logical px at 1.5 scale");
+    assert_eq!(quads[6].rect[3], 75.0, "50 logical px at 1.5 scale");
+}
+
+#[test]
+fn nine_slice_shrinks_with_one_ratio_and_records_an_oversized_source_once() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_image(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 6, "height": 6 }),
+        white_image("panel", Some([10.0, 10.0, 10.0, 10.0])),
+    );
+    let mut text = FakeText::new();
+    let mut images = |_: &UiImage| {
+        Some(UiImageRef {
+            slot: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [40.0, 40.0],
+        })
+    };
+    let mut quads = Vec::new();
+    tree.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    // k = 6 / (10 + 10) = 0.3: the four corners are 3 px and the middle
+    // columns/rows have no width left.
+    assert_eq!(quads.len(), 4);
+    assert_eq!(
+        quads.iter().map(|quad| quad.rect).collect::<Vec<_>>(),
+        vec![
+            [0.0, 0.0, 3.0, 3.0],
+            [3.0, 0.0, 6.0, 3.0],
+            [0.0, 3.0, 3.0, 6.0],
+            [3.0, 3.0, 6.0, 6.0],
+        ]
+    );
+    assert!(quads
+        .iter()
+        .all(|quad| quad.rect.iter().all(|value| value.is_finite())));
+
+    // Slices larger than the 40 x 40 source: one ratio pulls them inside the
+    // source, the blocks still come out finite, and the reason is recorded
+    // once, not once per frame.
+    let mut wide = UiTree::new();
+    wide.set_viewport(200.0, 200.0);
+    add_image(
+        &mut wide,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 100 }),
+        white_image("panel", Some([30.0, 10.0, 30.0, 10.0])),
+    );
+    let mut images = |_: &UiImage| {
+        Some(UiImageRef {
+            slot: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [40.0, 40.0],
+        })
+    };
+    let mut quads = Vec::new();
+    wide.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(
+        quads.len(),
+        9,
+        "the centre block is drawn even when k collapses its source span"
+    );
+    assert!(quads
+        .iter()
+        .all(|quad| quad.rect.iter().all(|value| value.is_finite())));
+    // Row-major: the centre block spans the target middle on both axes even
+    // though its source middle row has zero height and samples one uv line.
+    let centre = quads[4];
+    assert!(
+        (centre.rect[1] - 20.0).abs() < 0.01 && (centre.rect[3] - 80.0).abs() < 0.01,
+        "the centre covers the target's vertical middle: {:?}",
+        centre.rect
+    );
+    assert!(
+        centre.rect[0] > 0.0 && centre.rect[2] < 100.0,
+        "the centre covers the target's horizontal middle: {:?}",
+        centre.rect
+    );
+    if let PaintTexture::Image { uv, .. } = centre.texture {
+        assert!(
+            (uv[1] - 0.5).abs() < 1e-5 && (uv[3] - 0.5).abs() < 1e-5,
+            "{uv:?}"
+        );
+    } else {
+        panic!("the centre block is not an image quad");
+    }
+    assert_eq!(wide.errors().len(), 1, "{:?}", wide.errors());
+    assert!(wide.errors()[0].contains("slice"), "{:?}", wide.errors());
+    quads.clear();
+    wide.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(
+        wide.errors().len(),
+        1,
+        "the reason is not repeated per frame"
+    );
+}
+
+#[test]
+fn a_zero_slice_edge_paints_no_blocks_on_that_side() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_image(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 50 }),
+        white_image("panel", Some([0.0, 10.0, 0.0, 10.0])),
+    );
+    let mut text = FakeText::new();
+    let mut images = |_: &UiImage| {
+        Some(UiImageRef {
+            slot: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [40.0, 40.0],
+        })
+    };
+    let mut quads = Vec::new();
+    tree.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(quads.len(), 3, "no top or bottom row");
+    assert_eq!(
+        quads.iter().map(|quad| quad.rect).collect::<Vec<_>>(),
+        vec![
+            [0.0, 0.0, 10.0, 50.0],
+            [10.0, 0.0, 90.0, 50.0],
+            [90.0, 0.0, 100.0, 50.0],
+        ]
+    );
+}
+
+#[test]
+fn set_image_can_add_and_remove_a_slice() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_image(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({ "width": 100, "height": 50 }),
+        white_image("panel", None),
+    );
+    let mut text = FakeText::new();
+    let mut images = |_: &UiImage| {
+        Some(UiImageRef {
+            slot: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            region_pixels: [40.0, 40.0],
+        })
+    };
+    let mut quads = Vec::new();
+    tree.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(quads.len(), 1);
+    tree.set_image(
+        UiNode(1),
+        white_image("panel", Some([10.0, 10.0, 10.0, 10.0])),
+    )
+    .expect("slice added through setImage");
+    quads.clear();
+    tree.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(quads.len(), 9);
+    tree.set_image(UiNode(1), white_image("panel", Some([0.0, 0.0, 0.0, 0.0])))
+        .expect("slice removed through setImage");
+    quads.clear();
+    tree.paint(1.0, &mut text, &mut images, None, None, &mut quads);
+    assert_eq!(quads.len(), 1);
+}
+
+#[test]
+fn state_patches_apply_along_the_hit_chain_without_moving_the_rect() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut tree,
+        1,
+        0,
+        serde_json::json!({
+            "width": 200, "height": 100, "bg": "#101010",
+            "hover": { "bg": "#FF0000" },
+            "active": { "bg": "#00FF00" },
+        }),
+    );
+    add_label(
+        &mut tree,
+        2,
+        1,
+        serde_json::json!({
+            "px": 10, "lineHeight": 1, "color": "#FFFFFF",
+            "hover": { "color": "#0000FF" },
+            "active": { "color": "#FFFF00" },
+        }),
+        "AB",
+    );
+    add_panel(
+        &mut tree,
+        3,
+        1,
+        serde_json::json!({ "width": 20, "height": 20, "bg": "#202020" }),
+    );
+    let mut text = FakeText::new();
+    let base = paint_with_hits(&mut tree, &mut text, None, None);
+    let base_panel = base
+        .iter()
+        .find(|quad| quad.rect == [0.0, 0.0, 200.0, 100.0])
+        .expect("the panel fill");
+    assert_eq!(base_panel.fill, UiColor::srgb_hex("#101010").unwrap().0);
+    let base_sibling = base
+        .iter()
+        .find(|quad| quad.rect == [20.0, 0.0, 40.0, 20.0])
+        .expect("the sibling fill");
+    assert_eq!(base_sibling.fill, UiColor::srgb_hex("#202020").unwrap().0);
+    let rect = tree.rect(UiNode(1));
+
+    let hit = tree.hit_test(5.0, 5.0).expect("the label is hit");
+    assert_eq!(
+        hit.path,
+        vec![UiNode(2), UiNode(1)],
+        "label first, panel next"
+    );
+    let hovered = paint_with_hits(&mut tree, &mut text, Some(&hit.path), None);
+    let panel = hovered
+        .iter()
+        .find(|quad| quad.rect == [0.0, 0.0, 200.0, 100.0])
+        .expect("the panel fill");
+    assert_eq!(
+        panel.fill,
+        UiColor::srgb_hex("#FF0000").unwrap().0,
+        "the ancestor panel takes its hover patch"
+    );
+    let glyphs: Vec<&PaintQuad> = hovered
+        .iter()
+        .filter(|quad| matches!(quad.texture, PaintTexture::Glyph { .. }))
+        .collect();
+    assert!(!glyphs.is_empty());
+    assert!(glyphs
+        .iter()
+        .all(|quad| quad.fill == UiColor::srgb_hex("#0000FF").unwrap().0));
+    let sibling = hovered
+        .iter()
+        .find(|quad| quad.rect == [20.0, 0.0, 40.0, 20.0])
+        .expect("the sibling fill");
+    assert_eq!(
+        sibling.fill,
+        UiColor::srgb_hex("#202020").unwrap().0,
+        "a node off the chain keeps its base style"
+    );
+    assert_eq!(tree.rect(UiNode(1)), rect, "hover does not relayout");
+
+    let pressed = paint_with_hits(&mut tree, &mut text, Some(&hit.path), Some(&hit.path));
+    let panel = pressed
+        .iter()
+        .find(|quad| quad.rect == [0.0, 0.0, 200.0, 100.0])
+        .expect("the panel fill");
+    assert_eq!(
+        panel.fill,
+        UiColor::srgb_hex("#00FF00").unwrap().0,
+        "active applies after hover"
+    );
+    let glyphs: Vec<&PaintQuad> = pressed
+        .iter()
+        .filter(|quad| matches!(quad.texture, PaintTexture::Glyph { .. }))
+        .collect();
+    assert!(glyphs
+        .iter()
+        .all(|quad| quad.fill == UiColor::srgb_hex("#FFFF00").unwrap().0));
+    assert_eq!(tree.rect(UiNode(1)), rect);
+}
+
+#[test]
+fn bad_slices_and_bad_state_patches_are_reported_and_dropped() {
+    let mut tree = UiTree::new();
+    tree.set_viewport(200.0, 100.0);
+    // slice with uv: the host cannot know the sampled region's pixel size.
+    assert!(tree
+        .add(
+            UiNode(1),
+            UiNode(0),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 40, "height": 40 })),
+                image: Some(UiImage {
+                    asset: "panel".to_owned(),
+                    region: 0,
+                    uv: Some([0.0, 0.0, 0.5, 0.5]),
+                    slice: Some([4.0, 4.0, 4.0, 4.0]),
+                    tint: UiColor::WHITE,
+                }),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    assert!(
+        tree.errors()
+            .last()
+            .unwrap()
+            .contains("uv cannot be combined"),
+        "{:?}",
+        tree.errors()
+    );
+    // A negative or non-finite slice line is refused whole.
+    assert!(tree
+        .add(
+            UiNode(2),
+            UiNode(0),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 40, "height": 40 })),
+                image: Some(white_image("panel", Some([-1.0, 0.0, 0.0, 0.0]))),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    assert!(
+        tree.errors().last().unwrap().contains("zero or greater"),
+        "{:?}",
+        tree.errors()
+    );
+    assert!(tree
+        .add(
+            UiNode(3),
+            UiNode(0),
+            UiNodeAdd {
+                style: patch(serde_json::json!({ "width": 40, "height": 40 })),
+                image: Some(white_image("panel", Some([f32::NAN, 0.0, 0.0, 0.0]))),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    assert!(
+        tree.errors().last().unwrap().contains("finite"),
+        "{:?}",
+        tree.errors()
+    );
+    // An inline icon cannot be sliced.
+    assert!(tree
+        .add(
+            UiNode(4),
+            UiNode(0),
+            UiNodeAdd {
+                style: patch(label_style()),
+                text: Some(UiContent::Spans(vec![UiSpan::Icon {
+                    image: white_image("icon", Some([1.0, 1.0, 1.0, 1.0])),
+                    size: 8.0,
+                }])),
+                ..UiNodeAdd::default()
+            },
+        )
+        .is_err());
+    assert!(
+        tree.errors().last().unwrap().contains("icon")
+            && tree.errors().last().unwrap().contains("slice"),
+        "{:?}",
+        tree.errors()
+    );
+
+    // State patches with a layout field or a nested state are dropped, with a
+    // reason, while the rest of the style applies.
+    let mut styled = UiTree::new();
+    styled.set_viewport(200.0, 100.0);
+    add_panel(
+        &mut styled,
+        1,
+        0,
+        serde_json::json!({
+            "width": 100, "height": 50, "shrink": 0, "bg": "#101010",
+            "hover": { "bg": "#FF0000", "borderWidth": 2 },
+        }),
+    );
+    add_panel(
+        &mut styled,
+        2,
+        0,
+        serde_json::json!({
+            "width": 100, "height": 50, "shrink": 0,
+            "active": { "px": 12 },
+        }),
+    );
+    add_panel(
+        &mut styled,
+        3,
+        0,
+        serde_json::json!({
+            "width": 100, "height": 50, "shrink": 0,
+            "hover": { "hover": { "bg": "#FF0000" } },
+        }),
+    );
+    let errors = styled.errors().to_vec();
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(
+        errors[0].contains("hover") && errors[0].contains("borderWidth"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("active") && errors[1].contains("px"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[2].contains("hover") && errors[2].contains("nest"),
+        "{errors:?}"
+    );
+
+    let mut text = FakeText::new();
+    let path = [UiNode(1)];
+    let quads = paint_with_hits(&mut styled, &mut text, Some(&path), None);
+    let panel = quads
+        .iter()
+        .find(|quad| quad.rect == [0.0, 0.0, 100.0, 50.0])
+        .expect("the first panel fill");
+    assert_eq!(
+        panel.fill,
+        UiColor::srgb_hex("#101010").unwrap().0,
+        "the invalid hover patch is ignored, the base fill stands"
+    );
 }
 
 #[test]
@@ -1029,6 +1610,7 @@ fn icons_paint_an_image_quad_where_the_text_left_a_box() {
         asset: "star".to_owned(),
         region: 0,
         uv: None,
+        slice: None,
         tint: UiColor::srgb_hex("#E8C15A").unwrap(),
     };
     tree.add(
@@ -1056,10 +1638,11 @@ fn icons_paint_an_image_quad_where_the_text_left_a_box() {
         Some(UiImageRef {
             slot: 9,
             uv: [0.0, 0.0, 0.5, 0.5],
+            region_pixels: [0.0; 2],
         })
     };
     let mut quads = Vec::new();
-    tree.paint(2.0, &mut text, &mut images, &mut quads);
+    tree.paint(2.0, &mut text, &mut images, None, None, &mut quads);
     let icon = quads
         .iter()
         .find(|quad| matches!(quad.texture, PaintTexture::Image { .. }))
@@ -1091,7 +1674,7 @@ fn paint_scales_and_rounds_logical_pixels() {
     let mut text = FakeText::new();
     let mut quads = Vec::new();
     let mut images = |_image: &UiImage| None;
-    tree.paint(2.0, &mut text, &mut images, &mut quads);
+    tree.paint(2.0, &mut text, &mut images, None, None, &mut quads);
     assert_eq!(quads.len(), 1);
     assert_eq!(quads[0].rect, [0.0, 0.0, 100.0, 60.0]);
     assert_eq!(quads[0].radius, 8.0);
@@ -1183,6 +1766,7 @@ fn counts_track_kinds_depth_and_quads() {
                 asset: "a".to_owned(),
                 region: 0,
                 uv: None,
+                slice: None,
                 tint: UiColor::WHITE,
             }),
             ..UiNodeAdd::default()

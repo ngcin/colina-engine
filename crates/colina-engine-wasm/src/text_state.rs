@@ -671,6 +671,7 @@ mod tests {
             asset: "icon".to_owned(),
             region: 0,
             uv: None,
+            slice: None,
             tint: UiColor::WHITE,
         };
         let spans = [

@@ -9,7 +9,7 @@
 use std::fmt;
 
 use libm::powf;
-use serde::de::{Error as _, Unexpected, Visitor};
+use serde::de::{Error as _, IgnoredAny, MapAccess, Unexpected, Visitor};
 use serde::Deserialize;
 
 use crate::text::{UiContent, UiTextAlign};
@@ -291,8 +291,9 @@ pub enum UiOverflow {
     Scroll,
 }
 
-/// One image: an asset the host resolves by name, and the rectangle of it to
-/// sample.
+/// One image: an asset the host resolves by name, the rectangle of it to
+/// sample, and optionally the four source-pixel lines that turn it into a
+/// nine-slice.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UiImage {
@@ -303,9 +304,16 @@ pub struct UiImage {
     #[serde(default)]
     pub region: u32,
     /// Normalized `u0, v0, u1, v1` within 0..=1; when set it replaces the
-    /// region.
+    /// region. Refused together with `slice`, which needs the region's pixel
+    /// size to place its lines.
     #[serde(default)]
     pub uv: Option<[f32; 4]>,
+    /// Source-pixel distances from the top, right, bottom and left edges. The
+    /// four split the image into nine blocks: the corners keep a 1:1 pixel
+    /// ratio, the edges stretch along one axis and the centre along both.
+    /// Absent or all zero paints one plain quad.
+    #[serde(default)]
+    pub slice: Option<[f32; 4]>,
     /// Tint multiplied into the image; white when absent.
     #[serde(default = "white_color")]
     pub tint: UiColor,
@@ -316,13 +324,17 @@ fn white_color() -> UiColor {
 }
 
 /// Whether an image is usable: a name that is present and short enough, a
-/// normalized sampling rectangle, and a finite tint.
+/// normalized sampling rectangle, four finite non-negative slice lines that
+/// do not fight a `uv`, and a finite tint.
 pub(crate) fn check_image(image: &UiImage) -> Result<(), String> {
     if image.asset.is_empty() {
         return Err("image asset: must not be empty".to_owned());
     }
     if image.asset.len() > 256 {
         return Err("image asset: must be at most 256 bytes".to_owned());
+    }
+    if image.slice.is_some() && image.uv.is_some() {
+        return Err("image slice: uv cannot be combined with slice".to_owned());
     }
     if let Some(uv) = image.uv {
         for (index, value) in uv.iter().enumerate() {
@@ -334,10 +346,125 @@ pub(crate) fn check_image(image: &UiImage) -> Result<(), String> {
             }
         }
     }
+    if let Some(slice) = image.slice {
+        for (index, value) in slice.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(format!("image slice[{index}]: must be finite"));
+            }
+            if *value < 0.0 {
+                return Err(format!("image slice[{index}]: must be zero or greater"));
+            }
+        }
+    }
     if !image.tint.0.iter().all(|channel| channel.is_finite()) {
         return Err("image tint: color channels must be finite".to_owned());
     }
     Ok(())
+}
+
+/// Why a script's state patch cannot be used. Kept on the patch and turned
+/// into a tree error by [`UiStylePatch::take_invalid_states`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateStyleProblem {
+    LayoutField(&'static str),
+    Nested,
+}
+
+fn state_problem_reason(problem: StateStyleProblem) -> String {
+    match problem {
+        StateStyleProblem::LayoutField(field) => {
+            format!("{field} belongs to the base style, not a state style")
+        }
+        StateStyleProblem::Nested => "a state style cannot nest another state style".to_owned(),
+    }
+}
+
+/// A `hover` or `active` patch: drawing fields only, so applying it never
+/// changes layout. `color` is the text colour of a label.
+///
+/// JSON: an object with `bg`, `border`, `radius` and `color`. A layout field
+/// (`borderWidth`, `px`, `lineHeight`) or a nested `hover` / `active` makes
+/// the patch unusable; the tree records the reason and ignores that patch
+/// alone, keeping the rest of the style.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiStateStyle {
+    pub bg: Option<UiColor>,
+    pub border: Option<UiColor>,
+    pub radius: Option<f32>,
+    pub color: Option<UiColor>,
+    problem: Option<StateStyleProblem>,
+}
+
+impl<'de> Deserialize<'de> for UiStateStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StateStyle;
+
+        const FIELDS: &[&str] = &["bg", "border", "radius", "color"];
+
+        impl<'de> Visitor<'de> for StateStyle {
+            type Value = UiStateStyle;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a state style with bg, border, radius and color")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<UiStateStyle, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = UiStateStyle::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "bg" => {
+                            if out.bg.is_some() {
+                                return Err(A::Error::duplicate_field("bg"));
+                            }
+                            out.bg = Some(map.next_value()?);
+                        }
+                        "border" => {
+                            if out.border.is_some() {
+                                return Err(A::Error::duplicate_field("border"));
+                            }
+                            out.border = Some(map.next_value()?);
+                        }
+                        "radius" => {
+                            if out.radius.is_some() {
+                                return Err(A::Error::duplicate_field("radius"));
+                            }
+                            out.radius = Some(map.next_value()?);
+                        }
+                        "color" => {
+                            if out.color.is_some() {
+                                return Err(A::Error::duplicate_field("color"));
+                            }
+                            out.color = Some(map.next_value()?);
+                        }
+                        "borderWidth" | "px" | "lineHeight" => {
+                            map.next_value::<IgnoredAny>()?;
+                            let field = match key.as_str() {
+                                "borderWidth" => "borderWidth",
+                                "px" => "px",
+                                _ => "lineHeight",
+                            };
+                            out.problem
+                                .get_or_insert(StateStyleProblem::LayoutField(field));
+                        }
+                        "hover" | "active" => {
+                            map.next_value::<IgnoredAny>()?;
+                            out.problem.get_or_insert(StateStyleProblem::Nested);
+                        }
+                        other => return Err(A::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(StateStyle)
+    }
 }
 
 /// Everything a script can set on one node. An absent field reads as its
@@ -395,6 +522,12 @@ pub struct UiStylePatch {
     pub lineHeight: Option<f32>,
     /// Label only: `"start"`, `"center"` or `"end"`.
     pub textAlign: Option<UiTextAlign>,
+    /// Drawing fields applied while the pointer is over the node or one of
+    /// its descendants.
+    pub hover: Option<UiStateStyle>,
+    /// Drawing fields applied while the node or one of its descendants is the
+    /// press target; applied after `hover`.
+    pub active: Option<UiStateStyle>,
 }
 
 /// A node's style: the patches applied to it, merged over the defaults.
@@ -444,7 +577,31 @@ impl UiStylePatch {
             color,
             lineHeight,
             textAlign,
+            hover,
+            active,
         );
+    }
+
+    /// Drop the state patches a script got wrong — a layout field or a nested
+    /// state style inside them — and answer why. The rest of the patch keeps
+    /// applying.
+    pub fn take_invalid_states(&mut self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if let Some(problem) = self.hover.and_then(|state| state.problem) {
+            reasons.push(format!(
+                "hover: {}; the patch was ignored",
+                state_problem_reason(problem)
+            ));
+            self.hover = None;
+        }
+        if let Some(problem) = self.active.and_then(|state| state.problem) {
+            reasons.push(format!(
+                "active: {}; the patch was ignored",
+                state_problem_reason(problem)
+            ));
+            self.active = None;
+        }
+        reasons
     }
 
     /// Whether this may be a node of `kind`: every number finite and in
@@ -573,6 +730,28 @@ impl UiStylePatch {
             check_finite(line_height, "lineHeight")?;
             if !(0.5..=4.0).contains(&line_height) {
                 return Err("lineHeight: must be between 0.5 and 4".to_owned());
+            }
+        }
+        for (name, state) in [("hover", self.hover), ("active", self.active)] {
+            let Some(state) = state else {
+                continue;
+            };
+            // A bad state patch is normally dropped by `take_invalid_states`
+            // before this check; one that reaches here is still refused whole.
+            if let Some(problem) = state.problem {
+                return Err(format!("{name}: {}", state_problem_reason(problem)));
+            }
+            if let Some(bg) = state.bg {
+                check_color(bg, &format!("{name} bg"))?;
+            }
+            if let Some(border) = state.border {
+                check_color(border, &format!("{name} border"))?;
+            }
+            if let Some(color) = state.color {
+                check_color(color, &format!("{name} color"))?;
+            }
+            if let Some(radius) = state.radius {
+                check_at_most(radius, MAX_RADIUS, &format!("{name} radius"))?;
             }
         }
 

@@ -52,8 +52,9 @@ pub struct UiState {
     pointer: Option<(f32, f32)>,
     /// The interactive node under the pointer.
     hover: Option<UiHit>,
-    /// The node a left press started on.
-    pressed: Option<UiNode>,
+    /// The hit that started the left press: its node and ancestor chain, so
+    /// the `active` patches can follow the same walk as the hover.
+    pressed: Option<UiHit>,
     /// The hover the world was last told about (the mirror's diff base).
     pushed_hover: Option<UiHit>,
 }
@@ -131,18 +132,23 @@ impl UiState {
         self.tree.set_viewport(viewport.0, viewport.1);
     }
 
-    /// Lay the tree out and repaint its quads for the frame.
+    /// Lay the tree out, refresh the hover against the new layout and repaint
+    /// the quads for the frame. The hover and press chains reach the paint so
+    /// each node on them draws with its own state patches.
     pub fn frame(
         &mut self,
         text: &mut impl UiText,
         images: &mut impl FnMut(&UiImage) -> Option<UiImageRef>,
     ) {
         self.tree.layout(text);
+        self.refresh_hover();
+        let hover = self.hover.as_ref().map(|hit| hit.path.as_slice());
+        let pressed = self.pressed.as_ref().map(|hit| hit.path.as_slice());
         self.paint.clear();
-        self.tree.paint(self.scale, text, images, &mut self.paint);
+        self.tree
+            .paint(self.scale, text, images, hover, pressed, &mut self.paint);
         self.quads.clear();
         self.quads.extend(self.paint.iter().copied().map(host_quad));
-        self.refresh_hover();
     }
 
     /// The frame's quads in draw order; `None` when there is nothing to draw.
@@ -180,7 +186,7 @@ impl UiState {
         self.pointer = Some((x, y));
         let hit = self.tree.hit_test(x, y);
         self.hover = hit.clone();
-        self.pressed = hit.as_ref().map(|hit| hit.node);
+        self.pressed = hit.clone();
         hit
     }
 
@@ -193,7 +199,9 @@ impl UiState {
         }
         let released = self.pointer.and_then(|(x, y)| self.tree.hit_test(x, y));
         self.hover = released.clone();
-        let click = released.as_ref().is_some_and(|hit| hit.node == pressed);
+        let click = released
+            .as_ref()
+            .is_some_and(|hit| hit.node == pressed.node);
         Some(PointerUp { released, click })
     }
 
@@ -219,8 +227,8 @@ impl UiState {
         if hover != self.hover {
             self.hover = hover;
         }
-        if let Some(pressed) = self.pressed {
-            if self.tree.rect(pressed).is_none() {
+        if let Some(pressed) = &self.pressed {
+            if self.tree.rect(pressed.node).is_none() {
                 self.pressed = None;
             }
         }
@@ -248,7 +256,19 @@ impl UiState {
 
     /// The press target's node id, for `ui_report`.
     pub fn pressed_node(&self) -> Option<u32> {
-        self.pressed.map(|node| node.0)
+        self.pressed.as_ref().map(|hit| hit.node.0)
+    }
+
+    /// The hovered node's effective background after its `hover` and `active`
+    /// patches apply, linear RGBA; `None` with no hover. For `ui_report`: the
+    /// colour a frame draws, not the base style.
+    pub fn hover_bg(&self) -> Option<[f32; 4]> {
+        let hit = self.hover.as_ref()?;
+        let hover = Some(hit.path.as_slice());
+        let pressed = self.pressed.as_ref().map(|hit| hit.path.as_slice());
+        self.tree
+            .paint_style(hit.node, hover, pressed)
+            .map(|style| style.bg.0)
     }
 
     /// Forget position, hover and press (a UI context swap).
@@ -507,6 +527,7 @@ mod tests {
             Some(UiImageRef {
                 slot: 7,
                 uv: [0.5, 0.0, 1.0, 0.5],
+                region_pixels: [0.0; 2],
             })
         });
         let quads = ui.cols().expect("the tree painted").quads;
@@ -700,5 +721,39 @@ mod tests {
         assert_eq!(ui.pressed_node(), None);
         assert_eq!(ui.hover_node(), None);
         assert_eq!(ui.pointer(), None);
+    }
+
+    #[test]
+    fn hover_bg_reports_the_patched_colour_and_clears_with_the_pointer() {
+        let mut ui = UiState::new();
+        ui.apply(
+            vec![add(
+                1,
+                0,
+                r##"{"style":{"width":100,"height":50,"bg":"#101010","hover":{"bg":"#FF0000"},"active":{"bg":"#00FF00"}}}"##,
+            )],
+            0,
+            (200.0, 100.0),
+        );
+        frame(&mut ui, &mut FakeText::default());
+        assert_eq!(ui.hover_bg(), None, "no pointer, no hover colour");
+        ui.pointer_move(10.0, 10.0);
+        frame(&mut ui, &mut FakeText::default());
+        assert_eq!(
+            ui.hover_bg(),
+            Some(colina_ui::UiColor::srgb_hex("#FF0000").unwrap().0),
+            "the hover patch colours the report"
+        );
+        ui.pointer_down(10.0, 10.0);
+        frame(&mut ui, &mut FakeText::default());
+        assert_eq!(
+            ui.hover_bg(),
+            Some(colina_ui::UiColor::srgb_hex("#00FF00").unwrap().0),
+            "active applies after hover while the press is held"
+        );
+        ui.pointer_up(10.0, 10.0);
+        ui.pointer_move(150.0, 90.0);
+        frame(&mut ui, &mut FakeText::default());
+        assert_eq!(ui.hover_bg(), None, "moving off the node clears it");
     }
 }

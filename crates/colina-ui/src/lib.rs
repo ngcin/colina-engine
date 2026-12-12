@@ -28,12 +28,12 @@ mod tree;
 pub use paint::{PaintQuad, PaintTexture, UiImageRef};
 pub use style::{
     UiAlign, UiColor, UiDirection, UiDisplay, UiEdges, UiImage, UiInset, UiJustify, UiKind,
-    UiNodeAdd, UiOverflow, UiPosition, UiStyle, UiStylePatch, UiVal,
+    UiNodeAdd, UiOverflow, UiPosition, UiStateStyle, UiStyle, UiStylePatch, UiVal,
 };
 pub use text::{
     IconBox, UiContent, UiSpan, UiText, UiTextAlign, UiTextOut, UiTextSize, UiTextSpec,
 };
 pub use tree::{
-    ScrollOutcome, UiCounts, UiHit, UiNode, UiTree, MAX_DEPTH, MAX_ICONS, MAX_LABELS,
+    ScrollOutcome, UiCounts, UiHit, UiNode, UiPaintStyle, UiTree, MAX_DEPTH, MAX_ICONS, MAX_LABELS,
     MAX_LABEL_TEXT_BYTES, MAX_NODES, MAX_QUADS, MAX_SPANS,
 };
