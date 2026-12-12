@@ -1,0 +1,18 @@
+[package]
+name = "colina-fx"
+version = "0.1.0"
+edition = "2021"
+description = "colina presentation particles: one SoA pool stepped by host frame time"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_fx"
+path = "src/lib.rs"
+
+[dependencies]
+colina-engine = { path = "../colina-engine" }
+libm = { workspace = true }
+
+[lints]
+workspace = true

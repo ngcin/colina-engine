@@ -17,6 +17,7 @@ colina-render = { path = "../colina-render" }
 colina-asset = { path = "../colina-asset" }
 colina-text = { path = "../colina-text" }
 colina-ui = { path = "../colina-ui" }
+colina-fx = { path = "../colina-fx" }
 bevy_ecs = { workspace = true }
 glam = { workspace = true }
 serde = { workspace = true }

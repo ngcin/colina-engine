@@ -118,6 +118,7 @@ async fn capture_reference_frame_on(
             frame.cols(),
             Some(frame.overlay),
             None,
+            None,
         )
         .await
         .map_err(|error| JsValue::from_str(&error))?;

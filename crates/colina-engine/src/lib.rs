@@ -15,6 +15,7 @@ pub mod component;
 pub mod components;
 pub mod det;
 pub mod edit;
+pub mod fx;
 pub mod identity;
 pub mod input;
 pub mod inspect;
@@ -62,6 +63,11 @@ pub use det::{
     ENGINE_10K_CHECKPOINTS, ENGINE_10K_MONSTERS, ENGINE_ANIM_CHECKPOINTS, ENGINE_ANIM_ENTITIES,
 };
 pub use edit::{EditError, NewNode};
+pub use fx::{
+    validate_burst, FxBurst, FxBurstOptions, FxCommands, ParticleCols, FX_BURST_CAPACITY,
+    FX_DEFAULT_COUNT, FX_DEFAULT_LIFE, FX_DEFAULT_SIZE, FX_DEFAULT_SPEED, FX_MAX_COUNT,
+    FX_MAX_LIFE, FX_MAX_SIZE, FX_MAX_SPEED,
+};
 pub use identity::{
     AssetGuid, AuthoringId, EntityHandle, EntityId, OrderSerial, OrderSerialAllocator,
 };

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use glam::{Mat2, Vec2};
 
-use colina_engine::{SpriteCols, TextCols, TextQuad, UiCols, UiQuad, UiTexture};
+use colina_engine::{ParticleCols, SpriteCols, TextCols, TextQuad, UiCols, UiQuad, UiTexture};
 use colina_render::palette::{team_color, team_color_linear, unorm8, CLEAR_COLOR};
 use colina_render::reference::{
     upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, MOVER_CURRENT, MOVER_SPRITE,
@@ -114,6 +114,7 @@ fn render_native_shot() -> Shot {
             frame.cols(),
             Some(frame.overlay),
             None,
+            None,
         )
         .expect("capture the reference frame");
     Shot {
@@ -133,11 +134,11 @@ fn native_end_renderer_footprint() {
     // The steady-state objects a play session reconciles on exit, by kind:
     // the camera, sprite-instance, UI-screen and UI-instance buffers, the
     // camera, default-texture and UI-screen bind groups, the kept texture
-    // layout, the sprite and UI pipelines, and the built-in white texture
-    // with its view and sampler. The camera and UI bind-group layouts, shader
-    // modules and pipeline layouts are counted while construction runs and
-    // dropped before the renderer is returned, so they never appear in the
-    // enter/exit readings.
+    // layout, the sprite, additive-particle and UI pipelines, and the built-in
+    // white texture with its view and sampler. The camera and UI bind-group
+    // layouts, shader modules and pipeline layouts are counted while
+    // construction runs and dropped before the renderer is returned, so they
+    // never appear in the enter/exit readings.
     assert_eq!(
         renderer.gpu_counts(),
         colina_engine::GpuCounts {
@@ -145,7 +146,7 @@ fn native_end_renderer_footprint() {
             bind_groups: 3,
             bind_group_layouts: 1,
             pipeline_layouts: 0,
-            render_pipelines: 2,
+            render_pipelines: 3,
             shader_modules: 0,
             textures: 1,
             texture_views: 1,
@@ -245,7 +246,7 @@ fn native_end_texture_slots() {
         alpha: 1.0,
     };
     let shot = renderer
-        .capture(32, 32, cols, None, None)
+        .capture(32, 32, cols, None, None, None)
         .expect("capture the fallback frame");
     let offset = (16 * 32 + 16) * 4;
     let pixel = &shot.rgba[offset..offset + 4];
@@ -334,7 +335,7 @@ fn native_end_text_draws_above_sprites() {
         color: [1.0, 1.0, 1.0, 1.0],
     }];
     let shot = renderer
-        .capture(32, 32, cols, None, Some(TextCols { quads: &quads }))
+        .capture(32, 32, cols, None, None, Some(TextCols { quads: &quads }))
         .expect("capture the text frame");
 
     let pixel = |x: u32, y: u32| {
@@ -369,7 +370,7 @@ fn native_end_text_draws_above_sprites() {
         .upload_text_atlas(0, 4, 4, &grown)
         .expect("upload the grown page");
     let shot = renderer
-        .capture(32, 32, cols, None, Some(TextCols { quads: &quads }))
+        .capture(32, 32, cols, None, None, Some(TextCols { quads: &quads }))
         .expect("capture the grown-page frame");
     let offset = ((16 * shot.width + 16) * 4) as usize;
     assert!(
@@ -407,7 +408,14 @@ fn native_end_text_draws_above_sprites() {
         },
     ];
     let shot = renderer
-        .capture(32, 32, cols, None, Some(TextCols { quads: &two_pages }))
+        .capture(
+            32,
+            32,
+            cols,
+            None,
+            None,
+            Some(TextCols { quads: &two_pages }),
+        )
         .expect("capture the two-page frame");
     let pixel = |x: u32, y: u32| {
         let offset = ((y * shot.width + x) * 4) as usize;
@@ -581,6 +589,137 @@ fn native_end_ui_instances_grow_within_one_buffer() {
     );
 }
 
+/// The particle run draws with additive blending between the sprites and the
+/// text: a white particle over a mid-grey sprite brightens that pixel, and a
+/// text quad laid over the same spot still reads its own colour (text draws
+/// after the particles).
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_particles_add_over_sprites_and_sit_under_text() {
+    let (device, queue) = native_device();
+    let target_device = device.clone();
+    let mut renderer = Renderer::new(device, queue.clone(), wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    renderer.set_view(0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 64.0, 64.0);
+
+    // One opaque solid sprite on the built-in white texture, tinted mid-grey.
+    let x = [32.0];
+    let y = [32.0];
+    let linear = [Mat2::IDENTITY];
+    let width = [24.0];
+    let height = [24.0];
+    let team = [0u8];
+    let texture = [0u32];
+    let uv = [[0.0, 0.0, 1.0, 1.0]];
+    let tint = [[0.25, 0.25, 0.25, 1.0]];
+    let render_index = [0u32];
+    let cols = SpriteCols {
+        x: &x,
+        y: &y,
+        prev_x: &[],
+        prev_y: &[],
+        linear: &linear,
+        width: &width,
+        height: &height,
+        team: &team,
+        texture: &texture,
+        uv: &uv,
+        anchor: &[],
+        tint: &tint,
+        flash: &[],
+        render_index: &render_index,
+        generation: 0,
+        alpha: 1.0,
+    };
+    let px = [32.0f32];
+    let py = [32.0f32];
+    let size = [8.0f32];
+    let color = [[1.0, 1.0, 1.0, 1.0]];
+    let particles = ParticleCols {
+        x: &px,
+        y: &py,
+        size: &size,
+        color: &color,
+    };
+
+    let without = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        cols,
+        None,
+        None,
+        None,
+    );
+    let with = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        cols,
+        Some(particles),
+        None,
+        None,
+    );
+    let sprite = pixel_at(&without, 32, 32);
+    let added = pixel_at(&with, 32, 32);
+    assert!(
+        added[0] > sprite[0] && added[1] > sprite[1] && added[2] > sprite[2],
+        "the additive particle brightens the sprite pixel: {sprite:?} -> {added:?}"
+    );
+    assert!(
+        close(pixel_at(&with, 8, 8), pixel_at(&without, 8, 8)),
+        "outside the particle the frame is unchanged"
+    );
+
+    // One white 2x2 glyph page, then a mid-grey text quad over the particle:
+    // text draws after particles, so the additive light never reaches it.
+    renderer
+        .upload_text_atlas(0, 2, 2, &[255u8; 16])
+        .expect("upload the glyph page");
+    let quads = [TextQuad {
+        x0: 22.0,
+        y0: 22.0,
+        x1: 42.0,
+        y1: 42.0,
+        page: 0,
+        atlas: [0.0, 0.0, 1.0, 1.0],
+        color: [0.25, 0.25, 0.25, 1.0],
+    }];
+    let text = TextCols { quads: &quads };
+    let text_only = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        cols,
+        None,
+        Some(text),
+        None,
+    );
+    let text_over = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        cols,
+        Some(particles),
+        Some(text),
+        None,
+    );
+    assert!(
+        close(pixel_at(&text_over, 32, 32), pixel_at(&text_only, 32, 32)),
+        "text draws after the particles: {:?} vs {:?}",
+        pixel_at(&text_only, 32, 32),
+        pixel_at(&text_over, 32, 32)
+    );
+}
+
 /// Empty sprite columns: UI quads need no sprites to draw.
 fn empty_cols() -> SpriteCols<'static> {
     SpriteCols {
@@ -629,6 +768,23 @@ fn render_ui_shot(
     cols: SpriteCols<'_>,
     ui: Option<UiCols<'_>>,
 ) -> Shot {
+    render_test_shot(device, queue, renderer, width, height, cols, None, None, ui)
+}
+
+/// The general offscreen render: sprites, optional particles, optional text
+/// and optional UI, in the renderer's draw order.
+#[allow(clippy::too_many_arguments)]
+fn render_test_shot(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    width: u32,
+    height: u32,
+    cols: SpriteCols<'_>,
+    particles: Option<ParticleCols<'_>>,
+    text: Option<TextCols<'_>>,
+    ui: Option<UiCols<'_>>,
+) -> Shot {
     let extent = wgpu::Extent3d {
         width,
         height,
@@ -654,10 +810,11 @@ fn render_ui_shot(
             },
             cols,
             None,
-            None,
+            particles,
+            text,
             ui,
         )
-        .expect("render the ui frame");
+        .expect("render the test frame");
 
     let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
         * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;

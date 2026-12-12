@@ -15,6 +15,7 @@ use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
 use crate::camera::ScriptCamera;
 use crate::components::{SpriteColor, Team, UserValue};
+use crate::fx::{validate_burst, FxBurst, FxBurstOptions, FxCommands, FX_BURST_CAPACITY};
 use crate::identity::AssetGuid;
 use crate::input::InputState;
 use crate::rng::RngDomain;
@@ -294,6 +295,12 @@ pub trait ScriptApi {
     /// positive and at most [`MAX_SPRITE_FLASH_SECONDS`]; an unknown entity or
     /// one without `Team` is refused the same way.
     fn api_sprite_flash(&mut self, id: i64, seconds: f32) -> bool;
+    /// `engine.fx.burst(x, y, opts?) -> bool`: queue one presentation-domain
+    /// particle burst at a world point. Argument types are checked by the
+    /// binding (English throws); a value the engine refuses answers `false`
+    /// with one `engine.fx.burst:` log line. Display data only — a burst never
+    /// enters ECS state, the digest or a save.
+    fn api_fx_burst(&mut self, x: f64, y: f64, opts: Option<FxBurstOptions>) -> bool;
     /// `engine.kill(id)`
     fn api_kill(&mut self, id: i64);
     /// `engine.count(kind) -> n`
@@ -507,6 +514,26 @@ impl ScriptApi for EngineWorld {
             );
         }
         true
+    }
+
+    fn api_fx_burst(&mut self, x: f64, y: f64, opts: Option<FxBurstOptions>) -> bool {
+        let burst = match validate_burst(x, y, opts) {
+            Ok(burst) => burst,
+            Err(reason) => {
+                self.api_log(&format!("engine.fx.burst: {reason}"));
+                return false;
+            }
+        };
+        let pushed = self
+            .world_mut()
+            .get_resource_or_insert_with(FxCommands::default)
+            .push(burst);
+        if !pushed {
+            self.api_log(&format!(
+                "engine.fx.burst: request queue is full ({FX_BURST_CAPACITY})"
+            ));
+        }
+        pushed
     }
 
     fn api_kill(&mut self, id: i64) {
@@ -852,6 +879,16 @@ fn sprite_channel(value: f64, name: &str) -> Result<u8, String> {
 }
 
 impl EngineWorld {
+    /// Take the `engine.fx.burst` requests the running script queued since
+    /// the last drain, oldest first, plus the particle count dropped by a full
+    /// queue. Display data: never part of the digest, a save or a snapshot.
+    pub fn take_fx_bursts(&mut self) -> (Vec<FxBurst>, u64) {
+        self.world_mut()
+            .get_resource_mut::<FxCommands>()
+            .map(|mut queue| queue.drain())
+            .unwrap_or_default()
+    }
+
     /// Take the `engine.sprite.flash` requests the running script queued since
     /// the last drain, oldest first. Display data for the host's own timers:
     /// never part of the digest, a save or a snapshot.

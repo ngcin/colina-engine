@@ -7,7 +7,7 @@
 //! native the readback blocks on the device poll; on the web the map callback
 //! runs from the page's event loop, so the call is a future.
 
-use colina_engine::{OverlayQuad, SpriteCols, TextCols};
+use colina_engine::{OverlayQuad, ParticleCols, SpriteCols, TextCols};
 
 use crate::renderer::{buffer_within, texture_within, Renderer, Target};
 
@@ -60,9 +60,11 @@ impl Renderer {
         height: u32,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
     ) -> Result<Captured, String> {
-        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay, text)?;
+        let (readback, padded_row) =
+            self.encode_capture(width, height, cols, overlay, particles, text)?;
         let (sender, receiver) = std::sync::mpsc::channel();
         readback
             .slice(..)
@@ -96,6 +98,7 @@ impl Renderer {
         height: u32,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
     ) -> Result<Captured, String> {
         use std::future::poll_fn;
@@ -109,7 +112,8 @@ impl Renderer {
             waker: Option<Waker>,
         }
 
-        let (readback, padded_row) = self.encode_capture(width, height, cols, overlay, text)?;
+        let (readback, padded_row) =
+            self.encode_capture(width, height, cols, overlay, particles, text)?;
         let slice = readback.slice(..);
         let state = Arc::new(Mutex::new(MapState::default()));
         {
@@ -150,6 +154,7 @@ impl Renderer {
         height: u32,
         cols: SpriteCols<'_>,
         overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
     ) -> Result<(wgpu::Buffer, u32), String> {
         if self.format != wgpu::TextureFormat::Rgba8Unorm {
@@ -194,6 +199,7 @@ impl Renderer {
             },
             cols,
             overlay,
+            particles,
             text,
             None,
         )?;

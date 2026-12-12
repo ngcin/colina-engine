@@ -50,6 +50,7 @@ use colina_ui::{UiImage, UiImageRef};
 use crate::camera_state::{fit_from_code, CameraState};
 use crate::clip_state::ClipState;
 use crate::field_value::{to_field_value, to_user_value, LeafInput};
+use crate::fx_state::FxState;
 use crate::limits;
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
@@ -223,6 +224,10 @@ pub struct EngineHost {
     /// enters a world, a save or the digest, and Play entry, Stop and a loaded
     /// save each clear it.
     flashes: SpriteFlashTable,
+    /// The running session's presentation particles. `Some` exactly while a
+    /// play session runs; Play entry, Stop and a loaded save rebuild it.
+    /// Display state: it never enters a world, a save or the digest.
+    fx: Option<FxState>,
     paused: bool,
     frames: u64,
     last_error: Option<String>,
@@ -341,6 +346,7 @@ async fn create_host_on(
         text: TextState::new(),
         ui: UiState::new(),
         flashes: SpriteFlashTable::default(),
+        fx: None,
         paused: false,
         frames: 0,
         last_error: None,
@@ -490,6 +496,9 @@ impl EngineHost {
     /// is applied, laid out and drawn after the world text.
     pub fn frame(&mut self, dt: f32) -> Result<(), JsValue> {
         let t0 = js_sys::Date::now();
+        // The host hands one clamped delta to the sim and the particle pool:
+        // both advance by the same frame time.
+        let step_dt = dt.clamp(0.0, 0.1);
         if !self.sim.has_clock() {
             self.sim.set_clock(performance_clock());
         }
@@ -501,13 +510,18 @@ impl EngineHost {
             // keeping a baseline) leaves Play entry/exit alone: those swap
             // the sim and the ui together, so neither side sees a load.
             let loads = self.sim.load_count();
-            self.sim.advance(dt.clamp(0.0, 0.1));
+            self.sim.advance(step_dt);
             if self.sim.load_count() != loads {
                 self.ui.reset();
                 self.reset_ui_input();
                 // A loaded world has different entity bits: a flash from the
                 // replaced world has nothing left to name.
                 self.clear_sprite_flash();
+                // The particle pool belongs to the replaced session: rebuild
+                // it from the loaded world's seed, with its counters at zero.
+                if self.fx.is_some() {
+                    self.fx = Some(FxState::new(self.sim.engine.borrow().seed()));
+                }
             }
             self.frames += 1;
             // A load applied at the tick boundary replaces the whole
@@ -519,6 +533,15 @@ impl EngineHost {
             // A paused document stands still: draw the current tick, never a
             // stale interpolation share. Authoring edits show up immediately.
             self.sim.set_draw_current(true);
+        }
+
+        // Particles are display data too: step the pool by this frame's
+        // delta (frozen while paused), then drain the bursts the tick queued.
+        // A paused frame still drains, so a console burst shows up at once and
+        // waits at its origin until the document runs again.
+        if let Some(fx) = &mut self.fx {
+            let mut engine = self.sim.engine.borrow_mut();
+            fx.frame(&mut engine, (!self.paused).then_some(step_dt));
         }
 
         // The world can change with no tick to publish it (a scene switch or a
@@ -649,16 +672,21 @@ impl EngineHost {
         let Self {
             sim,
             view,
+            fx,
             text,
             ui,
             last_frame_ms,
             script_metrics,
             ..
         } = self;
+        // The session's particles draw between the sprites and the world
+        // text; authoring has no pool and passes none.
+        let particle_cols = fx.as_mut().map(|fx| fx.cols());
         let text_cols = text.cols();
         let ui_cols = if in_play { ui.cols() } else { None };
-        let rendered =
-            sim.with_sprite_columns(|cols| view.render(cols, overlay, text_cols, ui_cols));
+        let rendered = sim.with_sprite_columns(|cols| {
+            view.render(cols, overlay, particle_cols, text_cols, ui_cols)
+        });
         *last_frame_ms = js_sys::Date::now() - t0;
         *script_metrics = sim.take_script_metrics();
         let rendered = match (rendered, text_error) {
@@ -2120,6 +2148,9 @@ impl EngineHost {
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();
         let session = AppSim::resume(world, self.script.src());
+        // The particle pool starts with the session world's seed and no
+        // particles; Stop drops it whole.
+        let session_seed = session.engine.borrow().seed();
         // Input is host data: a key held before Play must not reach the new
         // session (the assembly does not carry `InputState`).
         session.engine.borrow_mut().clear_input();
@@ -2143,6 +2174,7 @@ impl EngineHost {
         self.last_play_camera = None;
         self.reset_ui_input();
         self.selected = None;
+        self.fx = Some(FxState::new(session_seed));
         self.apply_texture_slots();
         self.apply_clip_table();
         play_enter_json(&PlayEnter {
@@ -2182,6 +2214,8 @@ impl EngineHost {
         // The session's flashes end with it; the authoring world comes back
         // with the column it had, which Play entry already cleared.
         self.clear_sprite_flash();
+        // The particle pool belongs to the session and is dropped whole.
+        self.fx = None;
         self.sim = parked.sim;
         // Keys held in the play session (or before it) do not survive Stop.
         self.sim.engine.borrow_mut().clear_input();
@@ -2639,6 +2673,7 @@ impl EngineHost {
         } else {
             ScriptMetrics::default()
         };
+        let (particles_alive, particles_dropped) = self.fx.as_ref().map_or((0, 0), FxState::counts);
         let payload = StatsPayload {
             entities: engine.entity_count() as f64,
             monsters: engine.count_monsters() as f64,
@@ -2663,6 +2698,8 @@ impl EngineHost {
             collision_queries: metrics.collision_queries as f64,
             collision_pair_tests: metrics.collision_pair_tests as f64,
             collision_ms: metrics.collision_ms,
+            particles_alive: u32::try_from(particles_alive).unwrap_or(u32::MAX),
+            particles_dropped: u32::try_from(particles_dropped).unwrap_or(u32::MAX),
             gpu: self.view.gpu_counts(),
         };
         to_js(&payload).unwrap_or_else(|| js_sys::Object::new().into())
