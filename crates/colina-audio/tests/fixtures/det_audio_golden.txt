@@ -1,0 +1,17 @@
+# colina audio determinism golden. Policy stream format 1.
+# Regenerate (native only) after an intentional change to the policy rules,
+# the jitter address or the scenario, and record the reason in the commit message:
+#   cargo test -p colina-audio --test det_audio -- --ignored regenerate_golden
+# Then confirm the wasm side: bash tools/det-check.sh
+format 1
+checkpoint tick=299 0xa5da3467f34031a7
+checkpoint tick=599 0xa5da3467f34031a7
+checkpoint tick=899 0xaac3d10896064746
+checkpoint tick=1199 0xa5c7728feeb6dd6b
+checkpoint tick=1499 0x83a99bc21bee3db7
+checkpoint tick=1799 0x83a99bc21bee3db7
+checkpoint tick=2099 0x45588c67630f8e18
+checkpoint tick=2399 0xc5e99d7eb36a54e2
+checkpoint tick=2699 0xc5e99d7eb36a54e2
+checkpoint tick=2999 0xc5e99d7eb36a54e2
+report tick=2999 started=99 stolen=61 ended=38 cooldown=129 paused=1 unknown=1 dropped=1 active=0 suspended=0 waiting=0 clips=25

@@ -14,6 +14,10 @@
 //! The wasm-facing modules are `#[cfg(target_arch = "wasm32")]`: the desktop
 //! runtime binary (`crates/runtime`) stays the native, shipping path.
 
+/// The host audio registry and session policy have no target dependency, so
+/// native tests can pin the index, the tick walk and the session lifecycle.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod audio_state;
 /// The leaf value table has no target dependency, so native tests can pin it.
 /// Only the wasm host calls it, hence crate-private.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -52,6 +56,8 @@ mod capture;
 mod host;
 #[cfg(target_arch = "wasm32")]
 mod renderer;
+#[cfg(target_arch = "wasm32")]
+mod web_audio;
 
 #[cfg(target_arch = "wasm32")]
 pub use capture::{

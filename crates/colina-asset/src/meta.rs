@@ -23,6 +23,8 @@ pub const KIND_TEXTURE: &str = "texture";
 pub const KIND_CLIP: &str = "clip";
 /// `kind` of an animation set asset.
 pub const KIND_ANI: &str = "ani";
+/// `kind` of an audio asset.
+pub const KIND_AUDIO: &str = "audio";
 /// Largest `.meta` text a host may hand over, in bytes. A sidecar carries
 /// identity and small importer settings; the bound keeps a hostile file from
 /// turning into a large JSON tree.
@@ -302,6 +304,19 @@ impl AssetMeta {
             version: META_VERSION,
             guid,
             kind: KIND_ANI.to_owned(),
+            import: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// An audio sidecar: identity only, no importer settings (audio is never
+    /// baked; the raw bytes go to the browser's decoder).
+    pub fn audio(guid: AssetGuid) -> Self {
+        Self {
+            format: META_FORMAT.to_owned(),
+            version: META_VERSION,
+            guid,
+            kind: KIND_AUDIO.to_owned(),
             import: None,
             extra: Map::new(),
         }

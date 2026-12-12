@@ -11,6 +11,7 @@ members = [
     "crates/colina-text",
     "crates/colina-ui",
     "crates/colina-fx",
+    "crates/colina-audio",
 ]
 
 [workspace.package]

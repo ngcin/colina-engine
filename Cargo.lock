@@ -905,6 +905,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "colina-audio"
+version = "0.1.0"
+dependencies = [
+ "colina-engine",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "colina-binding"
 version = "0.1.0"
 dependencies = [
@@ -942,6 +950,7 @@ version = "0.1.0"
 dependencies = [
  "bevy_ecs",
  "colina-asset",
+ "colina-audio",
  "colina-binding",
  "colina-engine",
  "colina-fx",

@@ -17,6 +17,9 @@
 #   (l) colina-fx's closure bans render/VM/runtime-UI/wasm boundaries (the
 #       presentation particle pool knows the engine's burst shape and addressed
 #       RNG, nothing above the core).
+#   (m) colina-audio's closure bans render/VM/runtime-UI/wasm boundaries (the
+#       policy layer knows the engine's command shapes and addressed RNG,
+#       nothing above the core).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -97,6 +100,7 @@ check_closure colina-asset       "$VM_DENY|$UPPER_DENY|$PANEL_DENY" i
 check_closure colina-text        "$VM_DENY|$UPPER_DENY|$PANEL_DENY" j
 check_closure colina-ui          "$PANEL_ISOLATION_DENY"            k
 check_closure colina-fx          "$VM_DENY|$UPPER_DENY|$PANEL_DENY"  l
+check_closure colina-audio       "$VM_DENY|$UPPER_DENY|$PANEL_DENY"  m
 
 # (e) colina-engine must not depend on RNG / entropy crates directly. The full
 #     closure cannot be checked: bevy pulls fastrand (bevy_tasks) and getrandom

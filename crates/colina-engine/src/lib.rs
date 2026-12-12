@@ -7,6 +7,7 @@
 
 pub mod anim;
 pub mod assets;
+pub mod audio;
 pub mod boot_scene;
 pub mod camera;
 pub mod collision;
@@ -48,6 +49,11 @@ pub use anim::{
     MAX_ANIM_SPEED, TICK_HZ,
 };
 pub use assets::{SpriteKeyTable, SpriteTexture, TextureBinding, TextureSlots};
+pub use audio::{
+    AudioBus, AudioCommand, AudioCommands, AudioPlayOptions, AUDIO_DEFAULT_PITCH,
+    AUDIO_DEFAULT_VOLUME, AUDIO_MAX_PITCH, AUDIO_MIN_PITCH, AUDIO_QUEUE_CAPACITY,
+    MAX_AUDIO_PATH_BYTES,
+};
 pub use boot_scene::BOOT_SCENE;
 pub use camera::{Camera2d, CameraTarget, Fit, Framing, Rect};
 pub use collision::{CollisionError, CollisionMeters, MAX_COLLISION_CELLS, MAX_COLLISION_PAIRS};

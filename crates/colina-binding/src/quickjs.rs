@@ -524,6 +524,52 @@ const FX_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.audio.play / bgm / stop / bus`: the display-only sound commands.
+/// Argument types are English throws; a value the engine refuses answers
+/// `0` / `false` with one `engine.audio.*:` log line. Omitted play options
+/// are passed to the native as undefined so the engine core fills its
+/// defaults.
+const AUDIO_SHIM: &str = r#"{
+    const playNative = engine._audio_play;
+    const bgmNative = engine._audio_bgm;
+    const stopNative = engine._audio_stop;
+    const busNative = engine._audio_bus;
+    delete engine._audio_play;
+    delete engine._audio_bgm;
+    delete engine._audio_stop;
+    delete engine._audio_bus;
+    const audio = {};
+    engine.audio = audio;
+    audio.play = (path, opts) => {
+        if (typeof path !== "string") throw new Error("engine.audio.play: path must be a string");
+        if (opts === undefined) return playNative(path);
+        if (opts === null || typeof opts !== "object" || Array.isArray(opts))
+            throw new Error("engine.audio.play: opts must be an object");
+        const { volume, pitch, bus } = opts;
+        if (volume !== undefined && typeof volume !== "number")
+            throw new Error("engine.audio.play: volume must be a number");
+        if (pitch !== undefined && typeof pitch !== "number")
+            throw new Error("engine.audio.play: pitch must be a number");
+        if (bus !== undefined && typeof bus !== "string")
+            throw new Error("engine.audio.play: bus must be a string");
+        return playNative(path, volume, pitch, bus);
+    };
+    audio.bgm = (path) => {
+        if (typeof path !== "string") throw new Error("engine.audio.bgm: path must be a string");
+        return bgmNative(path);
+    };
+    audio.stop = (handle) => {
+        if (typeof handle !== "number") throw new Error("engine.audio.stop: handle must be a number");
+        return stopNative(handle);
+    };
+    audio.bus = (bus, volume) => {
+        if (typeof bus !== "string") throw new Error("engine.audio.bus: bus must be a string");
+        if (typeof volume !== "number") throw new Error("engine.audio.bus: volume must be a number");
+        return busNative(bus, volume);
+    };
+}
+"#;
+
 /// `engine.collider(id, shape, a?, b?)`, `engine.overlaps()` and
 /// `engine.overlaps_with(id)`: argument types are English throws. A value the
 /// engine refuses answers `false` with one log line for `collider`; a query
@@ -1221,6 +1267,58 @@ impl QuickJsVm {
                 table.set("_fx_burst", f)?;
             }
             {
+                // `engine.audio.play`: one display write. The shim checked
+                // the argument types; an omitted option is undefined here and
+                // reads as None, and the value rules and defaults live in the
+                // engine core.
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |path: String,
+                          volume: Opt<f64>,
+                          pitch: Opt<f64>,
+                          bus: Opt<String>|
+                          -> u32 {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let options = colina_engine::AudioPlayOptions {
+                            volume: volume.0,
+                            pitch: pitch.0,
+                            bus: bus.0.map(Into::into),
+                        };
+                        api.borrow_mut().api_audio_play(&path, Some(options))
+                    },
+                )?;
+                table.set("_audio_play", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |path: String| -> u32 {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_audio_bgm(&path)
+                })?;
+                table.set("_audio_bgm", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |handle: f64| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_audio_stop(handle)
+                })?;
+                table.set("_audio_stop", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |bus: String, volume: f64| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_audio_bus(&bus, volume)
+                })?;
+                table.set("_audio_bus", f)?;
+            }
+            {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
                 let counters = Rc::clone(&self.counters);
@@ -1869,6 +1967,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(INPUT_SHIM)?;
             ctx.eval::<(), _>(SPRITE_SHIM)?;
             ctx.eval::<(), _>(FX_SHIM)?;
+            ctx.eval::<(), _>(AUDIO_SHIM)?;
             ctx.eval::<(), _>(COLLISION_SHIM)?;
             ctx.eval::<(), _>(USER_SHIM)?;
             Ok(())

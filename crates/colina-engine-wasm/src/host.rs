@@ -47,6 +47,7 @@ use colina_engine::layers::LAYER_MASK_ALL;
 use colina_render::TextureFilter;
 use colina_ui::{UiImage, UiImageRef};
 
+use crate::audio_state::AudioState;
 use crate::camera_state::{fit_from_code, CameraState};
 use crate::clip_state::ClipState;
 use crate::field_value::{to_field_value, to_user_value, LeafInput};
@@ -57,6 +58,7 @@ use crate::renderer::{BackendChoice, CanvasRenderer};
 use crate::session::{self, ScriptCheck};
 use crate::text_state::TextState;
 use crate::ui_state::UiState;
+use crate::web_audio::{HostAudioSink, WebAudioSink};
 
 const ARENA_W: f32 = 1280.0;
 const ARENA_H: f32 = 720.0;
@@ -233,6 +235,12 @@ pub struct EngineHost {
     /// play session runs; Play entry, Stop and a loaded save rebuild it.
     /// Display state: it never enters a world, a save or the digest.
     fx: Option<FxState>,
+    /// Host-owned audio: the project index, the decoded clips and one play
+    /// session's policy. Display state, host-owned like the textures.
+    audio: AudioState,
+    /// The audio output: WebAudio when the environment has a context, the
+    /// recording silent sink otherwise.
+    audio_sink: HostAudioSink,
     paused: bool,
     frames: u64,
     last_error: Option<String>,
@@ -353,6 +361,14 @@ async fn create_host_on(
         ui: UiState::new(),
         flashes: SpriteFlashTable::default(),
         fx: None,
+        audio: AudioState::new(),
+        audio_sink: match WebAudioSink::new() {
+            Ok(sink) => {
+                sink.install_listeners();
+                HostAudioSink::Web(sink)
+            }
+            Err(_) => HostAudioSink::Silent(colina_audio::SilentSink::new()),
+        },
         paused: false,
         frames: 0,
         last_error: None,
@@ -528,6 +544,10 @@ impl EngineHost {
                 if self.fx.is_some() {
                     self.fx = Some(FxState::new(self.sim.engine.borrow().seed()));
                 }
+                // The audio ledger belongs to the replaced script context:
+                // every voice stops and the tick anchor follows the load.
+                let loaded_tick = self.sim.engine.borrow().sim_tick().tick;
+                self.audio.reload_session(&mut self.audio_sink, loaded_tick);
             }
             self.frames += 1;
             // A load applied at the tick boundary replaces the whole
@@ -548,6 +568,20 @@ impl EngineHost {
         if let Some(fx) = &mut self.fx {
             let mut engine = self.sim.engine.borrow_mut();
             fx.frame(&mut engine, (!self.paused).then_some(step_dt));
+        }
+        // Audio is display data too: decodes land here, then the session
+        // policy drains the tick's commands and hands the ops to the sink.
+        // Outside a session nothing is drained: there is no script context.
+        self.absorb_audio_decodes();
+        if self.parked.is_some() {
+            let Self {
+                sim,
+                audio,
+                audio_sink,
+                ..
+            } = self;
+            let mut engine = sim.engine.borrow_mut();
+            audio.frame(&mut engine, audio_sink);
         }
 
         // The world can change with no tick to publish it (a scene switch or a
@@ -1178,6 +1212,12 @@ impl EngineHost {
         write_meta(&AssetMeta::ani(new_guid()))
     }
 
+    /// A fresh audio `.meta` text: format/version, a new UUID v7 and the
+    /// `audio` kind (identity only; audio is never baked).
+    pub fn new_audio_meta(&self) -> String {
+        write_meta(&AssetMeta::audio(new_guid()))
+    }
+
     /// Load every animation set of the project at once, from the same
     /// `[{path, guid, text}]` rows `load_clips` takes. Each set is parsed and
     /// the set table is rebuilt from exactly this list and put into the active
@@ -1476,6 +1516,51 @@ impl EngineHost {
         }
         self.sim.sync_after_edit();
         Ok(())
+    }
+
+    /// Replace the project audio index from a JSON list of `{guid, path}`
+    /// rows (tool surface, driven by the asset pipeline). A malformed row is
+    /// reported and skipped; the call never throws.
+    pub fn set_audio_index(&mut self, entries_json: &str) -> String {
+        self.audio.set_index(entries_json)
+    }
+
+    /// Admit one audio asset's encoded bytes (tool surface). The bytes are
+    /// accepted synchronously and decoded off the frame path; a finished
+    /// decode joins the clip registry through [`EngineHost::frame`]. An
+    /// unknown GUID is an English error; the pipeline calls this once per new
+    /// or changed file, and a re-decode replaces the clip's buffer.
+    pub fn load_audio(&mut self, guid: &str, bytes: &[u8]) -> Result<(), JsValue> {
+        let clip = self.audio.clip_for_guid(guid).ok_or_else(|| {
+            JsValue::from_str(&format!("audio: guid \"{guid}\" is not in the audio index"))
+        })?;
+        // The project-wide encoded-bytes cap: an overflowing file is skipped
+        // with one line and never reaches the decoder.
+        if let Err(reason) = self.audio.reserve_encoded(clip, bytes.len()) {
+            web_sys::console::error_1(&format!("[audio] clip {guid} skipped: {reason}").into());
+            return Ok(());
+        }
+        // Always decode: the pipeline calls this only for new or changed
+        // files, and a changed file must replace the clip's buffer.
+        match &mut self.audio_sink {
+            HostAudioSink::Web(sink) => {
+                self.audio.note_decode_started(clip);
+                sink.load(clip, bytes);
+            }
+            // No context: keep the clip's timing nominal so scripts still
+            // run; the report names the silent context.
+            HostAudioSink::Silent(_) => {
+                let _ = self.audio.register_decoded(clip, 1.0);
+            }
+        }
+        Ok(())
+    }
+
+    /// The audio report as JSON: sink context state, the session policy's
+    /// counters and queues, ready clips, pending decodes and failures. Never
+    /// throws.
+    pub fn audio_report(&self) -> String {
+        self.audio.report(&self.audio_sink)
     }
 
     /// Texture states for host UI and the gates, shaped
@@ -2093,6 +2178,32 @@ impl EngineHost {
         self.save_requests.extend(requests);
     }
 
+    /// Move finished audio decodes into the clip registry. A failed decode is
+    /// counted and logged in red; the game keeps running.
+    fn absorb_audio_decodes(&mut self) {
+        let results = match &mut self.audio_sink {
+            HostAudioSink::Web(sink) => sink.take_decodes(),
+            HostAudioSink::Silent(_) => Vec::new(),
+        };
+        for result in results {
+            match result.error {
+                None => {
+                    if let Err(reason) = self.audio.register_decoded(result.clip, result.seconds) {
+                        web_sys::console::error_1(
+                            &format!("[audio] clip {} discarded: {reason}", result.clip.0).into(),
+                        );
+                    }
+                }
+                Some(error) => {
+                    self.audio.decode_failed(result.clip);
+                    web_sys::console::error_1(
+                        &format!("[audio] clip {} failed to decode: {error}", result.clip.0).into(),
+                    );
+                }
+            }
+        }
+    }
+
     /// Start a play session. The authoring document is exported and a fresh
     /// session world is assembled from it at the authoring seed and visibility
     /// mask; the host then runs that world in a fresh script context that
@@ -2204,6 +2315,9 @@ impl EngineHost {
         self.reset_ui_input();
         self.selected = None;
         self.fx = Some(FxState::new(session_seed));
+        // The audio policy starts from the session seed; every voice is new.
+        let session_tick = self.sim.engine.borrow().sim_tick().tick;
+        self.audio.begin_session(session_seed, session_tick);
         self.apply_texture_slots();
         self.apply_clip_table();
         play_enter_json(&PlayEnter {
@@ -2249,6 +2363,8 @@ impl EngineHost {
         self.clear_sprite_flash();
         // The particle pool belongs to the session and is dropped whole.
         self.fx = None;
+        // The session's voices end with it: Stop and a cleared ledger.
+        self.audio.end_session(&mut self.audio_sink);
         self.sim = parked.sim;
         // Keys held in the play session (or before it) do not survive Stop.
         self.sim.engine.borrow_mut().clear_input();
@@ -2432,6 +2548,9 @@ impl EngineHost {
 
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        // The policy's pause gate and the loop suspensions follow the
+        // document; the sink applies the suspend/resume ops at once.
+        self.audio.set_paused(paused, &mut self.audio_sink);
     }
 
     pub fn paused(&self) -> bool {
