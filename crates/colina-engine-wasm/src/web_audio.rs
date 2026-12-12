@@ -118,9 +118,9 @@ impl WebAudioSink {
         })
     }
 
-    /// Gesture unlock plus background suspend/resume. In Electron the context
-    /// starts running (no autoplay policy); a real web host needs the
-    /// listeners, so they are installed regardless.
+    /// Gesture unlock plus background suspend/resume. A host that grants
+    /// autoplay starts the context running; a browser host under a gesture
+    /// policy needs the listeners, so they are installed regardless.
     pub fn install_listeners(&self) {
         let Some(window) = web_sys::window() else {
             return;
