@@ -194,6 +194,11 @@ pub struct EngineHost {
     /// `false` is the Scene view, where the host sets it. Always `true`
     /// outside a session.
     play_view: bool,
+    /// Whether the running play session is a UI preview: it came from
+    /// [`EngineHost::enter_play`] with `preview` set, so its save surface
+    /// refuses (counted by the session, never in a world or a save). Cleared
+    /// by `exit_play`; `false` outside a session.
+    ui_preview: bool,
     /// The last camera target the running script queued. The Scene view
     /// records targets without applying them, so switching back to Game can
     /// retarget to the newest one; reset on enter and exit.
@@ -332,6 +337,7 @@ async fn create_host_on(
         script_check: ScriptCheck::default(),
         parked: None,
         play_view: true,
+        ui_preview: false,
         last_play_camera: None,
         registry: ComponentRegistry::with_builtins(),
         view,
@@ -1969,7 +1975,10 @@ impl EngineHost {
 
     /// Script state for the shell and the smoke gate, as JSON text:
     /// `{"source":"boot|none|project","bytes":n,"applies":n,"playing":bool,
-    /// "events":n,"dropped":n,"reload_error":string|null}`.
+    /// "events":n,"dropped":n,"reload_error":string|null,"ui_preview":bool,
+    /// "save_refused":{"store":n,"load":n,"list":n}}`.
+    /// `ui_preview` names the running session (always `false` outside one) and
+    /// `save_refused` counts the save calls it refused, per call.
     pub fn script_report(&self) -> String {
         let source = match &self.script {
             ScriptSource::Boot => "boot",
@@ -1999,6 +2008,7 @@ impl EngineHost {
             }
             None => (Vec::new(), String::new()),
         };
+        let refusals = self.sim.save_refusals();
         serde_json::json!({
             "source": source,
             "bytes": self.script.src().len(),
@@ -2007,6 +2017,12 @@ impl EngineHost {
             "events": self.script_events.len(),
             "dropped": self.script_events_dropped,
             "reload_error": self.script_error,
+            "ui_preview": self.ui_preview,
+            "save_refused": {
+                "store": refusals.store,
+                "load": refusals.load,
+                "list": refusals.list,
+            },
             "state": {
                 "count": state_fields.len(),
                 "hash": state_hash,
@@ -2064,12 +2080,18 @@ impl EngineHost {
     /// entities the authoring world generated at runtime have no document row
     /// and never enter a session.
     ///
+    /// `preview` makes it a UI preview session: the same world and callbacks
+    /// with the save surface refusing (`engine.save.store` / `load` answer
+    /// `false`, `list` an empty table, each counted; see
+    /// [`EngineHost::script_report`]). Nothing else forks — the frame, the
+    /// drains and the slot re-push are the Play ones.
+    ///
     /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — the session
     /// world's audited entity count and the ten-thousand-entity warning — or
     /// `{"ok":false,"error":"…"}` when a session already runs or the authoring
     /// document cannot be hashed, exported or assembled. A refusal leaves the
     /// world untouched. Never throws.
-    pub fn enter_play(&mut self) -> String {
+    pub fn enter_play(&mut self, preview: bool) -> String {
         if self.parked.is_some() {
             return play_failure_json(&PlayFailure {
                 ok: false,
@@ -2119,7 +2141,11 @@ impl EngineHost {
         let gpu = self.view.gpu_counts();
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();
-        let session = AppSim::resume(world, self.script.src());
+        let session = if preview {
+            AppSim::resume_preview(world, self.script.src())
+        } else {
+            AppSim::resume(world, self.script.src())
+        };
         // Input is host data: a key held before Play must not reach the new
         // session (the assembly does not carry `InputState`).
         session.engine.borrow_mut().clear_input();
@@ -2137,6 +2163,9 @@ impl EngineHost {
             text_atlas,
             camera,
         });
+        // Recorded only once the session stands: a refused entry leaves the
+        // host in the authoring state it was in, preview flag included.
+        self.ui_preview = preview;
         // Every session starts in the Game view with no recorded target: the
         // authoring camera is restored on exit, never resumed from here.
         self.play_view = true;
@@ -2166,7 +2195,8 @@ impl EngineHost {
     /// The session world is dropped whole and its panel layer with it: the
     /// authoring view starts from an empty tree at the current scale, and the
     /// next session is assembled from the authoring document again, so no
-    /// session state outlives Stop.
+    /// session state outlives Stop. A UI preview session's flag and refusal
+    /// counts end with it.
     ///
     /// Returns `{"ok":true,"entities":<n>,"gpu_enter":{…},"gpu_exit":{…}}` —
     /// `gpu_enter` is the shifted entry reading — or `{"ok":false,"error":"…"}`
@@ -2179,6 +2209,9 @@ impl EngineHost {
                 error: "no play session is running".to_owned(),
             });
         };
+        // The preview flag describes the session that just ended; the
+        // authoring state it returns to is never a preview.
+        self.ui_preview = false;
         // The session's flashes end with it; the authoring world comes back
         // with the column it had, which Play entry already cleared.
         self.clear_sprite_flash();

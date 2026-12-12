@@ -136,6 +136,16 @@ fn save_slots_json(slots: &[SaveSlotInfo]) -> String {
     out
 }
 
+/// Count one save call a UI preview session refused and write its one
+/// explanatory line on the first refusal only: a script that calls `store`
+/// every tick must not flood the ScriptLog with the same sentence.
+fn refuse_in_preview(api: &Rc<RefCell<EngineWorld>>, count: &mut u64, line: &str) {
+    *count += 1;
+    if *count == 1 {
+        api.borrow_mut().api_log(line);
+    }
+}
+
 /// The typed readers share one error shape: a field of another kind or a
 /// refused read is a script exception with the engine's text.
 fn read_number(
@@ -1798,7 +1808,13 @@ impl QuickJsVm {
     /// world state: the store native snapshots the world it borrows, and
     /// `load` only queues (the binding applies the bytes at a tick boundary).
     /// Every native charges the same watchdog steps as a structural call,
-    /// refusals included.
+    /// refusals included. A UI preview session refuses all three calls after
+    /// the argument checks (slot shape, label length) and before the request
+    /// queue and the digest work: `store` and `load` answer `false`, `list`
+    /// an empty table, nothing is queued, each call counts, and the first
+    /// refusal per call writes one English line (`refuse_in_preview`) so a
+    /// per-tick caller cannot flood the log. A script error the preview shares
+    /// with Play (a long label) is still reported as such.
     pub(crate) fn bind_save(
         &self,
         engine: &Rc<RefCell<EngineWorld>>,
@@ -1823,6 +1839,14 @@ impl QuickJsVm {
                             return Ok(false);
                         }
                         let mut state = save.borrow_mut();
+                        if state.ui_preview {
+                            refuse_in_preview(
+                                &api,
+                                &mut state.refusals.store,
+                                "engine.save.store: refused, a UI preview session does not write saves",
+                            );
+                            return Ok(false);
+                        }
                         let tick = api.borrow().api_tick();
                         if state.last_store_tick == Some(tick) {
                             api.borrow_mut().api_log("engine.save.store: one save per tick");
@@ -1876,6 +1900,17 @@ impl QuickJsVm {
                     move |ctx: Ctx<'_>, slot: f64| -> Result<bool, JsError> {
                         steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                         let slot = save_slot(&ctx, slot, "engine.save.load")?;
+                        {
+                            let mut state = save.borrow_mut();
+                            if state.ui_preview {
+                                refuse_in_preview(
+                                    &api,
+                                    &mut state.refusals.load,
+                                    "engine.save.load: refused, a UI preview session does not load saves",
+                                );
+                                return Ok(false);
+                            }
+                        }
                         let mut state = save.borrow_mut();
                         if !state.slots.iter().any(|entry| entry.slot == slot) {
                             api.borrow_mut()
@@ -1895,11 +1930,21 @@ impl QuickJsVm {
                 table.set("_load", f)?;
             }
             {
+                let api = Rc::clone(engine);
                 let steps = Rc::clone(&self.steps_used);
                 let save = Rc::clone(&save);
                 let f = Function::new(ctx.clone(), move || -> String {
                     steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
-                    save_slots_json(&save.borrow().slots)
+                    let mut state = save.borrow_mut();
+                    if state.ui_preview {
+                        refuse_in_preview(
+                            &api,
+                            &mut state.refusals.list,
+                            "engine.save.list: refused, a UI preview session lists no saves",
+                        );
+                        return "[]".to_string();
+                    }
+                    save_slots_json(&state.slots)
                 })?;
                 table.set("_list", f)?;
             }

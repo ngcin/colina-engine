@@ -43,6 +43,16 @@ pub struct SaveSlotInfo {
     pub label: String,
 }
 
+/// Save calls a UI preview session refused, one count per call. Host-facing
+/// channel state: it enters no world, state hash or save body, and a session
+/// that never previews reports zeros.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaveRefusals {
+    pub store: u64,
+    pub load: u64,
+    pub list: u64,
+}
+
 /// The save channel shared by `AppSim` and its VM natives: the running script
 /// source (digest gate), the host-bound request queue, the delivered world
 /// waiting for the next tick, and the host's slot table. A `resume` builds a
@@ -57,6 +67,11 @@ pub(crate) struct SaveState {
     /// Engine tick the last accepted `store` ran on: a second store in the
     /// same tick is refused (one `save_body` + zstd is a real frame stall).
     pub(crate) last_store_tick: Option<u32>,
+    /// A UI preview session refuses the whole save surface. Set before the
+    /// script's top level runs, because a sample script lists saves there.
+    pub(crate) ui_preview: bool,
+    /// Refusals the preview flag caused, per call (see [`SaveRefusals`]).
+    pub(crate) refusals: SaveRefusals,
 }
 
 pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
@@ -186,7 +201,11 @@ impl AppSim {
 
     /// Like [`AppSim::boot`], with an explicit simulation seed.
     pub fn boot_with_seed(src: &str, seed: u64) -> Self {
-        let mut sim = Self::with_context(Rc::new(RefCell::new(EngineWorld::with_seed(seed))), src);
+        let mut sim = Self::with_context(
+            Rc::new(RefCell::new(EngineWorld::with_seed(seed))),
+            src,
+            false,
+        );
         sim.call_callback("init", 0.0);
         // Boot work is not a game frame; start the first host frame clean.
         let _ = sim.take_script_metrics();
@@ -203,7 +222,21 @@ impl AppSim {
     /// context. The world's columns must not be lent to another context; a
     /// lent store degrades to empty frames until its next structural rebuild.
     pub fn resume(engine: EngineWorld, src: &str) -> Self {
-        let mut sim = Self::with_context(Rc::new(RefCell::new(engine)), src);
+        Self::resume_with(engine, src, false)
+    }
+
+    /// Like [`resume`](Self::resume), for a UI preview session: the save
+    /// surface (`engine.save.store` / `load` / `list`) refuses every call
+    /// without throwing (see [`crate::quickjs`]). The flag is part of the
+    /// channel and is set *before* `src`'s top level runs, so a sample script
+    /// that lists saves there is refused like a later call. It never enters
+    /// the world, the state hash or a save body.
+    pub fn resume_preview(engine: EngineWorld, src: &str) -> Self {
+        Self::resume_with(engine, src, true)
+    }
+
+    fn resume_with(engine: EngineWorld, src: &str, ui_preview: bool) -> Self {
+        let mut sim = Self::with_context(Rc::new(RefCell::new(engine)), src, ui_preview);
         // Evaluation builds the context's globals; the first frame should not
         // inherit boot-cost allocations in its meter.
         let _ = sim.take_script_metrics();
@@ -240,11 +273,14 @@ impl AppSim {
     }
 
     /// The shared construction: a fresh QuickJS context bound to `engine`,
-    /// with `src` evaluated and no callback called yet.
-    fn with_context(engine: Rc<RefCell<EngineWorld>>, src: &str) -> Self {
+    /// with `src` evaluated and no callback called yet. `ui_preview` is
+    /// carried by the save channel from its first borrow, so the script's
+    /// top level already sees it.
+    fn with_context(engine: Rc<RefCell<EngineWorld>>, src: &str, ui_preview: bool) -> Self {
         let counters = Rc::new(ScriptCounters::default());
         let save = Rc::new(RefCell::new(SaveState {
             script_src: Some(Arc::from(src)),
+            ui_preview,
             ..SaveState::default()
         }));
         let mut sim = Self {
@@ -429,12 +465,26 @@ impl AppSim {
         std::mem::take(&mut self.save.borrow_mut().requests)
     }
 
+    /// Save calls this session refused under [`AppSim::resume_preview`],
+    /// counted per call. Host-facing channel state: it enters no world, the
+    /// state hash or a save body, and a non-preview session reports zeros.
+    pub fn save_refusals(&self) -> SaveRefusals {
+        self.save.borrow().refusals
+    }
+
     /// Hand the host's bytes for `slot` to the binding: decode the container
     /// and compare its script digest with the running script source. Only a
     /// clean pair is parked for the next tick; anything else is red text and
     /// leaves the world exactly as it is. A second delivery while one already
-    /// waits is refused (`false`), never silently replaced.
+    /// waits is refused (`false`), never silently replaced. A UI preview
+    /// session refuses every delivery before unpacking: its context must not
+    /// be swapped for one without the preview flag. That refusal is a host
+    /// call, so it does not count toward [`AppSim::save_refusals`].
     pub fn deliver_save_bytes(&mut self, slot: u32, bytes: &[u8]) -> bool {
+        if self.save.borrow().ui_preview {
+            self.log_save("save load failed: a UI preview session does not load saves");
+            return false;
+        }
         if self.save.borrow().pending_deliver.is_some() {
             self.log_save("save load failed: a saved world is already pending");
             return false;

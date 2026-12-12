@@ -17,7 +17,7 @@ use core::prelude::v1::test;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use colina_binding::app::{SaveRequest, SaveSlotInfo};
+use colina_binding::app::{SaveRefusals, SaveRequest, SaveSlotInfo};
 use colina_binding::{AppSim, STEP};
 use colina_engine::{
     pack_save, script_digest, state_hash, unpack_save, AssetGuid, EngineWorld, PrefabLibrary,
@@ -537,6 +537,247 @@ fn an_accepted_load_waits_for_delivery_and_the_world_keeps_ticking() {
     sim.tick(STEP);
     control.tick(STEP);
     assert_eq!(digest(&sim), digest(&control));
+}
+
+/// The sample shape a UI preview runs: the script lists saves at its top
+/// level (before any tick), then calls all three save entry points per update.
+const PREVIEW_SCRIPT: &str = r#"
+const bootList = engine.save.list();
+function update(dt) {
+    engine.save.store(1, "preview");
+    engine.save.load(1);
+    engine.save.list();
+}
+"#;
+
+/// A session script with no save call at all: the preview flag must leave the
+/// world and its save body untouched.
+const PLAIN_SCRIPT: &str = r#"
+const S = engine.state.declare({ spawned: 0 });
+engine.user.declare("hero", { score: 0 });
+function update(dt) {
+    if (S.spawned === 0) {
+        S.spawned = 1;
+        for (let i = 0; i < 3; i++) engine.spawn("monster", 100 + i * 32, 100);
+    }
+    const hero = engine.find("Arena");
+    engine.user.attach(hero, "hero");
+    const score = engine.user.get(hero, "hero", "score");
+    engine.user.set(hero, "hero", "score", score + 1);
+}
+"#;
+
+/// A UI preview session refuses the whole save surface without throwing: the
+/// top level is already refused (the flag is set before evaluation), each
+/// call answers `false` / `false` / `[]`, nothing is queued, every call
+/// counts, and only the first refusal per call writes its one English line.
+/// A malformed argument still throws English and is not a refusal.
+#[test]
+fn a_preview_session_refuses_save_calls_without_throwing() {
+    let mut sim = AppSim::resume_preview(world(), PREVIEW_SCRIPT);
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    assert_eq!(
+        sim.save_refusals(),
+        SaveRefusals {
+            store: 0,
+            load: 0,
+            list: 1,
+        },
+        "the top-level list is refused before the first tick"
+    );
+    assert_eq!(
+        sim.eval_script_f64("bootList.length")
+            .expect("the top-level list answers"),
+        0.0,
+        "a preview lists no saves"
+    );
+
+    assert_eq!(
+        sim.eval_script_f64("engine.save.store(2, 'preview') ? 1 : 0")
+            .expect("a preview store is refused, not thrown"),
+        0.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.save.load(2) ? 1 : 0")
+            .expect("a preview load is refused, not thrown"),
+        0.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.save.list().length")
+            .expect("a preview list answers an empty table"),
+        0.0
+    );
+    assert!(
+        sim.take_save_requests().is_empty(),
+        "a refused call queues nothing"
+    );
+    assert_eq!(
+        sim.save_refusals(),
+        SaveRefusals {
+            store: 1,
+            load: 1,
+            list: 2,
+        }
+    );
+
+    // A second round counts again but does not repeat the log lines.
+    assert_eq!(
+        sim.eval_script_f64("engine.save.store(3, 'again') ? 1 : 0")
+            .expect("a second preview store is refused"),
+        0.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.save.load(3) ? 1 : 0")
+            .expect("a second preview load is refused"),
+        0.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.save.list().length")
+            .expect("a second preview list answers an empty table"),
+        0.0
+    );
+    assert_eq!(
+        sim.save_refusals(),
+        SaveRefusals {
+            store: 2,
+            load: 2,
+            list: 3,
+        },
+        "every refused call counts"
+    );
+    let lines = sim.drain_script_log();
+    for marker in [
+        "engine.save.store: refused",
+        "engine.save.load: refused",
+        "engine.save.list: refused",
+    ] {
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(marker)).count(),
+            1,
+            "{marker}: one line for the whole session, got {lines:?}"
+        );
+    }
+    assert!(
+        sim.take_save_requests().is_empty(),
+        "refused calls never reach the host queue"
+    );
+
+    // Argument shape errors keep their English throws, and a refused call is
+    // not a refusal.
+    for (expr, expected) in [
+        (
+            "engine.save.store(0, 'x')",
+            "slot must be an integer in 1..8",
+        ),
+        ("engine.save.store(1, 5)", "label must be a string"),
+        ("engine.save.load(9)", "slot must be an integer in 1..8"),
+    ] {
+        let err = sim.eval_script_f64(expr).unwrap_err();
+        assert!(err.contains(expected), "{expr}: {err}");
+    }
+    assert_eq!(
+        sim.save_refusals(),
+        SaveRefusals {
+            store: 2,
+            load: 2,
+            list: 3,
+        },
+        "a malformed argument is a throw, not a counted refusal"
+    );
+
+    // A script bug the preview shares with Play is still reported as such: the
+    // label length check runs before the preview refusal and is not counted.
+    assert_eq!(
+        sim.eval_script_f64("engine.save.store(1, 'x'.repeat(65)) ? 1 : 0")
+            .expect("a long label is refused, not thrown"),
+        0.0
+    );
+    let lines = sim.drain_script_log();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("label is 65 bytes (limit 64)")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("refused, a UI preview session")),
+        "the preview refusal must not mask the label error: {lines:?}"
+    );
+    assert_eq!(
+        sim.save_refusals(),
+        SaveRefusals {
+            store: 2,
+            load: 2,
+            list: 3,
+        },
+        "a script error is not a preview refusal"
+    );
+
+    // A host delivery is refused by the same session rule, before the bytes
+    // are unpacked, so the preview context cannot be swapped for one without
+    // the flag. It is a host call, not one of the counted script refusals.
+    assert!(
+        !sim.deliver_save_bytes(1, b"not a save"),
+        "a preview session refuses a host delivery"
+    );
+    assert_eq!(sim.load_count(), 0, "nothing is parked, nothing applies");
+    assert!(
+        sim.drain_script_log()
+            .iter()
+            .any(|line| line == "save load failed: a UI preview session does not load saves"),
+        "the refused delivery is red text"
+    );
+    assert_eq!(
+        sim.save_refusals(),
+        SaveRefusals {
+            store: 2,
+            load: 2,
+            list: 3,
+        },
+        "a host delivery is not a counted script refusal"
+    );
+}
+
+/// The preview flag is host-side channel state: the same world and the same
+/// save-free script run to the same state hash and the same save body bytes
+/// in a preview session and in an ordinary one.
+#[test]
+fn a_preview_flag_leaves_no_trace_in_the_hash_or_a_save_body() {
+    let mut preview = AppSim::resume_preview(world(), PLAIN_SCRIPT);
+    let mut normal = AppSim::resume(world(), PLAIN_SCRIPT);
+    for _ in 0..EXTRA_TICKS {
+        preview.tick(STEP);
+        normal.tick(STEP);
+    }
+    assert_eq!(
+        preview.script_error_count(),
+        0,
+        "{:?}",
+        preview.last_script_error()
+    );
+    assert_eq!(
+        digest(&preview),
+        digest(&normal),
+        "the preview flag must not reach the state hash"
+    );
+    let preview_body = preview
+        .engine
+        .borrow()
+        .save_body()
+        .expect("the preview world saves");
+    let normal_body = normal
+        .engine
+        .borrow()
+        .save_body()
+        .expect("the ordinary world saves");
+    assert_eq!(
+        preview_body, normal_body,
+        "the preview flag must not reach a save body"
+    );
+    assert_eq!(preview.save_refusals(), SaveRefusals::default());
+    assert_eq!(normal.save_refusals(), SaveRefusals::default());
 }
 
 #[test]
