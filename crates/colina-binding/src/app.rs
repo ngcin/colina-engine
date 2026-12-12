@@ -2,13 +2,14 @@
 //! Used by the runtime binary and by downstream hosts.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use colina_engine::{
     script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget, ClipTable, EngineWorld,
     Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TextureSlots,
-    UiCommand, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    UiCommand, UiEdit, UiHover, UiOp, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -150,6 +151,74 @@ pub struct ScriptMetrics {
     pub collision_ms: f64,
 }
 
+/// The UI node links drained `engine.ui` commands have shown, and the ids a
+/// remove took out since the last kit dispatch. Node ids are never reused
+/// inside one script context, so a link that outlives its node can only name a
+/// dead id.
+#[derive(Default)]
+struct UiRemovals {
+    parents: HashMap<u32, u32>,
+    children: HashMap<u32, HashSet<u32>>,
+    removed: Vec<u32>,
+}
+
+impl UiRemovals {
+    /// Record one node's link. A parent id the queue never validated may name
+    /// a node the script has not allocated yet.
+    fn add(&mut self, id: u32, parent: u32) {
+        self.parents.insert(id, parent);
+        self.children.entry(parent).or_default().insert(id);
+    }
+
+    /// Drop one node and every descendant from the link table, recording the
+    /// whole subtree for the kit. The node leaves its parent's child set first,
+    /// so both tables follow live nodes only. The walk follows child links, so
+    /// its cost is linear in the removed subtree. A node enters the pending
+    /// list when its parent link can be removed; each node has one parent, so a
+    /// self-parented node or a cycle terminates. The queue does not validate
+    /// parents when it adds, and a script can build either.
+    fn remove(&mut self, id: u32) {
+        if let Some(parent) = self.parents.remove(&id) {
+            if let Some(siblings) = self.children.get_mut(&parent) {
+                siblings.remove(&id);
+                if siblings.is_empty() {
+                    self.children.remove(&parent);
+                }
+            }
+        }
+        let mut pending = vec![id];
+        while let Some(node) = pending.pop() {
+            self.removed.push(node);
+            if let Some(children) = self.children.remove(&node) {
+                for child in children {
+                    // A visited child's link is already gone, so self-parented
+                    // nodes and cycles end here.
+                    if self.parents.remove(&child).is_some() {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The ids removed since the last dispatch as a JSON array, or `None` when
+    /// there were none.
+    fn removed_json(&self) -> Option<String> {
+        if self.removed.is_empty() {
+            return None;
+        }
+        let mut out = String::from("[");
+        for (index, id) in self.removed.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&id.to_string());
+        }
+        out.push(']');
+        Some(out)
+    }
+}
+
 pub struct AppSim {
     pub engine: Rc<RefCell<EngineWorld>>,
     /// `None` = the QuickJS runtime failed to be created (pure-engine degraded mode); a boot
@@ -173,6 +242,9 @@ pub struct AppSim {
     /// The script camera target of the previous tick; `None` until the
     /// second latched tick (or after [`AppSim::clear_script_camera`]).
     camera_from: Option<CameraTarget>,
+    /// UI node parents seen in drained commands, so a remove can name the
+    /// whole subtree, plus the ids removed since the last kit dispatch.
+    ui_removals: UiRemovals,
     /// The script camera target of the current (latest) tick, latched at the
     /// tick boundary. The frame draws the camera between the two by
     /// [`AppSim::draw_alpha`], the same window the sprite columns draw
@@ -261,6 +333,7 @@ impl AppSim {
             counters: Rc::new(ScriptCounters::default()),
             script_ms: 0.0,
             save: Rc::new(RefCell::new(SaveState::default())),
+            ui_removals: UiRemovals::default(),
             camera_from: None,
             camera_to: None,
         };
@@ -294,6 +367,7 @@ impl AppSim {
             counters: Rc::clone(&counters),
             script_ms: 0.0,
             save: Rc::clone(&save),
+            ui_removals: UiRemovals::default(),
             camera_from: None,
             camera_to: None,
         };
@@ -598,9 +672,22 @@ impl AppSim {
     }
 
     /// Take the `engine.ui.*` commands queued since the last call, oldest
-    /// first, plus the number dropped since then.
+    /// first, plus the number dropped since then. The batch also updates the
+    /// node links a remove needs to name the whole subtree a button or number
+    /// sits in.
     pub fn drain_ui_commands(&mut self) -> (Vec<UiCommand>, u64) {
-        self.engine.borrow_mut().drain_ui_commands()
+        let (commands, dropped) = self.engine.borrow_mut().drain_ui_commands();
+        for command in &commands {
+            match command.op {
+                UiOp::Add { id, parent } => self.ui_removals.add(id, parent),
+                UiOp::Edit {
+                    edit: UiEdit::Remove,
+                    id,
+                } => self.ui_removals.remove(id),
+                _ => {}
+            }
+        }
+        (commands, dropped)
     }
 
     /// Queue one discrete pointer action for the running script.
@@ -628,9 +715,13 @@ impl AppSim {
         self.engine.borrow_mut().set_ui_scroll(scroll);
     }
 
-    /// Forget queued actions and both sides of the state diff.
+    /// Forget queued actions and both sides of the state diff, plus a batch
+    /// the tick preserved for the script.
     pub fn clear_ui_events(&mut self) {
         self.engine.borrow_mut().clear_ui_events();
+        if let Some(vm) = &self.vm {
+            vm.clear_ui_events();
+        }
     }
 
     /// Queued actions and drops since the last clear.
@@ -685,6 +776,42 @@ impl AppSim {
     /// deterministic simulation redline); each host installs its own clock.
     fn now_ms(&mut self) -> Option<f64> {
         self.counters.now_ms()
+    }
+
+    /// UI kit pass after `update`: click callbacks from the tick's batch, then
+    /// the number refresh. A throw is a script callback failure (red text plus
+    /// a fuse strike); the kit already ran the rest of the batch. With no
+    /// registration the pass is skipped without entering the VM.
+    fn dispatch_ui_kit(&mut self, batch: &str) {
+        if self.fuse.tripped() {
+            return;
+        }
+        if self.vm.as_ref().is_none_or(|vm| !vm.ui_kit_active()) {
+            // Nothing is registered: the ids name dead nodes, and holding them
+            // for a later context would only grow without end.
+            self.ui_removals.removed.clear();
+            return;
+        }
+        let removed = match self.ui_removals.removed_json() {
+            Some(json) => json,
+            None => "[]".to_owned(),
+        };
+        let started = self.now_ms();
+        let result = self
+            .vm
+            .as_ref()
+            .map(|vm| vm.dispatch_ui_kit(batch, &removed))
+            .unwrap_or(Ok(()));
+        self.ui_removals.removed.clear();
+        if let (Some(started), Some(ended)) = (started, self.now_ms()) {
+            self.script_ms += (ended - started).max(0.0);
+        }
+        if let Err(err) = result {
+            let kind = if err.watchdog { "watchdog" } else { "throw" };
+            let line = format!("[colina] script 'ui kit' {kind}: {}", err.message);
+            log::error!("{line}");
+            self.fuse.record_failure(&err, line);
+        }
     }
 
     /// Install the host's wall clock for `script_frame_ms` and the collision
@@ -759,7 +886,22 @@ impl AppSim {
         self.draw_current = false;
         let outcome = self.engine.borrow_mut().tick(dt);
         self.follow_lent(outcome);
+        // One UI batch per tick, taken before `update`: a script calling
+        // `engine.ui.events()` inside its update gets the preserved batch, and
+        // the kit dispatches the same batch after it. With no VM nothing can
+        // ever ask, so the queue keeps its old accounting instead.
+        let batch = if self.vm.is_some() {
+            self.engine.borrow_mut().api_ui_events()
+        } else {
+            String::new()
+        };
+        if !batch.is_empty() {
+            if let Some(vm) = &self.vm {
+                vm.preserve_ui_events(batch.clone());
+            }
+        }
         self.call_callback("update", f64::from(dt));
+        self.dispatch_ui_kit(if batch.is_empty() { "[]" } else { &batch });
         // Latch the tick's script camera target: the frame blends between
         // this tick and the previous one by the sprite share, so the camera
         // and the sprites always span the same two ticks (a per-frame take
@@ -1280,6 +1422,33 @@ mod tests {
         sim.clear_script_camera();
         assert!(sim.draw_script_camera().is_none());
         assert!(sim.latest_script_camera().is_none());
+    }
+
+    #[test]
+    fn removal_tables_follow_live_nodes_and_record_the_removed_subtree() {
+        let mut links = UiRemovals::default();
+        links.add(1, 0);
+        links.add(2, 1);
+        links.add(3, 1);
+
+        links.remove(2);
+        assert_eq!(
+            links.children.get(&1),
+            Some(&HashSet::from([3u32])),
+            "a directly removed child leaves its parent's set"
+        );
+        links.removed.clear(); // the host delivered this batch
+
+        links.remove(1);
+        let mut removed = links.removed.clone();
+        removed.sort_unstable();
+        assert_eq!(
+            removed,
+            vec![1, 3],
+            "the subtree is 1 and 3; the already removed 2 does not return"
+        );
+        assert!(links.parents.is_empty(), "no parent links stay behind");
+        assert!(links.children.is_empty(), "no child sets stay behind");
     }
 
     #[test]

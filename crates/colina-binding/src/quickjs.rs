@@ -297,6 +297,15 @@ const UI_SHIM: &str = r#"{
 }
 "#;
 
+/// The UI kit source, evaluated after [`UI_SHIM`] and before any project
+/// script. It defines `engine.ui.button`, `engine.ui.number` and
+/// `engine.ui.setText` over the public table. The binding layer provides two
+/// globals: `__colina_ui_kit_active`, which the kit calls when its
+/// registrations appear or disappear, and `__colina_ui_kit_dispatch`, the
+/// entry the tick calls with two string arguments: the batch and the node ids
+/// a remove took out since the last pass.
+const UI_KIT_JS: &str = include_str!("../../../assets/scripts/ui_kit.js");
+
 /// `engine.state.*`: the public table over the declaration and typed accessor
 /// natives. The shim checks `typeof` before a write (QuickJS would otherwise
 /// coerce a number into a string argument) and builds one accessor pair per
@@ -1039,6 +1048,64 @@ pub struct ScriptError {
     pub watchdog: bool,
 }
 
+/// What the UI kit needs from the tick loop: whether a registration exists
+/// (the tick skips the VM entry while none does), and the `engine.ui.events()`
+/// batches the tick took before `update` that no script call has consumed yet.
+#[derive(Default)]
+struct UiKitState {
+    preserved: Vec<String>,
+    active: bool,
+}
+
+/// Preserved batches kept: the pointer action cap of one report (about a
+/// second of clicks at 60 Hz). A script that polls rarely keeps its events;
+/// one that never polls is still bounded instead of growing host memory.
+const MAX_PRESERVED_UI_BATCHES: usize = colina_engine::UiEvents::CAPACITY;
+
+impl UiKitState {
+    /// Hold one tick's batch for the script's next `events()` call.
+    fn preserve(&mut self, batch: String) {
+        if self.preserved.len() == MAX_PRESERVED_UI_BATCHES {
+            self.preserved.remove(0);
+        }
+        self.preserved.push(batch);
+    }
+
+    /// The preserved batches as one array: a script that skipped a tick sees
+    /// every event it has not been handed yet, oldest first.
+    fn take(&mut self) -> Option<String> {
+        let batches = std::mem::take(&mut self.preserved);
+        match batches.len() {
+            0 => None,
+            1 => batches.into_iter().next(),
+            _ => Some(merge_batches(&batches)),
+        }
+    }
+}
+
+/// Join report arrays without re-parsing: `UiEvents::report` always returns
+/// one JSON array per batch.
+fn merge_batches(batches: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for batch in batches {
+        let inner = batch
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(batch);
+        if inner.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str(inner);
+        first = false;
+    }
+    out.push(']');
+    out
+}
+
 pub struct QuickJsVm {
     _rt: Runtime,
     ctx: Context,
@@ -1050,6 +1117,8 @@ pub struct QuickJsVm {
     /// native calls past a small budget, no poll since) is not a cut.
     interrupted: Rc<Cell<bool>>,
     counters: Rc<ScriptCounters>,
+    /// UI kit dispatch state (see [`UiKitState`]).
+    kit: Rc<RefCell<UiKitState>>,
 }
 
 impl QuickJsVm {
@@ -1084,6 +1153,7 @@ impl QuickJsVm {
             step_budget,
             interrupted,
             counters,
+            kit: Rc::new(RefCell::new(UiKitState::default())),
         };
         // Fail-soft: a failed guard eval only disables this VM (the caller
         // reports it as red text); it never panics.
@@ -1482,13 +1552,31 @@ impl QuickJsVm {
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
+                let kit = Rc::clone(&self.kit);
                 let f = Function::new(ctx.clone(), move || -> String {
                     steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    // A batch the tick took before `update` waits here: the
+                    // script's call during that update sees the same events the
+                    // kit dispatches after it.
+                    if let Some(batch) = kit.borrow_mut().take() {
+                        return batch;
+                    }
                     api.borrow_mut().api_ui_events()
                 })?;
                 ui.set("_events", f)?;
             }
             table.set("ui", ui)?;
+            {
+                // The kit reports whether it has a button or number registered:
+                // with none the tick never enters the VM for a dispatch pass.
+                let kit = Rc::clone(&self.kit);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |active: bool| {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    kit.borrow_mut().active = active;
+                })?;
+                ctx.globals().set("__colina_ui_kit_active", f)?;
+            }
 
             // `engine.state.*`: one declaration call and typed accessor
             // natives. The shim below owns the public object; every native
@@ -1965,6 +2053,9 @@ impl QuickJsVm {
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
             ctx.eval::<(), _>(UI_SHIM)?;
+            // The kit sits on the public UI table the shim just built; it is
+            // in place before any project script runs.
+            ctx.eval::<(), _>(UI_KIT_JS)?;
             ctx.eval::<(), _>(STATE_SHIM)?;
             ctx.eval::<(), _>(ANIM_SHIM)?;
             ctx.eval::<(), _>(CAMERA_SHIM)?;
@@ -2150,6 +2241,58 @@ impl QuickJsVm {
     /// ctx window (host facilities: shim/lending follow-up; no user code — used by the lending protocol).
     pub fn with_ctx<R>(&self, f: impl FnOnce(&Ctx<'_>) -> R) -> R {
         self.enter(|ctx| f(&ctx))
+    }
+
+    /// Whether the UI kit has a button or number registered. The tick skips
+    /// its dispatch entry (no VM entry at all) while this is false.
+    pub(crate) fn ui_kit_active(&self) -> bool {
+        self.kit.borrow().active
+    }
+
+    /// Hold the batch the tick took before `update` for the script's next
+    /// `engine.ui.events()` call.
+    pub(crate) fn preserve_ui_events(&self, batch: String) {
+        self.kit.borrow_mut().preserve(batch);
+    }
+
+    /// Forget the preserved batches (a cleared UI context).
+    pub(crate) fn clear_ui_events(&self) {
+        self.kit.borrow_mut().preserved.clear();
+    }
+
+    /// Run the kit's dispatch pass over one batch: the ids a remove took out
+    /// since the last pass, the click callbacks, then the number refresh. The
+    /// kit collects a user callback throw and rethrows it after the rest of
+    /// the pass, so this is one script failure (red text plus a fuse strike)
+    /// and no callback starves a later one.
+    pub(crate) fn dispatch_ui_kit(&self, batch: &str, removed: &str) -> Result<(), ScriptError> {
+        self.call_strs("__colina_ui_kit_dispatch", batch, removed)
+    }
+
+    /// Call a global script function with two string arguments. The UI kit
+    /// dispatch entry is the only caller; errors take the same describe chain
+    /// as [`QuickJsVm::call`].
+    fn call_strs(&self, name: &str, first: &str, second: &str) -> Result<(), ScriptError> {
+        self.enter(|ctx| {
+            let globals = ctx.globals();
+            let func: Option<Function> = match globals.get(name) {
+                Ok(func) => func,
+                Err(err) => {
+                    let failure = self.failure(&ctx, err);
+                    // A non-throw error must not leave a pending exception.
+                    if ctx.has_exception() {
+                        let _ = ctx.catch();
+                    }
+                    return Err(failure);
+                }
+            };
+            if let Some(func) = func {
+                if let Err(err) = func.call::<_, ()>((first, second)) {
+                    return Err(self.failure(&ctx, err));
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Evaluate an expression to an f64 result (test/diagnostic; errors use the same describe chain).
