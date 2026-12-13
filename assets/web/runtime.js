@@ -30,6 +30,13 @@ export const SAVE_MAX_LABEL_BYTES = 64;
 /** One save body cap, the same 32 MiB the binary asset reads use. */
 export const SAVE_MAX_BODY_BYTES = 32 * 1024 * 1024;
 
+/** IndexedDB layout of the page's save space: labels and bodies in two object
+ *  stores, keyed by `[project.name, slot]`. */
+export const SAVE_DB_NAME = 'colina-saves';
+export const SAVE_DB_VERSION = 1;
+export const SAVE_STORE_LABELS = 'labels';
+export const SAVE_STORE_SAVES = 'saves';
+
 const STATUS_MS = 500;
 
 // ---- pure helpers (no DOM, no wasm) ----
@@ -241,6 +248,58 @@ export function appendError(state, line) {
   return { lines, dropped: dropped + 1 };
 }
 
+/** Script log lines that are failures: an `engine.*` API refusal, a failed
+ *  save call, or a note about a host-invoked script callback. Everything else
+ *  is play output and stays a normal line. */
+const ENGINE_ERROR_LINE = [
+  /^engine\.[a-z0-9_.]+:/,
+  /^save (load|write|read) failed\b/,
+  /^call_script:/,
+];
+
+/** True when one `drain_logs()` line belongs in the page error bar. */
+export function engineErrorLine(line) {
+  if (typeof line !== 'string') return false;
+  return ENGINE_ERROR_LINE.some((pattern) => pattern.test(line));
+}
+
+/** The error-bar text of one script event; the same text the editor console
+ *  shows for the same event. */
+export function scriptEventText(ev) {
+  if (ev.kind === 'error') return ev.text ? `[script ${ev.count}] ${ev.text}` : `[script] error #${ev.count}`;
+  return `script fuse tripped (${ev.count} errors) — callbacks paused, engine continues`;
+}
+
+/** Turns successive `stats()` readouts into script events. The fields are the
+ *  raw snake_case ones the page host serializes. An error is reported when the
+ *  (count, message) pair changed and a message is present: a count lower than
+ *  before means the fuse was reset, so the errors since then are news too. The
+ *  fuse is announced once per trip and re-armed while it is not tripped. */
+export function createScriptWatch() {
+  let seenCount = 0;
+  let seenText = null;
+  let announced = false;
+  return {
+    poll(stats) {
+      const out = [];
+      const count = stats && typeof stats.script_errors === 'number' ? stats.script_errors : 0;
+      const text = stats && typeof stats.script_error === 'string' ? stats.script_error : null;
+      if ((count !== seenCount || text !== seenText) && text !== null) {
+        out.push({ kind: 'error', count, text });
+      }
+      seenCount = count;
+      seenText = text;
+      if (stats && stats.fuse_tripped === true) {
+        if (!announced) out.push({ kind: 'fuse', count });
+        announced = true;
+      } else {
+        announced = false;
+      }
+      return out;
+    },
+  };
+}
+
 /** The probe surface is opt-in: only a page addressed with `?probe=1` gets
  *  `window.__colina` and `window.__colinaRuntime`. */
 export function probeEnabled(search) {
@@ -248,8 +307,27 @@ export function probeEnabled(search) {
   return new URLSearchParams(search).get('probe') === '1';
 }
 
-/** The default save backend: it keeps slots only while the page lives. The
- *  persistent backend replaces this factory; the interface is the same. */
+/** The four checks every `store` passes before a backend writes it. The
+ *  messages are part of the page contract; the web smoke matches them. */
+function saveWriteRefusal(slot, label, bytes) {
+  if (!Number.isInteger(slot) || slot < SAVE_SLOT_MIN || slot > SAVE_SLOT_MAX) {
+    return `save slot ${slot} is outside ${SAVE_SLOT_MIN}..${SAVE_SLOT_MAX}`;
+  }
+  const text = typeof label === 'string' ? label : '';
+  if (new TextEncoder().encode(text).length > SAVE_MAX_LABEL_BYTES) {
+    return `save label is longer than ${SAVE_MAX_LABEL_BYTES} bytes`;
+  }
+  if (!(bytes instanceof Uint8Array)) {
+    return 'save body is not a byte array';
+  }
+  if (bytes.length > SAVE_MAX_BODY_BYTES) {
+    return `save body is larger than ${SAVE_MAX_BODY_BYTES} bytes`;
+  }
+  return null;
+}
+
+/** The in-page save backend: it keeps slots only while the page lives. The
+ *  persistent backend in `createIndexedDbStorage` answers the same interface. */
 export function createMemoryStorage() {
   /** @type {Map<number, { label: string, bytes: Uint8Array }>} */
   const slots = new Map();
@@ -270,23 +348,305 @@ export function createMemoryStorage() {
       return { ok: true, bytes: new Uint8Array(entry.bytes) };
     },
     async write(slot, label, bytes) {
-      if (!Number.isInteger(slot) || slot < SAVE_SLOT_MIN || slot > SAVE_SLOT_MAX) {
-        return { ok: false, error: `save slot ${slot} is outside ${SAVE_SLOT_MIN}..${SAVE_SLOT_MAX}` };
-      }
-      const text = typeof label === 'string' ? label : '';
-      if (new TextEncoder().encode(text).length > SAVE_MAX_LABEL_BYTES) {
-        return { ok: false, error: `save label is longer than ${SAVE_MAX_LABEL_BYTES} bytes` };
-      }
-      if (!(bytes instanceof Uint8Array)) {
-        return { ok: false, error: 'save body is not a byte array' };
-      }
-      if (bytes.length > SAVE_MAX_BODY_BYTES) {
-        return { ok: false, error: `save body is larger than ${SAVE_MAX_BODY_BYTES} bytes` };
-      }
-      slots.set(slot, { label: text, bytes: new Uint8Array(bytes) });
+      const refusal = saveWriteRefusal(slot, label, bytes);
+      if (refusal !== null) return { ok: false, error: refusal };
+      slots.set(slot, { label: typeof label === 'string' ? label : '', bytes: new Uint8Array(bytes) });
       return { ok: true, slots: table() };
     },
   };
+}
+
+/** One IndexedDB open attempt. Resolves to the connection or the reason it
+ *  could not be opened; it never rejects. */
+function openSaveDatabase() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const fail = (reason) => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: false, reason });
+    };
+    if (typeof indexedDB === 'undefined' || indexedDB === null) {
+      fail('IndexedDB is not available');
+      return;
+    }
+    let request;
+    try {
+      request = indexedDB.open(SAVE_DB_NAME, SAVE_DB_VERSION);
+    } catch (error) {
+      fail(messageOf(error));
+      return;
+    }
+    request.onupgradeneeded = () => {
+      try {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(SAVE_STORE_LABELS)) db.createObjectStore(SAVE_STORE_LABELS);
+        if (!db.objectStoreNames.contains(SAVE_STORE_SAVES)) db.createObjectStore(SAVE_STORE_SAVES);
+      } catch {
+        // the request's onerror reports a failed upgrade
+      }
+    };
+    request.onerror = () => fail(failureReason(request.error, 'the database could not be opened'));
+    request.onblocked = () => fail('the database is blocked by another tab');
+    request.onsuccess = () => {
+      if (settled) {
+        // a blocked request can still succeed later; do not leak the handle
+        try {
+          request.result.close();
+        } catch {
+          // already closed
+        }
+        return;
+      }
+      settled = true;
+      resolve({ ok: true, db: request.result });
+    };
+  });
+}
+
+/** The message of an IndexedDB error, or a fallback when it carries none. */
+function failureReason(error, fallback) {
+  if (error && typeof error === 'object' && typeof error.message === 'string' && error.message.length > 0) {
+    return error.message;
+  }
+  return fallback;
+}
+
+/** The persistent save backend: two IndexedDB object stores keyed by
+ *  `[project.name, slot]`, labels apart from bodies so the slot table never
+ *  touches a save body. Every call resolves to a result object; a missing or
+ *  refused database is one `storage unavailable:` result per call and the next
+ *  call tries to open again. */
+export function createIndexedDbStorage(project, onError) {
+  const space = isRecord(project) && isNonEmptyString(project.name) ? project.name : null;
+  const report = (line) => {
+    try {
+      onError?.(line);
+    } catch {
+      // an error sink that throws must not take the storage down
+    }
+  };
+  const unavailable = (reason) => ({ ok: false, error: `storage unavailable: ${reason}` });
+
+  /** The open connection, dropped when an upgrade elsewhere closes it; a
+   *  failed open is dropped at once so the next call retries. */
+  let opening = null;
+  const database = () => {
+    if (space === null) return Promise.resolve({ ok: false, reason: 'the manifest names no project' });
+    if (opening === null) {
+      opening = openSaveDatabase().then((opened) => {
+        if (!opened.ok) {
+          opening = null;
+          return opened;
+        }
+        opened.db.onversionchange = () => {
+          try {
+            opened.db.close();
+          } catch {
+            // already closed
+          }
+          opening = null;
+        };
+        return opened;
+      });
+    }
+    return opening;
+  };
+
+  /** Read one label per slot on `store`, pushing confirmed rows into `table`.
+   *  A missing or malformed record one slot at a time is one red line and is
+   *  left out; the table itself is still a success. `failure.error` keeps the
+   *  first request error: `tx.error` is still null while a request error event
+   *  bubbles, it is only set when the transaction aborts. */
+  const readLabels = (store, table, failure) => {
+    for (let slot = SAVE_SLOT_MIN; slot <= SAVE_SLOT_MAX; slot += 1) {
+      const request = store.get([space, slot]);
+      request.onsuccess = () => {
+        const label = request.result;
+        if (label === undefined) return;
+        if (typeof label !== 'string' || new TextEncoder().encode(label).length > SAVE_MAX_LABEL_BYTES) {
+          report(`save slot ${slot} holds an invalid label`);
+          return;
+        }
+        table.push({ slot, label });
+      };
+      request.onerror = () => {
+        if (failure.error === null) failure.error = request.error;
+      };
+    }
+  };
+
+  return {
+    async list() {
+      try {
+        const opened = await database();
+        if (!opened.ok) return unavailable(opened.reason);
+        return await new Promise((resolve) => {
+          let done = false;
+          const finish = (result) => {
+            if (done) return;
+            done = true;
+            resolve(result);
+          };
+          const table = [];
+          const failure = { error: null };
+          let tx;
+          try {
+            tx = opened.db.transaction(SAVE_STORE_LABELS, 'readonly');
+          } catch (error) {
+            // the browser closed the connection behind us (storage pressure,
+            // a site-data clear): open a fresh one on the next call
+            opening = null;
+            finish({ ok: false, error: messageOf(error) });
+            return;
+          }
+          try {
+            readLabels(tx.objectStore(SAVE_STORE_LABELS), table, failure);
+            tx.oncomplete = () => {
+              table.sort((a, b) => a.slot - b.slot);
+              finish({ ok: true, slots: table });
+            };
+            tx.onerror = () =>
+              finish({
+                ok: false,
+                error: failureReason(failure.error ?? tx.error, 'the label table could not be read'),
+              });
+            tx.onabort = () =>
+              finish({ ok: false, error: failureReason(failure.error ?? tx.error, 'the label read was aborted') });
+          } catch (error) {
+            finish({ ok: false, error: messageOf(error) });
+          }
+        });
+      } catch (error) {
+        return { ok: false, error: messageOf(error) };
+      }
+    },
+    async read(slot) {
+      try {
+        const opened = await database();
+        if (!opened.ok) return unavailable(opened.reason);
+        return await new Promise((resolve) => {
+          let done = false;
+          const finish = (result) => {
+            if (done) return;
+            done = true;
+            resolve(result);
+          };
+          const failure = { error: null };
+          let tx;
+          try {
+            tx = opened.db.transaction(SAVE_STORE_SAVES, 'readonly');
+          } catch (error) {
+            opening = null;
+            finish({ ok: false, error: messageOf(error) });
+            return;
+          }
+          try {
+            const request = tx.objectStore(SAVE_STORE_SAVES).get([space, slot]);
+            request.onsuccess = () => {
+              const bytes = request.result;
+              if (bytes === undefined) {
+                finish({ ok: false, error: `save slot ${slot} is empty` });
+                return;
+              }
+              if (!(bytes instanceof Uint8Array) || bytes.length > SAVE_MAX_BODY_BYTES) {
+                finish({ ok: false, error: `save slot ${slot} holds an invalid record` });
+                return;
+              }
+              finish({ ok: true, bytes: new Uint8Array(bytes) });
+            };
+            request.onerror = () => {
+              if (failure.error === null) failure.error = request.error;
+            };
+            tx.onerror = () =>
+              finish({
+                ok: false,
+                error: failureReason(failure.error ?? tx.error, 'the save body could not be read'),
+              });
+            tx.onabort = () =>
+              finish({ ok: false, error: failureReason(failure.error ?? tx.error, 'the save body read was aborted') });
+          } catch (error) {
+            finish({ ok: false, error: messageOf(error) });
+          }
+        });
+      } catch (error) {
+        return { ok: false, error: messageOf(error) };
+      }
+    },
+    async write(slot, label, bytes) {
+      try {
+        const refusal = saveWriteRefusal(slot, label, bytes);
+        if (refusal !== null) return { ok: false, error: refusal };
+        const opened = await database();
+        if (!opened.ok) return unavailable(opened.reason);
+        const text = typeof label === 'string' ? label : '';
+        return await new Promise((resolve) => {
+          let done = false;
+          const finish = (result) => {
+            if (done) return;
+            done = true;
+            resolve(result);
+          };
+          const table = [];
+          const failure = { error: null };
+          let tx;
+          try {
+            tx = opened.db.transaction([SAVE_STORE_LABELS, SAVE_STORE_SAVES], 'readwrite');
+          } catch (error) {
+            opening = null;
+            finish({ ok: false, error: messageOf(error) });
+            return;
+          }
+          try {
+            const key = [space, slot];
+            const labels = tx.objectStore(SAVE_STORE_LABELS);
+            const labelRequest = labels.put(text, key);
+            labelRequest.onerror = () => {
+              if (failure.error === null) failure.error = labelRequest.error;
+            };
+            const bodyRequest = tx.objectStore(SAVE_STORE_SAVES).put(new Uint8Array(bytes), key);
+            bodyRequest.onerror = () => {
+              if (failure.error === null) failure.error = bodyRequest.error;
+            };
+            // the confirmed table comes from the same transaction, so a
+            // confirmed write is also the table the engine gets
+            readLabels(labels, table, failure);
+            tx.oncomplete = () => {
+              table.sort((a, b) => a.slot - b.slot);
+              finish({ ok: true, slots: table });
+            };
+            tx.onerror = () =>
+              finish({ ok: false, error: failureReason(failure.error ?? tx.error, 'the save could not be written') });
+            tx.onabort = () =>
+              finish({ ok: false, error: failureReason(failure.error ?? tx.error, 'the save write was aborted') });
+          } catch (error) {
+            finish({ ok: false, error: messageOf(error) });
+          }
+        });
+      } catch (error) {
+        return { ok: false, error: messageOf(error) };
+      }
+    },
+  };
+}
+
+/** The boot-time factory step: a manifest without a project has no save space,
+ *  so the factory is never called. A factory that throws is one
+ *  `save storage failed:` line and no backend, never a stopped page. */
+export function resolveSaveStorage(project, factory, onError) {
+  if (project === null || project === undefined) return null;
+  if (typeof factory !== 'function') return null;
+  try {
+    const storage = factory(project);
+    return storage === undefined ? null : storage;
+  } catch (error) {
+    try {
+      onError?.(`save storage failed: ${messageOf(error)}`);
+    } catch {
+      // an error sink that throws must not stop the boot
+    }
+    return null;
+  }
 }
 
 /** The save pump: one request in flight at a time, in drain order. A store
@@ -718,17 +1078,11 @@ export async function boot(options) {
   }
 
   // 10. The save slot table. No backend is an empty table, not a stopped
-  //     page; the runtime keeps it in memory by default. A manifest without a
-  //     project name has no save space, so its factory is never called.
-  let saveStorage = null;
-  if (build.project !== null) {
-    const factory = typeof storage === 'function' ? storage : createMemoryStorage;
-    try {
-      saveStorage = factory(build.project);
-    } catch (error) {
-      reporter.error(`save storage failed: ${messageOf(error)}`);
-    }
-  }
+  //     page; the default backend is IndexedDB. A manifest without a project
+  //     name has no save space, so its factory is never called.
+  const factory =
+    typeof storage === 'function' ? storage : (project) => createIndexedDbStorage(project, reporter.error);
+  const saveStorage = resolveSaveStorage(build.project, factory, reporter.error);
   if (saveStorage !== null && saveStorage !== undefined) {
     try {
       const result = await saveStorage.list();
@@ -758,6 +1112,7 @@ export async function boot(options) {
     deliver: (slot, bytes) => host.deliver_save_bytes(slot, bytes),
     report: (line) => reporter.error(line),
   });
+  const scriptWatch = createScriptWatch();
 
   // ---- layout ----
 
@@ -1012,7 +1367,10 @@ export async function boot(options) {
     try {
       if (timing.settle > 0) host.settle_suspended(timing.settle);
       host.frame(timing.dt);
-      for (const line of host.drain_logs()) reporter.info(line);
+      for (const line of host.drain_logs()) {
+        if (engineErrorLine(line)) reporter.error(line);
+        else reporter.info(line);
+      }
       pump.push(host.drain_save_requests());
       pump.tick();
     } catch (error) {
@@ -1031,6 +1389,7 @@ export async function boot(options) {
       try {
         const stats = host.stats();
         if (stats && typeof stats.playing === 'boolean') status.playing = stats.playing;
+        for (const ev of scriptWatch.poll(stats)) reporter.error(scriptEventText(ev));
       } catch {
         // a stats readout is display data, never a stopped loop
       }
