@@ -41,7 +41,10 @@ use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
-use colina_binding::app::{SaveRequest, SaveSlotInfo};
+use colina_binding::app::{
+    valid_prefs_key, PrefValue, PrefWrite, SaveRequest, SaveSlotInfo, MAX_PREFS_ENTRIES,
+    MAX_PREFS_VALUE_BYTES,
+};
 use colina_binding::{script_boot, AppSim, ScriptMetrics, BOOT_JS};
 use colina_engine::layers::LAYER_MASK_ALL;
 use colina_render::TextureFilter;
@@ -118,6 +121,85 @@ enum SaveRequestJs<'a> {
 struct SaveSlotJs {
     slot: u32,
     label: String,
+}
+
+/// One prefs row as the host side receives it: `{key,value}` with `value` a
+/// boolean, a number or a string (an untagged enum, so the three kinds stay
+/// apart on the way out).
+#[derive(Serialize)]
+struct PrefWriteJs<'a> {
+    key: &'a str,
+    value: PrefValueJs<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PrefValueJs<'a> {
+    Bool(bool),
+    Number(f64),
+    Text(&'a str),
+}
+
+/// One row of the host-pushed prefs table. A value that is none of the three
+/// kinds fails this parse and the whole table is refused.
+#[derive(Deserialize)]
+struct PrefWriteIn {
+    key: String,
+    value: PrefValueIn,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PrefValueIn {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
+/// One prefs row as the host's JS side receives it; `null` when it cannot be
+/// serialized (an unrepresentable row reads as no row, never a throw).
+fn pref_write_to_js(write: &PrefWrite) -> JsValue {
+    let payload = PrefWriteJs {
+        key: &write.key,
+        value: match &write.value {
+            PrefValue::Bool(flag) => PrefValueJs::Bool(*flag),
+            PrefValue::Number(number) => PrefValueJs::Number(*number),
+            PrefValue::Text(text) => PrefValueJs::Text(text),
+        },
+    };
+    payload
+        .serialize(&serde_wasm_bindgen::Serializer::new())
+        .unwrap_or(JsValue::NULL)
+}
+
+/// One host-pushed prefs row after the binding's value limits: text within
+/// [`MAX_PREFS_VALUE_BYTES`], numbers finite, keys well formed. `Err` carries
+/// the English reason the whole table is refused.
+fn checked_pref_write(row: PrefWriteIn) -> Result<PrefWrite, String> {
+    if !valid_prefs_key(&row.key) {
+        return Err("key must be 1..64 bytes of [A-Za-z0-9_.-]".to_owned());
+    }
+    let value = match row.value {
+        PrefValueIn::Bool(flag) => PrefValue::Bool(flag),
+        PrefValueIn::Number(number) if number.is_finite() => PrefValue::Number(number),
+        PrefValueIn::Number(_) => return Err("value must be a finite number".to_owned()),
+        PrefValueIn::Text(text) if text.len() > MAX_PREFS_VALUE_BYTES => {
+            return Err(format!(
+                "value is {} bytes (limit {MAX_PREFS_VALUE_BYTES})",
+                text.len()
+            ))
+        }
+        PrefValueIn::Text(text) => PrefValue::Text(text),
+    };
+    Ok(PrefWrite {
+        key: row.key,
+        value,
+    })
+}
+
+/// Refuse `sync_prefs` with one English line naming the call.
+fn sync_prefs_refusal(reason: &str) -> JsValue {
+    JsValue::from_str(&format!("sync_prefs: {reason}"))
 }
 
 /// One save request in the editor's payload shape; `null` when it cannot be
@@ -262,6 +344,12 @@ pub struct EngineHost {
     /// re-pushes this one after each advanced tick; the editor only sends it
     /// when a write is confirmed.
     save_slots: Vec<SaveSlotInfo>,
+    /// The prefs table the host last confirmed (key ascending, one row per
+    /// key): the values a play session's script reads through
+    /// `engine.prefs.get`. Host state like the slot table, never part of a
+    /// world, the state hash or a save body. Play entry installs it, a drained
+    /// write updates it, and `sync_prefs` replaces it.
+    prefs_table: Vec<PrefWrite>,
     /// Successful `set_script` calls (the first load included).
     script_applies: u64,
     /// Last failed `set_script` text; a host call, not a game throw.
@@ -396,6 +484,7 @@ async fn create_host_on(
         script_events_dropped: 0,
         save_requests: Vec::new(),
         save_slots: Vec::new(),
+        prefs_table: Vec::new(),
         script_applies: 0,
         script_error: None,
         script_metrics: ScriptMetrics::default(),
@@ -2050,9 +2139,10 @@ impl EngineHost {
     /// Script state for the shell and the smoke gate, as JSON text:
     /// `{"source":"boot|none|project","bytes":n,"applies":n,"playing":bool,
     /// "events":n,"dropped":n,"reload_error":string|null,"ui_preview":bool,
-    /// "save_refused":{"store":n,"load":n,"list":n}}`.
-    /// `ui_preview` names the running session (always `false` outside one) and
-    /// `save_refused` counts the save calls it refused, per call.
+    /// "save_refused":{"store":n,"load":n,"list":n},"prefs_refused":{"set":n}}`.
+    /// `ui_preview` names the running session (always `false` outside one),
+    /// `save_refused` counts the save calls it refused, per call, and
+    /// `prefs_refused` the `engine.prefs.set` calls.
     pub fn script_report(&self) -> String {
         let source = match &self.script {
             ScriptSource::Boot => "boot",
@@ -2083,6 +2173,7 @@ impl EngineHost {
             None => (Vec::new(), String::new()),
         };
         let refusals = self.sim.save_refusals();
+        let prefs_refused = self.sim.prefs_refusals();
         serde_json::json!({
             "source": source,
             "bytes": self.script.src().len(),
@@ -2097,6 +2188,7 @@ impl EngineHost {
                 "load": refusals.load,
                 "list": refusals.list,
             },
+            "prefs_refused": { "set": prefs_refused },
             "state": {
                 "count": state_fields.len(),
                 "hash": state_hash,
@@ -2186,6 +2278,9 @@ impl EngineHost {
     /// [`EngineHost::script_report`]). Nothing else forks — the frame, the
     /// drains and the slot re-push are the Play ones.
     ///
+    /// The host's prefs table (the last one [`EngineHost::sync_prefs`]
+    /// installed) is put in place before the session script's top level runs.
+    ///
     /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — the session
     /// world's audited entity count and the ten-thousand-entity warning — or
     /// `{"ok":false,"error":"…"}` when a session already runs or the authoring
@@ -2241,11 +2336,12 @@ impl EngineHost {
         let gpu = self.view.gpu_counts();
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();
-        let session = if preview {
-            AppSim::resume_preview(world, self.script.src())
-        } else {
-            AppSim::resume(world, self.script.src())
-        };
+        // The host's prefs table is installed before the session script's top
+        // level runs, so a boot-time `engine.prefs.get` already answers. A
+        // loaded save keeps the binding's prefs channel, so nothing is
+        // re-pushed after a load.
+        let session =
+            AppSim::resume_with_prefs(world, self.script.src(), &self.prefs_table, preview);
         // The particle pool starts with the session world's seed and no
         // particles; Stop drops it whole.
         let session_seed = session.engine.borrow().seed();
@@ -2745,6 +2841,63 @@ impl EngineHost {
         table.sort_by_key(|entry| entry.slot);
         self.sim.set_save_slots(&table);
         self.save_slots = table;
+        Ok(())
+    }
+
+    /// Take the prefs writes the script queued since the last call, oldest
+    /// first: `[{key,value}]` with `value` a boolean, a number or a string.
+    /// The rows are also merged into the host's cached table as they leave
+    /// (key ascending, the last write per key winning); a play session
+    /// installs that table at entry. The host persists each row, then hands
+    /// the confirmed table back with [`EngineHost::sync_prefs`].
+    pub fn drain_prefs_requests(&mut self) -> JsValue {
+        let requests = self.sim.take_prefs_requests();
+        for request in &requests {
+            match self
+                .prefs_table
+                .iter_mut()
+                .find(|row| row.key == request.key)
+            {
+                Some(row) => row.value = request.value.clone(),
+                None => self.prefs_table.push(request.clone()),
+            }
+        }
+        self.prefs_table.sort_by(|a, b| a.key.cmp(&b.key));
+        let array = js_sys::Array::new();
+        for request in &requests {
+            array.push(&pref_write_to_js(request));
+        }
+        array.into()
+    }
+
+    /// Replace the host's prefs table: `[{key,value}]` with `value` a boolean,
+    /// a number or a string. The host re-checks every row against the
+    /// binding's limits (row count, key shape, finite numbers, text length);
+    /// a malformed table is an English throw that leaves the cached table and,
+    /// while a session runs, the session's table untouched. A valid table
+    /// replaces the cache, and a running session's table with it.
+    pub fn sync_prefs(&mut self, table: JsValue) -> Result<(), JsValue> {
+        let rows: Vec<PrefWriteIn> = serde_wasm_bindgen::from_value(table)
+            .map_err(|error| sync_prefs_refusal(&error.to_string()))?;
+        if rows.len() > MAX_PREFS_ENTRIES {
+            return Err(sync_prefs_refusal(&format!(
+                "the table holds {} rows (limit {MAX_PREFS_ENTRIES})",
+                rows.len()
+            )));
+        }
+        let mut merged: Vec<PrefWrite> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let write = checked_pref_write(row).map_err(|reason| sync_prefs_refusal(&reason))?;
+            match merged.iter_mut().find(|entry| entry.key == write.key) {
+                Some(entry) => entry.value = write.value,
+                None => merged.push(write),
+            }
+        }
+        merged.sort_by(|a, b| a.key.cmp(&b.key));
+        self.prefs_table = merged;
+        if self.parked.is_some() {
+            self.sim.set_prefs_table(&self.prefs_table);
+        }
         Ok(())
     }
 

@@ -30,12 +30,30 @@ export const SAVE_MAX_LABEL_BYTES = 64;
 /** One save body cap, the same 32 MiB the binary asset reads use. */
 export const SAVE_MAX_BODY_BYTES = 32 * 1024 * 1024;
 
+/** Prefs table limits, the same ones the script surface enforces. */
+export const PREFS_MAX_KEY_BYTES = 64;
+export const PREFS_MAX_VALUE_BYTES = 256;
+export const PREFS_MAX_ENTRIES = 64;
+export const PREFS_MAX_FILE_BYTES = 64 * 1024;
+
 /** IndexedDB layout of the page's save space: labels and bodies in two object
- *  stores, keyed by `[project.name, slot]`. */
+ *  stores keyed by `[project.name, slot]`, the prefs container keyed by
+ *  `project.name` alone. */
 export const SAVE_DB_NAME = 'colina-saves';
-export const SAVE_DB_VERSION = 1;
+export const SAVE_DB_VERSION = 2;
 export const SAVE_STORE_LABELS = 'labels';
 export const SAVE_STORE_SAVES = 'saves';
+export const SAVE_STORE_PREFS = 'prefs';
+
+/** A batch of prefs writes is sent this long after the last push, so a slider
+ *  drag produces one write instead of one per frame. */
+const PREFS_WRITE_DELAY_MS = 200;
+
+/** Monotonic milliseconds for the prefs debounce. */
+function nowMs() {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') return performance.now();
+  return Date.now();
+}
 
 const STATUS_MS = 500;
 
@@ -357,11 +375,135 @@ function saveWriteRefusal(slot, label, bytes) {
   return null;
 }
 
-/** The in-page save backend: it keeps slots only while the page lives. The
- *  persistent backend in `createIndexedDbStorage` answers the same interface. */
+/** A prefs key: 1 to 64 ASCII identifier characters. */
+const PREFS_KEY = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/** True when one value meets the prefs value rule: a boolean, a finite number,
+ *  or a string of at most 256 UTF-8 bytes. */
+function isPrefValue(value) {
+  if (typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') return new TextEncoder().encode(value).length <= PREFS_MAX_VALUE_BYTES;
+  return false;
+}
+
+/** Why one key or value is not a valid prefs entry, or null when it is. */
+function prefsRefusal(entry) {
+  if (!isRecord(entry)) return 'a prefs entry is not an object';
+  if (typeof entry.key !== 'string') return 'a pref key is not a string';
+  if (!PREFS_KEY.test(entry.key)) {
+    return `pref key ${JSON.stringify(entry.key)} is not a valid key`;
+  }
+  if (!isPrefValue(entry.value)) {
+    return `pref value for ${JSON.stringify(entry.key)} is not a boolean, a finite number or a string of at most ${PREFS_MAX_VALUE_BYTES} bytes`;
+  }
+  return null;
+}
+
+/** The exact bytes of one prefs table: keys ascending, two-space indent, one
+ *  trailing newline. The object is built by hand because a JSON object puts
+ *  integer-like keys in numeric order, which would break the ascending rule. */
+function prefsFileText(entries) {
+  const lines = entries.map(
+    (entry) => `    ${JSON.stringify(entry.key)}: ${JSON.stringify(entry.value)}`,
+  );
+  const body = lines.length === 0 ? '{}' : `{\n${lines.join(',\n')}\n  }`;
+  return `{\n  "format": "colina",\n  "version": 1,\n  "prefs": ${body}\n}\n`;
+}
+
+/** Validate, sort and serialize one prefs table. Repeated keys keep the last
+ *  value; more than 64 entries and a serialized record past 64 KiB are
+ *  refused with one English line. */
+function normalizePrefsTable(prefs) {
+  if (!Array.isArray(prefs)) return { ok: false, error: 'prefs table is not an array' };
+  const table = new Map();
+  for (const entry of prefs) {
+    const refusal = prefsRefusal(entry);
+    if (refusal !== null) return { ok: false, error: refusal };
+    table.set(entry.key, entry.value);
+  }
+  if (table.size > PREFS_MAX_ENTRIES) {
+    return { ok: false, error: `prefs table has more than ${PREFS_MAX_ENTRIES} entries` };
+  }
+  const entries = [...table.keys()]
+    .sort()
+    .map((key) => ({ key, value: table.get(key) }));
+  const bytes = new TextEncoder().encode(prefsFileText(entries));
+  if (bytes.length > PREFS_MAX_FILE_BYTES) {
+    return { ok: false, error: `prefs record is larger than ${PREFS_MAX_FILE_BYTES} bytes` };
+  }
+  return { ok: true, entries, bytes };
+}
+
+/** Serialize one prefs table into the container bytes the backends store. */
+export function serializePrefsFile(prefs) {
+  const normalized = normalizePrefsTable(prefs);
+  if (!normalized.ok) return normalized;
+  return { ok: true, bytes: normalized.bytes };
+}
+
+/** Parse one prefs container. Anything that is not the exact container is a
+ *  bad record: oversized, not UTF-8, not JSON, wrong root, version or prefs
+ *  field, an invalid key or value, or more than 64 keys. */
+export function parsePrefsFile(bytes) {
+  if (!(bytes instanceof Uint8Array)) return { ok: false, error: 'prefs record is not a byte array' };
+  if (bytes.length > PREFS_MAX_FILE_BYTES) {
+    return { ok: false, error: `prefs record is larger than ${PREFS_MAX_FILE_BYTES} bytes` };
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, error: 'prefs record is not valid UTF-8' };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { ok: false, error: 'prefs record is not valid JSON' };
+  }
+  if (!isRecord(raw)) return { ok: false, error: 'prefs record root is not an object' };
+  if (raw.format !== 'colina') return { ok: false, error: 'prefs record format must be "colina"' };
+  if (raw.version !== 1) return { ok: false, error: 'prefs record version must be 1' };
+  if (!isRecord(raw.prefs)) return { ok: false, error: 'prefs record prefs is not an object' };
+  const keys = Object.keys(raw.prefs);
+  if (keys.length > PREFS_MAX_ENTRIES) {
+    return { ok: false, error: `prefs record has more than ${PREFS_MAX_ENTRIES} entries` };
+  }
+  const table = [];
+  for (const key of keys) {
+    if (typeof key !== 'string' || !PREFS_KEY.test(key)) {
+      return { ok: false, error: 'prefs record has an invalid key' };
+    }
+    if (!isPrefValue(raw.prefs[key])) {
+      return { ok: false, error: `prefs record has an invalid value for ${JSON.stringify(key)}` };
+    }
+    table.push({ key, value: raw.prefs[key] });
+  }
+  table.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return { ok: true, prefs: table };
+}
+
+/** One stored record as `readPrefs` reports it: no record is an empty table,
+ *  a damaged one is an empty table plus the reason it was dropped. */
+function storedPrefsResult(record) {
+  if (record === undefined) return { ok: true, prefs: [], warning: null };
+  if (!(record instanceof Uint8Array)) {
+    return { ok: true, prefs: [], warning: 'prefs record is not a byte array' };
+  }
+  const parsed = parsePrefsFile(record);
+  if (!parsed.ok) return { ok: true, prefs: [], warning: parsed.error };
+  return { ok: true, prefs: parsed.prefs, warning: null };
+}
+
+/** The in-page save backend: it keeps slots and the prefs table only while the
+ *  page lives. The persistent backend in `createIndexedDbStorage` answers the
+ *  same interface. */
 export function createMemoryStorage() {
   /** @type {Map<number, { label: string, bytes: Uint8Array }>} */
   const slots = new Map();
+  /** @type {Uint8Array | null} */
+  let prefs = null;
   const table = () =>
     [...slots.entries()]
       .map(([slot, entry]) => ({ slot, label: entry.label }))
@@ -383,6 +525,15 @@ export function createMemoryStorage() {
       if (refusal !== null) return { ok: false, error: refusal };
       slots.set(slot, { label: typeof label === 'string' ? label : '', bytes: new Uint8Array(bytes) });
       return { ok: true, slots: table() };
+    },
+    async readPrefs() {
+      return storedPrefsResult(prefs === null ? undefined : prefs);
+    },
+    async writePrefs(entries) {
+      const normalized = normalizePrefsTable(entries);
+      if (!normalized.ok) return normalized;
+      prefs = new Uint8Array(normalized.bytes);
+      return { ok: true, prefs: normalized.entries };
     },
   };
 }
@@ -413,6 +564,7 @@ function openSaveDatabase() {
         const db = request.result;
         if (!db.objectStoreNames.contains(SAVE_STORE_LABELS)) db.createObjectStore(SAVE_STORE_LABELS);
         if (!db.objectStoreNames.contains(SAVE_STORE_SAVES)) db.createObjectStore(SAVE_STORE_SAVES);
+        if (!db.objectStoreNames.contains(SAVE_STORE_PREFS)) db.createObjectStore(SAVE_STORE_PREFS);
       } catch {
         // the request's onerror reports a failed upgrade
       }
@@ -658,6 +810,89 @@ export function createIndexedDbStorage(project, onError) {
         return { ok: false, error: messageOf(error) };
       }
     },
+    async readPrefs() {
+      try {
+        const opened = await database();
+        if (!opened.ok) return unavailable(opened.reason);
+        return await new Promise((resolve) => {
+          let done = false;
+          const finish = (result) => {
+            if (done) return;
+            done = true;
+            resolve(result);
+          };
+          const failure = { error: null };
+          let tx;
+          try {
+            tx = opened.db.transaction(SAVE_STORE_PREFS, 'readonly');
+          } catch (error) {
+            opening = null;
+            finish({ ok: false, error: messageOf(error) });
+            return;
+          }
+          try {
+            const request = tx.objectStore(SAVE_STORE_PREFS).get(space);
+            request.onsuccess = () => {
+              finish(storedPrefsResult(request.result));
+            };
+            request.onerror = () => {
+              if (failure.error === null) failure.error = request.error;
+            };
+            tx.onerror = () =>
+              finish({
+                ok: false,
+                error: failureReason(failure.error ?? tx.error, 'the prefs record could not be read'),
+              });
+            tx.onabort = () =>
+              finish({ ok: false, error: failureReason(failure.error ?? tx.error, 'the prefs read was aborted') });
+          } catch (error) {
+            finish({ ok: false, error: messageOf(error) });
+          }
+        });
+      } catch (error) {
+        return { ok: false, error: messageOf(error) };
+      }
+    },
+    async writePrefs(entries) {
+      try {
+        const normalized = normalizePrefsTable(entries);
+        if (!normalized.ok) return normalized;
+        const opened = await database();
+        if (!opened.ok) return unavailable(opened.reason);
+        return await new Promise((resolve) => {
+          let done = false;
+          const finish = (result) => {
+            if (done) return;
+            done = true;
+            resolve(result);
+          };
+          const failure = { error: null };
+          let tx;
+          try {
+            tx = opened.db.transaction(SAVE_STORE_PREFS, 'readwrite');
+          } catch (error) {
+            opening = null;
+            finish({ ok: false, error: messageOf(error) });
+            return;
+          }
+          try {
+            const request = tx.objectStore(SAVE_STORE_PREFS).put(new Uint8Array(normalized.bytes), space);
+            request.onerror = () => {
+              if (failure.error === null) failure.error = request.error;
+            };
+            tx.oncomplete = () => finish({ ok: true, prefs: normalized.entries });
+            tx.onerror = () =>
+              finish({ ok: false, error: failureReason(failure.error ?? tx.error, 'the prefs record could not be written') });
+            tx.onabort = () =>
+              finish({ ok: false, error: failureReason(failure.error ?? tx.error, 'the prefs write was aborted') });
+          } catch (error) {
+            finish({ ok: false, error: messageOf(error) });
+          }
+        });
+      } catch (error) {
+        return { ok: false, error: messageOf(error) };
+      }
+    },
   };
 }
 
@@ -798,6 +1033,130 @@ export function createSavePump(storage, hooks) {
     /** Requests taken from the host but not started yet. */
     pending() {
       return queue.length + (active ? 1 : 0);
+    },
+  };
+}
+
+/** The prefs pump: one write in flight at a time, at most one write per frame
+ *  and never sooner than 200 ms after the last push. `initialPrefs` is the
+ *  table the boot read, so the first write keeps the keys this session never
+ *  touched. The host's drained requests merge by key, so a slider drag is one
+ *  stored value. A successful write confirms the whole table and hands it back
+ *  to the engine; a failed one is one red line, drops that batch and hands
+ *  back the last confirmed table. The frame loop never waits on a write. */
+export function createPrefsPump(storage, hooks, initialPrefs) {
+  /** The table the last successful write stored, seeded by the boot read. */
+  const confirmed = new Map();
+  if (Array.isArray(initialPrefs)) {
+    for (const entry of initialPrefs) {
+      if (prefsRefusal(entry) !== null) continue;
+      confirmed.set(entry.key, entry.value);
+    }
+  }
+  /** Requests merged since the last write started. */
+  let batch = new Map();
+  /** The table of the write in flight, or null. */
+  let inFlight = null;
+  let active = false;
+  let lastPushAt = 0;
+  const report = (line) => {
+    try {
+      hooks?.report?.(line);
+    } catch {
+      // a log sink that throws must not take the pump down
+    }
+  };
+  const failed = (reason) => (reason instanceof Error ? reason.message : String(reason));
+  const tableOf = (map) =>
+    [...map.keys()]
+      .sort()
+      .map((key) => ({ key, value: map.get(key) }));
+  const confirmedTable = () => tableOf(confirmed);
+  const sync = (prefs) => {
+    try {
+      hooks?.sync?.(prefs);
+    } catch (error) {
+      report(`prefs sync failed: ${failed(error)}`);
+    }
+  };
+
+  async function writeTable(table) {
+    if (!storage) {
+      report('prefs write failed: no prefs storage');
+      sync(confirmedTable());
+      return;
+    }
+    let result;
+    try {
+      result = await storage.writePrefs(tableOf(table));
+    } catch (error) {
+      report(`prefs write failed: ${failed(error)}`);
+      sync(confirmedTable());
+      return;
+    }
+    if (result && result.ok) {
+      confirmed.clear();
+      for (const [key, value] of table) confirmed.set(key, value);
+      sync(confirmedTable());
+      return;
+    }
+    report(`prefs write failed: ${result && result.error ? result.error : 'storage refused the write'}`);
+    sync(confirmedTable());
+  }
+
+  /** Start the batch now. Returns false when a write is already in flight or
+   *  nothing waits. */
+  function startWrite() {
+    if (active || batch.size === 0) return false;
+    const table = new Map(confirmed);
+    for (const [key, value] of batch) table.set(key, value);
+    batch = new Map();
+    inFlight = table;
+    active = true;
+    writeTable(table)
+      .finally(() => {
+        active = false;
+        inFlight = null;
+      })
+      .catch((error) => {
+        // a throw outside the backend call would otherwise become an
+        // unhandled rejection, which a page watcher counts as an exception
+        report(`prefs write failed: ${failed(error)}`);
+        sync(confirmedTable());
+      });
+    return true;
+  }
+
+  return {
+    /** Merge the host's drained requests; one key keeps its last value. */
+    push(requests) {
+      if (!Array.isArray(requests)) return;
+      let accepted = false;
+      for (const request of requests) {
+        if (prefsRefusal(request) !== null) continue;
+        batch.set(request.key, request.value);
+        accepted = true;
+      }
+      if (accepted) lastPushAt = nowMs();
+    },
+    /** Start the batch when the debounce window passed and nothing is in
+     *  flight; true when a write started. */
+    tick() {
+      if (active || batch.size === 0) return false;
+      if (nowMs() - lastPushAt < PREFS_WRITE_DELAY_MS) return false;
+      return startWrite();
+    },
+    /** A page gone: start the batch now, without the debounce wait. */
+    flush() {
+      return startWrite();
+    },
+    /** Prefs taken from the host but not confirmed on disk yet. */
+    pending() {
+      const keys = new Set(batch.keys());
+      if (inFlight !== null) {
+        for (const key of inFlight.keys()) keys.add(key);
+      }
+      return keys.size;
     },
   };
 }
@@ -1124,7 +1483,36 @@ export async function boot(options) {
     }
   }
 
-  // 11. Enter play and start the loop. The page has no authoring state, so
+  // 11. The prefs table, read once before play. The host keeps the last table
+  //     it confirmed, so a failed or damaged read starts from an empty table
+  //     instead of a stale one. The read table also seeds the pump, so the
+  //     first write keeps the keys this session never touched.
+  let initialPrefs = [];
+  if (saveStorage !== null && saveStorage !== undefined) {
+    let warning = null;
+    try {
+      const result = await saveStorage.readPrefs();
+      if (result && result.ok) {
+        if (result.warning === null || result.warning === undefined) {
+          initialPrefs = Array.isArray(result.prefs) ? result.prefs : [];
+        } else {
+          warning = result.warning;
+        }
+      } else {
+        warning = result && result.error ? result.error : 'storage refused the read';
+      }
+    } catch (error) {
+      warning = messageOf(error);
+    }
+    if (warning !== null) reporter.error(`prefs read failed: ${warning}`);
+    try {
+      host.sync_prefs(initialPrefs);
+    } catch (error) {
+      reporter.error(`prefs sync failed: ${messageOf(error)}`);
+    }
+  }
+
+  // 12. Enter play and start the loop. The page has no authoring state, so
   //     there is no way back out and no stop control.
   try {
     const report = JSON.parse(host.enter_play(false));
@@ -1143,6 +1531,18 @@ export async function boot(options) {
     deliver: (slot, bytes) => host.deliver_save_bytes(slot, bytes),
     report: (line) => reporter.error(line),
   });
+  const prefsPump =
+    saveStorage !== null && saveStorage !== undefined
+      ? createPrefsPump(
+          saveStorage,
+          {
+            sync: (prefs) => host.sync_prefs(prefs),
+            report: (line) => reporter.error(line),
+          },
+          initialPrefs,
+        )
+      : null;
+  let prefsWriteWarned = false;
   const scriptWatch = createScriptWatch();
   const missingGlyphWatch = createMissingGlyphWatch();
 
@@ -1349,24 +1749,47 @@ export async function boot(options) {
     }
   };
 
-  const flushSaves = () => {
+  /** Take the host's drained prefs writes. With a backend they go to the pump;
+   *  without one the writes are dropped and the page says so once a session. */
+  const takePrefs = (flush) => {
+    let requests;
+    try {
+      requests = host.drain_prefs_requests();
+    } catch (error) {
+      reporter.error(`prefs drain failed: ${messageOf(error)}`);
+      return;
+    }
+    if (prefsPump !== null) {
+      prefsPump.push(requests);
+      if (flush) prefsPump.flush();
+      else prefsPump.tick();
+      return;
+    }
+    if (Array.isArray(requests) && requests.length > 0 && !prefsWriteWarned) {
+      prefsWriteWarned = true;
+      reporter.error('prefs write failed: storage unavailable: no project name');
+    }
+  };
+
+  const flushStorage = () => {
     try {
       pump.push(host.drain_save_requests());
     } catch (error) {
       reporter.error(`save drain failed: ${messageOf(error)}`);
     }
     pump.flush();
+    takePrefs(true);
   };
 
   const onBlur = () => clearKeys();
   const onVisibility = () => {
     if (document.visibilityState !== 'hidden') return;
     clearKeys();
-    flushSaves();
+    flushStorage();
   };
   const onPageHide = () => {
     clearKeys();
-    flushSaves();
+    flushStorage();
   };
 
   canvas.addEventListener('pointerdown', onPointerDown);
@@ -1405,6 +1828,7 @@ export async function boot(options) {
       }
       pump.push(host.drain_save_requests());
       pump.tick();
+      takePrefs(false);
     } catch (error) {
       // the host reports a render failure once and keeps going; the loop
       // must survive a lost surface around a resize
@@ -1452,7 +1876,7 @@ export async function boot(options) {
       window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisibility);
       clearKeys();
-      flushSaves();
+      flushStorage();
       // The host object is left to the wasm-bindgen finalizer: a save write
       // already in flight may still call back into it, and a freed pointer
       // would turn that callback into an error. The page is going away.

@@ -93,12 +93,32 @@ export type SaveListResult = { ok: true; slots: SaveSlot[] } | SaveFailure;
 export type SaveReadResult = { ok: true; bytes: Uint8Array } | SaveFailure;
 export type SaveWriteResult = { ok: true; slots: SaveSlot[] } | SaveFailure;
 
+/** One prefs entry: a key valid under `^[A-Za-z0-9_.-]{1,64}$` and a boolean,
+ *  finite number or string of at most 256 UTF-8 bytes. */
+export interface PrefWrite {
+  key: string;
+  value: boolean | number | string;
+}
+
+/** No record is an empty table with no warning; a damaged record is an empty
+ *  table plus one English line saying why it was dropped. Only a storage that
+ *  cannot be opened answers `ok: false`. */
+export type PrefsReadResult =
+  | { ok: true; prefs: PrefWrite[]; warning: string | null }
+  | SaveFailure;
+
+export type PrefsWriteResult = { ok: true; prefs: PrefWrite[] } | SaveFailure;
+
 /** The page-side save backend. Every call resolves to a result object and
  *  never rejects; a failed call is one red line, never a stopped loop. */
 export interface SaveStorage {
   list(): Promise<SaveListResult>;
   read(slot: number): Promise<SaveReadResult>;
   write(slot: number, label: string, bytes: Uint8Array): Promise<SaveWriteResult>;
+  /** The stored prefs container for this project. */
+  readPrefs(): Promise<PrefsReadResult>;
+  /** Validate and store one whole prefs table, replacing the old record. */
+  writePrefs(prefs: PrefWrite[]): Promise<PrefsWriteResult>;
 }
 
 /** Builds the backend for one project. Never called when the manifest names
@@ -128,6 +148,26 @@ export interface SavePump {
   /** A page gone: start the next queued request at once. */
   flush(): boolean;
   /** Requests taken from the host but not finished yet. */
+  pending(): number;
+}
+
+export interface PrefsPumpHooks {
+  /** The table the last write confirmed, or the last confirmed table after a
+   *  failed write. */
+  sync(prefs: PrefWrite[]): void;
+  /** One English red line. */
+  report(line: string): void;
+}
+
+export interface PrefsPump {
+  /** Merge the host's drained requests; one key keeps its last value. */
+  push(requests: PrefWrite[]): void;
+  /** Start the batch when 200 ms passed since the last push and no write is in
+   *  flight; true when a write started. */
+  tick(): boolean;
+  /** A page gone: start the batch now, without the debounce wait. */
+  flush(): boolean;
+  /** Prefs taken from the host but not confirmed on disk yet. */
   pending(): number;
 }
 
@@ -177,11 +217,19 @@ export declare const SAVE_MAX_LABEL_BYTES: 64;
 /** One save body cap in bytes. */
 export declare const SAVE_MAX_BODY_BYTES: number;
 
-/** IndexedDB layout of the page's save space. */
+/** Prefs table limits: key bytes, value bytes, entries and one container. */
+export declare const PREFS_MAX_KEY_BYTES: 64;
+export declare const PREFS_MAX_VALUE_BYTES: 256;
+export declare const PREFS_MAX_ENTRIES: 64;
+export declare const PREFS_MAX_FILE_BYTES: number;
+
+/** IndexedDB layout of the page's save space: slots in two stores keyed by
+ *  `[project.name, slot]`, the prefs container keyed by `project.name`. */
 export declare const SAVE_DB_NAME: 'colina-saves';
-export declare const SAVE_DB_VERSION: 1;
+export declare const SAVE_DB_VERSION: 2;
 export declare const SAVE_STORE_LABELS: 'labels';
 export declare const SAVE_STORE_SAVES: 'saves';
+export declare const SAVE_STORE_PREFS: 'prefs';
 
 export interface FrameTiming {
   /** Seconds handed to `frame`; 0 on a suspend frame. */
@@ -276,13 +324,29 @@ export declare function createMissingGlyphWatch(): {
   poll(report: MissingGlyphReport | null | undefined): string | null;
 };
 
-/** The default save backend: slots live only while the page does. */
+/** Parse one prefs container `{"format":"colina","version":1,"prefs":{…}}`.
+ *  Every violation is one English line: oversized, not UTF-8, not JSON, wrong
+ *  root, format, version or prefs field, an invalid key or value, or more than
+ *  64 keys. */
+export declare function parsePrefsFile(
+  bytes: Uint8Array,
+): { ok: true; prefs: PrefWrite[] } | SaveFailure;
+
+/** Serialize one prefs table: keys ascending, two-space indent, one trailing
+ *  newline. The table is validated first; repeated keys keep the last value. */
+export declare function serializePrefsFile(
+  prefs: PrefWrite[],
+): { ok: true; bytes: Uint8Array } | SaveFailure;
+
+/** The default save backend: slots and the prefs table live only while the
+ *  page does. */
 export declare function createMemoryStorage(): SaveStorage;
 
-/** The persistent save backend: two IndexedDB object stores keyed by
- *  `[project.name, slot]`. Every call resolves to a result object and never
- *  rejects; a database that cannot be opened becomes one
- *  `storage unavailable:` result per call and is retried on the next one. */
+/** The persistent save backend: IndexedDB object stores keyed by
+ *  `[project.name, slot]` for slots and `project.name` for the prefs
+ *  container. Every call resolves to a result object and never rejects; a
+ *  database that cannot be opened becomes one `storage unavailable:` result
+ *  per call and is retried on the next one. */
 export declare function createIndexedDbStorage(
   project: ManifestProject,
   onError?: (line: string) => void,
@@ -302,6 +366,17 @@ export declare function createSavePump(
   storage: SaveStorage | null,
   hooks: SavePumpHooks,
 ): SavePump;
+
+/** One prefs write in flight, at most one per frame and not sooner than
+ *  200 ms after the last push; a write stores the confirmed table merged with
+ *  the pending batch. `initialPrefs` is the table the boot read and seeds the
+ *  confirmed table, so the first write keeps keys this session never touched.
+ *  A failed write drops that batch and syncs the confirmed table. */
+export declare function createPrefsPump(
+  storage: SaveStorage | null,
+  hooks: PrefsPumpHooks,
+  initialPrefs?: PrefWrite[],
+): PrefsPump;
 
 /** Build the host, install the manifest, enter play and start the loop. */
 export declare function boot(options: BootOptions): Promise<Runtime>;

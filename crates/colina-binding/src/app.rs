@@ -2,7 +2,7 @@
 //! Used by the runtime binary and by downstream hosts.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,6 +20,12 @@ use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
 pub const MAX_SAVE_REQUESTS: usize = 4;
 /// Longest save label in bytes (a display name, never a timestamp).
 pub const MAX_SAVE_LABEL_BYTES: usize = 64;
+/// Longest prefs key in bytes; a key is 1..=64 bytes of `[A-Za-z0-9_.-]`.
+pub const MAX_PREFS_KEY_BYTES: usize = 64;
+/// Longest prefs text value in bytes (UTF-8).
+pub const MAX_PREFS_VALUE_BYTES: usize = 256;
+/// Most keys one prefs table may hold, confirmed and pending together.
+pub const MAX_PREFS_ENTRIES: usize = 64;
 
 /// One script save request for the host: write these bytes to a slot, or
 /// read a slot's bytes back. The slot range is 1..=8 on the script surface;
@@ -42,6 +48,50 @@ pub enum SaveRequest {
 pub struct SaveSlotInfo {
     pub slot: u32,
     pub label: String,
+}
+
+/// One preference value as the script surface carries it: a boolean, a finite
+/// number, or a text of at most [`MAX_PREFS_VALUE_BYTES`] UTF-8 bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PrefValue {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
+/// One prefs key/value row: a script `set` on its way to the host, or a row
+/// of the host's confirmed table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefWrite {
+    pub key: String,
+    pub value: PrefValue,
+}
+
+/// Whether `key` is a well-formed prefs key: 1..=64 bytes of
+/// `[A-Za-z0-9_.-]`. The allowed set is ASCII, so byte and character counts
+/// agree. The script natives and every host that hands a table in share this
+/// one rule.
+pub fn valid_prefs_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_PREFS_KEY_BYTES
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+/// The prefs channel of one script context: the table the host last
+/// confirmed, the writes this context queued and the host has not confirmed
+/// yet (one row per key, oldest first), and the preview bookkeeping. Host
+/// state like [`SaveState`]: it enters no world, state hash or save body.
+#[derive(Default)]
+pub(crate) struct PrefsState {
+    pub(crate) confirmed: BTreeMap<String, PrefValue>,
+    pub(crate) pending: Vec<PrefWrite>,
+    /// The same flag the save channel took: a preview session does not write
+    /// prefs, but it still reads and lists them.
+    pub(crate) ui_preview: bool,
+    /// `set` calls the preview flag refused, one count per call.
+    pub(crate) set_refusals: u64,
 }
 
 /// Save calls a UI preview session refused, one count per call. Host-facing
@@ -239,6 +289,13 @@ pub struct AppSim {
     script_ms: f64,
     /// Save channel shared with the VM natives (see [`SaveState`]).
     save: Rc<RefCell<SaveState>>,
+    /// Prefs channel shared with the VM natives (see [`PrefsState`]).
+    prefs: Rc<RefCell<PrefsState>>,
+    /// Writes the script handed to the host and nobody took yet, one per key
+    /// (a later `set` replaces the value and keeps the position). Shared with
+    /// the VM natives; it belongs to the host, so a load carries it into the
+    /// new context instead of starting empty.
+    prefs_outbox: Rc<RefCell<Vec<PrefWrite>>>,
     /// The script camera target of the previous tick; `None` until the
     /// second latched tick (or after [`AppSim::clear_script_camera`]).
     camera_from: Option<CameraTarget>,
@@ -276,6 +333,7 @@ impl AppSim {
         let mut sim = Self::with_context(
             Rc::new(RefCell::new(EngineWorld::with_seed(seed))),
             src,
+            &[],
             false,
         );
         sim.call_callback("init", 0.0);
@@ -307,10 +365,37 @@ impl AppSim {
         Self::resume_with(engine, src, true)
     }
 
-    fn resume_with(engine: EngineWorld, src: &str, ui_preview: bool) -> Self {
-        let mut sim = Self::with_context(Rc::new(RefCell::new(engine)), src, ui_preview);
+    /// Like [`resume`](Self::resume), with the host's confirmed prefs table
+    /// installed before the script's top level runs: a boot-time
+    /// `engine.prefs.get` already answers. `ui_preview` is the same flag the
+    /// save and prefs channels take.
+    pub fn resume_with_prefs(
+        engine: EngineWorld,
+        src: &str,
+        table: &[PrefWrite],
+        ui_preview: bool,
+    ) -> Self {
+        let mut sim = Self::with_context(Rc::new(RefCell::new(engine)), src, table, ui_preview);
         // Evaluation builds the context's globals; the first frame should not
         // inherit boot-cost allocations in its meter.
+        let _ = sim.take_script_metrics();
+        sim
+    }
+
+    fn resume_with(engine: EngineWorld, src: &str, ui_preview: bool) -> Self {
+        Self::resume_with_prefs(engine, src, &[], ui_preview)
+    }
+
+    /// A resume around an existing prefs channel: a delivered save swaps the
+    /// world but not the host's prefs table, pending rows or outbox, so the
+    /// loaded script's first top level already reads them.
+    fn resume_with_channel(
+        engine: EngineWorld,
+        src: &str,
+        prefs: Rc<RefCell<PrefsState>>,
+        prefs_outbox: Rc<RefCell<Vec<PrefWrite>>>,
+    ) -> Self {
+        let mut sim = Self::with_channel(Rc::new(RefCell::new(engine)), src, prefs, prefs_outbox);
         let _ = sim.take_script_metrics();
         sim
     }
@@ -333,6 +418,8 @@ impl AppSim {
             counters: Rc::new(ScriptCounters::default()),
             script_ms: 0.0,
             save: Rc::new(RefCell::new(SaveState::default())),
+            prefs: Rc::new(RefCell::new(PrefsState::default())),
+            prefs_outbox: Rc::new(RefCell::new(Vec::new())),
             ui_removals: UiRemovals::default(),
             camera_from: None,
             camera_to: None,
@@ -346,14 +433,42 @@ impl AppSim {
     }
 
     /// The shared construction: a fresh QuickJS context bound to `engine`,
-    /// with `src` evaluated and no callback called yet. `ui_preview` is
-    /// carried by the save channel from its first borrow, so the script's
-    /// top level already sees it.
-    fn with_context(engine: Rc<RefCell<EngineWorld>>, src: &str, ui_preview: bool) -> Self {
+    /// with `src` evaluated and no callback called yet. `table` is the host's
+    /// confirmed prefs table, installed before evaluation so the script's top
+    /// level already reads it. `ui_preview` is carried by the save and prefs
+    /// channels from their first borrow, so the script's top level already
+    /// sees it.
+    fn with_context(
+        engine: Rc<RefCell<EngineWorld>>,
+        src: &str,
+        table: &[PrefWrite],
+        ui_preview: bool,
+    ) -> Self {
+        let prefs = Rc::new(RefCell::new(PrefsState {
+            confirmed: table
+                .iter()
+                .map(|write| (write.key.clone(), write.value.clone()))
+                .collect(),
+            ui_preview,
+            ..PrefsState::default()
+        }));
+        let prefs_outbox = Rc::new(RefCell::new(Vec::new()));
+        Self::with_channel(engine, src, prefs, prefs_outbox)
+    }
+
+    /// The context construction around an existing prefs channel: every new
+    /// script session builds one, and a loaded world keeps the old one (its
+    /// table, pending rows and outbox are host state, not world state).
+    fn with_channel(
+        engine: Rc<RefCell<EngineWorld>>,
+        src: &str,
+        prefs: Rc<RefCell<PrefsState>>,
+        prefs_outbox: Rc<RefCell<Vec<PrefWrite>>>,
+    ) -> Self {
         let counters = Rc::new(ScriptCounters::default());
         let save = Rc::new(RefCell::new(SaveState {
             script_src: Some(Arc::from(src)),
-            ui_preview,
+            ui_preview: prefs.borrow().ui_preview,
             ..SaveState::default()
         }));
         let mut sim = Self {
@@ -367,6 +482,8 @@ impl AppSim {
             counters: Rc::clone(&counters),
             script_ms: 0.0,
             save: Rc::clone(&save),
+            prefs: Rc::clone(&prefs),
+            prefs_outbox: Rc::clone(&prefs_outbox),
             ui_removals: UiRemovals::default(),
             camera_from: None,
             camera_to: None,
@@ -392,6 +509,12 @@ impl AppSim {
         if let Err(err) = vm.bind_save(&sim.engine, Rc::clone(&save)) {
             sim.fuse
                 .record(format!("[colina] engine.save bind failed: {err:?}"));
+        }
+        if let Err(err) =
+            vm.bind_prefs(&sim.engine, Rc::clone(&prefs), Rc::clone(&sim.prefs_outbox))
+        {
+            sim.fuse
+                .record(format!("[colina] engine.prefs bind failed: {err:?}"));
         }
         if let Err(err) = vm.bind_positions(&sim.engine) {
             sim.fuse
@@ -455,17 +578,30 @@ impl AppSim {
         // the old queue) when the reload is refused.
         let previous_src = self.save.borrow().script_src.clone();
         let queued = self.save.borrow().requests.len();
+        // A new script's top level can `set` prefs while it evaluates; a
+        // refused reload must take those writes back, like the save queue.
+        let previous_pending = self.prefs.borrow().pending.clone();
+        let previous_outbox = self.prefs_outbox.borrow().clone();
         self.save.borrow_mut().script_src = Some(Arc::from(src));
-        let new_vm =
-            match Self::build_script_vm(&self.engine, src, was_lent, &self.counters, &self.save) {
-                Ok(vm) => vm,
-                Err(err) => {
-                    let mut save = self.save.borrow_mut();
-                    save.script_src = previous_src;
-                    save.requests.truncate(queued);
-                    return Err(err);
-                }
-            };
+        let new_vm = match Self::build_script_vm(
+            &self.engine,
+            src,
+            was_lent,
+            &self.counters,
+            &self.save,
+            &self.prefs,
+            &self.prefs_outbox,
+        ) {
+            Ok(vm) => vm,
+            Err(err) => {
+                let mut save = self.save.borrow_mut();
+                save.script_src = previous_src;
+                save.requests.truncate(queued);
+                self.prefs.borrow_mut().pending = previous_pending;
+                *self.prefs_outbox.borrow_mut() = previous_outbox;
+                return Err(err);
+            }
+        };
         if was_lent {
             self.detach_lent_columns();
         }
@@ -488,6 +624,8 @@ impl AppSim {
         was_lent: bool,
         counters: &Rc<ScriptCounters>,
         save: &Rc<RefCell<SaveState>>,
+        prefs: &Rc<RefCell<PrefsState>>,
+        prefs_outbox: &Rc<RefCell<Vec<PrefWrite>>>,
     ) -> Result<QuickJsVm, String> {
         let vm = QuickJsVm::new(Rc::clone(counters))
             .map_err(|err| format!("[colina] QuickJS runtime creation failed: {err:?}"))?;
@@ -495,6 +633,8 @@ impl AppSim {
             .map_err(|err| format!("[colina] engine.* bind failed: {err:?}"))?;
         vm.bind_save(engine, Rc::clone(save))
             .map_err(|err| format!("[colina] engine.save bind failed: {err:?}"))?;
+        vm.bind_prefs(engine, Rc::clone(prefs), Rc::clone(prefs_outbox))
+            .map_err(|err| format!("[colina] engine.prefs bind failed: {err:?}"))?;
         vm.bind_positions(engine)
             .map_err(|err| format!("[colina] engine.positions bind failed: {err:?}"))?;
         match vm.eval(src) {
@@ -537,6 +677,35 @@ impl AppSim {
     /// The host writes each `Store` and fetches bytes for each `Load`.
     pub fn take_save_requests(&mut self) -> Vec<SaveRequest> {
         std::mem::take(&mut self.save.borrow_mut().requests)
+    }
+
+    /// Take the prefs writes the script queued for the host since the last
+    /// call, oldest first. One row per key: a later `set` replaced the value
+    /// and kept the position. The host persists each row, then pushes the
+    /// confirmed table back with [`AppSim::set_prefs_table`].
+    pub fn take_prefs_requests(&mut self) -> Vec<PrefWrite> {
+        std::mem::take(&mut self.prefs_outbox.borrow_mut())
+    }
+
+    /// Replace the host-confirmed prefs table and drop the writes still
+    /// waiting for confirmation. The host is the authority: it pushes the
+    /// table after the requests it drained were persisted.
+    pub fn set_prefs_table(&mut self, table: &[PrefWrite]) {
+        let confirmed = table
+            .iter()
+            .map(|write| (write.key.clone(), write.value.clone()))
+            .collect();
+        let mut prefs = self.prefs.borrow_mut();
+        prefs.confirmed = confirmed;
+        prefs.pending.clear();
+    }
+
+    /// `engine.prefs.set` calls this session refused under
+    /// [`AppSim::resume_preview`], one count per call. Host-facing channel
+    /// state like the save refusals: it enters no world, the state hash or a
+    /// save body, and a non-preview session reports zero.
+    pub fn prefs_refusals(&self) -> u64 {
+        self.prefs.borrow().set_refusals
     }
 
     /// Save calls this session refused under [`AppSim::resume_preview`],
@@ -642,7 +811,16 @@ impl AppSim {
         if let Some(keys) = keys {
             loaded.world_mut().insert_resource(keys);
         }
-        let mut resumed = AppSim::resume(loaded, &src);
+        // A world swap keeps the prefs channel: the loaded script's first
+        // top level runs before the host could re-push its table, so the
+        // confirmed rows, the pending writes and the untouched outbox all
+        // travel into the new context.
+        let mut resumed = AppSim::resume_with_channel(
+            loaded,
+            &src,
+            Rc::clone(&self.prefs),
+            Rc::clone(&self.prefs_outbox),
+        );
         {
             let mut engine = resumed.engine.borrow_mut();
             let world = engine.world_mut();
