@@ -55,12 +55,18 @@ pub struct TextState {
     /// Glyphs the page has skipped since the process started (a cache key it
     /// was asked for and could not place); a running count, not this frame's.
     skipped: u32,
+    /// Code points this frame's layouts shaped without a glyph, in appearance
+    /// order and without repeats; cleared by [`Self::begin_frame`].
+    missing: Vec<u32>,
     /// The last panel-layer label the text stack laid out, reused every call.
     rich: RichLayout,
 }
 
 /// Most errors kept for the report; older ones are dropped.
 const MAX_ERRORS: usize = 8;
+
+/// Most missing code points kept for the report; later ones are dropped.
+const MAX_MISSING_GLYPHS: usize = 16;
 
 impl Default for TextState {
     fn default() -> Self {
@@ -80,6 +86,7 @@ impl TextState {
             uploaded: Vec::new(),
             errors: Vec::new(),
             skipped: 0,
+            missing: Vec::new(),
             rich: RichLayout::default(),
         }
     }
@@ -175,6 +182,7 @@ impl TextState {
     pub fn begin_frame(&mut self) {
         self.quads.clear();
         self.errors.clear();
+        self.missing.clear();
         self.atlas.begin_frame();
     }
 
@@ -194,6 +202,7 @@ impl TextState {
             labels,
             quads,
             errors,
+            missing,
             ..
         } = self;
         for (&id, label) in labels.iter() {
@@ -206,7 +215,10 @@ impl TextState {
                 label.tint,
                 (label.x, label.y),
             ) {
-                Ok(layout) => quads.extend_from_slice(&layout.quads),
+                Ok(layout) => {
+                    quads.extend_from_slice(&layout.quads);
+                    merge_missing(missing, &layout.missing);
+                }
                 Err(error) => record_error(errors, format!("label {id}: {error}")),
             }
         }
@@ -273,6 +285,7 @@ impl TextState {
                 .copied()
                 .unwrap_or(false)
                 .then(|| self.atlas.size()),
+            missing: self.missing.clone(),
             errors: self.errors.clone(),
         }
     }
@@ -322,11 +335,16 @@ impl UiText for TextState {
         // Disjoint fields: the shaping state and the page are borrowed while
         // the scratch is filled.
         let Self {
-            faces, atlas, rich, ..
+            faces,
+            atlas,
+            rich,
+            missing,
+            ..
         } = self;
         layout_rich(
             faces, atlas, face, &spans, &style, max_width, origin, scale, rich,
         )?;
+        merge_missing(missing, &rich.missing);
         out.glyphs
             .extend(rich.glyphs.drain(..).map(|glyph| PaintQuad {
                 rect: [glyph.x0, glyph.y0, glyph.x1, glyph.y1],
@@ -383,6 +401,19 @@ fn rich_style(text: &UiTextSpec<'_>) -> RichStyle {
     }
 }
 
+/// Keep the first [`MAX_MISSING_GLYPHS`] of `more` in `missing`, in
+/// appearance order and without repeats.
+fn merge_missing(missing: &mut Vec<u32>, more: &[u32]) {
+    for &codepoint in more {
+        if missing.len() >= MAX_MISSING_GLYPHS {
+            break;
+        }
+        if !missing.contains(&codepoint) {
+            missing.push(codepoint);
+        }
+    }
+}
+
 /// Keep the newest [`MAX_ERRORS`] messages; older ones drop.
 fn record_error(errors: &mut Vec<String>, message: String) {
     if errors.len() >= MAX_ERRORS {
@@ -421,7 +452,7 @@ fn check_px(px: f32) -> Result<(), String> {
 /// What the host reports about text: counts are JS numbers, `pages` how many
 /// glyph pages the renderer holds, `atlas` page 0's size once it is uploaded,
 /// `errors` this frame's layout failures, `skipped` the atlas's running skip
-/// count.
+/// count, `missing` the code points shaped without a glyph this frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextCounts {
     pub faces: u32,
@@ -431,6 +462,7 @@ pub struct TextCounts {
     pub skipped: u32,
     pub pages: u32,
     pub atlas: Option<(u32, u32)>,
+    pub missing: Vec<u32>,
     pub errors: Vec<String>,
 }
 
@@ -618,6 +650,78 @@ mod tests {
         assert!(
             state.counts().errors.is_empty(),
             "a new frame clears the previous frame's errors"
+        );
+    }
+
+    #[test]
+    fn a_world_label_reports_its_missing_code_points() {
+        let (mut state, face) = state_with_font();
+        state
+            .add_label(face, "H中".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        frame(&mut state, |_, _, _, _| Ok(())).expect("the frame runs");
+        assert_eq!(
+            state.counts().missing,
+            vec![0x4E2D],
+            "the CJK code point has no glyph in the fixture"
+        );
+    }
+
+    #[test]
+    fn a_panel_label_adds_its_missing_code_points_once() {
+        let (mut state, face) = state_with_font();
+        state
+            .add_label(face, "中".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        state.begin_frame();
+        state.layout_world();
+        let spans = [UiSpan::Text {
+            text: "中".to_owned(),
+            px: None,
+            color: None,
+        }];
+        state
+            .paint(
+                &spec(&spans, 14.0),
+                None,
+                (0.0, 0.0),
+                1.0,
+                UiTextOut {
+                    glyphs: &mut Vec::new(),
+                    icons: &mut Vec::new(),
+                },
+            )
+            .expect("the panel label paints");
+        state
+            .finish(|_, _, _, _| Ok(()))
+            .expect("the frame finishes");
+        assert_eq!(
+            state.counts().missing,
+            vec![0x4E2D],
+            "the world and panel misses share one entry"
+        );
+    }
+
+    #[test]
+    fn missing_code_points_are_capped_at_sixteen_and_clear_each_frame() {
+        let (mut state, face) = state_with_font();
+        let text: String = (0x4E00u32..0x4E14).filter_map(char::from_u32).collect();
+        state
+            .add_label(face, text, 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        frame(&mut state, |_, _, _, _| Ok(())).expect("the frame runs");
+        let expected: Vec<u32> = (0x4E00..0x4E10).collect();
+        assert_eq!(
+            state.counts().missing,
+            expected,
+            "twenty misses keep the first sixteen"
+        );
+
+        state.clear_labels();
+        frame(&mut state, |_, _, _, _| Ok(())).expect("an empty frame runs");
+        assert!(
+            state.counts().missing.is_empty(),
+            "a new frame starts without misses"
         );
     }
 

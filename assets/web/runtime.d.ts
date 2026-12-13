@@ -263,6 +263,19 @@ export interface ScriptStatus {
  *  trip. */
 export declare function createScriptWatch(): { poll(stats: ScriptStatus): ScriptEvent[] };
 
+/** One frame's `text_report()` readout: the codepoints laid out without a
+ *  glyph this frame, at most 16 and reset every frame. */
+export interface MissingGlyphReport {
+  missing?: number[];
+}
+
+/** Turns successive `text_report()` readouts into one red line per session:
+ *  `missing glyphs: U+56E7 U+9FA5`, ascending and uppercase; a codepoint is
+ *  reported once, and an absent or empty list answers null. */
+export declare function createMissingGlyphWatch(): {
+  poll(report: MissingGlyphReport | null | undefined): string | null;
+};
+
 /** The default save backend: slots live only while the page does. */
 export declare function createMemoryStorage(): SaveStorage;
 

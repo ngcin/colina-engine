@@ -117,6 +117,27 @@ fn paragraph_breaks_and_tabs_become_spaces() {
 }
 
 #[test]
+fn missing_glyphs_report_their_code_points_in_paragraph_order() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::new();
+    // The fixture covers Latin only: the CJK letter and the emoji shape as
+    // .notdef, the control character shapes as .notdef and is not listed, and
+    // the ideographic space is dropped by the shaper. The icon placeholder is
+    // not text at all.
+    let spans = [
+        text("A中", 16.0, [1.0; 4]),
+        RichSpan::Icon { size: 12.0 },
+        text("\u{1F600}\u{3000}\u{7}\tB", 16.0, [1.0; 4]),
+    ];
+    let out = layout(&mut faces, &mut atlas, face, &spans, &style(), None);
+    assert_eq!(
+        out.skipped, 3,
+        "the control character also shapes as .notdef"
+    );
+    assert_eq!(out.missing, vec![0x4E2D, 0x1F600]);
+}
+
+#[test]
 fn measure_agrees_with_layout_on_one_and_many_lines() {
     let (mut faces, face) = loaded();
     let spans = [text("alpha beta gamma delta", 16.0, [1.0; 4])];
