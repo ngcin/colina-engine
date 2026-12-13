@@ -11,24 +11,17 @@
 //! whenever a set is reported or played, so a fixed clip turns its segment
 //! green without reloading the set.
 
-use colina_asset::{loop_as_str, AssetIndex, ClipEntry, ClipLibrary, SetEntry, SetLibrary};
+use colina_asset::{
+    loop_as_str, rebuild_index_report, AssetIndex, ClipEntry, ClipLibrary, SetEntry, SetLibrary,
+    MAX_LOAD_BYTES, MAX_LOAD_ROWS,
+};
 use colina_engine::{AnimSetTable, AssetGuid, ClipTable, SpriteKeyTable};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-/// Rows one `load` call may hand over, for clips and for sets alike.
-const MAX_LOAD_ROWS: usize = 4096;
-/// Largest `load` payload, in bytes. A project of thousands of clips is far
-/// below it; the bound keeps a runaway payload from being parsed.
-const MAX_LOAD_BYTES: usize = 32 * 1024 * 1024;
 /// What a report answers when serialization itself fails.
 const REPORT_FALLBACK: &str = r#"{"clips":[],"errors":["clip report failed to serialize"]}"#;
 const SET_REPORT_FALLBACK: &str = r#"{"sets":[],"errors":["set report failed to serialize"]}"#;
-const INDEX_FALLBACK: &str = r#"{"assets":[],"errors":["asset index report failed to serialize"]}"#;
-
-fn asset_index_text(report: &AssetIndexReport<'_>) -> String {
-    serde_json::to_string(report).unwrap_or_else(|_| INDEX_FALLBACK.to_owned())
-}
 
 /// One clip of a [`ClipsReport`]: what the table holds for it, or why nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -268,39 +261,6 @@ fn kind_of(value: Option<&Value>) -> &'static str {
     }
 }
 
-/// One `rebuild_index` input row: a project-relative path and the `.meta`
-/// text found beside it.
-#[derive(Deserialize)]
-pub struct IndexEntryInput {
-    pub path: String,
-    pub meta: String,
-}
-
-#[derive(Serialize)]
-struct AtlasGridReport {
-    columns: u32,
-    rows: u32,
-    /// Names of the grid's cells, in cell order; empty for an unnamed grid.
-    names: Vec<String>,
-}
-
-/// One indexed asset as the asset browser consumes it.
-#[derive(Serialize)]
-struct AssetIndexRow<'a> {
-    path: &'a str,
-    guid: String,
-    kind: &'a str,
-    filter: Option<&'static str>,
-    atlas: Option<AtlasGridReport>,
-    pack: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct AssetIndexReport<'a> {
-    assets: Vec<AssetIndexRow<'a>>,
-    errors: Vec<String>,
-}
-
 /// The asset index a host rebuilt, with the clips and the animation sets it
 /// loaded and the sprite key table derived from the index.
 #[derive(Clone, Debug, Default)]
@@ -318,62 +278,16 @@ impl ClipState {
     /// malformed input or a payload over the byte or row cap is an error list,
     /// the kept index and key table stay as they were, and nothing throws.
     pub fn rebuild_index(&mut self, entries_json: &str) -> String {
-        let refused = |error: String| {
-            let report = AssetIndexReport {
-                assets: Vec::new(),
-                errors: vec![error],
-            };
-            asset_index_text(&report)
-        };
-        if entries_json.len() > MAX_LOAD_BYTES {
-            return refused(format!(
-                "asset index input is {} bytes (limit {MAX_LOAD_BYTES}); the kept index and key table stay",
-                entries_json.len()
-            ));
-        }
-        let entries: Vec<IndexEntryInput> = match serde_json::from_str(entries_json) {
-            Ok(entries) => entries,
-            Err(error) => {
-                return refused(format!("asset index input is not valid JSON: {error}"));
+        match rebuild_index_report(entries_json) {
+            Ok(report) => {
+                self.index = report.index;
+                self.sprite_keys = report.keys;
+                report.text
             }
-        };
-        if entries.len() > MAX_LOAD_ROWS {
-            return refused(format!(
-                "asset index input has {} rows (limit {MAX_LOAD_ROWS}); the kept index and key table stay",
-                entries.len()
-            ));
+            // A refused payload answers its report text and leaves the kept
+            // index and key table as they were.
+            Err(text) => text,
         }
-        let rebuild =
-            AssetIndex::rebuild(entries.into_iter().map(|entry| (entry.path, entry.meta)));
-        let keys = rebuild.index.sprite_keys();
-        let report = AssetIndexReport {
-            assets: rebuild
-                .index
-                .iter()
-                .map(|asset| {
-                    let import = asset.import.as_ref();
-                    AssetIndexRow {
-                        path: &asset.path,
-                        guid: asset.guid.to_string(),
-                        kind: &asset.kind,
-                        filter: import.map(|import| import.filter.as_str()),
-                        atlas: import
-                            .and_then(|import| import.atlas.as_ref())
-                            .map(|atlas| AtlasGridReport {
-                                columns: atlas.grid.columns,
-                                rows: atlas.grid.rows,
-                                names: atlas.names.clone(),
-                            }),
-                        pack: import.and_then(|import| import.pack.as_deref()),
-                    }
-                })
-                .collect(),
-            errors: rebuild.errors,
-        };
-        let text = asset_index_text(&report);
-        self.index = rebuild.index;
-        self.sprite_keys = keys;
-        text
     }
 
     /// Load every clip of the project at once: a JSON array of
@@ -1011,6 +925,40 @@ mod tests {
         let broken = json_of(&state.rebuild_index("not json"));
         assert_eq!(broken["errors"].as_array().map(Vec::len), Some(1));
         assert_eq!(state.sprite_keys(), keys);
+    }
+
+    #[test]
+    fn the_host_and_the_library_report_the_same_index_text() {
+        let payloads = [
+            index_payload(&sheet_meta(&["walk", "idle"])),
+            "not json".to_owned(),
+            json!([
+                {"path": "assets/a.png", "meta": "not json"},
+                {
+                    "path": "assets/b.png",
+                    "meta": write_meta(&AssetMeta::texture(
+                        AssetGuid::from_u128(3),
+                        TextureFilterSetting::Nearest,
+                    )),
+                },
+            ])
+            .to_string(),
+        ];
+        for payload in payloads {
+            let mut state = ClipState::default();
+            let host = state.rebuild_index(&payload);
+            match rebuild_index_report(&payload) {
+                Ok(report) => {
+                    assert_eq!(host, report.text, "one report text: {payload:.40}");
+                    assert_eq!(state.index, report.index);
+                    assert_eq!(state.sprite_keys(), report.keys);
+                }
+                Err(text) => {
+                    assert_eq!(host, text, "one refusal text: {payload:.40}");
+                    assert!(state.sprite_keys().is_empty());
+                }
+            }
+        }
     }
 
     #[test]

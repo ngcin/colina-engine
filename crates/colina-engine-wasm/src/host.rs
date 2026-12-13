@@ -19,8 +19,8 @@ use std::collections::VecDeque;
 
 use bevy_ecs::entity::Entity;
 use colina_asset::{
-    atlas_regions, bake_pack, encode_baked, import_png, new_guid, write_meta, AssetMeta, AtlasGrid,
-    BakedTexture, PackPng, TextureFilterSetting, TextureLibrary,
+    bake_pack_from, bake_texture, new_guid, write_meta, AssetMeta, BakedTexture, PackMemberInput,
+    TextureFilterSetting, TextureLibrary,
 };
 use colina_engine::component::ComponentRegistry;
 use colina_engine::components::Team;
@@ -465,15 +465,6 @@ struct TextReport {
     pages: u32,
     atlas: Option<TextAtlasReport>,
     errors: Vec<String>,
-}
-
-/// One `import_texture_pack` setting row, in image order.
-#[derive(serde::Deserialize)]
-struct TexturePackSettingInput {
-    guid: String,
-    filter: String,
-    columns: Option<u32>,
-    rows: Option<u32>,
 }
 
 /// Parse a GUID string from the JS side with English error text.
@@ -1287,30 +1278,7 @@ impl EngineHost {
         columns: Option<u32>,
         rows: Option<u32>,
     ) -> Result<Vec<u8>, JsValue> {
-        let filter =
-            TextureFilterSetting::parse(filter).map_err(|error| JsValue::from_str(&error))?;
-        let image = import_png(png).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let regions = match (columns, rows) {
-            (None, None) => Vec::new(),
-            (Some(columns), Some(rows)) => {
-                atlas_regions(image.width, image.height, AtlasGrid { columns, rows })
-                    .map_err(|error| JsValue::from_str(&error.to_string()))?
-            }
-            _ => {
-                return Err(JsValue::from_str(
-                    "atlas slicing needs both columns and rows (or neither)",
-                ))
-            }
-        };
-        let texture = BakedTexture {
-            width: image.width,
-            height: image.height,
-            filter,
-            rgba: image.rgba,
-            regions,
-            parts: Vec::new(),
-        };
-        encode_baked(&texture).map_err(|error| JsValue::from_str(&error.to_string()))
+        bake_texture(png, filter, columns, rows).map_err(|error| JsValue::from_str(&error))
     }
 
     /// Import several source PNGs into one baked atlas (the body of a
@@ -1325,42 +1293,14 @@ impl EngineHost {
         pngs: Vec<js_sys::Uint8Array>,
         settings_json: &str,
     ) -> Result<Vec<u8>, JsValue> {
-        let settings: Vec<TexturePackSettingInput> =
+        let settings: Vec<PackMemberInput> =
             serde_json::from_str(settings_json).map_err(|error| {
                 JsValue::from_str(&format!(
                     "texture pack settings are not valid JSON: {error}"
                 ))
             })?;
-        if pngs.len() != settings.len() {
-            return Err(JsValue::from_str(&format!(
-                "import_texture_pack got {} images and {} settings",
-                pngs.len(),
-                settings.len()
-            )));
-        }
         let bytes: Vec<Vec<u8>> = pngs.iter().map(js_sys::Uint8Array::to_vec).collect();
-        let mut sources = Vec::with_capacity(settings.len());
-        for (setting, png) in settings.iter().zip(&bytes) {
-            let guid = parse_guid(&setting.guid)?;
-            let filter = TextureFilterSetting::parse(&setting.filter)
-                .map_err(|error| JsValue::from_str(&error))?;
-            let grid = match (setting.columns, setting.rows) {
-                (None, None) => None,
-                (Some(columns), Some(rows)) => Some(AtlasGrid { columns, rows }),
-                _ => {
-                    return Err(JsValue::from_str(
-                        "atlas slicing needs both columns and rows (or neither)",
-                    ))
-                }
-            };
-            sources.push(PackPng {
-                guid,
-                png: png.as_slice(),
-                filter,
-                grid,
-            });
-        }
-        bake_pack(&sources).map_err(|error| JsValue::from_str(&error))
+        bake_pack_from(&settings, &bytes).map_err(|error| JsValue::from_str(&error))
     }
 
     /// Mark one asset as loading. The host application owns the IO: it calls

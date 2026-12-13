@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Determinism cross-host check: the five checked-in goldens must match
-# on every host profile below, bit for bit.
+# Determinism cross-host check: the checked-in goldens and baked fixtures must
+# match on every host profile below, bit for bit.
 #
 #   1. native (dev)      det_golden  — colina-engine/tests/det_golden.rs
 #   2. native (dev)      det_script  — colina-binding/tests/det_script.rs
@@ -13,6 +13,7 @@
 #   9. wasm   (release)  det_settle  — QuickJS clock import staged on NODE_PATH
 #  10. wasm   (release)  det_fuzz    — same staging as det_script
 #  11. wasm   (release)  det_audio   — same staging as det_script
+#  12. wasm   (release)  baked_bytes — colina-asset/tests/baked_bytes.rs
 #
 # Dependencies: the wasm32-unknown-unknown target and `wasm-bindgen-test-runner`
 # on PATH. The runner wiring itself lives in the local, untracked
@@ -101,5 +102,7 @@ step "wasm-node-release det_fuzz" \
   env NODE_PATH="$STAGE" cargo test --release --target wasm32-unknown-unknown -p colina-binding --test det_fuzz
 step "wasm-node-release det_audio" \
   cargo test --release --target wasm32-unknown-unknown -p colina-audio --test det_audio
+step "wasm-node-release baked_bytes" \
+  cargo test --release --target wasm32-unknown-unknown -p colina-asset --test baked_bytes
 
-echo "DET CHECK OK: native(dev) det_golden + det_script + det_settle + det_fuzz + det_audio, native(release) det_golden, wasm(Node) det_golden + det_script + det_settle + det_fuzz + det_audio == golden"
+echo "DET CHECK OK: native(dev) det_golden + det_script + det_settle + det_fuzz + det_audio, native(release) det_golden, wasm(Node) det_golden + det_script + det_settle + det_fuzz + det_audio + baked_bytes == goldens and baked fixtures"

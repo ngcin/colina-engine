@@ -10,6 +10,7 @@
 use colina_engine::AssetGuid;
 
 pub mod ani;
+pub mod bake;
 pub mod baked;
 pub mod clip;
 pub mod index;
@@ -23,6 +24,7 @@ pub use ani::{
     parse_set, write_set, AnimSet, SetEntry, SetError, SetLibrary, SetSegment, SetStatus,
     MAX_SET_PATH, MAX_SET_SEGMENTS, MAX_SET_TEXT_BYTES, SET_FORMAT, SET_VERSION,
 };
+pub use bake::{bake_pack_from, bake_texture, PackMemberInput};
 pub use baked::{
     decode_baked, encode_baked, BakedError, BakedTexture, TexturePart, TextureRegion,
     BLOCK_VERSION, MAX_PACK_PARTS, MAX_REGIONS, SINGLE_VERSION,
@@ -32,7 +34,10 @@ pub use clip::{
     ClipLibrary, ClipStatus, CLIP_FORMAT, CLIP_VERSION, MAX_CLIP_FPS, MAX_CLIP_FRAMES,
     MAX_CLIP_PATH, MAX_CLIP_TEXT_BYTES,
 };
-pub use index::{AssetIndex, IndexRebuild, IndexedAsset};
+pub use index::{
+    rebuild_index_report, AssetIndex, IndexEntryInput, IndexRebuild, IndexReport, IndexedAsset,
+    MAX_LOAD_BYTES, MAX_LOAD_ROWS,
+};
 pub use loader::{LoadState, TextureLibrary};
 pub use meta::{
     meta_path, parse_meta, validate_pack_name, validate_region_names, write_meta, AssetMeta,
