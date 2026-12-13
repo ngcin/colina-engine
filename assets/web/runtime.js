@@ -1,0 +1,1082 @@
+// Web embedding runtime: the only page-side implementation of the engine
+// host. A page gives it a canvas, the address of a build manifest and an
+// optional save backend; the runtime fetches the hand-off package, builds the
+// wasm host, installs the project, enters play and runs the frame loop.
+//
+// The module is plain ES modules with no dependencies and no build step. The
+// wasm glue is imported from `boot()`, so the pure helpers below can be
+// imported and tested in a process without a window or a DOM. Nothing at this
+// level reads `window`, `document` or the network.
+//
+// The manifest and the bytes it names are external data: a bad row is one red
+// line and is skipped, while the four things the page cannot live without
+// (manifest root fields, entry scene, script, font) end the boot with an
+// English error.
+
+/** Largest device pixel ratio the canvas backing store is sized to. */
+export const MAX_DPR = 2;
+
+/** A frame gap longer than this is a host suspend, not a slow frame. */
+export const SUSPEND_GAP_SECONDS = 1;
+
+/** Longest error bar kept in memory; the dropped count is shown separately. */
+export const ERROR_LINE_LIMIT = 256;
+
+/** Save slot range the script surface uses. */
+export const SAVE_SLOT_MIN = 1;
+export const SAVE_SLOT_MAX = 8;
+/** Longest save label in UTF-8 bytes. */
+export const SAVE_MAX_LABEL_BYTES = 64;
+/** One save body cap, the same 32 MiB the binary asset reads use. */
+export const SAVE_MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+const STATUS_MS = 500;
+
+// ---- pure helpers (no DOM, no wasm) ----
+
+/** A frame gap longer than one second is a suspend: the whole raw gap is
+ *  settled in one script callback and the frame draws at dt 0. A paused host
+ *  never settles, so a page left paused does not accrue offline time. */
+export function frameTiming(now, last, paused, rate) {
+  const raw = (now - last) / 1000;
+  if (raw > SUSPEND_GAP_SECONDS) {
+    return { dt: 0, settle: paused ? 0 : raw };
+  }
+  return { dt: Math.min(raw, 0.05) * rate, settle: 0 };
+}
+
+const PROTOCOL = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+/** One manifest `file` value. It must be a relative address: no protocol or
+ *  host, no backslash, no `..` segment after one decode, and no leading `/`.
+ *  A malformed escape rejects the path instead of escaping the check. */
+export function isSafeFileRef(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (PROTOCOL.test(value)) return false;
+  if (value.startsWith('//')) return false;
+  if (value.includes('\\')) return false;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    return false;
+  }
+  if (decoded.includes('\\')) return false;
+  if (decoded.startsWith('/')) return false;
+  if (decoded.startsWith('//')) return false;
+  if (decoded.split('/').includes('..')) return false;
+  return true;
+}
+
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function fileRow(row, field, errors) {
+  if (!isRecord(row)) {
+    errors.push(`manifest ${field}: missing or not an object`);
+    return null;
+  }
+  if (!isSafeFileRef(row.file)) {
+    errors.push(`manifest ${field}.file: not a safe relative path`);
+    return null;
+  }
+  return { file: row.file };
+}
+
+function rows(rowsValue, field, errors, validate) {
+  const out = [];
+  if (rowsValue === undefined) return out;
+  if (!Array.isArray(rowsValue)) {
+    errors.push(`manifest ${field}: not an array, skipped`);
+    return out;
+  }
+  rowsValue.forEach((row, index) => {
+    const kept = validate(row);
+    if (kept === null) {
+      errors.push(`manifest ${field}[${index}]: skipped, malformed row`);
+      return;
+    }
+    out.push(kept);
+  });
+  return out;
+}
+
+/** Validate and normalize one build manifest. The root fields and the entry
+ *  scene, script and font are fatal; every asset list row is checked alone,
+ *  so one bad row costs that row and nothing else. */
+export function validateManifest(raw) {
+  const errors = [];
+  if (!isRecord(raw)) {
+    return { ok: false, error: 'manifest: root must be a JSON object', errors };
+  }
+  const fatal = [];
+  if (raw.format !== 'colina') fatal.push('manifest format must be "colina"');
+  if (raw.kind !== 'web') fatal.push('manifest kind must be "web"');
+  if (raw.version !== 1) fatal.push('manifest version must be 1');
+  const entryScene = fileRow(raw.entryScene, 'entryScene', fatal);
+  const script = fileRow(raw.script, 'script', fatal);
+  const font = fileRow(raw.font, 'font', fatal);
+  if (fatal.length > 0) return { ok: false, error: fatal.join('; '), errors };
+
+  // Without a name there is no safe save space: two games on one origin
+  // would share their slot tables. The page still runs with saves off.
+  let project = null;
+  if (isRecord(raw.project) && isNonEmptyString(raw.project.name)) {
+    project = { name: raw.project.name };
+  } else {
+    errors.push('manifest project.name: missing or not a string, saves are disabled for this page');
+  }
+
+  const manifest = {
+    format: 'colina',
+    kind: 'web',
+    version: 1,
+    engine: typeof raw.engine === 'string' ? raw.engine : null,
+    project,
+    entryScene,
+    script,
+    font,
+    index: rows(raw.index, 'index', errors, (row) => {
+      if (!isRecord(row) || !isNonEmptyString(row.key) || typeof row.meta !== 'string') return null;
+      return { key: row.key, meta: row.meta };
+    }),
+    textures: rows(raw.textures, 'textures', errors, (row) => {
+      if (
+        !isRecord(row) ||
+        !isNonEmptyString(row.guid) ||
+        !isNonEmptyString(row.key) ||
+        !isSafeFileRef(row.file)
+      ) {
+        return null;
+      }
+      return { guid: row.guid, key: row.key, file: row.file };
+    }),
+    packs: rows(raw.packs, 'packs', errors, (row) => {
+      if (!isRecord(row) || !Array.isArray(row.guids) || row.guids.length === 0) return null;
+      if (!row.guids.every((guid) => isNonEmptyString(guid)) || !isSafeFileRef(row.file)) return null;
+      return { guids: [...row.guids], file: row.file };
+    }),
+    clips: rows(raw.clips, 'clips', errors, (row) => {
+      if (!isRecord(row) || !isNonEmptyString(row.key) || !isNonEmptyString(row.guid)) return null;
+      if (typeof row.text !== 'string') return null;
+      return { key: row.key, guid: row.guid, text: row.text };
+    }),
+    sets: rows(raw.sets, 'sets', errors, (row) => {
+      if (!isRecord(row) || !isNonEmptyString(row.key) || !isNonEmptyString(row.guid)) return null;
+      if (typeof row.text !== 'string') return null;
+      return { key: row.key, guid: row.guid, text: row.text };
+    }),
+    audio: rows(raw.audio, 'audio', errors, (row) => {
+      if (
+        !isRecord(row) ||
+        !isNonEmptyString(row.guid) ||
+        !isNonEmptyString(row.key) ||
+        !isSafeFileRef(row.file)
+      ) {
+        return null;
+      }
+      return { guid: row.guid, key: row.key, file: row.file };
+    }),
+  };
+  return { ok: true, manifest, errors };
+}
+
+/** Keys whose default scrolls or moves focus in the page. Only these take
+ *  `preventDefault`; the rest of the forwarded keys keep the browser default
+ *  (a refresh key must still refresh). */
+const PAGE_KEYS = new Set([
+  'Space',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'PageUp',
+  'PageDown',
+  'Home',
+  'End',
+  'Tab',
+]);
+
+/** What one key event does to the play script. A text field owns its keys; a
+ *  press with Meta or Ctrl belongs to the browser; a repeated press is not a
+ *  second press; a release is always forwarded so a key can never stick.
+ *  `typing` blocks both forwarding and the default, because the page's own
+ *  field must keep typing. */
+export function keyAction(down, metaKey, ctrlKey, repeat, typing, code) {
+  if (typing) return { forward: false, preventDefault: false };
+  if (!down) return { forward: true, preventDefault: false };
+  if (metaKey || ctrlKey) return { forward: false, preventDefault: false };
+  const pageKey = PAGE_KEYS.has(code);
+  if (repeat) return { forward: false, preventDefault: pageKey };
+  return { forward: true, preventDefault: pageKey };
+}
+
+/** True when the event target is a field that owns the keyboard. */
+function typingIn(target) {
+  if (!target || typeof target !== 'object') return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return target.isContentEditable === true;
+}
+
+/** One wheel event's vertical delta in logical pixels: line mode counts 16 px
+ *  a line, pixel mode passes through. */
+export function wheelDelta(deltaY, deltaMode) {
+  return deltaMode === 1 ? deltaY * 16 : deltaY;
+}
+
+/** Append one line to the capped error state. Past the limit the line is
+ *  dropped and only the dropped count grows; the state is never mutated. */
+export function appendError(state, line) {
+  const lines = Array.isArray(state?.lines) ? state.lines : [];
+  const dropped = Number.isInteger(state?.dropped) ? state.dropped : 0;
+  if (lines.length < ERROR_LINE_LIMIT) {
+    return { lines: [...lines, String(line)], dropped };
+  }
+  return { lines, dropped: dropped + 1 };
+}
+
+/** The probe surface is opt-in: only a page addressed with `?probe=1` gets
+ *  `window.__colina` and `window.__colinaRuntime`. */
+export function probeEnabled(search) {
+  if (typeof search !== 'string') return false;
+  return new URLSearchParams(search).get('probe') === '1';
+}
+
+/** The default save backend: it keeps slots only while the page lives. The
+ *  persistent backend replaces this factory; the interface is the same. */
+export function createMemoryStorage() {
+  /** @type {Map<number, { label: string, bytes: Uint8Array }>} */
+  const slots = new Map();
+  const table = () =>
+    [...slots.entries()]
+      .map(([slot, entry]) => ({ slot, label: entry.label }))
+      .sort((a, b) => a.slot - b.slot);
+  return {
+    async list() {
+      return { ok: true, slots: table() };
+    },
+    async read(slot) {
+      if (!Number.isInteger(slot) || slot < SAVE_SLOT_MIN || slot > SAVE_SLOT_MAX) {
+        return { ok: false, error: `save slot ${slot} is outside ${SAVE_SLOT_MIN}..${SAVE_SLOT_MAX}` };
+      }
+      const entry = slots.get(slot);
+      if (entry === undefined) return { ok: false, error: `save slot ${slot} is empty` };
+      return { ok: true, bytes: new Uint8Array(entry.bytes) };
+    },
+    async write(slot, label, bytes) {
+      if (!Number.isInteger(slot) || slot < SAVE_SLOT_MIN || slot > SAVE_SLOT_MAX) {
+        return { ok: false, error: `save slot ${slot} is outside ${SAVE_SLOT_MIN}..${SAVE_SLOT_MAX}` };
+      }
+      const text = typeof label === 'string' ? label : '';
+      if (new TextEncoder().encode(text).length > SAVE_MAX_LABEL_BYTES) {
+        return { ok: false, error: `save label is longer than ${SAVE_MAX_LABEL_BYTES} bytes` };
+      }
+      if (!(bytes instanceof Uint8Array)) {
+        return { ok: false, error: 'save body is not a byte array' };
+      }
+      if (bytes.length > SAVE_MAX_BODY_BYTES) {
+        return { ok: false, error: `save body is larger than ${SAVE_MAX_BODY_BYTES} bytes` };
+      }
+      slots.set(slot, { label: text, bytes: new Uint8Array(bytes) });
+      return { ok: true, slots: table() };
+    },
+  };
+}
+
+/** The save pump: one request in flight at a time, in drain order. A store
+ *  reports the confirmed table, a load hands its bytes to the engine, and a
+ *  failed backend call is one red line; the frame loop never waits on it. */
+export function createSavePump(storage, hooks) {
+  const queue = [];
+  let active = false;
+  const report = (line) => {
+    try {
+      hooks?.report?.(line);
+    } catch {
+      // a log sink that throws must not take the pump down
+    }
+  };
+  const failed = (reason) => (reason instanceof Error ? reason.message : String(reason));
+
+  async function deliverStore(request) {
+    if (!storage) {
+      report('save write failed: no save storage');
+      return;
+    }
+    let result;
+    try {
+      result = await storage.write(request.slot, request.label, request.bytes);
+    } catch (error) {
+      report(`save write failed: ${failed(error)}`);
+      return;
+    }
+    if (result && result.ok) {
+      try {
+        hooks?.slots?.(Array.isArray(result.slots) ? result.slots : []);
+      } catch (error) {
+        report(`save write failed: ${failed(error)}`);
+      }
+      return;
+    }
+    report(`save write failed: ${result && result.error ? result.error : 'storage refused the write'}`);
+  }
+
+  async function deliverLoad(request) {
+    if (!storage) {
+      report('save read failed: no save storage');
+      return;
+    }
+    let result;
+    try {
+      result = await storage.read(request.slot);
+    } catch (error) {
+      report(`save read failed: ${failed(error)}`);
+      return;
+    }
+    if (!result || !result.ok) {
+      report(`save read failed: ${result && result.error ? result.error : 'storage refused the read'}`);
+      return;
+    }
+    try {
+      // false = the engine refused the container; its red line is already in
+      // the script log
+      hooks?.deliver?.(request.slot, result.bytes);
+    } catch (error) {
+      report(`save read failed: ${failed(error)}`);
+    }
+  }
+
+  async function run(request) {
+    if (request.type === 'store') await deliverStore(request);
+    else await deliverLoad(request);
+  }
+
+  return {
+    /** Queue the host's drained requests, in drain order. */
+    push(requests) {
+      if (!Array.isArray(requests)) return;
+      for (const request of requests) {
+        if (!isRecord(request) || !Number.isInteger(request.slot)) continue;
+        if (request.type === 'store') {
+          if (typeof request.label !== 'string' || !(request.bytes instanceof Uint8Array)) continue;
+        } else if (request.type !== 'load') {
+          continue;
+        }
+        queue.push(request);
+      }
+    },
+    /** Start the next request when the one in flight finished. */
+    tick() {
+      if (active) return false;
+      const request = queue.shift();
+      if (request === undefined) return false;
+      active = true;
+      run(request)
+        .finally(() => {
+          active = false;
+        })
+        .catch((error) => {
+          // a throw outside the backend calls would otherwise become an
+          // unhandled rejection, which a page watcher counts as an exception
+          report(`save request failed: ${failed(error)}`);
+        });
+      return true;
+    },
+    /** A page gone: launch every request the host already handed over. The
+     *  one-at-a-time rule is for the frame loop; an unload cannot wait a
+     *  frame, so the whole queue starts now. */
+    flush() {
+      let started = 0;
+      while (queue.length > 0) {
+        const request = queue.shift();
+        if (request === undefined) break;
+        started += 1;
+        run(request).catch(() => {
+          // run reports its own failures; a rejected promise here would only
+          // surface as an unhandled rejection on unload
+        });
+      }
+      return started > 0;
+    },
+    /** Requests taken from the host but not started yet. */
+    pending() {
+      return queue.length + (active ? 1 : 0);
+    },
+  };
+}
+
+// ---- embedding ----
+
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function pageBase() {
+  if (typeof document !== 'undefined' && typeof document.baseURI === 'string') return document.baseURI;
+  if (typeof location !== 'undefined') return location.href;
+  return import.meta.url;
+}
+
+function directoryOf(url) {
+  return new URL('.', url);
+}
+
+function relativeBase(value, manifestUrl) {
+  let url = new URL(String(value), manifestUrl);
+  if (!url.href.endsWith('/')) url = new URL(`${url.href}/`);
+  return url;
+}
+
+function createErrorSink(log, onError) {
+  let state = { lines: [], dropped: 0 };
+  let element = null;
+  const sink = typeof document !== 'undefined' ? document : null;
+
+  const paint = () => {
+    if (!sink) return;
+    if (element === null) {
+      element = sink.getElementById('colina-error');
+      if (!element) {
+        element = sink.createElement('pre');
+        element.id = 'colina-error';
+        if (sink.body) sink.body.appendChild(element);
+      }
+      if (element) element.style.display = 'block';
+    }
+    if (!element) return;
+    const dropped = state.dropped > 0 ? `\n${state.dropped} more line(s) dropped` : '';
+    element.textContent = state.lines.join('\n') + dropped;
+  };
+
+  const emit = (line) => {
+    const text = typeof line === 'string' ? line : String(line);
+    try {
+      log?.(text);
+    } catch {
+      // a log sink that throws must not take the page down
+    }
+    return text;
+  };
+
+  return {
+    error(line) {
+      state = appendError(state, line);
+      paint();
+      const text = emit(line);
+      try {
+        onError?.(text);
+      } catch {
+        // a status sink that throws must not take the page down
+      }
+      // console.error is the red line the page visitor sees in DevTools too
+      if (typeof console !== 'undefined') console.error(text);
+    },
+    info(line) {
+      if (typeof console !== 'undefined') console.log(emit(line));
+    },
+  };
+}
+
+async function fetchBytes(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function fetchText(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+  return response.text();
+}
+
+/** Build the host, install the manifest, enter play and start the frame loop.
+ *  Resolves once the session runs; a fatal step rejects after writing its red
+ *  line into the page. */
+export async function boot(options) {
+  if (!isRecord(options)) throw new Error('boot: an options object is required');
+  const { canvas, manifest, base, storage, log } = options;
+  if (!canvas || typeof canvas.getBoundingClientRect !== 'function') {
+    throw new Error('boot: a canvas element is required');
+  }
+  if (manifest === undefined || manifest === null || manifest === '') {
+    throw new Error('boot: a manifest address is required');
+  }
+
+  const status = { state: 'booting', playing: false, frames: 0, fps: 0, error: null };
+  const reporter = createErrorSink(log, (text) => {
+    status.error = text;
+  });
+  const fail = (detail) => {
+    const text = `boot failed: ${detail}`;
+    status.state = 'failed';
+    reporter.error(text);
+    throw new Error(text);
+  };
+
+  // 1. The manifest: root fields and the three files the page needs.
+  const manifestUrl = new URL(String(manifest), pageBase());
+  let manifestText;
+  try {
+    manifestText = await fetchText(manifestUrl);
+  } catch (error) {
+    return fail(`manifest read failed: ${messageOf(error)}`);
+  }
+  let rawManifest;
+  try {
+    rawManifest = JSON.parse(manifestText);
+  } catch (error) {
+    return fail(`manifest is not valid JSON: ${messageOf(error)}`);
+  }
+  const checked = validateManifest(rawManifest);
+  if (checked.ok === false) return fail(checked.error);
+  for (const line of checked.errors) reporter.error(line);
+  const build = checked.manifest;
+  const baseUrl = base === undefined || base === null ? directoryOf(manifestUrl) : relativeBase(base, manifestUrl);
+
+  // 2. The glue and the host. The glue finds its wasm beside itself.
+  let host = null;
+  let glueUrl;
+  try {
+    glueUrl = new URL('../colina_engine_wasm.js', import.meta.url);
+    const glue = await import(glueUrl.href);
+    await glue.default({ module_or_path: new URL('./colina_engine_wasm_bg.wasm', glueUrl) });
+    const ratio = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, MAX_DPR);
+    const width = Math.round(canvas.clientWidth * ratio);
+    const height = Math.round(canvas.clientHeight * ratio);
+    if (width > 0 && height > 0) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    host = await glue.create_host(canvas, canvas.width, canvas.height);
+  } catch (error) {
+    return fail(`host creation failed (WebGPU, then WebGL2): ${messageOf(error)}`);
+  }
+
+  // 3. The font: labels wait for it, the page does not.
+  try {
+    host.load_font(await fetchBytes(new URL(build.font.file, baseUrl)));
+  } catch (error) {
+    reporter.error(`font load failed: ${messageOf(error)}`);
+  }
+
+  // 4. The asset index: the same Rust parser the host uses everywhere.
+  try {
+    const text = host.rebuild_asset_index(
+      JSON.stringify(build.index.map((row) => ({ path: row.key, meta: row.meta }))),
+    );
+    const report = JSON.parse(text);
+    if (Array.isArray(report?.errors)) {
+      for (const line of report.errors) reporter.error(`asset index: ${line}`);
+    }
+  } catch (error) {
+    reporter.error(`asset index failed: ${messageOf(error)}`);
+  }
+
+  // 5. Textures, one file at a time. A failed row lands in the host's failed
+  //    list (the white default stays bound) and the boot continues.
+  for (const row of build.textures) {
+    try {
+      host.begin_texture_load(row.guid);
+    } catch (error) {
+      reporter.error(`texture ${row.key}: ${messageOf(error)}`);
+      continue;
+    }
+    let bytes;
+    try {
+      bytes = await fetchBytes(new URL(row.file, baseUrl));
+    } catch (error) {
+      const reason = `read failed: ${messageOf(error)}`;
+      try {
+        host.fail_texture_load(row.guid, reason);
+      } catch {
+        // the host may already have refused the guid
+      }
+      reporter.error(`texture ${row.key}: ${reason}`);
+      continue;
+    }
+    try {
+      host.finish_texture_load(row.guid, bytes);
+    } catch (error) {
+      reporter.error(`texture ${row.key}: ${messageOf(error)}`);
+    }
+  }
+  for (const pack of build.packs) {
+    try {
+      host.begin_texture_pack_load(pack.guids);
+    } catch (error) {
+      reporter.error(`texture pack ${pack.file}: ${messageOf(error)}`);
+      continue;
+    }
+    let bytes;
+    try {
+      bytes = await fetchBytes(new URL(pack.file, baseUrl));
+    } catch (error) {
+      const reason = `read failed: ${messageOf(error)}`;
+      try {
+        host.fail_texture_pack_load(pack.guids, reason);
+      } catch {
+        // the host may already have refused the group
+      }
+      reporter.error(`texture pack ${pack.file}: ${reason}`);
+      continue;
+    }
+    try {
+      host.finish_texture_pack_load(pack.guids, bytes);
+    } catch (error) {
+      reporter.error(`texture pack ${pack.file}: ${messageOf(error)}`);
+    }
+  }
+
+  // 6. Clips and animation sets: inline text, keyed by the logical path.
+  try {
+    const text = host.load_clips(
+      JSON.stringify(build.clips.map((row) => ({ path: row.key, guid: row.guid, text: row.text }))),
+    );
+    const report = JSON.parse(text);
+    if (Array.isArray(report?.errors)) {
+      for (const line of report.errors) reporter.error(`clips: ${line}`);
+    }
+  } catch (error) {
+    reporter.error(`clips failed: ${messageOf(error)}`);
+  }
+  try {
+    const text = host.load_sets(
+      JSON.stringify(build.sets.map((row) => ({ path: row.key, guid: row.guid, text: row.text }))),
+    );
+    const report = JSON.parse(text);
+    if (Array.isArray(report?.errors)) {
+      for (const line of report.errors) reporter.error(`sets: ${line}`);
+    }
+  } catch (error) {
+    reporter.error(`sets failed: ${messageOf(error)}`);
+  }
+
+  // 7. The audio index, then one decode per file. A gitignored or missing
+  //    clip is that row's red line, not a stopped page.
+  try {
+    const text = host.set_audio_index(
+      JSON.stringify(build.audio.map((row) => ({ guid: row.guid, path: row.key }))),
+    );
+    const report = JSON.parse(text);
+    if (Array.isArray(report?.errors)) {
+      for (const line of report.errors) reporter.error(`audio index: ${line}`);
+    }
+  } catch (error) {
+    reporter.error(`audio index failed: ${messageOf(error)}`);
+  }
+  for (const row of build.audio) {
+    let bytes;
+    try {
+      bytes = await fetchBytes(new URL(row.file, baseUrl));
+    } catch (error) {
+      reporter.error(`audio ${row.key}: read failed: ${messageOf(error)}`);
+      continue;
+    }
+    try {
+      host.load_audio(row.guid, bytes);
+    } catch (error) {
+      reporter.error(`audio ${row.key}: ${messageOf(error)}`);
+    }
+  }
+
+  // 8. The entry scene. Without it there is nothing to play.
+  let sceneText;
+  try {
+    sceneText = await fetchText(new URL(build.entryScene.file, baseUrl));
+  } catch (error) {
+    return fail(`entry scene read failed: ${messageOf(error)}`);
+  }
+  try {
+    const report = JSON.parse(host.load_scene(sceneText));
+    if (!report || report.ok !== true) {
+      return fail(`entry scene rejected: ${report && report.error ? report.error : 'unknown error'}`);
+    }
+    if (Array.isArray(report.warnings)) {
+      for (const line of report.warnings) reporter.error(`entry scene: ${line}`);
+    }
+  } catch (error) {
+    return fail(`entry scene failed: ${messageOf(error)}`);
+  }
+
+  // 9. The project script. The host validates it in a sandbox.
+  let scriptText;
+  try {
+    scriptText = await fetchText(new URL(build.script.file, baseUrl));
+  } catch (error) {
+    return fail(`script read failed: ${messageOf(error)}`);
+  }
+  try {
+    host.set_script(scriptText);
+  } catch (error) {
+    return fail(`script rejected: ${messageOf(error)}`);
+  }
+
+  // 10. The save slot table. No backend is an empty table, not a stopped
+  //     page; the runtime keeps it in memory by default. A manifest without a
+  //     project name has no save space, so its factory is never called.
+  let saveStorage = null;
+  if (build.project !== null) {
+    const factory = typeof storage === 'function' ? storage : createMemoryStorage;
+    try {
+      saveStorage = factory(build.project);
+    } catch (error) {
+      reporter.error(`save storage failed: ${messageOf(error)}`);
+    }
+  }
+  if (saveStorage !== null && saveStorage !== undefined) {
+    try {
+      const result = await saveStorage.list();
+      if (result && result.ok) host.sync_save_slots(Array.isArray(result.slots) ? result.slots : []);
+      else reporter.error(`save list failed: ${result && result.error ? result.error : 'storage refused the read'}`);
+    } catch (error) {
+      reporter.error(`save list failed: ${messageOf(error)}`);
+    }
+  }
+
+  // 11. Enter play and start the loop. The page has no authoring state, so
+  //     there is no way back out and no stop control.
+  try {
+    const report = JSON.parse(host.enter_play(false));
+    if (!report || report.ok !== true) {
+      return fail(`play entry rejected: ${report && report.error ? report.error : 'unknown error'}`);
+    }
+    if (Array.isArray(report.warnings)) {
+      for (const line of report.warnings) reporter.error(`play entry: ${line}`);
+    }
+  } catch (error) {
+    return fail(`play entry failed: ${messageOf(error)}`);
+  }
+
+  const pump = createSavePump(saveStorage, {
+    slots: (slots) => host.sync_save_slots(slots),
+    deliver: (slot, bytes) => host.deliver_save_bytes(slot, bytes),
+    report: (line) => reporter.error(line),
+  });
+
+  // ---- layout ----
+
+  let dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, MAX_DPR);
+  let uiScale = 0;
+
+  const layout = () => {
+    const ratio = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, MAX_DPR);
+    dpr = ratio;
+    if (ratio !== uiScale) {
+      uiScale = ratio;
+      try {
+        host.set_ui_scale(ratio);
+      } catch (error) {
+        reporter.error(`ui scale failed: ${messageOf(error)}`);
+      }
+    }
+    const width = Math.round(canvas.clientWidth * ratio);
+    const height = Math.round(canvas.clientHeight * ratio);
+    if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
+      canvas.width = width;
+      canvas.height = height;
+      try {
+        host.resize(width, height);
+      } catch (error) {
+        reporter.error(`resize failed: ${messageOf(error)}`);
+      }
+    }
+  };
+
+  // ---- input ----
+
+  const uiPoint = (event) => {
+    const rect = canvas.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  };
+
+  /** Mirror the pointer's world point into the script's input state. The
+   *  surface point is a backing-store pixel; a point in a letterbox bar
+   *  clears it. */
+  const forwardPointerWorld = (clientX, clientY) => {
+    let world = null;
+    try {
+      const rect = canvas.getBoundingClientRect();
+      world = host.screen_to_world(
+        (clientX - rect.left) * dpr,
+        (clientY - rect.top) * dpr,
+        canvas.width,
+        canvas.height,
+      );
+    } catch {
+      world = null;
+    }
+    if (
+      Array.isArray(world) &&
+      world.length >= 2 &&
+      Number.isFinite(world[0]) &&
+      Number.isFinite(world[1])
+    ) {
+      host.set_pointer_world(world[0], world[1]);
+    } else {
+      host.clear_pointer();
+    }
+  };
+
+  let uiPressed = false;
+
+  const onPointerDown = (event) => {
+    if (event.button !== 0) return;
+    forwardPointerWorld(event.clientX, event.clientY);
+    const point = uiPoint(event);
+    let taken = false;
+    try {
+      taken = host.ui_pointer_down(point.x, point.y);
+    } catch (error) {
+      reporter.error(`pointer down failed: ${messageOf(error)}`);
+    }
+    if (!taken) return;
+    uiPressed = true;
+    try {
+      canvas.setPointerCapture(event.pointerId);
+    } catch {
+      // a pointer that already left the canvas cannot be captured
+    }
+    event.preventDefault();
+  };
+
+  const onPointerMove = (event) => {
+    const point = uiPoint(event);
+    try {
+      host.ui_pointer_move(point.x, point.y);
+    } catch (error) {
+      reporter.error(`pointer move failed: ${messageOf(error)}`);
+    }
+    forwardPointerWorld(event.clientX, event.clientY);
+  };
+
+  const onPointerUp = (event) => {
+    if (!uiPressed) return;
+    uiPressed = false;
+    const point = uiPoint(event);
+    try {
+      host.ui_pointer_up(point.x, point.y);
+    } catch (error) {
+      reporter.error(`pointer up failed: ${messageOf(error)}`);
+    }
+    try {
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    } catch {
+      // released already (page hide, lost pointer)
+    }
+  };
+
+  const onPointerCancel = (event) => {
+    if (uiPressed) {
+      uiPressed = false;
+      try {
+        host.ui_pointer_cancel();
+      } catch (error) {
+        reporter.error(`pointer cancel failed: ${messageOf(error)}`);
+      }
+      try {
+        if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      } catch {
+        // released already
+      }
+    }
+    try {
+      host.clear_pointer();
+    } catch {
+      // the host is down; nothing to clear
+    }
+  };
+
+  const onPointerLeave = () => {
+    if (!uiPressed) {
+      try {
+        host.ui_pointer_leave();
+      } catch (error) {
+        reporter.error(`pointer leave failed: ${messageOf(error)}`);
+      }
+    }
+    try {
+      host.clear_pointer();
+    } catch {
+      // the host is down; nothing to clear
+    }
+  };
+
+  const onWheel = (event) => {
+    const point = uiPoint(event);
+    const dy = wheelDelta(event.deltaY, event.deltaMode);
+    let taken = false;
+    try {
+      taken = host.ui_wheel(point.x, point.y, dy);
+    } catch (error) {
+      reporter.error(`wheel failed: ${messageOf(error)}`);
+    }
+    if (taken) event.preventDefault();
+  };
+
+  const onKeyDown = (event) => {
+    const action = keyAction(
+      true,
+      event.metaKey,
+      event.ctrlKey,
+      event.repeat,
+      typingIn(event.target),
+      event.code,
+    );
+    if (action.preventDefault) event.preventDefault();
+    if (!action.forward) return;
+    try {
+      host.set_key(event.code, true);
+    } catch (error) {
+      reporter.error(`key down failed: ${messageOf(error)}`);
+    }
+  };
+
+  const onKeyUp = (event) => {
+    const action = keyAction(
+      false,
+      event.metaKey,
+      event.ctrlKey,
+      event.repeat,
+      typingIn(event.target),
+      event.code,
+    );
+    if (!action.forward) return;
+    try {
+      host.set_key(event.code, false);
+    } catch (error) {
+      reporter.error(`key up failed: ${messageOf(error)}`);
+    }
+  };
+
+  const clearKeys = () => {
+    try {
+      host.clear_keys();
+    } catch {
+      // the host is down; no keys to release
+    }
+  };
+
+  const flushSaves = () => {
+    try {
+      pump.push(host.drain_save_requests());
+    } catch (error) {
+      reporter.error(`save drain failed: ${messageOf(error)}`);
+    }
+    pump.flush();
+  };
+
+  const onBlur = () => clearKeys();
+  const onVisibility = () => {
+    if (document.visibilityState !== 'hidden') return;
+    clearKeys();
+    flushSaves();
+  };
+  const onPageHide = () => {
+    clearKeys();
+    flushSaves();
+  };
+
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerCancel);
+  canvas.addEventListener('pointerleave', onPointerLeave);
+  canvas.addEventListener('wheel', onWheel, { passive: false });
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('pagehide', onPageHide);
+  document.addEventListener('visibilitychange', onVisibility);
+
+  // ---- frame loop ----
+
+  let raf = 0;
+  let last = performance.now();
+  let fpsAt = last;
+  let frameCount = 0;
+  let fpsFrames = 0;
+  let fps = 0;
+  let disposed = false;
+
+  const frame = (now) => {
+    if (disposed) return;
+    const timing = frameTiming(now, last, false, 1);
+    last = now;
+    layout();
+    try {
+      if (timing.settle > 0) host.settle_suspended(timing.settle);
+      host.frame(timing.dt);
+      for (const line of host.drain_logs()) reporter.info(line);
+      pump.push(host.drain_save_requests());
+      pump.tick();
+    } catch (error) {
+      // the host reports a render failure once and keeps going; the loop
+      // must survive a lost surface around a resize
+      reporter.error(`frame failed: ${messageOf(error)}`);
+    }
+    frameCount += 1;
+    fpsFrames += 1;
+    status.frames = frameCount;
+    if (now - fpsAt >= STATUS_MS) {
+      fps = (fpsFrames * 1000) / (now - fpsAt);
+      fpsFrames = 0;
+      fpsAt = now;
+      status.fps = fps;
+      try {
+        const stats = host.stats();
+        if (stats && typeof stats.playing === 'boolean') status.playing = stats.playing;
+      } catch {
+        // a stats readout is display data, never a stopped loop
+      }
+    }
+    raf = requestAnimationFrame(frame);
+  };
+
+  const runtime = {
+    host: null,
+    status,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      status.state = 'disposed';
+      if (raf !== 0) cancelAnimationFrame(raf);
+      raf = 0;
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('wheel', onWheel);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearKeys();
+      flushSaves();
+      // The host object is left to the wasm-bindgen finalizer: a save write
+      // already in flight may still call back into it, and a freed pointer
+      // would turn that callback into an error. The page is going away.
+    },
+  };
+
+  // The raw host and the runtime object are tooling surface: off unless the
+  // page address asked for them.
+  if (probeEnabled(window.location.search)) {
+    runtime.host = host;
+    window.__colina = host;
+    window.__colinaRuntime = runtime;
+  }
+
+  layout();
+  status.state = 'running';
+  status.playing = true;
+  raf = requestAnimationFrame(frame);
+  return runtime;
+}

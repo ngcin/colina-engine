@@ -23,6 +23,9 @@
 #   golden/det_script_golden.txt      crates/colina-binding/tests/fixtures
 #   types/*.d.ts                      crates/colina-engine/bindings (generated payload types)
 #   schema/host_payloads.schema.json  crates/colina-engine/schema (generated payload schema)
+#   web/runtime.js                    assets/web/runtime.js (page embedding module)
+#   web/runtime.d.ts                  assets/web/runtime.d.ts (its hand-written types)
+#   web/index.html                    assets/web/index.html (page template)
 #   manifest.txt                      engine commit, dirty flag, build profile
 #
 # Apple clang has no wasm backend, so the quickjs C sources are compiled through
@@ -113,6 +116,14 @@ for source in "$ROOT"/crates/colina-engine/bindings/*.d.ts; do
 done
 cp "$ROOT/crates/colina-engine/schema/host_payloads.schema.json" "$STAGE/schema/"
 
+# The page-side runtime is plain ES modules, shipped as source: a page reads
+# these three files as they are, and the runtime finds the glue one directory
+# up from itself.
+mkdir -p "$STAGE/web"
+cp "$ROOT/assets/web/runtime.js" "$STAGE/web/"
+cp "$ROOT/assets/web/runtime.d.ts" "$STAGE/web/"
+cp "$ROOT/assets/web/index.html" "$STAGE/web/"
+
 commit="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
   tree="dirty"
@@ -129,6 +140,7 @@ FILES=(
   "$BIN"_bg.wasm "$BIN.js" "$BIN.d.ts" "$BIN"_bg.wasm.d.ts env.js
   golden/det_golden.txt golden/det_script_golden.txt manifest.txt
   schema/host_payloads.schema.json "${TYPE_FILES[@]}"
+  web/runtime.js web/runtime.d.ts web/index.html
 )
 for f in "${FILES[@]}"; do
   [ -f "$STAGE/$f" ] || { echo "error: package is missing $f" >&2; exit 1; }
@@ -136,11 +148,11 @@ done
 
 # Publish: replace only the files this script owns; a neighbour in a shared
 # output directory survives.
-mkdir -p "$OUT/golden" "$OUT/types" "$OUT/schema"
+mkdir -p "$OUT/golden" "$OUT/types" "$OUT/schema" "$OUT/web"
 for f in "${FILES[@]}"; do
   cp "$STAGE/$f" "$OUT/$f"
 done
 
 echo
 echo "wasm package ($MODE) -> $OUT"
-ls -lh "$OUT" "$OUT/golden" "$OUT/types" "$OUT/schema"
+ls -lh "$OUT" "$OUT/golden" "$OUT/types" "$OUT/schema" "$OUT/web"
