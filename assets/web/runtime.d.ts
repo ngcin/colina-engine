@@ -138,8 +138,8 @@ export interface BootOptions {
   /** Prefix for every `file` in the manifest; defaults to the manifest's
    *  directory. A trailing slash is added when missing. */
   base?: string | URL;
-  /** Save backend factory; defaults to an in-memory backend that forgets on
-   *  page unload. */
+  /** Save backend factory; defaults to the IndexedDB backend, which keeps the
+   *  slots across page loads. */
   storage?: SaveStorageFactory;
   /** Every script log line and red line, as written to the page. */
   log?: (line: string) => void;
@@ -176,6 +176,12 @@ export declare const SAVE_SLOT_MAX: 8;
 export declare const SAVE_MAX_LABEL_BYTES: 64;
 /** One save body cap in bytes. */
 export declare const SAVE_MAX_BODY_BYTES: number;
+
+/** IndexedDB layout of the page's save space. */
+export declare const SAVE_DB_NAME: 'colina-saves';
+export declare const SAVE_DB_VERSION: 1;
+export declare const SAVE_STORE_LABELS: 'labels';
+export declare const SAVE_STORE_SAVES: 'saves';
 
 export interface FrameTiming {
   /** Seconds handed to `frame`; 0 on a suspend frame. */
@@ -233,8 +239,49 @@ export declare function appendError(state: ErrorState, line: string): ErrorState
 /** True only for a page address carrying `?probe=1`. */
 export declare function probeEnabled(search: string): boolean;
 
+/** True for a script log line that is a red line: an `engine.*` API refusal, a
+ *  failed save load/write/read, or a `call_script:` note. */
+export declare function engineErrorLine(line: string): boolean;
+
+export type ScriptEvent =
+  | { kind: 'error'; count: number; text: string }
+  | { kind: 'fuse'; count: number };
+
+/** The page error-bar text of one script event. */
+export declare function scriptEventText(ev: ScriptEvent): string;
+
+/** The raw host statistics fields the script watcher reads, as the wasm
+ *  `stats()` object serializes them. */
+export interface ScriptStatus {
+  script_errors: number;
+  fuse_tripped: boolean;
+  script_error: string | null;
+}
+
+/** Turns successive 2 Hz stats readouts into script events: an error when the
+ *  (count, message) pair changed and a message is present, the fuse once per
+ *  trip. */
+export declare function createScriptWatch(): { poll(stats: ScriptStatus): ScriptEvent[] };
+
 /** The default save backend: slots live only while the page does. */
 export declare function createMemoryStorage(): SaveStorage;
+
+/** The persistent save backend: two IndexedDB object stores keyed by
+ *  `[project.name, slot]`. Every call resolves to a result object and never
+ *  rejects; a database that cannot be opened becomes one
+ *  `storage unavailable:` result per call and is retried on the next one. */
+export declare function createIndexedDbStorage(
+  project: ManifestProject,
+  onError?: (line: string) => void,
+): SaveStorage;
+
+/** The boot-time factory step: a manifest without a project never calls
+ *  `factory`; a throwing factory is one `save storage failed:` line and null. */
+export declare function resolveSaveStorage(
+  project: ManifestProject | null,
+  factory: SaveStorageFactory | null | undefined,
+  onError?: (line: string) => void,
+): SaveStorage | null;
 
 /** One request in flight at a time, in drain order; backend failures become
  *  red lines and never block the frame loop. */
