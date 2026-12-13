@@ -10,6 +10,10 @@ publish.workspace = true
 name = "colina_asset"
 path = "src/lib.rs"
 
+[[bin]]
+name = "colina-bake"
+path = "src/bin/colina-bake.rs"
+
 [dependencies]
 colina-engine = { path = "../colina-engine" }
 colina-save = { path = "../colina-save" }
@@ -24,3 +28,8 @@ uuid = { workspace = true, features = ["v7"] }
 # dependencies to that target, so the native closure stays wasm-free).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { workspace = true, features = ["v7", "js"] }
+
+# The check side of the cross-host bake fixtures: the same integration test
+# runs under the Node test runner on wasm32.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

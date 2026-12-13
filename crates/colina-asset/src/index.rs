@@ -8,8 +8,17 @@
 use std::collections::BTreeMap;
 
 use colina_engine::{AssetGuid, SpriteKeyTable};
+use serde::{Deserialize, Serialize};
 
 use crate::meta::{parse_meta, TextureImportSettings, KIND_TEXTURE};
+
+/// Rows one index rebuild may accept. A project of thousands of assets is far
+/// below it; the bound keeps a runaway payload from being parsed.
+pub const MAX_LOAD_ROWS: usize = 4096;
+/// Largest index payload, in bytes.
+pub const MAX_LOAD_BYTES: usize = 32 * 1024 * 1024;
+/// What a report answers when serialization itself fails.
+const INDEX_FALLBACK: &str = r#"{"assets":[],"errors":["asset index report failed to serialize"]}"#;
 
 /// One indexed asset.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +43,123 @@ pub struct AssetIndex {
 pub struct IndexRebuild {
     pub index: AssetIndex,
     pub errors: Vec<String>,
+}
+
+/// One `rebuild_index` input row: a project-relative path and the `.meta`
+/// text found beside it.
+#[derive(Deserialize)]
+pub struct IndexEntryInput {
+    pub path: String,
+    pub meta: String,
+}
+
+#[derive(Serialize)]
+struct AtlasGridReport {
+    columns: u32,
+    rows: u32,
+    /// Names of the grid's cells, in cell order; empty for an unnamed grid.
+    names: Vec<String>,
+}
+
+/// One indexed asset as the asset browser consumes it.
+#[derive(Serialize)]
+struct AssetIndexRow<'a> {
+    path: &'a str,
+    guid: String,
+    kind: &'a str,
+    filter: Option<&'static str>,
+    atlas: Option<AtlasGridReport>,
+    pack: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AssetIndexReport<'a> {
+    assets: Vec<AssetIndexRow<'a>>,
+    errors: &'a [String],
+}
+
+fn asset_index_text(report: &AssetIndexReport<'_>) -> String {
+    serde_json::to_string(report).unwrap_or_else(|_| INDEX_FALLBACK.to_owned())
+}
+
+/// A rebuilt index as a host keeps it: the index, the sprite key table derived
+/// from it, the report text and the report's error lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexReport {
+    pub index: AssetIndex,
+    pub keys: SpriteKeyTable,
+    pub text: String,
+    pub errors: Vec<String>,
+}
+
+/// Rebuild an index from a `[{path, meta}]` JSON payload and serialize the
+/// report `{assets:[{path,guid,kind,filter,atlas:{columns,rows,names},pack}],errors:[…]}`.
+///
+/// A payload over the byte or row cap, or one that is not a JSON array of
+/// rows, is refused with the report text a host answers unchanged — an empty
+/// `assets` list and the one error line. Bad sidecars, duplicate paths and
+/// GUID conflicts are per-row errors in the returned report, not a refusal.
+pub fn rebuild_index_report(entries_json: &str) -> Result<IndexReport, String> {
+    let refused = |error: String| {
+        let errors = [error];
+        asset_index_text(&AssetIndexReport {
+            assets: Vec::new(),
+            errors: &errors,
+        })
+    };
+    if entries_json.len() > MAX_LOAD_BYTES {
+        return Err(refused(format!(
+            "asset index input is {} bytes (limit {MAX_LOAD_BYTES}); the kept index and key table stay",
+            entries_json.len()
+        )));
+    }
+    let entries: Vec<IndexEntryInput> = match serde_json::from_str(entries_json) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return Err(refused(format!(
+                "asset index input is not valid JSON: {error}"
+            )));
+        }
+    };
+    if entries.len() > MAX_LOAD_ROWS {
+        return Err(refused(format!(
+            "asset index input has {} rows (limit {MAX_LOAD_ROWS}); the kept index and key table stay",
+            entries.len()
+        )));
+    }
+    let rebuild = AssetIndex::rebuild(entries.into_iter().map(|entry| (entry.path, entry.meta)));
+    let keys = rebuild.index.sprite_keys();
+    let errors = rebuild.errors;
+    let text = asset_index_text(&AssetIndexReport {
+        assets: rebuild
+            .index
+            .iter()
+            .map(|asset| {
+                let import = asset.import.as_ref();
+                AssetIndexRow {
+                    path: &asset.path,
+                    guid: asset.guid.to_string(),
+                    kind: &asset.kind,
+                    filter: import.map(|import| import.filter.as_str()),
+                    atlas: import
+                        .and_then(|import| import.atlas.as_ref())
+                        .map(|atlas| AtlasGridReport {
+                            columns: atlas.grid.columns,
+                            rows: atlas.grid.rows,
+                            names: atlas.names.clone(),
+                        }),
+                    pack: import.and_then(|import| import.pack.as_deref()),
+                }
+            })
+            .collect(),
+        errors: &errors,
+    });
+    Ok(IndexReport {
+        index: rebuild.index,
+        keys,
+        text,
+        errors,
+    })
 }
 
 impl AssetIndex {
@@ -265,6 +391,99 @@ mod tests {
         assert!(
             keys.resolve("anims/walk.clip", "").is_err(),
             "a clip is not a sprite sheet"
+        );
+    }
+
+    #[test]
+    fn rebuild_index_report_reads_valid_rows_in_path_order() {
+        let mut sliced = AssetMeta::texture(AssetGuid::from_u128(1), TextureFilterSetting::Linear);
+        sliced.import.as_mut().expect("import settings").atlas = Some(AtlasSettings {
+            grid: AtlasGrid {
+                columns: 2,
+                rows: 2,
+            },
+            names: vec!["gem".to_owned(), String::new(), "coin".to_owned()],
+        });
+        let payload = serde_json::json!([
+            {"path": "assets/z.png", "meta": meta(2)},
+            {"path": "assets/a.png", "meta": write_meta(&sliced)},
+        ])
+        .to_string();
+        let report = rebuild_index_report(&payload).expect("readable rows");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let json: serde_json::Value =
+            serde_json::from_str(&report.text).expect("the report is JSON");
+        assert_eq!(json["errors"], serde_json::json!([]));
+        assert_eq!(json["assets"][0]["path"], serde_json::json!("assets/a.png"));
+        assert_eq!(json["assets"][0]["filter"], serde_json::json!("linear"));
+        assert_eq!(
+            json["assets"][0]["atlas"],
+            serde_json::json!({"columns": 2, "rows": 2, "names": ["gem", "", "coin"]})
+        );
+        assert_eq!(report.index.len(), 2);
+        assert_eq!(report.keys.len(), 2);
+        assert_eq!(
+            report
+                .keys
+                .resolve("assets/a.png", "coin")
+                .expect("named cell")
+                .region,
+            2
+        );
+    }
+
+    #[test]
+    fn rebuild_index_report_keeps_bad_metas_and_guid_conflicts_as_rows() {
+        let payload = serde_json::json!([
+            {"path": "assets/a.png", "meta": "not json"},
+            {"path": "assets/b.png", "meta": meta(5)},
+            {"path": "assets/c.png", "meta": meta(5)},
+        ])
+        .to_string();
+        let report = rebuild_index_report(&payload).expect("readable rows");
+        assert_eq!(report.index.len(), 1);
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        assert!(
+            report.errors[0].starts_with("assets/a.png: "),
+            "{:?}",
+            report.errors
+        );
+        assert!(
+            report.errors[1].contains("GUID") && report.errors[1].contains("assets/b.png"),
+            "{:?}",
+            report.errors
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&report.text).expect("the report is JSON");
+        assert_eq!(json["errors"].as_array().map(Vec::len), Some(2));
+        assert_eq!(json["assets"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn rebuild_index_report_refuses_unreadable_payloads() {
+        let refused = rebuild_index_report("not json").expect_err("a refusal");
+        let report: serde_json::Value =
+            serde_json::from_str(&refused).expect("the refusal is JSON");
+        assert_eq!(report["assets"], serde_json::json!([]));
+        let line = report["errors"][0].as_str().expect("the error is a string");
+        assert!(line.contains("is not valid JSON"), "{line}");
+
+        let over_rows = serde_json::json!(vec![
+            serde_json::json!({"path": "assets/hero.png", "meta": ""});
+            MAX_LOAD_ROWS + 1
+        ])
+        .to_string();
+        let refused = rebuild_index_report(&over_rows).expect_err("the row cap");
+        let report: serde_json::Value =
+            serde_json::from_str(&refused).expect("the refusal is JSON");
+        let line = report["errors"][0].as_str().expect("the error is a string");
+        assert!(
+            line.contains(&format!("{} rows", MAX_LOAD_ROWS + 1)),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("the kept index and key table stay"),
+            "{line}"
         );
     }
 
