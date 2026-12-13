@@ -53,6 +53,23 @@ fn split_lines(text: &str) -> impl Iterator<Item = &str> + '_ {
     })
 }
 
+/// Record the code points of `text[start..end]` a glyph could not carry.
+///
+/// A `.notdef` glyph is the face saying it has nothing for the cluster, so
+/// every code point of that cluster is witnessable text. Whitespace and
+/// control characters are not: they ask for an advance, not a glyph. A range
+/// that does not land on UTF-8 boundaries is dropped rather than guessed at.
+pub(crate) fn note_missing(text: &str, start: usize, end: usize, missing: &mut Vec<u32>) {
+    let Some(cluster) = text.get(start..end) else {
+        return;
+    };
+    for c in cluster.chars() {
+        if !c.is_whitespace() && !c.is_control() {
+            missing.push(c as u32);
+        }
+    }
+}
+
 /// The quads one string produced, plus what did not make it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LineLayout {
@@ -61,6 +78,9 @@ pub struct LineLayout {
     pub glyphs: usize,
     /// Glyphs dropped: no `.notdef` coverage, no usable bitmap, or page full.
     pub skipped: usize,
+    /// Code points shaped to glyph 0, in appearance order; whitespace and
+    /// control characters are not listed.
+    pub missing: Vec<u32>,
 }
 
 /// Lay out one string with `face` at `px` pixels per world unit, tinted, with
@@ -132,6 +152,7 @@ pub fn layout_line(
             for glyph in &line.glyphs {
                 layout.glyphs += 1;
                 if glyph.glyph_id == 0 {
+                    note_missing(line_text, glyph.start, glyph.end, &mut layout.missing);
                     layout.skipped += 1;
                     continue;
                 }

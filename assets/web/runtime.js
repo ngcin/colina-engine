@@ -300,6 +300,37 @@ export function createScriptWatch() {
   };
 }
 
+/** Turns successive `text_report()` readouts into one red line per session.
+ *  The host lists the codepoints laid out without a glyph this frame (at most
+ *  16, reset every frame); each codepoint is reported once, ascending, with at
+ *  least four uppercase hex digits. An absent or empty list answers null. */
+export function createMissingGlyphWatch() {
+  /** @type {Set<number>} */
+  const seen = new Set();
+  return {
+    poll(report) {
+      const missing = report && typeof report === 'object' ? report.missing : undefined;
+      if (!Array.isArray(missing) || missing.length === 0) return null;
+      /** @type {Set<number>} */
+      const fresh = new Set();
+      for (const codepoint of missing) {
+        if (!Number.isInteger(codepoint) || codepoint < 0 || codepoint > 0x10ffff) continue;
+        fresh.add(codepoint);
+      }
+      /** @type {number[]} */
+      const news = [];
+      for (const codepoint of fresh) {
+        if (!seen.has(codepoint)) news.push(codepoint);
+        seen.add(codepoint);
+      }
+      if (news.length === 0) return null;
+      news.sort((a, b) => a - b);
+      const text = news.map((codepoint) => `U+${codepoint.toString(16).toUpperCase().padStart(4, '0')}`);
+      return `missing glyphs: ${text.join(' ')}`;
+    },
+  };
+}
+
 /** The probe surface is opt-in: only a page addressed with `?probe=1` gets
  *  `window.__colina` and `window.__colinaRuntime`. */
 export function probeEnabled(search) {
@@ -1113,6 +1144,7 @@ export async function boot(options) {
     report: (line) => reporter.error(line),
   });
   const scriptWatch = createScriptWatch();
+  const missingGlyphWatch = createMissingGlyphWatch();
 
   // ---- layout ----
 
@@ -1390,6 +1422,8 @@ export async function boot(options) {
         const stats = host.stats();
         if (stats && typeof stats.playing === 'boolean') status.playing = stats.playing;
         for (const ev of scriptWatch.poll(stats)) reporter.error(scriptEventText(ev));
+        const missing = missingGlyphWatch.poll(host.text_report());
+        if (missing !== null) reporter.error(missing);
       } catch {
         // a stats readout is display data, never a stopped loop
       }

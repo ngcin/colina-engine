@@ -158,6 +158,31 @@ fn missing_glyphs_are_skipped_and_counted() {
 }
 
 #[test]
+fn missing_glyphs_report_their_code_points_once() {
+    let (mut faces, face) = loaded();
+    let mut atlas = GlyphAtlas::new();
+    // The Latin subset has no CJK and no emoji. The ideographic space and the
+    // control character shape as .notdef too, but ask for an advance, not a
+    // glyph, so they are not witnessable text; the emoji is a surrogate pair
+    // in UTF-16 but one code point here.
+    let layout = layout_line(
+        &mut faces,
+        &mut atlas,
+        face,
+        "H中\u{7}\u{1F600}\u{3000} i",
+        16.0,
+        [1.0; 4],
+        (0.0, 0.0),
+    )
+    .expect("shaping still succeeds");
+    assert_eq!(
+        layout.skipped, 4,
+        "the whitespace and the control character also shape as .notdef"
+    );
+    assert_eq!(layout.missing, vec![0x4E2D, 0x1F600]);
+}
+
+#[test]
 fn a_page_that_is_full_skips_instead_of_growing_past_its_budget() {
     let (mut faces, face) = loaded();
     let mut atlas = GlyphAtlas::with_page(16);

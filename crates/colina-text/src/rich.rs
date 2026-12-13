@@ -24,7 +24,7 @@ use cosmic_text::{
 
 use crate::atlas::{GlyphAtlas, GlyphDraw, MAX_GLYPH_PX};
 use crate::faces::{FaceId, Faces, PLACEHOLDER_FAMILY};
-use crate::layout::is_paragraph_break;
+use crate::layout::{is_paragraph_break, note_missing};
 
 /// Inline icons one label may hold: each takes one character of the
 /// placeholder face.
@@ -97,6 +97,10 @@ pub struct RichLayout {
     pub lines: usize,
     /// Glyphs dropped: not in any face, or the page was full.
     pub skipped: usize,
+    /// Code points in the paragraph text shaped to glyph 0, in appearance
+    /// order; whitespace, control characters and icon placeholders are not
+    /// listed.
+    pub missing: Vec<u32>,
 }
 
 /// An icon as the paragraph's byte ranges describe it.
@@ -120,6 +124,9 @@ struct ParagraphSpan {
 struct Paragraph {
     buffer: Buffer,
     spans: Vec<ParagraphSpan>,
+    /// The paragraph text the buffer was shaped from; a glyph's byte range
+    /// indexes into it.
+    text: String,
 }
 
 /// One span's size must be a drawable pixel size.
@@ -392,6 +399,7 @@ fn shape_label(
     Ok(Paragraph {
         buffer,
         spans: paragraph_spans,
+        text: built.iter().map(|(text, _)| text.as_str()).collect(),
     })
 }
 
@@ -481,6 +489,7 @@ pub fn layout_rich(
                 continue;
             }
             if glyph.glyph_id == 0 {
+                note_missing(&paragraph.text, glyph.start, glyph.end, &mut out.missing);
                 out.skipped += 1;
                 continue;
             }
