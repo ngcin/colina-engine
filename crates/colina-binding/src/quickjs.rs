@@ -28,7 +28,10 @@ use rquickjs::{
     Result as JsResult, Runtime, Type, Value,
 };
 
-use crate::app::{SaveRequest, SaveSlotInfo, SaveState, MAX_SAVE_LABEL_BYTES, MAX_SAVE_REQUESTS};
+use crate::app::{
+    valid_prefs_key, PrefValue, PrefWrite, PrefsState, SaveRequest, SaveSlotInfo, SaveState,
+    MAX_PREFS_ENTRIES, MAX_PREFS_VALUE_BYTES, MAX_SAVE_LABEL_BYTES, MAX_SAVE_REQUESTS,
+};
 use crate::soa::positions_impl;
 
 /// JS `Number.MAX_SAFE_INTEGER` (2^53 - 1): every integer of this magnitude
@@ -105,6 +108,27 @@ fn save_slot(ctx: &Ctx<'_>, value: f64, call: &str) -> Result<u32, JsError> {
     }
 }
 
+/// `text` as a JSON string body: quotes, backslashes, the three short
+/// escapes and `\u` for the remaining control bytes. Save labels and prefs
+/// text share one rule, so the natives never disagree on escaping.
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The host-pushed slot table as the JSON text `engine.save.list()` parses.
 /// Labels are script strings, so quotes and control characters are escaped
 /// here; the native keeps the array shape in one place.
@@ -117,19 +141,7 @@ fn save_slots_json(slots: &[SaveSlotInfo]) -> String {
         out.push_str("{\"slot\":");
         out.push_str(&entry.slot.to_string());
         out.push_str(",\"label\":\"");
-        for ch in entry.label.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                control if (control as u32) < 0x20 => {
-                    out.push_str(&format!("\\u{:04x}", control as u32));
-                }
-                other => out.push(other),
-            }
-        }
+        out.push_str(&json_escape(&entry.label));
         out.push_str("\"}");
     }
     out.push(']');
@@ -144,6 +156,113 @@ fn refuse_in_preview(api: &Rc<RefCell<EngineWorld>>, count: &mut u64, line: &str
     if *count == 1 {
         api.borrow_mut().api_log(line);
     }
+}
+
+/// One prefs value as JSON text: a boolean, a number (shortest round-trip
+/// digits) or an escaped string. `_get` answers `null` for a missing key.
+fn pref_value_json(value: &PrefValue) -> String {
+    match value {
+        PrefValue::Bool(flag) => flag.to_string(),
+        PrefValue::Number(number) => number.to_string(),
+        PrefValue::Text(text) => format!("\"{}\"", json_escape(text)),
+    }
+}
+
+/// The union of the pending and confirmed keys, ascending, as the JSON array
+/// text `engine.prefs.keys()` parses.
+fn prefs_keys_json(prefs: &PrefsState) -> String {
+    let mut keys: Vec<&str> = prefs
+        .pending
+        .iter()
+        .map(|write| write.key.as_str())
+        .collect();
+    keys.extend(prefs.confirmed.keys().map(String::as_str));
+    keys.sort_unstable();
+    keys.dedup();
+    let mut out = String::from("[");
+    for (index, key) in keys.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&json_escape(key));
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+/// One `engine.prefs.set` after the argument shape checks: key, value range,
+/// preview, table capacity, then the write. Every refusal answers `false`
+/// plus one English `engine.prefs.set:` line; a preview refusal is counted
+/// and writes its line only on the first occurrence (see
+/// [`refuse_in_preview`]). The accepted write replaces an existing row in
+/// place in both the pending list and the host outbox.
+fn prefs_set(
+    api: &Rc<RefCell<EngineWorld>>,
+    prefs: &mut PrefsState,
+    outbox: &mut Vec<PrefWrite>,
+    key: String,
+    value: PrefValue,
+) -> bool {
+    if !valid_prefs_key(&key) {
+        api.borrow_mut()
+            .api_log("engine.prefs.set: key must be 1..64 bytes of [A-Za-z0-9_.-]");
+        return false;
+    }
+    match &value {
+        PrefValue::Text(text) if text.len() > MAX_PREFS_VALUE_BYTES => {
+            api.borrow_mut().api_log(&format!(
+                "engine.prefs.set: value is {} bytes (limit {MAX_PREFS_VALUE_BYTES})",
+                text.len()
+            ));
+            return false;
+        }
+        PrefValue::Number(number) if !number.is_finite() => {
+            api.borrow_mut()
+                .api_log("engine.prefs.set: value must be a finite number");
+            return false;
+        }
+        _ => {}
+    }
+    if prefs.ui_preview {
+        refuse_in_preview(
+            api,
+            &mut prefs.set_refusals,
+            "engine.prefs.set: refused, a UI preview session does not write prefs",
+        );
+        return false;
+    }
+    let known =
+        prefs.confirmed.contains_key(&key) || prefs.pending.iter().any(|write| write.key == key);
+    // A pending row that rewrites a confirmed key adds no key to the table, so
+    // the live count is the confirmed keys plus the pending rows naming a key
+    // the confirmed table does not hold.
+    let pending_new = prefs
+        .pending
+        .iter()
+        .filter(|write| !prefs.confirmed.contains_key(&write.key))
+        .count();
+    if !known && prefs.confirmed.len() + pending_new >= MAX_PREFS_ENTRIES {
+        api.borrow_mut().api_log(&format!(
+            "engine.prefs.set: the table is full (limit {MAX_PREFS_ENTRIES} keys)"
+        ));
+        return false;
+    }
+    let write = PrefWrite { key, value };
+    match prefs
+        .pending
+        .iter_mut()
+        .find(|queued| queued.key == write.key)
+    {
+        Some(queued) => queued.value = write.value.clone(),
+        None => prefs.pending.push(write.clone()),
+    }
+    match outbox.iter_mut().find(|queued| queued.key == write.key) {
+        Some(queued) => queued.value = write.value,
+        None => outbox.push(write),
+    }
+    true
 }
 
 /// The typed readers share one error shape: a field of another kind or a
@@ -697,6 +816,41 @@ const SAVE_SHIM: &str = r#"{
     };
     save.load = (value) => loadNative(slot(value, "load"));
     save.list = () => JSON.parse(listNative());
+}
+"#;
+
+/// `engine.prefs.*`: the public table over the five prefs natives. The shim
+/// checks argument shapes (key is a string, the value is a boolean, a number
+/// or a string) as English throws; a `set` the channel refuses (bad key,
+/// value range, a preview session, a full table) answers `false` with one
+/// `engine.prefs.set:` log line. `get` answers the value, `undefined` for a
+/// key the table does not hold, and `keys` the ascending key list.
+const PREFS_SHIM: &str = r#"{
+    const prefs = engine.prefs;
+    const getNative = prefs._get, setBoolNative = prefs._setBool,
+        setNumberNative = prefs._setNumber, setTextNative = prefs._setText,
+        keysNative = prefs._keys;
+    delete prefs._get;
+    delete prefs._setBool;
+    delete prefs._setNumber;
+    delete prefs._setText;
+    delete prefs._keys;
+    const key = (value, call) => {
+        if (typeof value !== "string") throw new Error("engine.prefs." + call + ": key must be a string");
+        return value;
+    };
+    prefs.get = (value) => {
+        const text = getNative(key(value, "get"));
+        return text === "null" ? undefined : JSON.parse(text);
+    };
+    prefs.set = (value, item) => {
+        const name = key(value, "set");
+        if (typeof item === "boolean") return setBoolNative(name, item);
+        if (typeof item === "number") return setNumberNative(name, item);
+        if (typeof item === "string") return setTextNative(name, item);
+        throw new Error("engine.prefs.set: value must be a boolean, a number or a string");
+    };
+    prefs.keys = () => JSON.parse(keysNative());
 }
 "#;
 
@@ -2217,6 +2371,108 @@ impl QuickJsVm {
             let engine_table: Object = ctx.globals().get("engine")?;
             engine_table.set("save", table)?;
             ctx.eval::<(), _>(SAVE_SHIM)?;
+            Ok(())
+        })
+    }
+
+    /// Bind `engine.prefs.*` to the AppSim's prefs channel. A separate entry
+    /// like [`QuickJsVm::bind_save`] because the table is host state, not
+    /// world state. Every native charges the same watchdog steps as a
+    /// structural call. Reads see a pending write before the confirmed table:
+    /// `get` answers the value as JSON text (`null` for a missing key) and
+    /// `keys` the ascending union as a JSON array. A UI preview session still
+    /// reads and lists; only `set` is refused (see [`prefs_set`]), so a
+    /// preview never writes the host table.
+    pub(crate) fn bind_prefs(
+        &self,
+        engine: &Rc<RefCell<EngineWorld>>,
+        prefs: Rc<RefCell<PrefsState>>,
+        outbox: Rc<RefCell<Vec<PrefWrite>>>,
+    ) -> Result<(), JsError> {
+        self.enter(|ctx| {
+            let table = Object::new(ctx.clone())?;
+            {
+                let steps = Rc::clone(&self.steps_used);
+                let prefs = Rc::clone(&prefs);
+                let f = Function::new(ctx.clone(), move |key: String| -> String {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    let prefs = prefs.borrow();
+                    let value = prefs
+                        .pending
+                        .iter()
+                        .find(|write| write.key == key)
+                        .map(|write| &write.value)
+                        .or_else(|| prefs.confirmed.get(&key));
+                    match value {
+                        Some(value) => pref_value_json(value),
+                        None => "null".to_string(),
+                    }
+                })?;
+                table.set("_get", f)?;
+            }
+            {
+                let api = Rc::clone(engine);
+                let steps = Rc::clone(&self.steps_used);
+                let prefs = Rc::clone(&prefs);
+                let outbox = Rc::clone(&outbox);
+                let f = Function::new(ctx.clone(), move |key: String, value: bool| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    prefs_set(
+                        &api,
+                        &mut prefs.borrow_mut(),
+                        &mut outbox.borrow_mut(),
+                        key,
+                        PrefValue::Bool(value),
+                    )
+                })?;
+                table.set("_setBool", f)?;
+            }
+            {
+                let api = Rc::clone(engine);
+                let steps = Rc::clone(&self.steps_used);
+                let prefs = Rc::clone(&prefs);
+                let outbox = Rc::clone(&outbox);
+                let f = Function::new(ctx.clone(), move |key: String, value: f64| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    prefs_set(
+                        &api,
+                        &mut prefs.borrow_mut(),
+                        &mut outbox.borrow_mut(),
+                        key,
+                        PrefValue::Number(value),
+                    )
+                })?;
+                table.set("_setNumber", f)?;
+            }
+            {
+                let api = Rc::clone(engine);
+                let steps = Rc::clone(&self.steps_used);
+                let prefs = Rc::clone(&prefs);
+                let outbox = Rc::clone(&outbox);
+                let f = Function::new(ctx.clone(), move |key: String, value: String| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    prefs_set(
+                        &api,
+                        &mut prefs.borrow_mut(),
+                        &mut outbox.borrow_mut(),
+                        key,
+                        PrefValue::Text(value),
+                    )
+                })?;
+                table.set("_setText", f)?;
+            }
+            {
+                let steps = Rc::clone(&self.steps_used);
+                let prefs = Rc::clone(&prefs);
+                let f = Function::new(ctx.clone(), move || -> String {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    prefs_keys_json(&prefs.borrow())
+                })?;
+                table.set("_keys", f)?;
+            }
+            let engine_table: Object = ctx.globals().get("engine")?;
+            engine_table.set("prefs", table)?;
+            ctx.eval::<(), _>(PREFS_SHIM)?;
             Ok(())
         })
     }

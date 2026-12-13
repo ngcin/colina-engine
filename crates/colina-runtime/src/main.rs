@@ -7,7 +7,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use colina_binding::app::{SaveRequest, SaveSlotInfo};
+use colina_binding::app::{PrefWrite, SaveRequest, SaveSlotInfo};
 use colina_binding::AppSim;
 use colina_engine::SpriteCols;
 use colina_render::{Renderer, Target};
@@ -207,6 +207,11 @@ struct WindowApp {
     /// The host-side save slot table; a load resumes a fresh `AppSim` with an
     /// empty cache, so it is re-pushed every frame.
     save_slots: Vec<SaveSlotInfo>,
+    /// The prefs table of this process (key ascending, one row per key). The
+    /// shell has no settings surface and no settings store, so the table lives
+    /// only in memory: writes are merged here each frame and never reach the
+    /// disk, and the table dies with the process.
+    prefs: Vec<PrefWrite>,
     /// Rendering setup failure; the event loop stops and `main` exits non-zero.
     fatal: Option<String>,
 }
@@ -228,6 +233,7 @@ impl WindowApp {
             frame: 0,
             render_errors: RenderErrorLog::default(),
             save_slots,
+            prefs: Vec::new(),
             fatal: None,
         }
     }
@@ -277,6 +283,22 @@ impl WindowApp {
                 }
             }
         }
+    }
+
+    /// Merge the script's prefs writes into the shell's in-memory table (the
+    /// last write per key wins, keys stay ascending) and push the table back
+    /// to the simulation. The shell has no settings surface and no settings
+    /// store: nothing is written to disk, and the table lives until the
+    /// process ends.
+    fn apply_prefs_requests(&mut self) {
+        for write in self.sim.take_prefs_requests() {
+            match self.prefs.iter_mut().find(|row| row.key == write.key) {
+                Some(row) => row.value = write.value,
+                None => self.prefs.push(write),
+            }
+        }
+        self.prefs.sort_by(|a, b| a.key.cmp(&b.key));
+        self.sim.set_prefs_table(&self.prefs);
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: String) {
@@ -355,6 +377,7 @@ impl ApplicationHandler for WindowApp {
 
                 self.sim.advance(dt);
                 self.apply_save_requests();
+                self.apply_prefs_requests();
                 // No panel layer in this shell: a script's UI commands are
                 // taken and dropped, so the queue never fills up.
                 let _ = self.sim.drain_ui_commands();
