@@ -342,6 +342,7 @@ fn component_info_json_exports_every_kind() {
             "Player",
             "Team",
             "Velocity",
+            "WorldWrap",
             "SceneNode"
         ],
         "category order first, component id second"

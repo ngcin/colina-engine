@@ -31,7 +31,7 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SpriteRect, Team, UserFields, UserValue, Velocity,
+    SpriteRect, Team, UserFields, UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -237,7 +237,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 4] = [
+const TAGGED_BLOCKS: [TaggedEntry; 5] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -258,6 +258,11 @@ const TAGGED_BLOCKS: [TaggedEntry; 4] = [
         type_id: TypeId::of::<SpriteColor>(),
         hash: hash_sprite_color,
     },
+    TaggedEntry {
+        name: "WorldWrap",
+        type_id: TypeId::of::<WorldWrap>(),
+        hash: hash_world_wrap,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -274,6 +279,10 @@ const USER_FIELDS_TAG: u8 = 0xC1;
 /// Opens the sprite color block; distinct from the existence flags and every
 /// tag above.
 const SPRITE_COLOR_TAG: u8 = 0xC2;
+
+/// Opens the world wrap block; distinct from the existence flags and every
+/// tag above.
+const WORLD_WRAP_TAG: u8 = 0xC3;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -367,6 +376,18 @@ fn hash_sprite_color(entity: &EntityRef, hasher: &mut StateHasher) {
     hasher.write_u8(color.g);
     hasher.write_u8(color.b);
     hasher.write_u8(color.a);
+}
+
+/// `[WORLD_WRAP_TAG, width, height]`: the root's wrap extents. A world without
+/// the component writes nothing, so every digest taken before it existed is
+/// unchanged.
+fn hash_world_wrap(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(wrap) = entity.get::<WorldWrap>() else {
+        return;
+    };
+    hasher.write_u8(WORLD_WRAP_TAG);
+    hasher.write_f32(wrap.width);
+    hasher.write_f32(wrap.height);
 }
 
 /// Presence-only component: the marker carries no simulation state.
@@ -994,6 +1015,42 @@ mod tests {
             .world_mut()
             .entity_mut(players[0])
             .remove::<SpriteColor>();
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "removing the block restores the digest exactly"
+        );
+    }
+
+    #[test]
+    fn world_wrap_blocks_change_the_digest_and_absent_ones_write_nothing() {
+        let (mut world, players) = three_players(11);
+        let baseline = digest(&world);
+        assert_eq!(
+            baseline.to_hex(),
+            "29c25381391a285b5b3e7b80f32a4124",
+            "a world without a world wrap keeps the digest it had before the block existed"
+        );
+
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(WorldWrap::default());
+        let with_wrap = digest(&world);
+        assert_ne!(with_wrap, baseline, "a world wrap is simulation state");
+        world.world_mut().entity_mut(players[0]).insert(WorldWrap {
+            width: 2000.0,
+            height: 1200.0,
+        });
+        assert_ne!(
+            digest(&world),
+            with_wrap,
+            "both extents are part of the block"
+        );
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .remove::<WorldWrap>();
         assert_eq!(
             digest(&world),
             baseline,

@@ -12,8 +12,10 @@ use colina_binding::AppSim;
 use colina_engine::SpriteCols;
 use colina_render::{Renderer, Target};
 
-const ARENA_W: f32 = 1280.0;
-const ARENA_H: f32 = 720.0;
+/// Initial window size and the demo spawn anchor; the window size is not a
+/// world boundary (world bounds come from each root's `WorldWrap`).
+const WINDOW_W: f32 = 1280.0;
+const WINDOW_H: f32 = 720.0;
 
 fn main() {
     env_logger::init();
@@ -311,7 +313,10 @@ impl ApplicationHandler for WindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
             .with_title("colina — Rust route skeleton")
-            .with_inner_size(winit::dpi::LogicalSize::new(ARENA_W as f64, ARENA_H as f64));
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                WINDOW_W as f64,
+                WINDOW_H as f64,
+            ));
         let window = match event_loop.create_window(attrs) {
             Ok(window) => window,
             Err(error) => {
@@ -349,7 +354,7 @@ impl ApplicationHandler for WindowApp {
                         PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
                         PhysicalKey::Code(KeyCode::KeyM) => {
                             let mut engine = self.sim.engine.borrow_mut();
-                            engine.spawn_monster(ARENA_W * 0.5, ARENA_H * 0.5);
+                            engine.spawn_monster(WINDOW_W * 0.5, WINDOW_H * 0.5);
                         }
                         PhysicalKey::Code(KeyCode::KeyC) => {
                             self.sim.engine.borrow_mut().clear_monsters();

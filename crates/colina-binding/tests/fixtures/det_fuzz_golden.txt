@@ -3,11 +3,11 @@
 # the state hash or the engine; record the reason in the commit message:
 #   cargo test -p colina-binding --test det_fuzz -- --ignored regenerate_golden
 # Then confirm the wasm side: bash tools/det-check.sh
-fuzz seed=0x8390ddbbcba408d5 steps=192 2a60e038a7448dc6b5864ea5ca2199ed
+fuzz seed=0x8390ddbbcba408d5 steps=192 c0e50fc0079c4ce0ea92036c8dafced0
 fuzz seed=0xead909a64f5bb8b1 steps=192 6c5c57ba319027f386131ede86b0b0e4
 fuzz seed=0xe95c5b0b2d38cb1a steps=192 2b290d67ade106efe4cdfa896fb92ba3
 fuzz seed=0xf3acb63b7653e71a steps=192 e07dc2c819d75ed304d8d8d9964807a4
-fuzz seed=0x6744721b75ff94c1 steps=192 7a02031c4e728044406fe585f141a431
+fuzz seed=0x6744721b75ff94c1 steps=192 a0b3682609e81265f755ff0b7d18792c
 fuzz seed=0x71e16b6bef068d78 steps=192 8def813cfe41175e52d526a31f9aa802
 fuzz seed=0xb0a06d4fbe19b317 steps=192 1555bc4c7d362daf6ce7f7216b5506cb
 fuzz seed=0x41899a8464800dea steps=192 2c816cca3f50fa5a733c1f4a8e07c416

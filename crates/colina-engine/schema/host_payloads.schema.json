@@ -588,14 +588,6 @@
     "StatsPayload": {
       "description": "One host statistics snapshot.",
       "properties": {
-        "arena_h": {
-          "format": "float",
-          "type": "number"
-        },
-        "arena_w": {
-          "format": "float",
-          "type": "number"
-        },
         "collision_ms": {
           "format": "double",
           "type": "number"
@@ -713,8 +705,6 @@
         "frames",
         "paused",
         "playing",
-        "arena_w",
-        "arena_h",
         "frame_ms",
         "script_errors",
         "fuse_tripped",

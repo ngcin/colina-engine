@@ -62,7 +62,7 @@ pub use component::{
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,
 };
 pub use components::{
-    Collider, ColliderShape, EntityKind, OverlayQuad, SpriteColor, UserFields, UserValue,
+    Collider, ColliderShape, EntityKind, OverlayQuad, SpriteColor, UserFields, UserValue, WorldWrap,
 };
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,

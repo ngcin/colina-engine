@@ -116,6 +116,42 @@ impl Default for Collider {
     }
 }
 
+/// Optional wrap-around world bounds of one root entity.
+///
+/// A root entity that carries this component folds its translation back into
+/// `[0, width] x [0, height]` after the movement step; a root without it keeps
+/// moving past any bounds (no wrap by default). The design resolution only
+/// decides the zoom-1 framing, never a world boundary, so each world states
+/// its own extents here. Children are never folded, with or without the
+/// component: a child's local translation is authoring data relative to its
+/// parent.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct WorldWrap {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl WorldWrap {
+    /// The 1280 x 720 world older scenes assumed, the default an added
+    /// component starts with.
+    pub const DEFAULT: Self = Self {
+        width: 1280.0,
+        height: 720.0,
+    };
+
+    /// Whether the bounds are usable for the wrap system: positive finite
+    /// extents on both axes.
+    pub fn is_valid(&self) -> bool {
+        self.width.is_finite() && self.height.is_finite() && self.width > 0.0 && self.height > 0.0
+    }
+}
+
+impl Default for WorldWrap {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// The two narrow-phase shapes. `Aabb` is deliberately named after the
 /// axis-aligned box it is; the authoring word is `"box"`.
 #[derive(Clone, Copy, Debug, PartialEq)]

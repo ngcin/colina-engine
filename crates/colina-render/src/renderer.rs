@@ -1216,7 +1216,9 @@ struct WorldRect {
     bottom: f32,
 }
 
-/// The fixed whole-arena frame used when no host view is set.
+/// The fixed whole-arena frame used when no host view is set. It is the
+/// default framing of the design resolution, not a world boundary: a host
+/// view replaces it and entities outside it draw normally when framed.
 const WHOLE_ARENA: WorldRect = WorldRect {
     left: 0.0,
     top: 0.0,
@@ -1370,7 +1372,8 @@ fn rect_view_proj(view: ViewSpec) -> Mat4 {
     )
 }
 
-/// The fixed whole-arena projection used when no host view is set.
+/// The fixed whole-arena projection used when no host view is set: default
+/// framing for the reference frame and legacy callers, not a world boundary.
 fn whole_arena_view_proj() -> Mat4 {
     orthographic(0.0, 1280.0, 720.0, 0.0)
 }
