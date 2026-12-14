@@ -19,11 +19,11 @@ use std::rc::Rc;
 
 use colina_engine::{
     pack_save, script_digest, CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue,
-    UiEdit, UserValue,
+    UiEdit, UserValue, MAX_SWARM_SPAWN,
 };
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
-    prelude::Opt,
+    prelude::{Opt, Rest},
     Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, IntoJs, Object,
     Result as JsResult, Runtime, Type, Value,
 };
@@ -792,6 +792,34 @@ const USER_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?)` and
+/// `engine.swarm.recycle(team?)`: bulk swarm commands over the batch
+/// primitives. Argument types are English throws; a value the engine refuses
+/// answers `false` with one `engine.swarm.<call>:` log line.
+const SWARM_SHIM: &str = r#"{
+    const spawnSwarm = engine._swarm_spawn;
+    const recycleSwarm = engine._swarm_recycle;
+    delete engine._swarm_spawn;
+    delete engine._swarm_recycle;
+    const swarm = {};
+    engine.swarm = swarm;
+    swarm.spawn = (profileId, team, count, x, y, cols, gap) => {
+        if (typeof profileId !== "number") throw new Error("engine.swarm.spawn: profileId must be a number");
+        if (typeof team !== "number") throw new Error("engine.swarm.spawn: team must be a number");
+        if (typeof count !== "number") throw new Error("engine.swarm.spawn: count must be a number");
+        if (typeof x !== "number") throw new Error("engine.swarm.spawn: x must be a number");
+        if (typeof y !== "number") throw new Error("engine.swarm.spawn: y must be a number");
+        if (cols !== undefined && typeof cols !== "number") throw new Error("engine.swarm.spawn: cols must be a number");
+        if (gap !== undefined && typeof gap !== "number") throw new Error("engine.swarm.spawn: gap must be a number");
+        return spawnSwarm(profileId, team, count, x, y, cols, gap);
+    };
+    swarm.recycle = (team) => {
+        if (team !== undefined && typeof team !== "number") throw new Error("engine.swarm.recycle: team must be a number");
+        return recycleSwarm(team);
+    };
+}
+"#;
+
 /// `engine.save.*`: the public table over the three save natives. The shim
 /// checks argument shapes (slot is an integer in 1..8, label is a string) as
 /// English throws; a store the channel refuses (over-long label, a second
@@ -980,6 +1008,19 @@ fn entity_id(ctx: &Ctx<'_>, value: f64, call: &str) -> Result<i64, JsError> {
         Err(Exception::throw_message(
             ctx,
             &format!("{call}: id must be an integer"),
+        ))
+    }
+}
+
+/// One `engine.swarm` integer argument: finite, whole and within the safe
+/// integer range, so narrowing to the engine's integer types never rounds.
+fn swarm_integer(ctx: &Ctx<'_>, value: f64, call: &str, name: &str) -> Result<i64, JsError> {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER {
+        Ok(value as i64)
+    } else {
+        Err(Exception::throw_message(
+            ctx,
+            &format!("{call}: {name} must be an integer"),
         ))
     }
 }
@@ -2093,6 +2134,120 @@ impl QuickJsVm {
                 table.set("_overlaps_with", f)?;
             }
 
+            // `engine.swarm.spawn` / `engine.swarm.recycle`: the shim below
+            // owns the public table and checks every argument type; a value
+            // the engine refuses answers `false` with the engine's own
+            // `engine.swarm.<call>:` log line.
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          profile: f64,
+                          team: f64,
+                          count: f64,
+                          x: f64,
+                          y: f64,
+                          optional: Rest<Value<'_>>|
+                          -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.spawn";
+                        let profile = swarm_integer(&ctx, profile, call, "profileId")?;
+                        let team = swarm_integer(&ctx, team, call, "team")?;
+                        let count = swarm_integer(&ctx, count, call, "count")?;
+                        if count > i64::from(u32::MAX) {
+                            return Err(Exception::throw_message(
+                                &ctx,
+                                &format!("{call}: count must be at most {}", u32::MAX),
+                            ));
+                        }
+                        steps.set(
+                            steps.get()
+                                + STRUCTURAL_CALL_STEPS.saturating_mul(count.max(0) as u64),
+                        );
+                        let cols = match optional.0.first() {
+                            Some(value) => optional_number(&ctx, value, call, "cols")?,
+                            None => None,
+                        };
+                        let cols = match cols {
+                            Some(value) => Some(swarm_integer(&ctx, value, call, "cols")?),
+                            None => None,
+                        };
+                        let gap = match optional.0.get(1) {
+                            Some(value) => optional_number(&ctx, value, call, "gap")?,
+                            None => None,
+                        }
+                        .map(|value| value as f32);
+                        counters.entity_call();
+                        if count < 0 {
+                            api.borrow_mut().api_log(&format!(
+                                "{call}: swarm count must be in 1..={MAX_SWARM_SPAWN}, got {count}"
+                            ));
+                            return Ok(false);
+                        }
+                        let cols = match cols {
+                            Some(cols) if cols < 0 || cols > i64::from(u32::MAX) => {
+                                api.borrow_mut().api_log(&format!(
+                                    "{call}: swarm cols must be in 1..={count}, got {cols}"
+                                ));
+                                return Ok(false);
+                            }
+                            Some(cols) => Some(cols as u32),
+                            None => None,
+                        };
+                        Ok(api.borrow_mut().api_swarm_spawn(
+                            profile,
+                            team,
+                            count as u32,
+                            x as f32,
+                            y as f32,
+                            cols,
+                            gap,
+                        ))
+                    },
+                )?;
+                table.set("_swarm_spawn", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, team: Value<'_>| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.recycle";
+                        let team = optional_number(&ctx, &team, call, "team")?;
+                        let team = match team {
+                            Some(value) => Some(swarm_integer(&ctx, value, call, "team")?),
+                            None => None,
+                        };
+                        counters.entity_call();
+                        let team = match team {
+                            Some(integer) => {
+                                if integer != 0 && integer != 1 {
+                                    api.borrow_mut().api_log(&format!(
+                                        "{call}: swarm team must be 0 or 1, got {integer}"
+                                    ));
+                                    return Ok(false);
+                                }
+                                Some(integer as u8)
+                            }
+                            None => None,
+                        };
+                        let recycled = api.borrow_mut().api_swarm_recycle(team);
+                        steps.set(
+                            steps.get()
+                                + STRUCTURAL_CALL_STEPS.saturating_mul(1 + recycled as u64),
+                        );
+                        Ok(true)
+                    },
+                )?;
+                table.set("_swarm_recycle", f)?;
+            }
+
             // `engine.user.*`: six per-entity component natives. The shim
             // below owns the public table and checks every argument type; each
             // native charges the structural step budget whether it accepts or
@@ -2219,6 +2374,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(AUDIO_SHIM)?;
             ctx.eval::<(), _>(COLLISION_SHIM)?;
             ctx.eval::<(), _>(USER_SHIM)?;
+            ctx.eval::<(), _>(SWARM_SHIM)?;
             Ok(())
         })
     }

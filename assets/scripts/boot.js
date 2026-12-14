@@ -68,6 +68,14 @@
 //
 // Wrong argument types throw; a value the engine refuses answers false and
 // is logged.
+//
+// Swarm (bulk spawn and recycle; a profile node carries SwarmProfile):
+//
+//   engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?) -> bool
+//   engine.swarm.recycle(team?) -> bool
+//
+// Wrong argument types throw; a value the engine refuses answers false and
+// is logged.
 
 let tick = 0;
 const state = engine.state.declare({ ticks: 0, spawned: 0 });

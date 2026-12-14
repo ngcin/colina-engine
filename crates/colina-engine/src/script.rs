@@ -437,6 +437,25 @@ pub trait ScriptApi {
     /// `engine.overlaps_with(id) -> number[]`: the entity's partners in
     /// ascending `OrderSerial`; an unknown id answers an empty list.
     fn api_overlaps_with(&mut self, id: i64) -> Result<Vec<i64>, String>;
+    /// `engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?) -> bool`:
+    /// spawn `count` members of the profile node's unit kind in one formation.
+    /// Argument shapes are checked by the binding; a value the engine refuses
+    /// answers `false` with one `engine.swarm.spawn:` log line and leaves the
+    /// world untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn api_swarm_spawn(
+        &mut self,
+        profile: i64,
+        team: i64,
+        count: u32,
+        x: f32,
+        y: f32,
+        cols: Option<u32>,
+        gap: Option<f32>,
+    ) -> bool;
+    /// `engine.swarm.recycle(team?) -> number`: despawn matching swarm members
+    /// in ascending `OrderSerial` order and return how many were removed.
+    fn api_swarm_recycle(&mut self, team: Option<u8>) -> usize;
 }
 
 /// The entity a script id names: the bits `engine.spawn` returned. Anything
@@ -929,6 +948,45 @@ impl ScriptApi for EngineWorld {
 
     fn api_overlaps_with(&mut self, id: i64) -> Result<Vec<i64>, String> {
         self.overlaps_with(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn api_swarm_spawn(
+        &mut self,
+        profile: i64,
+        team: i64,
+        count: u32,
+        x: f32,
+        y: f32,
+        cols: Option<u32>,
+        gap: Option<f32>,
+    ) -> bool {
+        let Some(entity) = script_entity(profile) else {
+            self.api_log(&format!(
+                "engine.swarm.spawn: the swarm profile entity {profile} is not live"
+            ));
+            return false;
+        };
+        let team = match u8::try_from(team) {
+            Ok(team) => team,
+            Err(_) => {
+                self.api_log(&format!(
+                    "engine.swarm.spawn: swarm team must be 0 or 1, got {team}"
+                ));
+                return false;
+            }
+        };
+        match self.spawn_swarm(entity, team, count, x, y, cols, gap) {
+            Ok(_) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.spawn: {reason}"));
+                false
+            }
+        }
+    }
+
+    fn api_swarm_recycle(&mut self, team: Option<u8>) -> usize {
+        self.recycle_swarm(team)
     }
 }
 
