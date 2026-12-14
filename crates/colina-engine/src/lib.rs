@@ -121,7 +121,10 @@ pub use state_hash::{
     STATE_HASH_FORMAT,
 };
 pub use stats::{GpuCounts, StatsPayload};
-pub use swarm::MAX_SWARM_SPAWN;
+pub use swarm::{
+    SwarmEvent, SwarmEventKind, SwarmEvents, SwarmMeters, SwarmScratch, MAX_SWARM_SPAWN,
+    SWARM_CELL, SWARM_EVENT_CAPACITY,
+};
 pub use text::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
 pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
