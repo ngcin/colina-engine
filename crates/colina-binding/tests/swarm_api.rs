@@ -1,0 +1,587 @@
+//! `engine.swarm.spawn` / `engine.swarm.recycle` through the real QuickJS
+//! binding: argument types are English throws, refused values answer `false`
+//! with one log line and leave the world unchanged, recycling filters by team,
+//! and both calls charge the watchdog linearly in their batch size without
+//! growing the JS heap or the entity-call count.
+
+use colina_binding::{AppSim, STEP};
+use colina_engine::pick::resolve_handle;
+use colina_engine::{state_hash, AssetGuid, EngineWorld, EntityHandle, OrderSerial, PrefabLibrary};
+
+const SCENE: &str = r#"{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+  "nodes": [
+    {"id": 1, "parent": null, "order": 0, "name": "Grunt",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 120, "health": 25, "damage": 3, "reach": 20,
+         "attack_ticks": 6, "radius": 8, "separation": 16, "sight": 512
+       }}}
+  ]
+}"#;
+
+fn world() -> EngineWorld {
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the swarm scene loads");
+    world
+}
+
+fn sim() -> AppSim {
+    AppSim::resume(
+        world(),
+        "globalThis.grunt = engine.find('Grunt');\nfunction update(dt) {}",
+    )
+}
+
+fn world_hash(sim: &AppSim) -> String {
+    state_hash(sim.engine.borrow().world())
+        .expect("the swarm world hashes cleanly")
+        .to_hex()
+}
+
+#[test]
+fn spawn_builds_members_and_recycle_filters_by_team() {
+    let mut sim = sim();
+    let base = sim.engine.borrow().entity_count();
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 0, 4, 100, 100) ? 1 : 0")
+            .expect("spawn answers a boolean"),
+        1.0
+    );
+    assert_eq!(sim.engine.borrow().entity_count(), base + 4);
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 1, 3, 200, 100, 2, 10) ? 1 : 0")
+            .expect("spawn with cols and gap answers a boolean"),
+        1.0
+    );
+    assert_eq!(sim.engine.borrow().entity_count(), base + 7);
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.recycle(0) ? 1 : 0")
+            .expect("recycle answers a boolean"),
+        1.0
+    );
+    assert_eq!(
+        sim.engine.borrow().entity_count(),
+        base + 3,
+        "team 0 is reaped, team 1 stays"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.recycle(1) ? 1 : 0")
+            .expect("recycle answers a boolean"),
+        1.0
+    );
+    assert_eq!(sim.engine.borrow().entity_count(), base);
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.recycle() ? 1 : 0")
+            .expect("an empty recycle still answers true"),
+        1.0
+    );
+    assert_eq!(sim.engine.borrow().entity_count(), base);
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 0, 2, 0, 0) ? 1 : 0")
+            .expect("spawn answers a boolean"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 1, 2, 0, 0) ? 1 : 0")
+            .expect("spawn answers a boolean"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.recycle() ? 1 : 0")
+            .expect("recycle all answers a boolean"),
+        1.0
+    );
+    assert_eq!(
+        sim.engine.borrow().entity_count(),
+        base,
+        "recycle() reaps both teams"
+    );
+}
+
+#[test]
+fn wrong_argument_types_throw_english_errors() {
+    let mut sim = sim();
+    for (snippet, needle) in [
+        (
+            "engine.swarm.spawn('1', 0, 4, 0, 0)",
+            "engine.swarm.spawn: profileId must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, '0', 4, 0, 0)",
+            "engine.swarm.spawn: team must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, '4', 0, 0)",
+            "engine.swarm.spawn: count must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, '0', 0)",
+            "engine.swarm.spawn: x must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, null)",
+            "engine.swarm.spawn: y must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, '2')",
+            "engine.swarm.spawn: cols must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, null)",
+            "engine.swarm.spawn: cols must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 2, '10')",
+            "engine.swarm.spawn: gap must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 2, null)",
+            "engine.swarm.spawn: gap must be a number",
+        ),
+        (
+            "engine.swarm.spawn(grunt + 0.5, 0, 4, 0, 0)",
+            "engine.swarm.spawn: profileId must be an integer",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0.5, 4, 0, 0)",
+            "engine.swarm.spawn: team must be an integer",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4.5, 0, 0)",
+            "engine.swarm.spawn: count must be an integer",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 0 / 0, 0, 0)",
+            "engine.swarm.spawn: count must be an integer",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 1 / 0, 0, 0)",
+            "engine.swarm.spawn: count must be an integer",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 9007199254740992, 0, 0)",
+            "engine.swarm.spawn: count must be an integer",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4294967296, 0, 0)",
+            "engine.swarm.spawn: count must be at most 4294967295",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 1.5)",
+            "engine.swarm.spawn: cols must be an integer",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 1 / 0)",
+            "engine.swarm.spawn: cols must be an integer",
+        ),
+        (
+            "engine.swarm.recycle('0')",
+            "engine.swarm.recycle: team must be a number",
+        ),
+        (
+            "engine.swarm.recycle(null)",
+            "engine.swarm.recycle: team must be a number",
+        ),
+        (
+            "engine.swarm.recycle(0.5)",
+            "engine.swarm.recycle: team must be an integer",
+        ),
+        (
+            "engine.swarm.recycle(1 / 0)",
+            "engine.swarm.recycle: team must be an integer",
+        ),
+    ] {
+        let error = sim.eval_script(snippet).expect_err(snippet);
+        assert!(error.contains(needle), "{snippet}: {error}");
+    }
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "REPL type errors must not count toward the fuse"
+    );
+}
+
+#[test]
+fn refused_values_answer_false_with_one_log_line_and_leave_the_world_alone() {
+    let mut sim = sim();
+    sim.eval_script("globalThis.hero = engine.spawn('player', 0, 0);")
+        .expect("the non-profile entity spawns");
+    let _ = sim.drain_script_log();
+    let before_entities = sim.engine.borrow().entity_count();
+    let before_hash = world_hash(&sim);
+
+    for (snippet, prefix, needle) in [
+        (
+            "engine.swarm.spawn(0, 0, 4, 0, 0)",
+            "engine.swarm.spawn: ",
+            "not live",
+        ),
+        (
+            "engine.swarm.spawn(hero, 0, 4, 0, 0)",
+            "engine.swarm.spawn: ",
+            "no SwarmProfile",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 2, 4, 0, 0)",
+            "engine.swarm.spawn: ",
+            "swarm team must be 0 or 1, got 2",
+        ),
+        (
+            "engine.swarm.spawn(grunt, -1, 4, 0, 0)",
+            "engine.swarm.spawn: ",
+            "swarm team must be 0 or 1, got -1",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 300, 4, 0, 0)",
+            "engine.swarm.spawn: ",
+            "swarm team must be 0 or 1, got 300",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 0, 0, 0)",
+            "engine.swarm.spawn: ",
+            "swarm count must be in 1..=65536, got 0",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, -1, 0, 0)",
+            "engine.swarm.spawn: ",
+            "swarm count must be in 1..=65536, got -1",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 65537, 0, 0)",
+            "engine.swarm.spawn: ",
+            "swarm count must be in 1..=65536, got 65537",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 0)",
+            "engine.swarm.spawn: ",
+            "swarm cols must be in 1..=4, got 0",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 5)",
+            "engine.swarm.spawn: ",
+            "swarm cols must be in 1..=4, got 5",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, -1)",
+            "engine.swarm.spawn: ",
+            "swarm cols must be in 1..=4, got -1",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 2, -1)",
+            "engine.swarm.spawn: ",
+            "swarm gap must be a non-negative finite number",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 1 / 0, 0)",
+            "engine.swarm.spawn: ",
+            "center",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0 / 0)",
+            "engine.swarm.spawn: ",
+            "center",
+        ),
+        (
+            "engine.swarm.spawn(grunt, 0, 4, 0, 0, 2, 1 / 0)",
+            "engine.swarm.spawn: ",
+            "swarm gap must be a non-negative finite number",
+        ),
+        (
+            "engine.swarm.recycle(2)",
+            "engine.swarm.recycle: ",
+            "swarm team must be 0 or 1, got 2",
+        ),
+        (
+            "engine.swarm.recycle(-1)",
+            "engine.swarm.recycle: ",
+            "swarm team must be 0 or 1, got -1",
+        ),
+    ] {
+        let accepted = sim
+            .eval_script_f64(&format!("({snippet}) ? 1 : 0"))
+            .unwrap_or_else(|error| panic!("{snippet}: {error}"));
+        assert_eq!(accepted, 0.0, "{snippet} must answer false");
+        let lines = sim.drain_script_log();
+        assert_eq!(lines.len(), 1, "{snippet}: one log line, got {lines:?}");
+        assert!(
+            lines[0].starts_with(prefix) && lines[0].contains(needle),
+            "{snippet}: {lines:?}"
+        );
+        assert_eq!(
+            sim.engine.borrow().entity_count(),
+            before_entities,
+            "{snippet}: a refused call must not spawn or despawn"
+        );
+        assert_eq!(world_hash(&sim), before_hash, "{snippet}: digest changed");
+    }
+}
+
+#[test]
+fn a_profile_without_a_serial_is_refused_with_one_log_line() {
+    let mut world = world();
+    let profile =
+        resolve_handle(world.world(), EntityHandle::Local(1)).expect("the profile node is live");
+    world
+        .world_mut()
+        .entity_mut(profile)
+        .remove::<OrderSerial>();
+    let mut sim = AppSim::resume(
+        world,
+        "globalThis.grunt = engine.find('Grunt');\nfunction update(dt) {}",
+    );
+    let before = sim.engine.borrow().entity_count();
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 0, 4, 0, 0) ? 1 : 0")
+            .expect("the refusal is an answer, not a throw"),
+        0.0
+    );
+    assert_eq!(sim.engine.borrow().entity_count(), before);
+    let lines = sim.drain_script_log();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("engine.swarm.spawn: ") && lines[0].contains("no OrderSerial"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn spawn_and_recycle_each_count_as_one_entity_call() {
+    let mut sim = sim();
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 0, 12, 0, 0) ? 1 : 0")
+            .expect("spawn answers a boolean"),
+        1.0
+    );
+    assert_eq!(sim.take_script_metrics().entity_calls, 1);
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(0, 0, 12, 0, 0) ? 1 : 0")
+            .expect("a refused spawn answers a boolean"),
+        0.0
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        1,
+        "a refused spawn still counts as one call"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.recycle() ? 1 : 0")
+            .expect("recycle answers a boolean"),
+        1.0
+    );
+    assert_eq!(sim.take_script_metrics().entity_calls, 1);
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.recycle(2) ? 1 : 0")
+            .expect("a refused recycle answers a boolean"),
+        0.0
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        1,
+        "a refused recycle still counts as one call"
+    );
+}
+
+#[test]
+fn swarm_stats_reports_five_numbers_is_read_only_and_sees_the_first_beat() {
+    let mut sim = sim();
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const s = engine.swarm.stats(); \
+             const keys = ['live', 'beats', 'unresolved', 'candidate_tests', 'dropped']; \
+             return Object.keys(s).length === keys.length && \
+               keys.every((key) => typeof s[key] === 'number') ? 1 : 0; })()"
+        )
+        .expect("stats answers an object"),
+        1.0,
+        "stats returns five number fields"
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "stats is a read, not an entity call"
+    );
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 0, 12, 0, 0) ? 1 : 0")
+            .expect("spawn answers a boolean"),
+        1.0
+    );
+    let _ = sim.take_script_metrics();
+    for _ in 0..6 {
+        sim.tick(STEP);
+    }
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.stats().live")
+            .expect("stats answers live"),
+        12.0,
+        "the first beat sees the twelve spawned members"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.stats().beats")
+            .expect("stats answers beats"),
+        1.0,
+        "tick six runs the first beat"
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const a = engine.swarm.stats(); const b = engine.swarm.stats(); \
+             return a.live === b.live && a.beats === b.beats && a.unresolved === b.unresolved && \
+               a.candidate_tests === b.candidate_tests && a.dropped === b.dropped && \
+               a.beats === 1 ? 1 : 0; })()"
+        )
+        .expect("two stats reads match"),
+        1.0,
+        "stats copies the meters without taking them"
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "repeated stats reads never count as entity calls"
+    );
+}
+
+fn spawn_allocs(count: u32) -> u64 {
+    let mut sim = sim();
+    sim.eval_script(&format!("globalThis.n = {count};"))
+        .expect("sets n");
+    let _ = sim.take_script_metrics();
+    sim.eval_script("engine.swarm.spawn(grunt, 0, globalThis.n, 0, 0);")
+        .expect("the spawn call runs");
+    let metrics = sim.take_script_metrics();
+    assert_eq!(metrics.entity_calls, 1, "one entity call for {count}");
+    metrics.allocs
+}
+
+#[test]
+fn allocs_do_not_grow_with_the_spawn_count() {
+    assert_eq!(
+        spawn_allocs(1),
+        spawn_allocs(10_000),
+        "the spawn passes scalars only, so the JS heap work is the same"
+    );
+}
+
+fn runaway_calls(source: &str, budget: u64) -> f64 {
+    let mut sim = AppSim::resume(world(), source);
+    sim.set_script_step_budget(budget);
+    sim.tick(STEP);
+    assert!(
+        sim.fuse_tripped(),
+        "the cut must fuse, last error: {:?}",
+        sim.last_script_error()
+    );
+    let line = sim.last_script_error().expect("the cut is reported in red");
+    assert!(line.contains("step budget"), "{line}");
+    sim.eval_script_f64("globalThis.calls").unwrap()
+}
+
+#[test]
+fn spawn_and_recycle_charge_steps_linearly_even_when_refused() {
+    let script = |call: &str| {
+        format!(
+            "globalThis.grunt = engine.find('Grunt');\n\
+             function update(dt) {{ for (let i = 1; ; i++) {{ {call}; globalThis.calls = i; }} }}"
+        )
+    };
+
+    // A poll arrives every fixed slice of interpreter work, so the budget is
+    // set high enough that a small per-call charge runs across several polls.
+    const SPAWN_BUDGET: u64 = 5_000_000;
+    let refused_100 = runaway_calls(&script("engine.swarm.spawn(0, 0, 100, 0, 0)"), SPAWN_BUDGET);
+    let refused_1000 = runaway_calls(
+        &script("engine.swarm.spawn(0, 0, 1000, 0, 0)"),
+        SPAWN_BUDGET,
+    );
+    assert!(refused_1000 > 0.0, "the loop must have run");
+    assert!(
+        refused_100 > refused_1000 * 2.0,
+        "count 1000 costs ten times count 100 per refused call: {refused_1000} vs {refused_100}"
+    );
+
+    const RECYCLE_BUDGET: u64 = 160_000;
+    let refused_recycle = runaway_calls(&script("engine.swarm.recycle(2)"), RECYCLE_BUDGET);
+    assert!(refused_recycle > 0.0);
+    assert!(
+        refused_recycle < 40_000.0,
+        "a refused recycle still charges: {refused_recycle} calls"
+    );
+
+    let empty_recycle = runaway_calls(&script("engine.swarm.recycle()"), RECYCLE_BUDGET);
+    let with_members = runaway_calls(
+        "globalThis.grunt = engine.find('Grunt');\n\
+         engine.swarm.spawn(grunt, 0, 2000, 0, 0);\n\
+         function update(dt) { for (let i = 1; ; i++) { engine.swarm.recycle(0); globalThis.calls = i; } }",
+        RECYCLE_BUDGET,
+    );
+    assert!(
+        with_members > 0.0 && with_members < empty_recycle,
+        "one call recycling 2000 members costs more than an empty call: {with_members} vs {empty_recycle}"
+    );
+    assert!(
+        empty_recycle < 40_000.0,
+        "an empty recycle still charges: {empty_recycle} calls"
+    );
+}
+
+#[test]
+fn refused_spawns_still_charge_the_base_step() {
+    // Sixteen polls of 10k steps. One refused spawn costs about 8 interpreter
+    // steps, so without the base charge this loop runs about 20k turns; with
+    // the base charge the cut lands near 9k.
+    const BUDGET: u64 = 160_000;
+    const CEILING: f64 = 13_000.0;
+    let rows: [(&str, &str); 2] = [
+        ("count 0", "engine.swarm.spawn(grunt, 0, 0, 0, 0)"),
+        ("negative count", "engine.swarm.spawn(grunt, 0, -4, 0, 0)"),
+    ];
+    for (name, call) in rows {
+        let source = format!(
+            "globalThis.grunt = engine.find('Grunt');\n\
+             function update(dt) {{ for (let i = 1; ; i++) {{ {call}; globalThis.calls = i; }} }}"
+        );
+        let calls = runaway_calls(&source, BUDGET);
+        assert!(calls > 0.0, "{name}: the loop must have run");
+        assert!(
+            calls < CEILING,
+            "{name}: {calls} native calls before the cut, the base charge is missing"
+        );
+    }
+}
+
+#[test]
+fn a_single_max_spawn_fits_the_default_budget_and_two_in_one_callback_are_cut() {
+    let source = |calls: usize| {
+        format!(
+            "globalThis.grunt = engine.find('Grunt');\n\
+             function update(dt) {{\n\
+               if (globalThis.done) return;\n\
+               globalThis.done = 1;\n\
+               for (let i = 0; i < {calls}; i++) engine.swarm.spawn(grunt, 0, 65536, 0, 0);\n\
+               for (let i = 0; i < 10000; i++) {{}}\n\
+             }}"
+        )
+    };
+    let mut one = AppSim::resume(world(), &source(1));
+    let base = one.engine.borrow().entity_count();
+    one.tick(STEP);
+    assert!(!one.fuse_tripped(), "{:?}", one.last_script_error());
+    assert_eq!(
+        one.engine.borrow().entity_count(),
+        base + 65_536,
+        "one max spawn creates its members"
+    );
+
+    let mut two = AppSim::resume(world(), &source(2));
+    two.tick(STEP);
+    assert!(
+        two.fuse_tripped(),
+        "two max spawns in one callback cross the default budget"
+    );
+    let line = two.last_script_error().expect("the cut is reported in red");
+    assert!(line.contains("step budget"), "{line}");
+}

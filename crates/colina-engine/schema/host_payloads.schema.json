@@ -687,6 +687,33 @@
           "format": "double",
           "type": "number"
         },
+        "swarm_beats": {
+          "description": "Swarm beats run since the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
+        "swarm_candidate_tests": {
+          "description": "Swarm grid candidates inspected since the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
+        "swarm_dropped": {
+          "description": "Swarm events dropped since the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
+        "swarm_live": {
+          "description": "Swarm members alive after the latest beat (display data; not part of\nthe world hash).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "swarm_unresolved": {
+          "description": "Swarm members whose profile did not resolve after the latest beat.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "visible": {
           "description": "Sprites the last drawn frame kept after view culling (display data; not\npart of the world hash).",
           "format": "double",
@@ -716,6 +743,11 @@
         "collision_ms",
         "particles_alive",
         "particles_dropped",
+        "swarm_live",
+        "swarm_unresolved",
+        "swarm_beats",
+        "swarm_candidate_tests",
+        "swarm_dropped",
         "gpu"
       ],
       "type": "object"

@@ -37,4 +37,25 @@ particles_alive: number,
 /**
  * Particles dropped this session by the pool cap or a full burst queue.
  */
-particles_dropped: number, gpu: GpuCounts, };
+particles_dropped: number, 
+/**
+ * Swarm members alive after the latest beat (display data; not part of
+ * the world hash).
+ */
+swarm_live: number, 
+/**
+ * Swarm members whose profile did not resolve after the latest beat.
+ */
+swarm_unresolved: number, 
+/**
+ * Swarm beats run since the last host frame.
+ */
+swarm_beats: number, 
+/**
+ * Swarm grid candidates inspected since the last host frame.
+ */
+swarm_candidate_tests: number, 
+/**
+ * Swarm events dropped since the last host frame.
+ */
+swarm_dropped: number, gpu: GpuCounts, };
