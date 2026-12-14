@@ -31,7 +31,7 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SpriteRect, Team, UserFields, UserValue, Velocity, WorldWrap,
+    SpriteRect, SwarmMember, SwarmProfile, Team, UserFields, UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -237,7 +237,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 5] = [
+const TAGGED_BLOCKS: [TaggedEntry; 7] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -263,6 +263,16 @@ const TAGGED_BLOCKS: [TaggedEntry; 5] = [
         type_id: TypeId::of::<WorldWrap>(),
         hash: hash_world_wrap,
     },
+    TaggedEntry {
+        name: "SwarmProfile",
+        type_id: TypeId::of::<SwarmProfile>(),
+        hash: hash_swarm_profile,
+    },
+    TaggedEntry {
+        name: "SwarmMember",
+        type_id: TypeId::of::<SwarmMember>(),
+        hash: hash_swarm_member,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -283,6 +293,14 @@ const SPRITE_COLOR_TAG: u8 = 0xC2;
 /// Opens the world wrap block; distinct from the existence flags and every
 /// tag above.
 const WORLD_WRAP_TAG: u8 = 0xC3;
+
+/// Opens the swarm profile block; distinct from the existence flags and every
+/// tag above.
+const SWARM_PROFILE_TAG: u8 = 0xC4;
+
+/// Opens the swarm member block; distinct from the existence flags and every
+/// tag above.
+const SWARM_MEMBER_TAG: u8 = 0xC5;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -388,6 +406,38 @@ fn hash_world_wrap(entity: &EntityRef, hasher: &mut StateHasher) {
     hasher.write_u8(WORLD_WRAP_TAG);
     hasher.write_f32(wrap.width);
     hasher.write_f32(wrap.height);
+}
+
+/// `[SWARM_PROFILE_TAG, speed, health, damage, reach, attack_ticks as i32 bits,
+/// radius, separation, sight]`: the authoring profile, all eight fields. A
+/// world without the component writes nothing, so every digest taken before it
+/// existed is unchanged.
+fn hash_swarm_profile(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(profile) = entity.get::<SwarmProfile>() else {
+        return;
+    };
+    hasher.write_u8(SWARM_PROFILE_TAG);
+    hasher.write_f32(profile.speed);
+    hasher.write_f32(profile.health);
+    hasher.write_f32(profile.damage);
+    hasher.write_f32(profile.reach);
+    hasher.write_u32(profile.attack_ticks as u32);
+    hasher.write_f32(profile.radius);
+    hasher.write_f32(profile.separation);
+    hasher.write_f32(profile.sight);
+}
+
+/// `[SWARM_MEMBER_TAG, profile serial, hp, cooldown as u32]`: the runtime
+/// member state. A world without the component writes nothing, so every digest
+/// taken before it existed is unchanged.
+fn hash_swarm_member(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(member) = entity.get::<SwarmMember>() else {
+        return;
+    };
+    hasher.write_u8(SWARM_MEMBER_TAG);
+    hasher.write_u64(member.profile);
+    hasher.write_f32(member.hp);
+    hasher.write_u32(u32::from(member.cooldown));
 }
 
 /// Presence-only component: the marker carries no simulation state.
@@ -1055,6 +1105,124 @@ mod tests {
             digest(&world),
             baseline,
             "removing the block restores the digest exactly"
+        );
+    }
+
+    #[test]
+    fn the_tagged_block_table_appends_the_swarm_blocks() {
+        let names: Vec<&str> = TAGGED_BLOCKS.iter().map(|entry| entry.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Animator",
+                "Collider",
+                "UserFields",
+                "SpriteColor",
+                "WorldWrap",
+                "SwarmProfile",
+                "SwarmMember",
+            ],
+            "tagged blocks are append-only: the digest order is the table order"
+        );
+        assert_eq!(TAGGED_BLOCKS.len(), 7);
+        assert_eq!(SWARM_PROFILE_TAG, 0xC4);
+        assert_eq!(SWARM_MEMBER_TAG, 0xC5);
+        let tags: BTreeSet<u8> = [
+            ANIM_TAG,
+            COLLIDER_TAG,
+            USER_FIELDS_TAG,
+            SPRITE_COLOR_TAG,
+            WORLD_WRAP_TAG,
+            SWARM_PROFILE_TAG,
+            SWARM_MEMBER_TAG,
+            SET_TAG,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(tags.len(), 8, "every block tag is distinct");
+    }
+
+    #[test]
+    fn swarm_blocks_change_the_digest_and_absent_ones_write_nothing() {
+        let (mut world, players) = three_players(11);
+        let baseline = digest(&world);
+        assert_eq!(
+            baseline.to_hex(),
+            "29c25381391a285b5b3e7b80f32a4124",
+            "a world without swarm components keeps the digest it had before the blocks existed"
+        );
+
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(SwarmProfile::default());
+        let with_profile = digest(&world);
+        assert_ne!(
+            with_profile, baseline,
+            "a swarm profile is simulation state"
+        );
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(SwarmProfile {
+                speed: 120.0,
+                ..SwarmProfile::DEFAULT
+            });
+        assert_ne!(
+            digest(&world),
+            with_profile,
+            "every profile field is part of the block"
+        );
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .remove::<SwarmProfile>();
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "removing the profile block restores the digest exactly"
+        );
+
+        let member = SwarmMember {
+            profile: 7,
+            hp: 10.0,
+            cooldown: 0,
+        };
+        world.world_mut().entity_mut(players[0]).insert(member);
+        let with_member = digest(&world);
+        assert_ne!(with_member, baseline, "a swarm member is simulation state");
+        for (label, changed) in [
+            (
+                "profile reference",
+                SwarmMember {
+                    profile: 8,
+                    ..member
+                },
+            ),
+            ("hp", SwarmMember { hp: 9.0, ..member }),
+            (
+                "cooldown",
+                SwarmMember {
+                    cooldown: 3,
+                    ..member
+                },
+            ),
+        ] {
+            world.world_mut().entity_mut(players[0]).insert(changed);
+            assert_ne!(
+                digest(&world),
+                with_member,
+                "the {label} is part of the member block"
+            );
+        }
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .remove::<SwarmMember>();
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "removing the member block restores the digest exactly"
         );
     }
 

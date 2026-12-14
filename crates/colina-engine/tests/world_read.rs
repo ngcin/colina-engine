@@ -340,6 +340,7 @@ fn component_info_json_exports_every_kind() {
             "Hitbox",
             "Monster",
             "Player",
+            "SwarmProfile",
             "Team",
             "Velocity",
             "WorldWrap",
