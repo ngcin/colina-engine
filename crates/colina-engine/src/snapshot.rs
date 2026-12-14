@@ -23,8 +23,8 @@ use bevy_ecs::prelude::*;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, SpriteRect, Team,
-    UserFields, Velocity, WorldWrap,
+    Collider, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember,
+    SwarmProfile, Team, UserFields, Velocity, WorldWrap,
 };
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer};
@@ -67,7 +67,7 @@ const fn copy_entry<T: Component + Clone>() -> CopyEntry {
 /// Components copied value by value. It is the digest's component table plus
 /// the authoring metadata, minus `ChildOf`: links are rebuilt from `Children`
 /// so their order survives, and `Children` itself is derived by bevy.
-const COPY_TABLE: [CopyEntry; 20] = [
+const COPY_TABLE: [CopyEntry; 22] = [
     copy_entry::<LocalTransform>(),
     copy_entry::<GlobalTransform>(),
     copy_entry::<SpriteRect>(),
@@ -88,6 +88,8 @@ const COPY_TABLE: [CopyEntry; 20] = [
     copy_entry::<UserFields>(),
     copy_entry::<SpriteColor>(),
     copy_entry::<WorldWrap>(),
+    copy_entry::<SwarmProfile>(),
+    copy_entry::<SwarmMember>(),
 ];
 
 impl EngineWorld {
@@ -236,6 +238,71 @@ mod tests {
     use super::*;
     use crate::components::UserValue;
     use crate::state_hash::state_hash;
+
+    #[test]
+    fn the_copy_table_carries_every_hashed_component() {
+        assert_eq!(
+            COPY_TABLE.len(),
+            22,
+            "the copy table tracks the digest's component table and tagged blocks"
+        );
+        let mut world = EngineWorld::new();
+        let entity = world.spawn_player(1.0, 2.0);
+        world.world_mut().entity_mut(entity).insert((
+            SwarmProfile::default(),
+            SwarmMember {
+                profile: 3,
+                hp: 4.0,
+                cooldown: 5,
+            },
+        ));
+        let copy_ids = copy_component_ids(world.world());
+        assert_eq!(
+            check_copy_table(world.world(), &copy_ids),
+            Ok(()),
+            "every hashed component has a copy path"
+        );
+    }
+
+    #[test]
+    fn snapshot_copies_the_swarm_components() {
+        let profile = SwarmProfile {
+            speed: 120.0,
+            health: 25.0,
+            damage: 3.0,
+            reach: 20.0,
+            attack_ticks: 6,
+            radius: 4.0,
+            separation: 8.0,
+            sight: 512.0,
+        };
+        let member = SwarmMember {
+            profile: 41,
+            hp: 22.5,
+            cooldown: 3,
+        };
+        let mut source = EngineWorld::with_seed(7);
+        let entity = source.spawn_player(1.0, 2.0);
+        source
+            .world_mut()
+            .entity_mut(entity)
+            .insert((profile, member));
+
+        let copy = source.snapshot_world().expect("the world snapshots");
+        assert_eq!(
+            state_hash(copy.world()).expect("the copy hashes"),
+            state_hash(source.world()).expect("the source hashes"),
+            "the copy must carry both swarm components and hash like the source"
+        );
+        let copied = copy
+            .world()
+            .iter_entities()
+            .find(|entity| entity.contains::<SwarmMember>())
+            .map(|entity| entity.id())
+            .expect("the copy carries the member");
+        assert_eq!(copy.world().get::<SwarmProfile>(copied), Some(&profile));
+        assert_eq!(copy.world().get::<SwarmMember>(copied), Some(&member));
+    }
 
     fn fields(score: f64) -> UserFields {
         UserFields {

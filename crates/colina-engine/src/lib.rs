@@ -38,6 +38,7 @@ pub mod snapshot;
 pub mod soa;
 pub mod state_hash;
 pub mod stats;
+pub mod swarm;
 pub mod text;
 pub mod transform;
 pub mod ui;
@@ -62,7 +63,8 @@ pub use component::{
     FieldSchema, FieldValue, InsertFn, ReadFn, RemoveFn, WriteFn,
 };
 pub use components::{
-    Collider, ColliderShape, EntityKind, OverlayQuad, SpriteColor, UserFields, UserValue, WorldWrap,
+    Collider, ColliderShape, EntityKind, OverlayQuad, SpriteColor, SwarmMember, SwarmProfile,
+    UserFields, UserValue, WorldWrap,
 };
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
@@ -119,6 +121,7 @@ pub use state_hash::{
     STATE_HASH_FORMAT,
 };
 pub use stats::{GpuCounts, StatsPayload};
+pub use swarm::MAX_SWARM_SPAWN;
 pub use text::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
 pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,

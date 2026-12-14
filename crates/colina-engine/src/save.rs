@@ -25,8 +25,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
-    UserFields, UserValue, Velocity, WorldWrap,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
+    SwarmMember, SwarmProfile, Team, UserFields, UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -159,6 +159,10 @@ pub enum SaveError {
     BadWorldWrap {
         row: u32,
     },
+    /// A swarm profile record carries a field outside its documented range.
+    BadSwarmProfile {
+        row: u32,
+    },
     /// A row carries more user schemas than an entity may hold.
     TooManyUserSchemas {
         row: u32,
@@ -278,6 +282,10 @@ impl std::fmt::Display for SaveError {
             Self::BadWorldWrap { row } => write!(
                 f,
                 "save row {row} has a world wrap with a non-positive extent"
+            ),
+            Self::BadSwarmProfile { row } => write!(
+                f,
+                "save row {row} has a swarm profile field outside its documented range"
             ),
             Self::TooManyUserSchemas { row, count, limit } => write!(
                 f,
@@ -655,6 +663,10 @@ enum SavedExtension {
     SpriteColor(SavedColor),
     /// The optional wrap-around world bounds of a root entity: both extents.
     WorldWrap(SavedWrap),
+    /// The authoring swarm profile: all eight fields of one unit kind.
+    SwarmProfile(SavedSwarmProfile),
+    /// The runtime swarm member: its profile serial, life and attack cooldown.
+    SwarmMember(SavedSwarmMember),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -734,6 +746,106 @@ impl From<SavedWrap> for WorldWrap {
         Self {
             width: saved.width,
             height: saved.height,
+        }
+    }
+}
+
+/// The swarm profile in wire form. Every field is validated finite and inside
+/// its documented range before it reaches the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedSwarmProfile {
+    speed: f32,
+    health: f32,
+    damage: f32,
+    reach: f32,
+    attack_ticks: i32,
+    radius: f32,
+    separation: f32,
+    sight: f32,
+}
+
+impl From<SwarmProfile> for SavedSwarmProfile {
+    fn from(profile: SwarmProfile) -> Self {
+        Self {
+            speed: profile.speed,
+            health: profile.health,
+            damage: profile.damage,
+            reach: profile.reach,
+            attack_ticks: profile.attack_ticks,
+            radius: profile.radius,
+            separation: profile.separation,
+            sight: profile.sight,
+        }
+    }
+}
+
+impl From<SavedSwarmProfile> for SwarmProfile {
+    fn from(saved: SavedSwarmProfile) -> Self {
+        Self {
+            speed: saved.speed,
+            health: saved.health,
+            damage: saved.damage,
+            reach: saved.reach,
+            attack_ticks: saved.attack_ticks,
+            radius: saved.radius,
+            separation: saved.separation,
+            sight: saved.sight,
+        }
+    }
+}
+
+impl SavedSwarmProfile {
+    /// The external-data bounds of one profile record: a non-finite float is
+    /// refused as such and a finite value outside the profile range is refused
+    /// as a bad profile.
+    fn validate(&self, row: u32) -> Result<(), SaveError> {
+        let profile = SwarmProfile::from(*self);
+        let floats = [
+            profile.speed,
+            profile.health,
+            profile.damage,
+            profile.reach,
+            profile.radius,
+            profile.separation,
+            profile.sight,
+        ];
+        if floats.iter().any(|value| !value.is_finite()) {
+            return Err(SaveError::NonFinite {
+                field: "SwarmProfile",
+            });
+        }
+        if profile.validate().is_err() {
+            return Err(SaveError::BadSwarmProfile { row });
+        }
+        Ok(())
+    }
+}
+
+/// The swarm member in wire form. A profile serial may reference a profile
+/// node that is gone; only the life float is validated finite.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedSwarmMember {
+    profile: u64,
+    hp: f32,
+    cooldown: u16,
+}
+
+impl From<SwarmMember> for SavedSwarmMember {
+    fn from(member: SwarmMember) -> Self {
+        Self {
+            profile: member.profile,
+            hp: member.hp,
+            cooldown: member.cooldown,
+        }
+    }
+}
+
+impl From<SavedSwarmMember> for SwarmMember {
+    fn from(saved: SavedSwarmMember) -> Self {
+        Self {
+            profile: saved.profile,
+            hp: saved.hp,
+            cooldown: saved.cooldown,
         }
     }
 }
@@ -1447,6 +1559,16 @@ impl SavedEntity {
                     .get::<WorldWrap>(entity)
                     .map(|wrap| SavedExtension::WorldWrap(SavedWrap::from(*wrap))),
             )
+            .chain(
+                world
+                    .get::<SwarmProfile>(entity)
+                    .map(|profile| SavedExtension::SwarmProfile(SavedSwarmProfile::from(*profile))),
+            )
+            .chain(
+                world
+                    .get::<SwarmMember>(entity)
+                    .map(|member| SavedExtension::SwarmMember(SavedSwarmMember::from(*member))),
+            )
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1520,6 +1642,14 @@ impl SavedEntity {
                         return Err(SaveError::BadWorldWrap { row });
                     }
                 }
+                SavedExtension::SwarmProfile(saved) => saved.validate(row)?,
+                SavedExtension::SwarmMember(saved) => {
+                    if !saved.hp.is_finite() {
+                        return Err(SaveError::NonFinite {
+                            field: "SwarmMember",
+                        });
+                    }
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1557,6 +1687,12 @@ impl SavedEntity {
                 }
                 SavedExtension::WorldWrap(saved) => {
                     entity.insert(WorldWrap::from(*saved));
+                }
+                SavedExtension::SwarmProfile(saved) => {
+                    entity.insert(SwarmProfile::from(*saved));
+                }
+                SavedExtension::SwarmMember(saved) => {
+                    entity.insert(SwarmMember::from(*saved));
                 }
             }
         }
@@ -2041,8 +2177,8 @@ mod tests {
 
         // A variant index this build does not know is a decode error, never a
         // skipped record. The animator is 0, the anchor 1, the set 2, the
-        // collider 3, the user component 4, the color 5 and the world wrap 6,
-        // so 7 is unknown.
+        // collider 3, the user component 4, the color 5, the world wrap 6, the
+        // swarm profile 7 and the swarm member 8, so 9 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -2080,7 +2216,26 @@ mod tests {
         }))
         .expect("a world wrap record serializes");
         assert_eq!(wrap[0], 6, "the world wrap is the appended variant 6");
-        assert!(postcard::from_bytes::<SavedExtension>(&[7, 0]).is_err());
+        let profile = postcard::to_stdvec(&SavedExtension::SwarmProfile(SavedSwarmProfile {
+            speed: 60.0,
+            health: 10.0,
+            damage: 1.0,
+            reach: 16.0,
+            attack_ticks: 10,
+            radius: 8.0,
+            separation: 16.0,
+            sight: 256.0,
+        }))
+        .expect("a swarm profile record serializes");
+        assert_eq!(profile[0], 7, "the swarm profile is the appended variant 7");
+        let member = postcard::to_stdvec(&SavedExtension::SwarmMember(SavedSwarmMember {
+            profile: 3,
+            hp: 10.0,
+            cooldown: 0,
+        }))
+        .expect("a swarm member record serializes");
+        assert_eq!(member[0], 8, "the swarm member is the appended variant 8");
+        assert!(postcard::from_bytes::<SavedExtension>(&[9, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -2266,6 +2421,139 @@ mod tests {
             state_hash(restored.world()).expect("the restored world hashes"),
             state_hash(source.world()).expect("the source hashes")
         );
+    }
+
+    #[test]
+    fn swarm_components_round_trip_as_extension_records() {
+        let profile = SwarmProfile {
+            speed: 120.0,
+            health: 25.0,
+            damage: 3.0,
+            reach: 20.0,
+            attack_ticks: 6,
+            radius: 4.0,
+            separation: 8.0,
+            sight: 512.0,
+        };
+        let member = SwarmMember {
+            profile: 41,
+            hp: 22.5,
+            cooldown: 3,
+        };
+        let mut source = saved_world();
+        let profiled = source.spawn_monster(70.0, 80.0);
+        source.world_mut().entity_mut(profiled).insert(profile);
+        let spawned = source.spawn_monster(90.0, 80.0);
+        source.world_mut().entity_mut(spawned).insert(member);
+
+        let body = source.save_body().expect("the world saves");
+        let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        let profiles: Vec<SwarmProfile> = {
+            let mut query = restored.world_mut().query::<&SwarmProfile>();
+            query.iter(restored.world()).copied().collect()
+        };
+        let members: Vec<SwarmMember> = {
+            let mut query = restored.world_mut().query::<&SwarmMember>();
+            query.iter(restored.world()).copied().collect()
+        };
+        assert_eq!(profiles, vec![profile], "all eight fields travel");
+        assert_eq!(members, vec![member], "the member record travels");
+        assert_eq!(
+            state_hash(restored.world()).expect("the restored world hashes"),
+            state_hash(source.world()).expect("the source hashes"),
+            "both swarm blocks hash on both sides"
+        );
+        assert_eq!(
+            restored.save_body().expect("the restored world saves"),
+            body,
+            "save -> load -> save keeps both swarm records"
+        );
+    }
+
+    #[test]
+    fn a_hostile_swarm_record_is_refused() {
+        let profile = |profile: SavedSwarmProfile| SavedExtension::SwarmProfile(profile);
+        let valid = SavedSwarmProfile {
+            speed: 60.0,
+            health: 10.0,
+            damage: 1.0,
+            reach: 16.0,
+            attack_ticks: 10,
+            radius: 8.0,
+            separation: 16.0,
+            sight: 256.0,
+        };
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        save.entities[0].extensions = vec![profile(valid)];
+        assert!(save.validate().is_ok(), "a valid profile is accepted");
+
+        let non_finite: [fn(&mut SavedSwarmProfile); 7] = [
+            |p| p.speed = f32::NAN,
+            |p| p.health = f32::INFINITY,
+            |p| p.damage = f32::NEG_INFINITY,
+            |p| p.reach = f32::NAN,
+            |p| p.radius = f32::INFINITY,
+            |p| p.separation = f32::NAN,
+            |p| p.sight = f32::NEG_INFINITY,
+        ];
+        for mutate in non_finite {
+            let mut bad = valid;
+            mutate(&mut bad);
+            save.entities[0].extensions = vec![profile(bad)];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::NonFinite {
+                    field: "SwarmProfile"
+                })
+            );
+        }
+        let out_of_range: [fn(&mut SavedSwarmProfile); 13] = [
+            |p| p.speed = -1.0,
+            |p| p.speed = 2001.0,
+            |p| p.health = 0.0,
+            |p| p.health = 10_000_001.0,
+            |p| p.damage = -1.0,
+            |p| p.reach = 1025.0,
+            |p| p.attack_ticks = 0,
+            |p| p.attack_ticks = 65_536,
+            |p| p.radius = 0.0,
+            |p| p.radius = 65.0,
+            |p| p.separation = 257.0,
+            |p| p.sight = 0.0,
+            |p| p.sight = 1025.0,
+        ];
+        for mutate in out_of_range {
+            let mut bad = valid;
+            mutate(&mut bad);
+            save.entities[0].extensions = vec![profile(bad)];
+            assert_eq!(save.validate(), Err(SaveError::BadSwarmProfile { row: 0 }));
+        }
+
+        let member = |profile: u64, hp: f32, cooldown: u16| {
+            SavedExtension::SwarmMember(SavedSwarmMember {
+                profile,
+                hp,
+                cooldown,
+            })
+        };
+        save.entities[0].extensions = vec![member(3, 10.0, 0)];
+        assert!(save.validate().is_ok(), "a valid member is accepted");
+        save.entities[0].extensions = vec![member(3, 0.0, 7)];
+        assert!(
+            save.validate().is_ok(),
+            "a marked corpse is a valid member state"
+        );
+        for hp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            save.entities[0].extensions = vec![member(3, hp, 0)];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::NonFinite {
+                    field: "SwarmMember"
+                })
+            );
+        }
     }
 
     #[test]

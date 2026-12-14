@@ -1,0 +1,1007 @@
+//! Swarm data plane: the authoring profile, the runtime member, formation
+//! spawning and serial-ordered recycling.
+
+use bevy_ecs::prelude::*;
+use glam::Vec2;
+use serde_json::{json, Value};
+
+use colina_engine::components::{Health, SpriteRect, SwarmMember, SwarmProfile, Team, Velocity};
+use colina_engine::identity::OrderSerialAllocator;
+use colina_engine::layers::VisibilityLayer;
+use colina_engine::ordering::RenderOrder;
+use colina_engine::pick::resolve_handle;
+use colina_engine::scene::{PrefabLibrary, SceneFile};
+use colina_engine::state_hash::state_hash;
+use colina_engine::transform::{GlobalTransform, LocalTransform};
+use colina_engine::{
+    export_scene_file, AssetGuid, ComponentRegistry, EngineWorld, EntityHandle, FieldValue,
+    OrderSerial, MAX_SWARM_SPAWN, WORLD_SAVE_VERSION,
+};
+
+const PROFILE_SCENE: &str = r#"{
+  "format": "colina",
+  "version": 1,
+  "kind": "scene",
+  "next_local_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "parent": null,
+      "order": 0,
+      "name": "Grunt",
+      "components": {
+        "Transform": { "translation": [0, 0] },
+        "SwarmProfile": {
+          "speed": 120, "health": 25, "damage": 3, "reach": 20,
+          "attack_ticks": 6, "radius": 8, "separation": 16, "sight": 512
+        }
+      }
+    }
+  ]
+}"#;
+
+fn spawn_profile(world: &mut EngineWorld) -> Entity {
+    let report = world
+        .spawn_scene_file(PROFILE_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the profile scene loads");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    resolve_handle(world.world(), EntityHandle::Local(1)).expect("the profile node is live")
+}
+
+fn world_with_profile() -> (EngineWorld, Entity) {
+    let mut world = EngineWorld::new();
+    let profile = spawn_profile(&mut world);
+    (world, profile)
+}
+
+/// Every entity carrying `SwarmMember`, ascending by `OrderSerial`.
+fn members(world: &EngineWorld) -> Vec<(u64, Entity)> {
+    let mut rows: Vec<(u64, Entity)> = world
+        .world()
+        .iter_entities()
+        .filter(|entity| entity.contains::<SwarmMember>())
+        .map(|entity| {
+            (
+                entity.get::<OrderSerial>().expect("a member is keyed").0,
+                entity.id(),
+            )
+        })
+        .collect();
+    rows.sort_unstable_by_key(|(serial, _)| *serial);
+    rows
+}
+
+#[test]
+fn a_scene_swarm_profile_round_trips_and_edits_through_the_registry() {
+    let registry = ComponentRegistry::with_builtins();
+    let source = SceneFile::from_json_str(PROFILE_SCENE).expect("the scene parses");
+    let (mut world, profile) = world_with_profile();
+    assert_eq!(
+        world.world().get::<SwarmProfile>(profile),
+        Some(&SwarmProfile {
+            speed: 120.0,
+            health: 25.0,
+            damage: 3.0,
+            reach: 20.0,
+            attack_ticks: 6,
+            radius: 8.0,
+            separation: 16.0,
+            sight: 512.0,
+        })
+    );
+    let untouched = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+        .expect("the export");
+    assert_eq!(
+        untouched, source,
+        "an untouched profile block exports verbatim"
+    );
+
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SwarmProfile",
+            "speed",
+            FieldValue::F32(90.0),
+        )
+        .expect("the speed writes");
+    let edited = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+        .expect("the export");
+    let block = &edited.node(1).expect("the node stays").components["SwarmProfile"];
+    assert_eq!(block["speed"], json!(90.0));
+    assert_eq!(
+        block["attack_ticks"],
+        json!(6),
+        "the untouched leaves keep the author's text"
+    );
+    let text = edited
+        .to_json_string_pretty()
+        .expect("the export serializes");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the exported scene loads");
+    let reloaded_profile =
+        resolve_handle(reloaded.world(), EntityHandle::Local(1)).expect("the profile node reloads");
+    assert_eq!(
+        reloaded
+            .world()
+            .get::<SwarmProfile>(reloaded_profile)
+            .map(|loaded| loaded.speed),
+        Some(90.0)
+    );
+}
+
+#[test]
+fn malformed_swarm_profile_blocks_degrade_warn_and_stay_repairable() {
+    let base = json!({
+        "speed": 60, "health": 10, "damage": 1, "reach": 16,
+        "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256
+    });
+    let fields = [
+        "speed",
+        "health",
+        "damage",
+        "reach",
+        "attack_ticks",
+        "radius",
+        "separation",
+        "sight",
+    ];
+    let mut cases: Vec<Value> = Vec::new();
+    for field in fields {
+        let mut missing = base.clone();
+        missing.as_object_mut().expect("object").remove(field);
+        cases.push(missing);
+
+        let mut wrong = base.clone();
+        wrong
+            .as_object_mut()
+            .expect("object")
+            .insert(field.to_owned(), json!("bad"));
+        cases.push(wrong);
+
+        if field != "attack_ticks" {
+            let mut overflow = base.clone();
+            overflow
+                .as_object_mut()
+                .expect("object")
+                .insert(field.to_owned(), json!(1e40));
+            cases.push(overflow);
+        }
+    }
+    for (field, value) in [
+        ("speed", json!(-1)),
+        ("speed", json!(2001)),
+        ("health", json!(0)),
+        ("health", json!(10_000_001)),
+        ("damage", json!(-1)),
+        ("damage", json!(10_000_001)),
+        ("reach", json!(-1)),
+        ("reach", json!(1025)),
+        ("attack_ticks", json!(0)),
+        ("attack_ticks", json!(65536)),
+        ("radius", json!(0)),
+        ("radius", json!(65)),
+        ("separation", json!(-1)),
+        ("separation", json!(257)),
+        ("sight", json!(0)),
+        ("sight", json!(1025)),
+    ] {
+        let mut out_of_range = base.clone();
+        out_of_range
+            .as_object_mut()
+            .expect("object")
+            .insert(field.to_owned(), value.clone());
+        cases.push(out_of_range);
+    }
+    cases.push(json!([60, 10, 1, 16, 10, 8, 16, 256]));
+
+    for block in cases {
+        let scene = format!(
+            r#"{{
+                "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+                "nodes": [
+                    {{ "id": 1, "parent": null, "order": 0, "name": "Broken",
+                       "components": {{ "Transform": {{ "translation": [0, 0] }},
+                                       "SwarmProfile": {block} }} }}
+                ]
+            }}"#
+        );
+        let mut world = EngineWorld::new();
+        let report = world
+            .spawn_scene_file(&scene, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("a malformed block does not fail the load");
+        assert!(
+            report.warnings.iter().any(
+                |warning| warning.contains("\"SwarmProfile\"") && warning.contains("malformed")
+            ),
+            "{block}: {:?}",
+            report.warnings
+        );
+        let entity =
+            resolve_handle(world.world(), EntityHandle::Local(1)).expect("the node spawns");
+        assert_eq!(
+            world.world().get::<SwarmProfile>(entity),
+            Some(&SwarmProfile::default()),
+            "{block} degrades to the default profile"
+        );
+    }
+
+    // A degraded block stays verbatim until an edit, and one leaf write repairs it.
+    const BROKEN: &str = r#"{
+        "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+        "nodes": [
+            { "id": 1, "parent": null, "order": 0, "name": "Broken",
+              "components": { "Transform": { "translation": [0, 0] },
+                              "SwarmProfile": {
+                                "speed": 60, "health": 10, "damage": 1, "reach": 16,
+                                "attack_ticks": 10, "radius": -1, "separation": 16, "sight": 256
+                              } } }
+        ]
+    }"#;
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let report = world
+        .spawn_scene_file(BROKEN, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("a malformed component does not fail the load");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("SwarmProfile")),
+        "the malformed profile is reported: {:?}",
+        report.warnings
+    );
+    let entity = resolve_handle(world.world(), EntityHandle::Local(1)).expect("the node spawns");
+    assert_eq!(
+        world.world().get::<SwarmProfile>(entity),
+        Some(&SwarmProfile::default()),
+        "the bad radius degrades the whole block to the defaults"
+    );
+    let untouched = world.export_scene_text(&registry).expect("the export");
+    let file = SceneFile::from_json_str(&untouched).expect("the export parses");
+    assert_eq!(
+        file.node(1).expect("the node stays").components["SwarmProfile"]["radius"],
+        json!(-1),
+        "a degraded block stays verbatim until it is edited"
+    );
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SwarmProfile",
+            "radius",
+            FieldValue::F32(4.0),
+        )
+        .expect("the default profile is editable");
+    let text = world.export_scene_text(&registry).expect("the export");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    let block = &file.node(1).expect("the node stays").components["SwarmProfile"];
+    assert_eq!(block["radius"], json!(4.0));
+    assert_eq!(
+        block["speed"],
+        json!(60.0),
+        "a repaired degraded block is rewritten whole in the canonical shape"
+    );
+    assert_eq!(block["attack_ticks"], json!(10));
+    for field in [
+        "speed",
+        "health",
+        "damage",
+        "reach",
+        "attack_ticks",
+        "radius",
+        "separation",
+        "sight",
+    ] {
+        assert!(block.get(field).is_some(), "the repaired block has {field}");
+    }
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the repaired scene loads");
+    let entity =
+        resolve_handle(reloaded.world(), EntityHandle::Local(1)).expect("the node reloads");
+    assert_eq!(
+        reloaded.world().get::<SwarmProfile>(entity),
+        Some(&SwarmProfile {
+            radius: 4.0,
+            ..SwarmProfile::DEFAULT
+        })
+    );
+}
+
+#[test]
+fn a_swarm_member_block_stays_an_unknown_component_in_scenes() {
+    const SCENE: &str = r#"{
+      "format": "colina",
+      "version": 1,
+      "kind": "scene",
+      "next_local_id": 2,
+      "nodes": [
+        {
+          "id": 1,
+          "parent": null,
+          "order": 0,
+          "name": "Handwritten member",
+          "components": {
+            "Transform": { "translation": [10, 20] },
+            "SwarmMember": { "profile": 1, "hp": 10, "cooldown": 0 }
+          }
+        }
+      ]
+    }"#;
+    let registry = ComponentRegistry::with_builtins();
+    assert!(
+        registry.get("SwarmMember").is_none(),
+        "SwarmMember is a runtime component, never an authoring one"
+    );
+    let info: Value = serde_json::from_str(&colina_engine::inspect::component_info_json(&registry))
+        .expect("the registry export is JSON");
+    assert!(
+        info.as_array()
+            .expect("an array of components")
+            .iter()
+            .all(|component| component["id"] != "SwarmMember"),
+        "the Inspector metadata table omits SwarmMember"
+    );
+
+    let source = SceneFile::from_json_str(SCENE).expect("the scene parses");
+    let mut world = EngineWorld::new();
+    let report = world
+        .spawn_scene_file(SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the scene loads");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown component \"SwarmMember\"")),
+        "the handwritten block is reported as unknown: {:?}",
+        report.warnings
+    );
+    let entity = resolve_handle(world.world(), EntityHandle::Local(1)).expect("the node is live");
+    assert!(
+        world.world().get::<SwarmMember>(entity).is_none(),
+        "the block is never instantiated"
+    );
+    assert!(world.world().get::<SwarmProfile>(entity).is_none());
+    let exported = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+        .expect("the export");
+    assert_eq!(
+        exported, source,
+        "the unknown block stays verbatim in the document"
+    );
+    assert!(
+        state_hash(world.world()).is_ok(),
+        "the node itself still hashes cleanly"
+    );
+}
+
+#[test]
+fn adding_and_removing_swarm_components_moves_the_digest() {
+    let mut world = EngineWorld::new();
+    let player = world.spawn_player(10.0, 20.0);
+    let baseline = state_hash(world.world()).expect("the world hashes");
+
+    world
+        .world_mut()
+        .entity_mut(player)
+        .insert(SwarmProfile::default());
+    let with_profile = state_hash(world.world()).expect("the world hashes");
+    assert_ne!(
+        with_profile, baseline,
+        "a swarm profile is simulation state"
+    );
+    world.world_mut().entity_mut(player).insert(SwarmProfile {
+        attack_ticks: 11,
+        ..SwarmProfile::DEFAULT
+    });
+    assert_ne!(
+        state_hash(world.world()).expect("the world hashes"),
+        with_profile,
+        "every profile field is hashed"
+    );
+    world
+        .world_mut()
+        .entity_mut(player)
+        .remove::<SwarmProfile>();
+    assert_eq!(
+        state_hash(world.world()).expect("the world hashes"),
+        baseline,
+        "removing the profile restores the digest"
+    );
+
+    let member = SwarmMember {
+        profile: 1,
+        hp: 10.0,
+        cooldown: 0,
+    };
+    world.world_mut().entity_mut(player).insert(member);
+    let with_member = state_hash(world.world()).expect("the world hashes");
+    assert_ne!(with_member, baseline, "a swarm member is simulation state");
+    world.world_mut().entity_mut(player).insert(SwarmMember {
+        cooldown: 1,
+        ..member
+    });
+    assert_ne!(
+        state_hash(world.world()).expect("the world hashes"),
+        with_member,
+        "the cooldown is hashed"
+    );
+    world.world_mut().entity_mut(player).remove::<SwarmMember>();
+    assert_eq!(
+        state_hash(world.world()).expect("the world hashes"),
+        baseline,
+        "removing the member restores the digest"
+    );
+}
+
+#[test]
+fn the_play_snapshot_carries_the_swarm_profile_and_members() {
+    let (mut world, profile) = world_with_profile();
+    world
+        .spawn_swarm(profile, 1, 4, 100.0, 200.0, None, None)
+        .expect("the formation spawns");
+    let mut copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(
+        state_hash(copy.world()).expect("the copy hashes"),
+        state_hash(world.world()).expect("the source hashes"),
+        "the copy carries both swarm components"
+    );
+    assert_eq!(members(&copy).len(), 4, "every member travels");
+    let copied_profile = copy
+        .world()
+        .iter_entities()
+        .find_map(|entity| entity.get::<SwarmProfile>().copied());
+    assert_eq!(
+        copied_profile,
+        Some(SwarmProfile {
+            speed: 120.0,
+            health: 25.0,
+            damage: 3.0,
+            reach: 20.0,
+            attack_ticks: 6,
+            radius: 8.0,
+            separation: 16.0,
+            sight: 512.0,
+        })
+    );
+
+    let copied_member = members(&copy)[0].1;
+    copy.world_mut()
+        .get_mut::<SwarmMember>(copied_member)
+        .expect("the copied member is mutable")
+        .hp = 1.0;
+    let source_member = members(&world)[0].1;
+    assert_eq!(
+        world
+            .world()
+            .get::<SwarmMember>(source_member)
+            .map(|member| member.hp),
+        Some(25.0),
+        "editing the play copy never reaches the author world"
+    );
+}
+
+#[test]
+fn spawn_swarm_builds_the_deterministic_default_formation() {
+    let (mut world, profile) = world_with_profile();
+    let profile_serial = world
+        .world()
+        .get::<OrderSerial>(profile)
+        .expect("the profile node is keyed")
+        .0;
+    let rev_before = world.structure_rev();
+    let created = world
+        .spawn_swarm(profile, 1, 5, 100.0, 200.0, None, None)
+        .expect("the formation spawns");
+    assert_eq!(created, 5);
+    assert_eq!(
+        world.structure_rev(),
+        rev_before + 5,
+        "every spawned member's LocalTransform bumps the sprite structure revision"
+    );
+
+    let rows = members(&world);
+    assert_eq!(
+        rows.len(),
+        5,
+        "exactly the spawned members carry SwarmMember"
+    );
+    let serials: Vec<u64> = rows.iter().map(|(serial, _)| *serial).collect();
+    assert_eq!(
+        serials,
+        (profile_serial + 1..=profile_serial + 5).collect::<Vec<_>>(),
+        "serials are consecutive in spawn order"
+    );
+
+    // count = 5 -> cols = ceil_sqrt(5) = 3, rows = 2, gap = 2 * radius = 16.
+    let expected = [
+        (84.0, 192.0),
+        (100.0, 192.0),
+        (116.0, 192.0),
+        (84.0, 208.0),
+        (100.0, 208.0),
+    ];
+    for ((serial, entity), (ex, ey)) in rows.iter().zip(expected) {
+        let entity_ref = world
+            .world()
+            .get_entity(*entity)
+            .expect("the member is live");
+        let local = *entity_ref.get::<LocalTransform>().expect("LocalTransform");
+        assert_eq!(local.translation, Vec2::new(ex, ey), "member {serial}");
+        assert_eq!(local.rotation, 0.0);
+        assert_eq!(local.scale, Vec2::ONE);
+        let global = entity_ref
+            .get::<GlobalTransform>()
+            .expect("GlobalTransform");
+        assert_eq!(global.translation(), Vec2::new(ex, ey));
+        assert_eq!(
+            entity_ref.get::<OrderSerial>().map(|value| value.0),
+            Some(*serial)
+        );
+        assert_eq!(
+            entity_ref.get::<RenderOrder>(),
+            Some(&RenderOrder::default())
+        );
+        assert_eq!(
+            entity_ref.get::<VisibilityLayer>(),
+            Some(&VisibilityLayer::default())
+        );
+        assert_eq!(entity_ref.get::<Team>(), Some(&Team(1)));
+        assert_eq!(entity_ref.get::<Velocity>(), Some(&Velocity(Vec2::ZERO)));
+        assert_eq!(
+            entity_ref.get::<SwarmMember>(),
+            Some(&SwarmMember {
+                profile: profile_serial,
+                hp: 25.0,
+                cooldown: 0,
+            }),
+            "profile serial, profile health and zero cooldown"
+        );
+        assert!(
+            entity_ref.get::<SpriteRect>().is_none(),
+            "members never carry SpriteRect"
+        );
+        assert!(
+            entity_ref.get::<Health>().is_none(),
+            "members never carry Health"
+        );
+    }
+}
+
+#[test]
+fn spawn_swarm_honors_explicit_cols_and_gap_and_defaults_the_gap_from_radius() {
+    let (mut world, profile) = world_with_profile();
+    world
+        .spawn_swarm(profile, 0, 4, 0.0, 0.0, Some(4), Some(10.0))
+        .expect("the explicit formation spawns");
+    let rows = members(&world);
+    let xs: Vec<f32> = rows
+        .iter()
+        .map(|(_, entity)| {
+            world
+                .world()
+                .get::<LocalTransform>(*entity)
+                .expect("LocalTransform")
+                .translation
+                .x
+        })
+        .collect();
+    assert_eq!(
+        xs,
+        vec![-15.0, -5.0, 5.0, 15.0],
+        "cols = 4, rows = 1, gap 10 centred on x"
+    );
+    for (_, entity) in &rows {
+        let local = world
+            .world()
+            .get::<LocalTransform>(*entity)
+            .expect("LocalTransform");
+        assert_eq!(local.translation.y, 0.0);
+        assert_eq!(world.world().get::<Team>(*entity), Some(&Team(0)));
+    }
+
+    // The default gap follows the profile radius: radius 10 -> gap 20.
+    world
+        .world_mut()
+        .get_mut::<SwarmProfile>(profile)
+        .expect("the profile is live")
+        .radius = 10.0;
+    world
+        .spawn_swarm(profile, 0, 2, 50.0, 60.0, None, None)
+        .expect("the second formation spawns");
+    let all = members(&world);
+    assert_eq!(all.len(), 6);
+    let second: Vec<(f32, f32)> = all[4..]
+        .iter()
+        .map(|(_, entity)| {
+            let translation = world
+                .world()
+                .get::<LocalTransform>(*entity)
+                .expect("LocalTransform")
+                .translation;
+            (translation.x, translation.y)
+        })
+        .collect();
+    // count = 2 -> cols = ceil_sqrt(2) = 2, rows = 1, gap = 20.
+    assert_eq!(second, vec![(40.0, 60.0), (60.0, 60.0)]);
+}
+
+#[test]
+fn spawn_swarm_is_reproducible_for_the_same_inputs() {
+    fn build() -> EngineWorld {
+        let (mut world, profile) = world_with_profile();
+        world
+            .spawn_swarm(profile, 0, 6, 30.0, 40.0, Some(4), Some(12.0))
+            .expect("the formation spawns");
+        world
+    }
+    let first = build();
+    let second = build();
+    assert_eq!(
+        state_hash(first.world()).expect("the first world hashes"),
+        state_hash(second.world()).expect("the second world hashes"),
+        "two identical worlds agree on every entity and resource"
+    );
+    let snapshot =
+        |world: &EngineWorld| -> Vec<(u64, SwarmMember, LocalTransform, Team, Velocity)> {
+            members(world)
+                .into_iter()
+                .map(|(serial, entity)| {
+                    let entity_ref = world
+                        .world()
+                        .get_entity(entity)
+                        .expect("the member is live");
+                    (
+                        serial,
+                        *entity_ref.get::<SwarmMember>().expect("SwarmMember"),
+                        *entity_ref.get::<LocalTransform>().expect("LocalTransform"),
+                        *entity_ref.get::<Team>().expect("Team"),
+                        *entity_ref.get::<Velocity>().expect("Velocity"),
+                    )
+                })
+                .collect()
+        };
+    assert_eq!(
+        snapshot(&first),
+        snapshot(&second),
+        "positions, serials and fields match field by field"
+    );
+}
+
+fn assert_rejected(
+    label: &str,
+    reason: &str,
+    setup: impl FnOnce(&mut EngineWorld) -> Entity,
+    call: impl FnOnce(&mut EngineWorld, Entity) -> Result<usize, String>,
+) {
+    let mut world = EngineWorld::new();
+    let target = setup(&mut world);
+    let entities_before = world.world().iter_entities().count();
+    let next_serial_before = world
+        .world()
+        .resource::<OrderSerialAllocator>()
+        .next_value();
+    let digest_before = state_hash(world.world()).ok();
+    let error = call(&mut world, target).expect_err(label);
+    assert!(
+        error.contains(reason),
+        "{label}: {error:?} must mention {reason:?}"
+    );
+    assert!(error.is_ascii(), "{label}: {error:?} must be English ASCII");
+    assert_eq!(
+        world.world().iter_entities().count(),
+        entities_before,
+        "{label}: no entity is created"
+    );
+    assert_eq!(
+        world
+            .world()
+            .resource::<OrderSerialAllocator>()
+            .next_value(),
+        next_serial_before,
+        "{label}: no serial is consumed"
+    );
+    assert_eq!(
+        state_hash(world.world()).ok(),
+        digest_before,
+        "{label}: the digest is unchanged"
+    );
+}
+
+#[test]
+fn spawn_swarm_rejects_bad_parameters_and_leaves_the_world_untouched() {
+    assert_rejected(
+        "a dead profile entity",
+        "not live",
+        |world| {
+            let profile = spawn_profile(world);
+            world.world_mut().entity_mut(profile).despawn();
+            profile
+        },
+        |world, profile| world.spawn_swarm(profile, 0, 1, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "an entity without a profile",
+        "no SwarmProfile",
+        |world| world.spawn_player(0.0, 0.0),
+        |world, profile| world.spawn_swarm(profile, 0, 1, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "an out-of-range speed",
+        "SwarmProfile.speed",
+        |world| {
+            let profile = spawn_profile(world);
+            world
+                .world_mut()
+                .get_mut::<SwarmProfile>(profile)
+                .expect("the profile is live")
+                .speed = -1.0;
+            profile
+        },
+        |world, profile| world.spawn_swarm(profile, 0, 1, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "an out-of-range radius",
+        "SwarmProfile.radius",
+        |world| {
+            let profile = spawn_profile(world);
+            world
+                .world_mut()
+                .get_mut::<SwarmProfile>(profile)
+                .expect("the profile is live")
+                .radius = 0.0;
+            profile
+        },
+        |world, profile| world.spawn_swarm(profile, 0, 1, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "a profile without an order serial",
+        "no OrderSerial",
+        |world| world.world_mut().spawn(SwarmProfile::default()).id(),
+        |world, profile| world.spawn_swarm(profile, 0, 1, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "a team above 1",
+        "team must be 0 or 1",
+        spawn_profile,
+        |world, profile| world.spawn_swarm(profile, 2, 1, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "a zero count",
+        "count must be in",
+        spawn_profile,
+        |world, profile| world.spawn_swarm(profile, 0, 0, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "a count above the cap",
+        "count must be in",
+        spawn_profile,
+        |world, profile| world.spawn_swarm(profile, 0, MAX_SWARM_SPAWN + 1, 0.0, 0.0, None, None),
+    );
+    assert_rejected(
+        "zero cols",
+        "cols must be in",
+        spawn_profile,
+        |world, profile| world.spawn_swarm(profile, 0, 5, 0.0, 0.0, Some(0), None),
+    );
+    assert_rejected(
+        "more cols than members",
+        "cols must be in",
+        spawn_profile,
+        |world, profile| world.spawn_swarm(profile, 0, 5, 0.0, 0.0, Some(6), None),
+    );
+    for gap in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_rejected(
+            "a bad gap",
+            "gap must be a non-negative finite number",
+            spawn_profile,
+            move |world, profile| world.spawn_swarm(profile, 0, 5, 0.0, 0.0, None, Some(gap)),
+        );
+    }
+    for (x, y) in [
+        (f32::NAN, 0.0),
+        (0.0, f32::INFINITY),
+        (f32::NEG_INFINITY, 0.0),
+    ] {
+        assert_rejected(
+            "a non-finite centre",
+            "must be finite",
+            spawn_profile,
+            move |world, profile| world.spawn_swarm(profile, 0, 5, x, y, None, None),
+        );
+    }
+}
+
+#[derive(Resource, Default)]
+struct RemovalLog(Vec<Entity>);
+
+fn log_member_removal(trigger: On<Remove<SwarmMember>>, mut log: ResMut<RemovalLog>) {
+    log.0.push(trigger.event().entity);
+}
+
+#[test]
+fn recycle_swarm_reaps_in_serial_order_filters_teams_and_keeps_profiles() {
+    let (mut world, profile) = world_with_profile();
+    world
+        .spawn_swarm(profile, 0, 3, 0.0, 0.0, None, None)
+        .expect("team 0 spawns");
+    world
+        .spawn_swarm(profile, 1, 2, 100.0, 0.0, None, None)
+        .expect("team 1 spawns");
+    let team0: Vec<Entity> = members(&world)
+        .into_iter()
+        .filter(|(_, entity)| world.world().get::<Team>(*entity) == Some(&Team(0)))
+        .map(|(_, entity)| entity)
+        .collect();
+    let team1: Vec<Entity> = members(&world)
+        .into_iter()
+        .filter(|(_, entity)| world.world().get::<Team>(*entity) == Some(&Team(1)))
+        .map(|(_, entity)| entity)
+        .collect();
+    // Manual team-0 members spawned with descending explicit serials: the
+    // recycle order must follow the serial, never the spawn order.
+    let late = world
+        .world_mut()
+        .spawn((
+            OrderSerial(20),
+            SwarmMember {
+                profile: 1,
+                hp: 1.0,
+                cooldown: 0,
+            },
+            Team(0),
+        ))
+        .id();
+    let early = world
+        .world_mut()
+        .spawn((
+            OrderSerial(15),
+            SwarmMember {
+                profile: 1,
+                hp: 1.0,
+                cooldown: 0,
+            },
+            Team(0),
+        ))
+        .id();
+    // A member without Team matches only the unfiltered recycle.
+    let unteamed = world
+        .world_mut()
+        .spawn((
+            OrderSerial(11),
+            SwarmMember {
+                profile: 1,
+                hp: 1.0,
+                cooldown: 0,
+            },
+        ))
+        .id();
+
+    world.world_mut().insert_resource(RemovalLog::default());
+    world.world_mut().add_observer(log_member_removal);
+
+    assert_eq!(
+        world.recycle_swarm(Some(0)),
+        5,
+        "three spawned plus two manual team-0 members"
+    );
+    let removed = {
+        let mut log = world.world_mut().resource_mut::<RemovalLog>();
+        std::mem::take(&mut log.0)
+    };
+    assert_eq!(
+        removed,
+        vec![team0[0], team0[1], team0[2], early, late],
+        "despawned in ascending OrderSerial order"
+    );
+    assert_eq!(world.recycle_swarm(Some(0)), 0, "nothing left in team 0");
+    assert!(world.world().get_entity(late).is_err());
+    assert!(world.world().get_entity(early).is_err());
+    assert_eq!(
+        members(&world).len(),
+        3,
+        "team 1 and the unteamed member stay"
+    );
+
+    assert_eq!(world.recycle_swarm(Some(1)), 2);
+    let removed = {
+        let mut log = world.world_mut().resource_mut::<RemovalLog>();
+        std::mem::take(&mut log.0)
+    };
+    assert_eq!(removed, team1);
+    assert_eq!(
+        members(&world).len(),
+        1,
+        "the unteamed member is not team 1"
+    );
+    assert_eq!(
+        world.recycle_swarm(Some(1)),
+        0,
+        "an absent team reaps nothing"
+    );
+
+    assert_eq!(
+        world.recycle_swarm(None),
+        1,
+        "the unfiltered recycle takes the rest"
+    );
+    assert_eq!(members(&world).len(), 0);
+    assert_eq!(world.recycle_swarm(None), 0);
+    assert!(world.world().get_entity(unteamed).is_err());
+
+    assert_eq!(
+        world.world().get::<SwarmProfile>(profile),
+        Some(&SwarmProfile {
+            speed: 120.0,
+            health: 25.0,
+            damage: 3.0,
+            reach: 20.0,
+            attack_ticks: 6,
+            radius: 8.0,
+            separation: 16.0,
+            sight: 512.0,
+        }),
+        "the profile node is never reaped"
+    );
+    assert!(
+        state_hash(world.world()).is_ok(),
+        "the world still hashes after recycling"
+    );
+}
+
+#[test]
+fn members_hash_save_and_reload_after_the_profile_node_is_deleted() {
+    let (mut world, profile) = world_with_profile();
+    let profile_serial = world
+        .world()
+        .get::<OrderSerial>(profile)
+        .expect("the profile node is keyed")
+        .0;
+    world
+        .spawn_swarm(profile, 0, 3, 10.0, 20.0, None, None)
+        .expect("the formation spawns");
+    let expected_serials: Vec<u64> = members(&world).iter().map(|(serial, _)| *serial).collect();
+    world.world_mut().entity_mut(profile).despawn();
+
+    let digest = state_hash(world.world()).expect("dangling members still hash");
+    let body = world.save_body().expect("the world saves");
+    let restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    assert_eq!(
+        state_hash(restored.world()).expect("the restored world hashes"),
+        digest,
+        "the restored world keeps the same digest"
+    );
+    assert_eq!(
+        restored.save_body().expect("the restored world saves"),
+        body,
+        "save -> load -> save is byte-identical"
+    );
+    let rows = members(&restored);
+    assert_eq!(
+        rows.iter().map(|(serial, _)| *serial).collect::<Vec<_>>(),
+        expected_serials
+    );
+    for (_, entity) in rows {
+        assert_eq!(
+            restored.world().get::<SwarmMember>(entity),
+            Some(&SwarmMember {
+                profile: profile_serial,
+                hp: 25.0,
+                cooldown: 0,
+            }),
+            "the dangling profile serial travels unchanged"
+        );
+    }
+
+    let copy = world
+        .snapshot_world()
+        .expect("the dangling world snapshots");
+    assert_eq!(
+        state_hash(copy.world()).expect("the copy hashes"),
+        digest,
+        "the play copy is just as unbothered"
+    );
+}

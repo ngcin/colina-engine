@@ -15,8 +15,8 @@ use colina_engine::component::{
     FieldSchema, FieldValue,
 };
 use colina_engine::components::{
-    Collider, ColliderShape, Health, Hitbox, Player, SpriteAnchor, SpriteColor, Team, Velocity,
-    WorldWrap,
+    Collider, ColliderShape, Health, Hitbox, Player, SpriteAnchor, SpriteColor, SwarmProfile, Team,
+    Velocity, WorldWrap,
 };
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
@@ -213,6 +213,7 @@ fn spawn_full_entity(world: &mut EngineWorld) -> Entity {
                 a: 200,
             },
             WorldWrap::default(),
+            SwarmProfile::default(),
             Player,
         ))
         .id()
@@ -264,6 +265,19 @@ fn builtin_defaults_are_stable() {
         Some(json!({ "width": 1280.0, "height": 720.0 }))
     );
     assert_eq!(
+        registry.default_value("SwarmProfile"),
+        Some(json!({
+            "speed": 60.0,
+            "health": 10.0,
+            "damage": 1.0,
+            "reach": 16.0,
+            "attack_ticks": 10,
+            "radius": 8.0,
+            "separation": 16.0,
+            "sight": 256.0,
+        }))
+    );
+    assert_eq!(
         registry.default_value("Collider"),
         Some(json!({
             "shape": "box",
@@ -299,6 +313,7 @@ fn builtin_defaults_are_stable() {
         "Collider",
         "SpriteColor",
         "WorldWrap",
+        "SwarmProfile",
         "Player",
         "Monster",
         "Hitbox",
@@ -414,6 +429,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("gameplay", "Hitbox"),
             ("gameplay", "Monster"),
             ("gameplay", "Player"),
+            ("gameplay", "SwarmProfile"),
             ("gameplay", "Team"),
             ("gameplay", "Velocity"),
             ("gameplay", "WorldWrap"),
@@ -498,9 +514,10 @@ fn builtin_reads_match_their_field_tables() {
             a: 40,
         },
         WorldWrap::default(),
+        SwarmProfile::default(),
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 16, "all builtins take part");
+    assert_eq!(descriptors.len(), 17, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -914,6 +931,19 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
                 ("height", FieldValue::F32(720.0)),
             ],
         ),
+        (
+            "SwarmProfile",
+            vec![
+                ("speed", FieldValue::F32(60.0)),
+                ("health", FieldValue::F32(10.0)),
+                ("damage", FieldValue::F32(1.0)),
+                ("reach", FieldValue::F32(16.0)),
+                ("attack_ticks", FieldValue::I32(10)),
+                ("radius", FieldValue::F32(8.0)),
+                ("separation", FieldValue::F32(16.0)),
+                ("sight", FieldValue::F32(256.0)),
+            ],
+        ),
         ("Player", Vec::new()),
         ("Monster", Vec::new()),
         ("Hitbox", Vec::new()),
@@ -973,6 +1003,7 @@ fn builtin_descriptors_agree_on_attachable() {
         ("Velocity", true),
         ("Collider", true),
         ("WorldWrap", true),
+        ("SwarmProfile", true),
         ("SpriteTexture", true),
         ("SceneNode", false),
     ];
@@ -1071,6 +1102,114 @@ fn world_wrap_writes_accept_positive_finite_extents_and_reject_the_rest() {
 }
 
 #[test]
+fn swarm_profile_writes_stay_inside_the_documented_ranges() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = world.world_mut().spawn_empty().id();
+    let insert = registry
+        .get("SwarmProfile")
+        .expect("SwarmProfile is registered")
+        .insert
+        .expect("SwarmProfile is attachable");
+    insert(&mut world.world_mut().entity_mut(entity)).expect("the default inserts");
+    assert_eq!(
+        read_leaves(&world, &registry, "SwarmProfile", entity),
+        Some(vec![
+            ("speed", FieldValue::F32(60.0)),
+            ("health", FieldValue::F32(10.0)),
+            ("damage", FieldValue::F32(1.0)),
+            ("reach", FieldValue::F32(16.0)),
+            ("attack_ticks", FieldValue::I32(10)),
+            ("radius", FieldValue::F32(8.0)),
+            ("separation", FieldValue::F32(16.0)),
+            ("sight", FieldValue::F32(256.0)),
+        ])
+    );
+
+    // Every documented range accepts its endpoints.
+    let valid = [
+        ("speed", FieldValue::F32(0.0)),
+        ("speed", FieldValue::F32(2000.0)),
+        ("health", FieldValue::F32(0.5)),
+        ("health", FieldValue::F32(1e7)),
+        ("damage", FieldValue::F32(0.0)),
+        ("damage", FieldValue::F32(1e7)),
+        ("reach", FieldValue::F32(0.0)),
+        ("reach", FieldValue::F32(1024.0)),
+        ("attack_ticks", FieldValue::I32(1)),
+        ("attack_ticks", FieldValue::I32(65_535)),
+        ("radius", FieldValue::F32(0.5)),
+        ("radius", FieldValue::F32(64.0)),
+        ("separation", FieldValue::F32(0.0)),
+        ("separation", FieldValue::F32(256.0)),
+        ("sight", FieldValue::F32(0.5)),
+        ("sight", FieldValue::F32(1024.0)),
+    ];
+    for (field, value) in valid {
+        write_leaf(
+            &mut world,
+            &registry,
+            "SwarmProfile",
+            entity,
+            field,
+            value.clone(),
+        )
+        .unwrap_or_else(|err| panic!("SwarmProfile.{field} accepts {value:?}: {err}"));
+        let leaves =
+            read_leaves(&world, &registry, "SwarmProfile", entity).expect("the profile reads");
+        assert!(
+            leaves.contains(&(field, value.clone())),
+            "SwarmProfile.{field} reads back {value:?}: {leaves:?}"
+        );
+    }
+
+    let before = read_leaves(&world, &registry, "SwarmProfile", entity);
+    for (field, value) in [
+        ("speed", FieldValue::F32(-1.0)),
+        ("speed", FieldValue::F32(2001.0)),
+        ("speed", FieldValue::F32(f32::NAN)),
+        ("health", FieldValue::F32(0.0)),
+        ("health", FieldValue::F32(10_000_001.0)),
+        ("health", FieldValue::F32(f32::INFINITY)),
+        ("damage", FieldValue::F32(-0.5)),
+        ("damage", FieldValue::F32(10_000_001.0)),
+        ("reach", FieldValue::F32(-1.0)),
+        ("reach", FieldValue::F32(1024.5)),
+        ("attack_ticks", FieldValue::I32(0)),
+        ("attack_ticks", FieldValue::I32(65_536)),
+        ("radius", FieldValue::F32(0.0)),
+        ("radius", FieldValue::F32(65.0)),
+        ("radius", FieldValue::F32(f32::NEG_INFINITY)),
+        ("separation", FieldValue::F32(-1.0)),
+        ("separation", FieldValue::F32(257.0)),
+        ("sight", FieldValue::F32(0.0)),
+        ("sight", FieldValue::F32(1025.0)),
+        ("sight", FieldValue::F32(f32::NAN)),
+        ("speed", FieldValue::I32(60)),
+        ("attack_ticks", FieldValue::Bool(true)),
+        ("bogus", FieldValue::F32(1.0)),
+    ] {
+        assert!(
+            write_leaf(
+                &mut world,
+                &registry,
+                "SwarmProfile",
+                entity,
+                field,
+                value.clone()
+            )
+            .is_err(),
+            "SwarmProfile.{field} refuses {value:?}"
+        );
+    }
+    assert_eq!(
+        read_leaves(&world, &registry, "SwarmProfile", entity),
+        before,
+        "failed writes leave the component untouched"
+    );
+}
+
+#[test]
 fn adding_a_sprite_texture_supplies_the_default_team() {
     let registry = ComponentRegistry::with_builtins();
     let insert = registry
@@ -1147,6 +1286,14 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Collider", "offset.y", FieldKind::F32),
         ("WorldWrap", "width", FieldKind::F32),
         ("WorldWrap", "height", FieldKind::F32),
+        ("SwarmProfile", "speed", FieldKind::F32),
+        ("SwarmProfile", "health", FieldKind::F32),
+        ("SwarmProfile", "damage", FieldKind::F32),
+        ("SwarmProfile", "reach", FieldKind::F32),
+        ("SwarmProfile", "attack_ticks", FieldKind::I32),
+        ("SwarmProfile", "radius", FieldKind::F32),
+        ("SwarmProfile", "separation", FieldKind::F32),
+        ("SwarmProfile", "sight", FieldKind::F32),
         ("SpriteTexture", "guid", FieldKind::String),
         ("SpriteTexture", "region", FieldKind::I32),
         ("SceneNode", "name", FieldKind::String),
@@ -1226,6 +1373,7 @@ fn write_rejects_an_absent_component_without_touching_the_world() {
         ("VisibilityLayer", "value", FieldValue::U8(3)),
         ("SpriteColor", "a", FieldValue::U8(3)),
         ("WorldWrap", "width", FieldValue::F32(1.0)),
+        ("SwarmProfile", "speed", FieldValue::F32(1.0)),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;
         let mut entity_mut = world.world_mut().entity_mut(entity);
@@ -1263,6 +1411,8 @@ fn write_rejects_a_value_kind_mismatch_without_touching_the_world() {
         ("Velocity", "value.y", FieldValue::Bool(false)),
         ("WorldWrap", "width", FieldValue::Bool(true)),
         ("WorldWrap", "height", FieldValue::String("tall".to_owned())),
+        ("SwarmProfile", "speed", FieldValue::Bool(true)),
+        ("SwarmProfile", "attack_ticks", FieldValue::F32(10.0)),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;
         let mut entity_mut = world.world_mut().entity_mut(entity);
@@ -1346,6 +1496,14 @@ fn write_changes_only_the_targeted_leaf() {
         ("Velocity", "value.y", FieldValue::F32(4.0)),
         ("WorldWrap", "width", FieldValue::F32(640.0)),
         ("WorldWrap", "height", FieldValue::F32(360.0)),
+        ("SwarmProfile", "speed", FieldValue::F32(120.0)),
+        ("SwarmProfile", "health", FieldValue::F32(20.0)),
+        ("SwarmProfile", "damage", FieldValue::F32(2.5)),
+        ("SwarmProfile", "reach", FieldValue::F32(24.0)),
+        ("SwarmProfile", "attack_ticks", FieldValue::I32(6)),
+        ("SwarmProfile", "radius", FieldValue::F32(4.0)),
+        ("SwarmProfile", "separation", FieldValue::F32(0.0)),
+        ("SwarmProfile", "sight", FieldValue::F32(512.0)),
     ] {
         let before = entity_snapshot(&world, &registry, entity);
         {

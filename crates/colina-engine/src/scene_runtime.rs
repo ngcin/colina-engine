@@ -23,8 +23,8 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
-    UserFields, Velocity, WorldWrap,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
+    SwarmProfile, Team, UserFields, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
@@ -150,6 +150,9 @@ pub fn spawn_resolved_scene(
         if let Some(world_wrap) = bundle.world_wrap {
             entity.insert(world_wrap);
         }
+        if let Some(swarm_profile) = bundle.swarm_profile {
+            entity.insert(swarm_profile);
+        }
         // The user component is data-plane state: only a block that loaded at
         // least one value attaches it, so an empty or degraded block leaves no
         // component behind.
@@ -208,6 +211,7 @@ struct NodeBundle {
     animator: Option<Animator>,
     collider: Option<Collider>,
     world_wrap: Option<WorldWrap>,
+    swarm_profile: Option<SwarmProfile>,
     user_fields: Option<UserFields>,
     player: bool,
     monster: bool,
@@ -251,6 +255,7 @@ const SPRITE_TEXTURE_ID: &str = "SpriteTexture";
 const ANIMATOR_ID: &str = "Animator";
 const COLLIDER_ID: &str = "Collider";
 const WORLD_WRAP_ID: &str = "WorldWrap";
+const SWARM_PROFILE_ID: &str = "SwarmProfile";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
 const HITBOX_ID: &str = "Hitbox";
@@ -344,6 +349,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_world_wrap,
         leaves: world_wrap_leaves,
         write_leaf: write_world_wrap_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: SWARM_PROFILE_ID,
+        apply: apply_swarm_profile,
+        leaves: swarm_profile_leaves,
+        write_leaf: write_swarm_profile_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -527,6 +539,14 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(WORLD_WRAP_ID, LoadedState::Degraded(Some(leaves)));
     }
 
+    // A malformed swarm profile degrades to the defaults, so the node still
+    // carries the component and an edit can repair it.
+    if let Some(LoadedState::Degraded(_)) = states.get(SWARM_PROFILE_ID) {
+        bundle.swarm_profile = Some(SwarmProfile::default());
+        let leaves = swarm_profile_leaves(&bundle);
+        states.insert(SWARM_PROFILE_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
     // An animator shows its frames through a sprite texture. A node with the
     // one and not the other gets the nil binding, which an export leaves out
     // of the file exactly like an implicit component until it is edited.
@@ -640,6 +660,11 @@ fn apply_collider(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> 
 
 fn apply_world_wrap(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.world_wrap = Some(parse_world_wrap(value)?);
+    Ok(())
+}
+
+fn apply_swarm_profile(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.swarm_profile = Some(parse_swarm_profile(value)?);
     Ok(())
 }
 
@@ -789,6 +814,22 @@ fn world_wrap_leaves(bundle: &NodeBundle) -> ComponentLeaves {
         Some(wrap) => vec![
             ("width", FieldValue::F32(wrap.width)),
             ("height", FieldValue::F32(wrap.height)),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn swarm_profile_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.swarm_profile {
+        Some(profile) => vec![
+            ("speed", FieldValue::F32(profile.speed)),
+            ("health", FieldValue::F32(profile.health)),
+            ("damage", FieldValue::F32(profile.damage)),
+            ("reach", FieldValue::F32(profile.reach)),
+            ("attack_ticks", FieldValue::I32(profile.attack_ticks)),
+            ("radius", FieldValue::F32(profile.radius)),
+            ("separation", FieldValue::F32(profile.separation)),
+            ("sight", FieldValue::F32(profile.sight)),
         ],
         None => Vec::new(),
     }
@@ -1035,6 +1076,36 @@ fn write_world_wrap_leaf(
     _leaves: &LeafMap,
 ) -> bool {
     if !matches!(path, "width" | "height") {
+        return false;
+    }
+    match target {
+        Value::Object(map) => {
+            map.insert(path.to_owned(), json_value(value));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// SwarmProfile: one writable leaf per field, written in place into the
+/// authoring object; unknown fields stay with the file.
+fn write_swarm_profile_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if !matches!(
+        path,
+        "speed"
+            | "health"
+            | "damage"
+            | "reach"
+            | "attack_ticks"
+            | "radius"
+            | "separation"
+            | "sight"
+    ) {
         return false;
     }
     match target {
@@ -1422,6 +1493,50 @@ pub(crate) fn parse_world_wrap(value: &Value) -> Result<WorldWrap, String> {
     })
 }
 
+/// `{ "speed": 60, "health": 10, "damage": 1, "reach": 16, "attack_ticks": 10,
+/// "radius": 8, "separation": 16, "sight": 256 }`. All eight fields are
+/// required in the first version: a missing field, a wrong type, a non-finite
+/// number, an `f32` overflow or a value outside its documented range is
+/// malformed and degrades the whole block. Unknown fields stay with the file,
+/// and a future field may be omitted and take its default (field evolution).
+pub(crate) fn parse_swarm_profile(value: &Value) -> Result<SwarmProfile, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with SwarmProfile fields, got {value}"))?;
+    let number = |name: &str| -> Result<f32, String> {
+        let raw = map
+            .get(name)
+            .ok_or_else(|| format!("SwarmProfile is missing \"{name}\""))?;
+        parse_f32(raw).map_err(|err| format!("SwarmProfile.{name}: {err}"))
+    };
+    let speed = number("speed")?;
+    let health = number("health")?;
+    let damage = number("damage")?;
+    let reach = number("reach")?;
+    let attack_ticks = {
+        let raw = map
+            .get("attack_ticks")
+            .ok_or_else(|| "SwarmProfile is missing \"attack_ticks\"".to_owned())?;
+        let ticks = raw
+            .as_i64()
+            .ok_or_else(|| format!("SwarmProfile.attack_ticks expects an integer, got {raw}"))?;
+        i32::try_from(ticks)
+            .map_err(|_| format!("SwarmProfile.attack_ticks {ticks} is outside the i32 range"))?
+    };
+    let profile = SwarmProfile {
+        speed,
+        health,
+        damage,
+        reach,
+        attack_ticks,
+        radius: number("radius")?,
+        separation: number("separation")?,
+        sight: number("sight")?,
+    };
+    profile.validate()?;
+    Ok(profile)
+}
+
 pub(crate) fn parse_team(value: &Value) -> Result<Team, String> {
     let raw = value
         .as_i64()
@@ -1746,6 +1861,140 @@ mod tests {
         let wrap = &file.node(1).expect("the node stays").components["WorldWrap"];
         assert_eq!(wrap["width"], json!(640.0));
         assert_eq!(wrap["height"], json!(720.0));
+    }
+
+    #[test]
+    fn parse_swarm_profile_requires_the_eight_fields_and_rejects_bad_values() {
+        let base = json!({
+            "speed": 60, "health": 10, "damage": 1, "reach": 16,
+            "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256
+        });
+        assert_eq!(parse_swarm_profile(&base), Ok(SwarmProfile::default()));
+        let future = json!({
+            "speed": 120.0, "health": 25, "damage": 2, "reach": 20,
+            "attack_ticks": 6, "radius": 4, "separation": 0, "sight": 512,
+            "future": "kept"
+        });
+        assert_eq!(
+            parse_swarm_profile(&future),
+            Ok(SwarmProfile {
+                speed: 120.0,
+                health: 25.0,
+                damage: 2.0,
+                reach: 20.0,
+                attack_ticks: 6,
+                radius: 4.0,
+                separation: 0.0,
+                sight: 512.0,
+            }),
+            "unknown fields stay with the file and never degrade the block"
+        );
+
+        for field in [
+            "speed",
+            "health",
+            "damage",
+            "reach",
+            "attack_ticks",
+            "radius",
+            "separation",
+            "sight",
+        ] {
+            let mut missing = base.clone();
+            missing.as_object_mut().expect("object").remove(field);
+            assert!(parse_swarm_profile(&missing).is_err(), "missing {field}");
+
+            let mut wrong = base.clone();
+            wrong
+                .as_object_mut()
+                .expect("object")
+                .insert(field.to_owned(), json!("bad"));
+            assert!(parse_swarm_profile(&wrong).is_err(), "wrong type {field}");
+
+            // A JSON number can only be non-finite by overflowing f32.
+            if field != "attack_ticks" {
+                let mut overflow = base.clone();
+                overflow
+                    .as_object_mut()
+                    .expect("object")
+                    .insert(field.to_owned(), json!(1e40));
+                assert!(parse_swarm_profile(&overflow).is_err(), "overflow {field}");
+            }
+        }
+        let mut fractional = base.clone();
+        fractional
+            .as_object_mut()
+            .expect("object")
+            .insert("attack_ticks".to_owned(), json!(1.5));
+        assert!(
+            parse_swarm_profile(&fractional).is_err(),
+            "a fractional attack count is not an integer"
+        );
+
+        for (field, value) in [
+            ("speed", json!(-1)),
+            ("speed", json!(2001)),
+            ("health", json!(0)),
+            ("health", json!(10_000_001)),
+            ("damage", json!(-1)),
+            ("damage", json!(10_000_001)),
+            ("reach", json!(-1)),
+            ("reach", json!(1025)),
+            ("attack_ticks", json!(0)),
+            ("attack_ticks", json!(65536)),
+            ("radius", json!(0)),
+            ("radius", json!(65)),
+            ("separation", json!(-1)),
+            ("separation", json!(257)),
+            ("sight", json!(0)),
+            ("sight", json!(1025)),
+        ] {
+            let mut bad = base.clone();
+            bad.as_object_mut()
+                .expect("object")
+                .insert(field.to_owned(), value.clone());
+            assert!(
+                parse_swarm_profile(&bad).is_err(),
+                "{field} = {value} must be refused"
+            );
+        }
+        for bad in [
+            json!([60, 10, 1, 16, 10, 8, 16, 256]),
+            json!(60),
+            Value::Null,
+        ] {
+            assert!(parse_swarm_profile(&bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_malformed_swarm_profile_degrades_to_the_default_and_can_be_repaired() {
+        let loaded = load_node_state(
+            &collider_components(json!({
+                "SwarmProfile": {
+                    "speed": 60, "health": 10, "damage": 1, "reach": 16,
+                    "attack_ticks": 10, "radius": -1, "separation": 16, "sight": 256
+                }
+            })),
+            7,
+        );
+        assert_eq!(
+            loaded.bundle().swarm_profile,
+            Some(SwarmProfile::default()),
+            "the node keeps a default profile"
+        );
+        match loaded.state("SwarmProfile") {
+            Some(LoadedState::Degraded(Some(leaves))) => assert_eq!(
+                leaves,
+                &swarm_profile_leaves(loaded.bundle()),
+                "the degraded state is the default profile the spawner installs"
+            ),
+            _ => panic!("expected a degraded swarm profile state"),
+        }
+        assert!(loaded.warnings().iter().any(|warning| matches!(
+            warning,
+            SceneWarning::MalformedComponent { component, .. } if component == "SwarmProfile"
+        )));
     }
 
     #[test]

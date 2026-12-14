@@ -152,6 +152,109 @@ impl Default for WorldWrap {
     }
 }
 
+/// Authoring parameters of one swarm unit kind.
+///
+/// One hidden scene node carries one profile (no `Team` / `SpriteTexture`, so
+/// it is never drawn or picked); every member spawned from it reads these
+/// eight values. The first version requires all eight fields in a scene block
+/// and each must stay inside its documented range; a future field may be
+/// omitted and take its default (field evolution).
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SwarmProfile {
+    /// Chase / travel speed in world units per second: finite, `[0, 2000]`.
+    pub speed: f32,
+    /// Current and maximum life a spawned member starts with: finite, `(0, 1e7]`.
+    pub health: f32,
+    /// Damage per attack: finite, `[0, 1e7]`.
+    pub damage: f32,
+    /// Attack reach, centre to centre: finite, `[0, 1024]`.
+    pub reach: f32,
+    /// Beats between two attacks at 10 Hz: `[1, 65535]`.
+    pub attack_ticks: i32,
+    /// Body radius, the default formation spacing (`gap = 2 * radius`) and the
+    /// separation / grid scale: finite, `(0, 64]`. Not tied to the drawn size.
+    pub radius: f32,
+    /// Minimum centre distance kept from neighbours; `0` turns separation off:
+    /// finite, `[0, 256]`.
+    pub separation: f32,
+    /// Target search radius: finite, `(0, 1024]`.
+    pub sight: f32,
+}
+
+impl SwarmProfile {
+    /// The default profile an added component starts with and a malformed
+    /// scene block degrades to.
+    pub const DEFAULT: Self = Self {
+        speed: 60.0,
+        health: 10.0,
+        damage: 1.0,
+        reach: 16.0,
+        attack_ticks: 10,
+        radius: 8.0,
+        separation: 16.0,
+        sight: 256.0,
+    };
+
+    /// English reason `self` is not a usable profile: the first field outside
+    /// its documented range, naming the field and value. `Ok(())` when every
+    /// field is inside its range.
+    pub fn validate(&self) -> Result<(), String> {
+        let check =
+            |name: &str, value: f32, low: f32, high: f32, low_open: bool| -> Result<(), String> {
+                let low_ok = if low_open { value > low } else { value >= low };
+                if value.is_finite() && low_ok && value <= high {
+                    return Ok(());
+                }
+                let bracket = if low_open { '(' } else { '[' };
+                Err(format!(
+                    "SwarmProfile.{name} must be finite in {bracket}{low}, {high}], got {value}"
+                ))
+            };
+        check("speed", self.speed, 0.0, 2000.0, false)?;
+        check("health", self.health, 0.0, 10_000_000.0, true)?;
+        check("damage", self.damage, 0.0, 10_000_000.0, false)?;
+        check("reach", self.reach, 0.0, 1024.0, false)?;
+        if !(1..=65_535).contains(&self.attack_ticks) {
+            return Err(format!(
+                "SwarmProfile.attack_ticks must be in [1, 65535], got {}",
+                self.attack_ticks
+            ));
+        }
+        check("radius", self.radius, 0.0, 64.0, true)?;
+        check("separation", self.separation, 0.0, 256.0, false)?;
+        check("sight", self.sight, 0.0, 1024.0, true)?;
+        Ok(())
+    }
+
+    /// Whether every field is inside its documented range.
+    pub fn is_valid(&self) -> bool {
+        self.validate().is_ok()
+    }
+}
+
+impl Default for SwarmProfile {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// One live member of a swarm: the profile it reads plus its own combat state.
+///
+/// A runtime-only component: never authored in a scene and never shown by the
+/// Inspector. It travels through the digest, the play snapshot and the save.
+/// The profile reference is the profile node's `OrderSerial`, resolved every
+/// beat, so a deleted profile leaves the member hashed and saved unchanged.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SwarmMember {
+    /// `OrderSerial` of the entity carrying the referenced [`SwarmProfile`];
+    /// never a raw entity id.
+    pub profile: u64,
+    /// Current life; `<= 0` marks the member for reaping at the beat end.
+    pub hp: f32,
+    /// Beats until the next attack; `0` means ready.
+    pub cooldown: u16,
+}
+
 /// The two narrow-phase shapes. `Aabb` is deliberately named after the
 /// axis-aligned box it is; the authoring word is `"box"`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,4 +404,174 @@ pub struct OverlayQuad {
     pub linear: Mat2,
     pub size: Vec2,
     pub team: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swarm_profile_defaults_and_ranges_are_pinned() {
+        let profile = SwarmProfile::DEFAULT;
+        assert_eq!(profile, SwarmProfile::default());
+        assert_eq!(profile.speed, 60.0);
+        assert_eq!(profile.health, 10.0);
+        assert_eq!(profile.damage, 1.0);
+        assert_eq!(profile.reach, 16.0);
+        assert_eq!(profile.attack_ticks, 10);
+        assert_eq!(profile.radius, 8.0);
+        assert_eq!(profile.separation, 16.0);
+        assert_eq!(profile.sight, 256.0);
+        assert!(profile.is_valid(), "the defaults must be usable");
+
+        for (field, bad) in [
+            (
+                "speed",
+                SwarmProfile {
+                    speed: -1.0,
+                    ..profile
+                },
+            ),
+            (
+                "speed",
+                SwarmProfile {
+                    speed: 2001.0,
+                    ..profile
+                },
+            ),
+            (
+                "speed",
+                SwarmProfile {
+                    speed: f32::NAN,
+                    ..profile
+                },
+            ),
+            (
+                "health",
+                SwarmProfile {
+                    health: 0.0,
+                    ..profile
+                },
+            ),
+            (
+                "health",
+                SwarmProfile {
+                    health: 10_000_001.0,
+                    ..profile
+                },
+            ),
+            (
+                "health",
+                SwarmProfile {
+                    health: f32::INFINITY,
+                    ..profile
+                },
+            ),
+            (
+                "damage",
+                SwarmProfile {
+                    damage: -1.0,
+                    ..profile
+                },
+            ),
+            (
+                "damage",
+                SwarmProfile {
+                    damage: 10_000_001.0,
+                    ..profile
+                },
+            ),
+            (
+                "reach",
+                SwarmProfile {
+                    reach: -1.0,
+                    ..profile
+                },
+            ),
+            (
+                "reach",
+                SwarmProfile {
+                    reach: 1024.5,
+                    ..profile
+                },
+            ),
+            (
+                "attack_ticks",
+                SwarmProfile {
+                    attack_ticks: 0,
+                    ..profile
+                },
+            ),
+            (
+                "attack_ticks",
+                SwarmProfile {
+                    attack_ticks: 65_536,
+                    ..profile
+                },
+            ),
+            (
+                "radius",
+                SwarmProfile {
+                    radius: 0.0,
+                    ..profile
+                },
+            ),
+            (
+                "radius",
+                SwarmProfile {
+                    radius: 64.5,
+                    ..profile
+                },
+            ),
+            (
+                "radius",
+                SwarmProfile {
+                    radius: f32::NEG_INFINITY,
+                    ..profile
+                },
+            ),
+            (
+                "separation",
+                SwarmProfile {
+                    separation: -1.0,
+                    ..profile
+                },
+            ),
+            (
+                "separation",
+                SwarmProfile {
+                    separation: 256.5,
+                    ..profile
+                },
+            ),
+            (
+                "sight",
+                SwarmProfile {
+                    sight: 0.0,
+                    ..profile
+                },
+            ),
+            (
+                "sight",
+                SwarmProfile {
+                    sight: 1024.5,
+                    ..profile
+                },
+            ),
+            (
+                "sight",
+                SwarmProfile {
+                    sight: f32::NAN,
+                    ..profile
+                },
+            ),
+        ] {
+            assert!(!bad.is_valid(), "{field} {bad:?} must be invalid");
+            let reason = bad.validate().expect_err("the invalid field is named");
+            assert!(
+                reason.contains(field),
+                "{reason:?} names the offending field {field}"
+            );
+        }
+    }
 }

@@ -18,15 +18,15 @@ use ts_rs::TS;
 use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
-    Velocity, WorldWrap,
+    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
+    SwarmProfile, Team, Velocity, WorldWrap,
 };
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
     parse_animator, parse_collider, parse_health, parse_sprite_anchor, parse_sprite_color,
-    parse_team, parse_velocity, parse_world_wrap, SceneNodeMeta,
+    parse_swarm_profile, parse_team, parse_velocity, parse_world_wrap, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -230,6 +230,7 @@ impl ComponentRegistry {
             velocity_descriptor(),
             collider_descriptor(),
             world_wrap_descriptor(),
+            swarm_profile_descriptor(),
             sprite_texture_descriptor(),
             animator_descriptor(),
             tag_descriptor::<Player>("Player"),
@@ -736,6 +737,87 @@ fn world_wrap_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// Swarm profile: the eight authoring parameters of one swarm unit kind.
+/// Every field is required in the first version; a future field may be omitted
+/// and take its default (field evolution), so only these eight require a value.
+fn swarm_profile_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "SwarmProfile",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "speed": 60.0,
+                "health": 10.0,
+                "damage": 1.0,
+                "reach": 16.0,
+                "attack_ticks": 10,
+                "radius": 8.0,
+                "separation": 16.0,
+                "sight": 256.0,
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "speed",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "health",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "damage",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "reach",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "attack_ticks",
+                    kind: FieldKind::I32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "radius",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "separation",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "sight",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Gameplay,
+        read: read_swarm_profile,
+        write: write_swarm_profile,
+        insert: Some(insert_swarm_profile),
+        remove: Some(remove_swarm_profile),
+        migrate: None,
+    }
+}
+
 /// Texture binding: the asset GUID and the sliced-atlas region index. Both
 /// fields are writable (the asset browser journals them through the writing
 /// plane); a fresh component is the nil GUID, which draws the white default.
@@ -993,6 +1075,24 @@ fn read_world_wrap(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static s
         vec![
             ("width", FieldValue::F32(wrap.width)),
             ("height", FieldValue::F32(wrap.height)),
+        ]
+    })
+}
+
+fn read_swarm_profile(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<SwarmProfile>().map(|profile| {
+        vec![
+            ("speed", FieldValue::F32(profile.speed)),
+            ("health", FieldValue::F32(profile.health)),
+            ("damage", FieldValue::F32(profile.damage)),
+            ("reach", FieldValue::F32(profile.reach)),
+            ("attack_ticks", FieldValue::I32(profile.attack_ticks)),
+            ("radius", FieldValue::F32(profile.radius)),
+            ("separation", FieldValue::F32(profile.separation)),
+            ("sight", FieldValue::F32(profile.sight)),
         ]
     })
 }
@@ -1354,6 +1454,37 @@ fn write_world_wrap(
     Ok(())
 }
 
+/// `SwarmProfile`: every leaf must stay inside the profile's documented range;
+/// a refused write leaves the component untouched.
+fn write_swarm_profile(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&swarm_profile_descriptor(), field)?;
+    let mut profile = entity
+        .get::<SwarmProfile>()
+        .copied()
+        .ok_or_else(|| absent_component("SwarmProfile"))?;
+    match field {
+        "speed" => profile.speed = expect_f32("SwarmProfile", field, value)?,
+        "health" => profile.health = expect_f32("SwarmProfile", field, value)?,
+        "damage" => profile.damage = expect_f32("SwarmProfile", field, value)?,
+        "reach" => profile.reach = expect_f32("SwarmProfile", field, value)?,
+        "attack_ticks" => profile.attack_ticks = expect_i32("SwarmProfile", field, value)?,
+        "radius" => profile.radius = expect_f32("SwarmProfile", field, value)?,
+        "separation" => profile.separation = expect_f32("SwarmProfile", field, value)?,
+        "sight" => profile.sight = expect_f32("SwarmProfile", field, value)?,
+        other => return Err(unknown_leaf("SwarmProfile", other)),
+    }
+    profile.validate()?;
+    let mut stored = entity
+        .get_mut::<SwarmProfile>()
+        .ok_or_else(|| absent_component("SwarmProfile"))?;
+    *stored = profile;
+    Ok(())
+}
+
 /// `Collider`: a shape word is a conversion, a geometry leaf is a size, and
 /// an offset axis moves the centre. Every size must stay positive and finite,
 /// every offset finite; a refused write leaves the component untouched.
@@ -1590,6 +1721,12 @@ fn insert_world_wrap(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_swarm_profile(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let profile = parse_swarm_profile(&(swarm_profile_descriptor().default)())?;
+    entity.insert(profile);
+    Ok(())
+}
+
 fn insert_collider(entity: &mut EntityWorldMut) -> Result<(), String> {
     let collider = parse_collider(&(collider_descriptor().default)())?;
     entity.insert(collider);
@@ -1638,6 +1775,10 @@ fn remove_velocity(entity: &mut EntityWorldMut) {
 
 fn remove_world_wrap(entity: &mut EntityWorldMut) {
     entity.remove::<WorldWrap>();
+}
+
+fn remove_swarm_profile(entity: &mut EntityWorldMut) {
+    entity.remove::<SwarmProfile>();
 }
 
 fn remove_collider(entity: &mut EntityWorldMut) {
