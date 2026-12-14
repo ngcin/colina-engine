@@ -1,4 +1,4 @@
-//! Scale-layer columns and the swarm health-bar channel.
+//! Columns of the scale layer and the swarm health-bar channel.
 //!
 //! The scale layer is presentation data: the host steps its pools by frame
 //! time and packs them as axis-aligned solid world quads, so the renderer

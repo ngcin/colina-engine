@@ -1,4 +1,4 @@
-//! Scale-layer presentation pools: health bars, fading corpses and floating
+//! Presentation pools of the scale layer: health bars, fading corpses and floating
 //! damage numbers.
 //!
 //! All three pools are display data: the host steps them by its frame delta,
