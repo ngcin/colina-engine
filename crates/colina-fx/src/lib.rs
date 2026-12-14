@@ -8,10 +8,21 @@
 //! fades them. The random stream reuses the engine core's addressed `mix`
 //! under the `fx` domain: the same seed and call sequence always produce the
 //! same picture, and the simulation domain is never perturbed.
+//!
+//! The `scale` module holds the scale-layer pools (health bars, fading
+//! corpses, floating damage numbers) under the same rules: stepped by host
+//! frame time, never in ECS state, the digest or a save.
 
 use colina_engine::fx::FxBurst;
 use colina_engine::rng::{mix, to_unit_f32, RngDomain};
 use colina_engine::ParticleCols;
+
+pub mod scale;
+pub use scale::{
+    BarQuads, FloatGlyph, FloatTexts, GhostRing, BAR_CAP, BAR_HEIGHT, BAR_LIFT, BAR_PLATE,
+    BAR_WIDTH, FLOAT_CAP, FLOAT_JITTER, FLOAT_LIFE, FLOAT_PX, FLOAT_RISE, GHOST_CAP, GHOST_LIFE,
+    GHOST_SIZE,
+};
 
 /// Particles one pool keeps at most; a burst past it drops and counts.
 pub const PARTICLE_CAP: usize = 4096;
