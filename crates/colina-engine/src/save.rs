@@ -26,7 +26,7 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
-    UserFields, UserValue, Velocity,
+    UserFields, UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -155,6 +155,10 @@ pub enum SaveError {
     BadCollider {
         row: u32,
     },
+    /// A world wrap record carries a non-positive extent.
+    BadWorldWrap {
+        row: u32,
+    },
     /// A row carries more user schemas than an entity may hold.
     TooManyUserSchemas {
         row: u32,
@@ -271,6 +275,10 @@ impl std::fmt::Display for SaveError {
             Self::BadCollider { row } => {
                 write!(f, "save row {row} has a collider with a non-positive extent")
             }
+            Self::BadWorldWrap { row } => write!(
+                f,
+                "save row {row} has a world wrap with a non-positive extent"
+            ),
             Self::TooManyUserSchemas { row, count, limit } => write!(
                 f,
                 "save row {row} has {count} user schemas (limit {limit})"
@@ -645,6 +653,8 @@ enum SavedExtension {
     UserFields(SavedUserFields),
     /// The authoring sprite color: four display sRGB bytes, alpha as opacity.
     SpriteColor(SavedColor),
+    /// The optional wrap-around world bounds of a root entity: both extents.
+    WorldWrap(SavedWrap),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -698,6 +708,32 @@ impl From<SavedColor> for SpriteColor {
             g: saved.g,
             b: saved.b,
             a: saved.a,
+        }
+    }
+}
+
+/// The wrap-around world bounds in wire form. Both extents are validated
+/// finite and positive before they reach the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedWrap {
+    width: f32,
+    height: f32,
+}
+
+impl From<WorldWrap> for SavedWrap {
+    fn from(wrap: WorldWrap) -> Self {
+        Self {
+            width: wrap.width,
+            height: wrap.height,
+        }
+    }
+}
+
+impl From<SavedWrap> for WorldWrap {
+    fn from(saved: SavedWrap) -> Self {
+        Self {
+            width: saved.width,
+            height: saved.height,
         }
     }
 }
@@ -1406,6 +1442,11 @@ impl SavedEntity {
                     .get::<SpriteColor>(entity)
                     .map(|color| SavedExtension::SpriteColor(SavedColor::from(*color))),
             )
+            .chain(
+                world
+                    .get::<WorldWrap>(entity)
+                    .map(|wrap| SavedExtension::WorldWrap(SavedWrap::from(*wrap))),
+            )
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1471,6 +1512,14 @@ impl SavedEntity {
                 // A byte channel has no invalid wire value; the duplicate
                 // check below still keeps a row to one color record.
                 SavedExtension::SpriteColor(_) => {}
+                SavedExtension::WorldWrap(saved) => {
+                    if !saved.width.is_finite() || !saved.height.is_finite() {
+                        return Err(SaveError::NonFinite { field: "WorldWrap" });
+                    }
+                    if saved.width <= 0.0 || saved.height <= 0.0 {
+                        return Err(SaveError::BadWorldWrap { row });
+                    }
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1505,6 +1554,9 @@ impl SavedEntity {
                 }
                 SavedExtension::SpriteColor(saved) => {
                     entity.insert(SpriteColor::from(*saved));
+                }
+                SavedExtension::WorldWrap(saved) => {
+                    entity.insert(WorldWrap::from(*saved));
                 }
             }
         }
@@ -1989,7 +2041,8 @@ mod tests {
 
         // A variant index this build does not know is a decode error, never a
         // skipped record. The animator is 0, the anchor 1, the set 2, the
-        // collider 3, the user component 4 and the color 5, so 6 is unknown.
+        // collider 3, the user component 4, the color 5 and the world wrap 6,
+        // so 7 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -2021,7 +2074,13 @@ mod tests {
         }))
         .expect("a color record serializes");
         assert_eq!(color[0], 5, "the color is the appended variant 5");
-        assert!(postcard::from_bytes::<SavedExtension>(&[6, 0]).is_err());
+        let wrap = postcard::to_stdvec(&SavedExtension::WorldWrap(SavedWrap {
+            width: 1280.0,
+            height: 720.0,
+        }))
+        .expect("a world wrap record serializes");
+        assert_eq!(wrap[0], 6, "the world wrap is the appended variant 6");
+        assert!(postcard::from_bytes::<SavedExtension>(&[7, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -2127,6 +2186,85 @@ mod tests {
             restored.save_body().expect("the restored world saves"),
             body,
             "save -> load -> save keeps both shape records"
+        );
+    }
+
+    #[test]
+    fn a_world_wrap_round_trips_as_an_extension_record() {
+        let wrap = WorldWrap {
+            width: 2000.0,
+            height: 1200.0,
+        };
+        let mut source = saved_world();
+        let entity = source.spawn_monster(70.0, 80.0);
+        source.world_mut().entity_mut(entity).insert(wrap);
+        let body = source.save_body().expect("the world saves");
+        let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
+        let wraps: Vec<WorldWrap> = {
+            let mut query = restored.world_mut().query::<&WorldWrap>();
+            query.iter(restored.world()).copied().collect()
+        };
+        assert_eq!(wraps, vec![wrap], "both extents travel");
+        assert_eq!(
+            state_hash(restored.world()).expect("the restored world hashes"),
+            state_hash(source.world()).expect("the source hashes"),
+            "the wrap block hashes on both sides"
+        );
+        assert_eq!(
+            restored.save_body().expect("the restored world saves"),
+            body,
+            "save -> load -> save keeps the wrap record"
+        );
+    }
+
+    #[test]
+    fn a_hostile_world_wrap_record_is_refused() {
+        let wrap = |width: f32, height: f32| SavedExtension::WorldWrap(SavedWrap { width, height });
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        save.entities[0].extensions = vec![wrap(1280.0, 720.0)];
+        assert!(save.validate().is_ok(), "a valid wrap is accepted");
+
+        for (width, height) in [
+            (f32::NAN, 720.0),
+            (1280.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 720.0),
+        ] {
+            save.entities[0].extensions = vec![wrap(width, height)];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::NonFinite { field: "WorldWrap" })
+            );
+        }
+        for (width, height) in [(0.0, 720.0), (1280.0, 0.0), (-1.0, 720.0), (1280.0, -4.0)] {
+            save.entities[0].extensions = vec![wrap(width, height)];
+            assert_eq!(save.validate(), Err(SaveError::BadWorldWrap { row: 0 }));
+        }
+    }
+
+    #[test]
+    fn an_older_v2_body_without_a_world_wrap_record_still_loads() {
+        let source = saved_world();
+        let save = WorldSave::capture(&source).expect("the world captures");
+        assert!(
+            save.entities.iter().all(|row| row
+                .extensions
+                .iter()
+                .all(|extension| !matches!(extension, SavedExtension::WorldWrap(_)))),
+            "the fixture world carries no wrap record"
+        );
+        let body = postcard::to_stdvec(&save).expect("the body serializes");
+        assert_eq!(
+            body,
+            source.save_body().expect("the world saves"),
+            "a world without the component writes the same bytes as before"
+        );
+        let restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body)
+            .expect("a v2 body written before world wrap loads");
+        assert_eq!(
+            state_hash(restored.world()).expect("the restored world hashes"),
+            state_hash(source.world()).expect("the source hashes")
         );
     }
 

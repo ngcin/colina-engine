@@ -19,14 +19,14 @@ use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
-    Velocity,
+    Velocity, WorldWrap,
 };
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
     parse_animator, parse_collider, parse_health, parse_sprite_anchor, parse_sprite_color,
-    parse_team, parse_velocity, SceneNodeMeta,
+    parse_team, parse_velocity, parse_world_wrap, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -229,6 +229,7 @@ impl ComponentRegistry {
             health_descriptor(),
             velocity_descriptor(),
             collider_descriptor(),
+            world_wrap_descriptor(),
             sprite_texture_descriptor(),
             animator_descriptor(),
             tag_descriptor::<Player>("Player"),
@@ -695,6 +696,46 @@ fn collider_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// World wrap: the extents a root entity folds its translation back into.
+/// Both fields are required in the first version; a future field may be
+/// omitted and take its default (field evolution), so only these two require
+/// a value.
+fn world_wrap_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "WorldWrap",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "width": 1280.0,
+                "height": 720.0,
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "width",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "height",
+                    kind: FieldKind::F32,
+                    required: true,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Gameplay,
+        read: read_world_wrap,
+        write: write_world_wrap,
+        insert: Some(insert_world_wrap),
+        remove: Some(remove_world_wrap),
+        migrate: None,
+    }
+}
+
 /// Texture binding: the asset GUID and the sliced-atlas region index. Both
 /// fields are writable (the asset browser journals them through the writing
 /// plane); a fresh component is the nil GUID, which draws the white default.
@@ -943,6 +984,15 @@ fn read_velocity(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str
         vec![
             ("value.x", FieldValue::F32(velocity.0.x)),
             ("value.y", FieldValue::F32(velocity.0.y)),
+        ]
+    })
+}
+
+fn read_world_wrap(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<WorldWrap>().map(|wrap| {
+        vec![
+            ("width", FieldValue::F32(wrap.width)),
+            ("height", FieldValue::F32(wrap.height)),
         ]
     })
 }
@@ -1279,6 +1329,31 @@ fn write_velocity(
     Ok(())
 }
 
+/// `WorldWrap`: both extents must stay positive and finite; a refused write
+/// leaves the component untouched.
+fn write_world_wrap(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&world_wrap_descriptor(), field)?;
+    let value = expect_f32("WorldWrap", field, value)?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "WorldWrap.{field} must be a positive finite number, got {value}"
+        ));
+    }
+    let mut wrap = entity
+        .get_mut::<WorldWrap>()
+        .ok_or_else(|| absent_component("WorldWrap"))?;
+    match field {
+        "width" => wrap.width = value,
+        "height" => wrap.height = value,
+        other => return Err(unknown_leaf("WorldWrap", other)),
+    }
+    Ok(())
+}
+
 /// `Collider`: a shape word is a conversion, a geometry leaf is a size, and
 /// an offset axis moves the centre. Every size must stay positive and finite,
 /// every offset finite; a refused write leaves the component untouched.
@@ -1509,6 +1584,12 @@ fn insert_velocity(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_world_wrap(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let wrap = parse_world_wrap(&(world_wrap_descriptor().default)())?;
+    entity.insert(wrap);
+    Ok(())
+}
+
 fn insert_collider(entity: &mut EntityWorldMut) -> Result<(), String> {
     let collider = parse_collider(&(collider_descriptor().default)())?;
     entity.insert(collider);
@@ -1553,6 +1634,10 @@ fn remove_health(entity: &mut EntityWorldMut) {
 
 fn remove_velocity(entity: &mut EntityWorldMut) {
     entity.remove::<Velocity>();
+}
+
+fn remove_world_wrap(entity: &mut EntityWorldMut) {
+    entity.remove::<WorldWrap>();
 }
 
 fn remove_collider(entity: &mut EntityWorldMut) {

@@ -43,8 +43,6 @@ pub struct StatsPayload {
     pub paused: bool,
     /// Whether the world is a play-session snapshot rather than authored state.
     pub playing: bool,
-    pub arena_w: f32,
-    pub arena_h: f32,
     pub frame_ms: f64,
     pub script_errors: u32,
     pub fuse_tripped: bool,

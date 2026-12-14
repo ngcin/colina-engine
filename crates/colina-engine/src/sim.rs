@@ -12,33 +12,32 @@ pub struct SimTime {
     pub elapsed: f32,
 }
 
-pub const ARENA_W: f32 = 1280.0;
-pub const ARENA_H: f32 = 720.0;
-
 pub fn movement(mut query: Query<(&mut LocalTransform, &Velocity)>, time: Res<SimTime>) {
     for (mut transform, velocity) in &mut query {
         transform.translation += velocity.0 * time.dt;
     }
 }
 
-/// Wrap-around arena bounds for root entities: a root's local translation is
-/// its world position. Children keep their authored local transform and follow
-/// their parent; wrapping a child's local coordinates would rewrite authoring
-/// data and shift its whole subtree.
-pub fn wrap_bounds(mut query: Query<&mut LocalTransform, Without<ChildOf>>) {
-    for mut transform in &mut query {
+/// Wrap-around world bounds for root entities that carry [`WorldWrap`]: a
+/// root's local translation is its world position. A root without the
+/// component keeps moving past any bounds (no wrap by default); children are
+/// never folded, with or without the component, because a child's local
+/// coordinates are authoring data and wrapping them would shift its whole
+/// subtree.
+pub fn wrap_bounds(mut query: Query<(&mut LocalTransform, &WorldWrap), Without<ChildOf>>) {
+    for (mut transform, wrap) in &mut query {
         let translation = &mut transform.translation;
         if translation.x < 0.0 {
-            translation.x += ARENA_W;
+            translation.x += wrap.width;
         }
-        if translation.x > ARENA_W {
-            translation.x -= ARENA_W;
+        if translation.x > wrap.width {
+            translation.x -= wrap.width;
         }
         if translation.y < 0.0 {
-            translation.y += ARENA_H;
+            translation.y += wrap.height;
         }
-        if translation.y > ARENA_H {
-            translation.y -= ARENA_H;
+        if translation.y > wrap.height {
+            translation.y -= wrap.height;
         }
     }
 }

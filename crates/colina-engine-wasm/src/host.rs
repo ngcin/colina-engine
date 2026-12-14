@@ -63,8 +63,6 @@ use crate::text_state::TextState;
 use crate::ui_state::UiState;
 use crate::web_audio::{HostAudioSink, WebAudioSink};
 
-const ARENA_W: f32 = 1280.0;
-const ARENA_H: f32 = 720.0;
 /// `team` value the renderer paints as the selection ring.
 const SELECTION_TEAM: u8 = 2;
 /// The probe runs synchronously on the page's main thread, so the caller-supplied
@@ -2952,8 +2950,6 @@ impl EngineHost {
             frames: self.frames as f64,
             paused: self.paused,
             playing,
-            arena_w: ARENA_W,
-            arena_h: ARENA_H,
             frame_ms: self.last_frame_ms,
             script_errors,
             fuse_tripped,

@@ -1,7 +1,7 @@
 # colina determinism golden, script path (boot.js over the QuickJS binding). State-hash format 4.
 # Regenerate (native only) after an intentional change to boot.js, the RNG, the state hash or the script API:
 #   cargo test -p colina-binding --test det_script -- --ignored regenerate_golden
-script_boot seed=0x5eedcafe ticks=1200 9cf667aec1d6faa73278ad75de692c4e
+script_boot seed=0x5eedcafe ticks=1200 08f6c90e88526957dc60d8a12809d6ae
 input_keys seed=0x5eedcafe ticks=240 4fb700cec058d888c9107a15054b60b8
 sprite_spawn seed=0x5eedcafe ticks=240 38e6025ded3b7c580d3990d0f2ea0f3a
-collision_pairs seed=0x5eedcafe ticks=240 7803a21ec9eef3e3102ce3ecebc4dc3a
+collision_pairs seed=0x5eedcafe ticks=240 3b8995ed65d58f3929598bcfa3271c35

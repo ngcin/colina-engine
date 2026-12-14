@@ -24,7 +24,7 @@ use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, Team,
-    UserFields, Velocity,
+    UserFields, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
@@ -147,6 +147,9 @@ pub fn spawn_resolved_scene(
         if let Some(collider) = bundle.collider {
             entity.insert(collider);
         }
+        if let Some(world_wrap) = bundle.world_wrap {
+            entity.insert(world_wrap);
+        }
         // The user component is data-plane state: only a block that loaded at
         // least one value attaches it, so an empty or degraded block leaves no
         // component behind.
@@ -204,6 +207,7 @@ struct NodeBundle {
     sprite_texture: Option<SpriteTexture>,
     animator: Option<Animator>,
     collider: Option<Collider>,
+    world_wrap: Option<WorldWrap>,
     user_fields: Option<UserFields>,
     player: bool,
     monster: bool,
@@ -246,6 +250,7 @@ const VELOCITY_ID: &str = "Velocity";
 const SPRITE_TEXTURE_ID: &str = "SpriteTexture";
 const ANIMATOR_ID: &str = "Animator";
 const COLLIDER_ID: &str = "Collider";
+const WORLD_WRAP_ID: &str = "WorldWrap";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
 const HITBOX_ID: &str = "Hitbox";
@@ -332,6 +337,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_collider,
         leaves: collider_leaves,
         write_leaf: write_collider_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: WORLD_WRAP_ID,
+        apply: apply_world_wrap,
+        leaves: world_wrap_leaves,
+        write_leaf: write_world_wrap_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -507,6 +519,14 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(COLLIDER_ID, LoadedState::Degraded(Some(leaves)));
     }
 
+    // A malformed wrap degrades to the default 1280 x 720 world, so the node
+    // still carries the component and an edit can repair it.
+    if let Some(LoadedState::Degraded(_)) = states.get(WORLD_WRAP_ID) {
+        bundle.world_wrap = Some(WorldWrap::default());
+        let leaves = world_wrap_leaves(&bundle);
+        states.insert(WORLD_WRAP_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
     // An animator shows its frames through a sprite texture. A node with the
     // one and not the other gets the nil binding, which an export leaves out
     // of the file exactly like an implicit component until it is edited.
@@ -615,6 +635,11 @@ fn apply_animator(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> 
 
 fn apply_collider(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.collider = Some(parse_collider(value)?);
+    Ok(())
+}
+
+fn apply_world_wrap(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.world_wrap = Some(parse_world_wrap(value)?);
     Ok(())
 }
 
@@ -756,6 +781,16 @@ fn shape_word(shape: ColliderShape) -> String {
     match shape {
         ColliderShape::Aabb { .. } => "box".to_owned(),
         ColliderShape::Circle { .. } => "circle".to_owned(),
+    }
+}
+
+fn world_wrap_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.world_wrap {
+        Some(wrap) => vec![
+            ("width", FieldValue::F32(wrap.width)),
+            ("height", FieldValue::F32(wrap.height)),
+        ],
+        None => Vec::new(),
     }
 }
 
@@ -982,6 +1017,24 @@ fn write_animator_leaf(
     _leaves: &LeafMap,
 ) -> bool {
     if !matches!(path, "clip" | "set" | "speed" | "playing") {
+        return false;
+    }
+    match target {
+        Value::Object(map) => {
+            map.insert(path.to_owned(), json_value(value));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn write_world_wrap_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if !matches!(path, "width" | "height") {
         return false;
     }
     match target {
@@ -1344,6 +1397,31 @@ pub(crate) fn parse_collider(value: &Value) -> Result<Collider, String> {
     Ok(Collider { shape, offset })
 }
 
+/// `{ "width": w, "height": h }`. Both fields are required in the first
+/// version: a missing field, a non-number, a non-finite value, an `f32`
+/// overflow or a non-positive extent is malformed. Unknown fields stay with
+/// the file, and a future field may be omitted and take its default (field
+/// evolution) instead of degrading the whole block.
+pub(crate) fn parse_world_wrap(value: &Value) -> Result<WorldWrap, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with width and height, got {value}"))?;
+    let extent = |name: &str| -> Result<f32, String> {
+        let raw = map
+            .get(name)
+            .ok_or_else(|| format!("WorldWrap is missing \"{name}\""))?;
+        let number = parse_f32(raw)?;
+        if number <= 0.0 {
+            return Err(format!("WorldWrap.{name} must be positive, got {number}"));
+        }
+        Ok(number)
+    };
+    Ok(WorldWrap {
+        width: extent("width")?,
+        height: extent("height")?,
+    })
+}
+
 pub(crate) fn parse_team(value: &Value) -> Result<Team, String> {
     let raw = value
         .as_i64()
@@ -1573,6 +1651,101 @@ mod tests {
         assert_eq!(collider["shape"], json!("box"));
         assert_eq!(collider["half"], json!([4.0, 8.0]));
         assert!(collider.get("radius").is_none(), "{collider}");
+    }
+
+    #[test]
+    fn parse_world_wrap_requires_both_positive_finite_extents() {
+        assert_eq!(
+            parse_world_wrap(&json!({ "width": 1280, "height": 720 })),
+            Ok(WorldWrap {
+                width: 1280.0,
+                height: 720.0,
+            })
+        );
+        assert_eq!(
+            parse_world_wrap(&json!({
+                "width": 2000.0, "height": 1200.0, "future": "kept"
+            })),
+            Ok(WorldWrap {
+                width: 2000.0,
+                height: 1200.0,
+            }),
+            "unknown fields stay with the file and never degrade the block"
+        );
+        for bad in [
+            json!({ "width": 1280 }),
+            json!({ "height": 720 }),
+            json!({ "width": "1280", "height": 720 }),
+            json!({ "width": 0, "height": 720 }),
+            json!({ "width": 1280, "height": 0 }),
+            json!({ "width": -1, "height": 720 }),
+            json!({ "width": 1280, "height": -1 }),
+            json!({ "width": 1e40, "height": 720 }),
+            json!({ "width": 1280, "height": 1e40 }),
+            json!([1280, 720]),
+            json!(1280),
+            Value::Null,
+        ] {
+            assert!(parse_world_wrap(&bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_malformed_world_wrap_degrades_to_the_default_and_can_be_repaired() {
+        const BROKEN: &str = r#"{
+            "format": "colina",
+            "version": 1,
+            "kind": "scene",
+            "next_local_id": 2,
+            "nodes": [
+                { "id": 1, "parent": null, "order": 0, "name": "Broken",
+                  "components": { "Transform": { "translation": [0, 0] },
+                                  "WorldWrap": { "width": 0, "height": 720 } } }
+            ]
+        }"#;
+        let mut world = EngineWorld::new();
+        let report = world
+            .spawn_scene_file(BROKEN, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("a malformed component does not fail the load");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("WorldWrap")),
+            "the malformed wrap is reported: {:?}",
+            report.warnings
+        );
+        let entity = crate::pick::resolve_handle(world.world(), EntityHandle::Local(1))
+            .expect("the node spawns");
+        assert_eq!(
+            world.world().get::<WorldWrap>(entity),
+            Some(&WorldWrap::default()),
+            "the bad value degrades to the default 1280 x 720"
+        );
+
+        let registry = ComponentRegistry::with_builtins();
+        let untouched = world.export_scene_text(&registry).expect("the export");
+        let file = SceneFile::from_json_str(&untouched).expect("the export parses");
+        assert_eq!(
+            file.node(1).expect("the node stays").components["WorldWrap"],
+            json!({ "width": 0, "height": 720 }),
+            "a degraded block stays verbatim until it is edited"
+        );
+
+        world
+            .set_field(
+                &registry,
+                EntityHandle::Local(1),
+                "WorldWrap",
+                "width",
+                FieldValue::F32(640.0),
+            )
+            .expect("the default wrap is editable");
+        let text = world.export_scene_text(&registry).expect("the export");
+        let file = SceneFile::from_json_str(&text).expect("the export parses");
+        let wrap = &file.node(1).expect("the node stays").components["WorldWrap"];
+        assert_eq!(wrap["width"], json!(640.0));
+        assert_eq!(wrap["height"], json!(720.0));
     }
 
     #[test]

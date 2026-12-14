@@ -51,6 +51,8 @@ pub(crate) fn clamp_tick_n(n: u32) -> u32 {
 
 /// Spawn the capped count on the host's deterministic lattice and refresh the
 /// columns now, not only on the next tick. Returns the number spawned.
+/// The lattice spans the reference 1280 x 720 frame as a debug pressure
+/// layout, not a world boundary (world bounds come from `WorldWrap`).
 pub(crate) fn spawn_burst(sim: &mut AppSim, n: u32) -> u32 {
     let n = clamp_burst(n);
     {

@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use colina_binding::{AppSim, STEP};
-use colina_engine::sim::{ARENA_H, ARENA_W};
 use colina_engine::{
     mix, state_hash, to_unit_f64, EngineWorld, EntityId, OrderSerial, RngDomain, SaveError,
     ScriptApi, StateDigest, UserValue, DET_SEED, MAX_SAVE_BODY_BYTES, WORLD_SAVE_VERSION,
@@ -35,6 +34,11 @@ const CORRUPT_BASE_STEPS: u32 = 48;
 const OP_DOMAIN: &str = "fuzz.op";
 const SEED_DOMAIN: &str = "fuzz.seed";
 const CORRUPT_DOMAIN: &str = "fuzz.corrupt";
+
+/// Spawn probe range, the old 1280 x 720 arena as local test data: a probe
+/// placement range, not a world boundary.
+const PROBE_W: f32 = 1280.0;
+const PROBE_H: f32 = 720.0;
 
 /// The fixture script: all game state lives in the engine's declared state
 /// table or in declared user components, so it enters the digest and travels
@@ -123,8 +127,8 @@ fn op_word(seed: u64, index: u32) -> u64 {
 }
 
 fn unit_position(word: u64) -> (f32, f32) {
-    let x = (to_unit_f64(word) * f64::from(ARENA_W)) as f32;
-    let y = (to_unit_f64(word.rotate_left(32)) * f64::from(ARENA_H)) as f32;
+    let x = (to_unit_f64(word) * f64::from(PROBE_W)) as f32;
+    let y = (to_unit_f64(word.rotate_left(32)) * f64::from(PROBE_H)) as f32;
     (x, y)
 }
 

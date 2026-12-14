@@ -16,6 +16,7 @@ use colina_engine::component::{
 };
 use colina_engine::components::{
     Collider, ColliderShape, Health, Hitbox, Player, SpriteAnchor, SpriteColor, Team, Velocity,
+    WorldWrap,
 };
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
@@ -211,6 +212,7 @@ fn spawn_full_entity(world: &mut EngineWorld) -> Entity {
                 b: 120,
                 a: 200,
             },
+            WorldWrap::default(),
             Player,
         ))
         .id()
@@ -258,6 +260,10 @@ fn builtin_defaults_are_stable() {
     assert_eq!(registry.default_value("Health"), Some(json!([10.0, 10.0])));
     assert_eq!(registry.default_value("Velocity"), Some(json!([0.0, 0.0])));
     assert_eq!(
+        registry.default_value("WorldWrap"),
+        Some(json!({ "width": 1280.0, "height": 720.0 }))
+    );
+    assert_eq!(
         registry.default_value("Collider"),
         Some(json!({
             "shape": "box",
@@ -292,6 +298,7 @@ fn builtin_defaults_are_stable() {
         "Velocity",
         "Collider",
         "SpriteColor",
+        "WorldWrap",
         "Player",
         "Monster",
         "Hitbox",
@@ -409,6 +416,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("gameplay", "Player"),
             ("gameplay", "Team"),
             ("gameplay", "Velocity"),
+            ("gameplay", "WorldWrap"),
             ("editor_meta", "SceneNode"),
         ]
     );
@@ -489,9 +497,10 @@ fn builtin_reads_match_their_field_tables() {
             b: 30,
             a: 40,
         },
+        WorldWrap::default(),
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 15, "all builtins take part");
+    assert_eq!(descriptors.len(), 16, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -898,6 +907,13 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
                 ("offset.y", FieldValue::F32(0.0)),
             ],
         ),
+        (
+            "WorldWrap",
+            vec![
+                ("width", FieldValue::F32(1280.0)),
+                ("height", FieldValue::F32(720.0)),
+            ],
+        ),
         ("Player", Vec::new()),
         ("Monster", Vec::new()),
         ("Hitbox", Vec::new()),
@@ -956,6 +972,7 @@ fn builtin_descriptors_agree_on_attachable() {
         ("SpriteColor", true),
         ("Velocity", true),
         ("Collider", true),
+        ("WorldWrap", true),
         ("SpriteTexture", true),
         ("SceneNode", false),
     ];
@@ -969,6 +986,88 @@ fn builtin_descriptors_agree_on_attachable() {
         assert_eq!(descriptor.insert.is_some(), attachable, "{id} insert");
         assert_eq!(descriptor.attachable(), attachable, "{id} attachable()");
     }
+}
+
+#[test]
+fn world_wrap_writes_accept_positive_finite_extents_and_reject_the_rest() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+    let entity = world.world_mut().spawn_empty().id();
+    let insert = registry
+        .get("WorldWrap")
+        .expect("WorldWrap is registered")
+        .insert
+        .expect("WorldWrap is attachable");
+    insert(&mut world.world_mut().entity_mut(entity)).expect("the default inserts");
+    assert_eq!(
+        read_leaves(&world, &registry, "WorldWrap", entity),
+        Some(vec![
+            ("width", FieldValue::F32(1280.0)),
+            ("height", FieldValue::F32(720.0)),
+        ])
+    );
+
+    write_leaf(
+        &mut world,
+        &registry,
+        "WorldWrap",
+        entity,
+        "width",
+        FieldValue::F32(640.0),
+    )
+    .expect("a positive width writes");
+    write_leaf(
+        &mut world,
+        &registry,
+        "WorldWrap",
+        entity,
+        "height",
+        FieldValue::F32(360.0),
+    )
+    .expect("a positive height writes");
+    assert_eq!(
+        read_leaves(&world, &registry, "WorldWrap", entity),
+        Some(vec![
+            ("width", FieldValue::F32(640.0)),
+            ("height", FieldValue::F32(360.0)),
+        ])
+    );
+
+    let before = read_leaves(&world, &registry, "WorldWrap", entity);
+    for (field, value) in [
+        ("width", FieldValue::F32(0.0)),
+        ("width", FieldValue::F32(-8.0)),
+        ("width", FieldValue::F32(f32::NAN)),
+        ("height", FieldValue::F32(f32::INFINITY)),
+        ("height", FieldValue::F32(f32::NEG_INFINITY)),
+        ("width", FieldValue::Bool(true)),
+        ("bogus", FieldValue::F32(1.0)),
+    ] {
+        assert!(
+            write_leaf(
+                &mut world,
+                &registry,
+                "WorldWrap",
+                entity,
+                field,
+                value.clone()
+            )
+            .is_err(),
+            "WorldWrap.{field} refuses {value:?}"
+        );
+    }
+    assert_eq!(
+        read_leaves(&world, &registry, "WorldWrap", entity),
+        before,
+        "failed writes leave the component untouched"
+    );
+    assert_eq!(
+        world.world().get::<WorldWrap>(entity),
+        Some(&WorldWrap {
+            width: 640.0,
+            height: 360.0,
+        })
+    );
 }
 
 #[test]
@@ -1046,6 +1145,8 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Collider", "radius", FieldKind::F32),
         ("Collider", "offset.x", FieldKind::F32),
         ("Collider", "offset.y", FieldKind::F32),
+        ("WorldWrap", "width", FieldKind::F32),
+        ("WorldWrap", "height", FieldKind::F32),
         ("SpriteTexture", "guid", FieldKind::String),
         ("SpriteTexture", "region", FieldKind::I32),
         ("SceneNode", "name", FieldKind::String),
@@ -1124,6 +1225,7 @@ fn write_rejects_an_absent_component_without_touching_the_world() {
         ("Transform", "translation.x", FieldValue::F32(1.0)),
         ("VisibilityLayer", "value", FieldValue::U8(3)),
         ("SpriteColor", "a", FieldValue::U8(3)),
+        ("WorldWrap", "width", FieldValue::F32(1.0)),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;
         let mut entity_mut = world.world_mut().entity_mut(entity);
@@ -1159,6 +1261,8 @@ fn write_rejects_a_value_kind_mismatch_without_touching_the_world() {
         ("VisibilityLayer", "value", FieldValue::I32(1)),
         ("Health", "current", FieldValue::String("full".to_owned())),
         ("Velocity", "value.y", FieldValue::Bool(false)),
+        ("WorldWrap", "width", FieldValue::Bool(true)),
+        ("WorldWrap", "height", FieldValue::String("tall".to_owned())),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;
         let mut entity_mut = world.world_mut().entity_mut(entity);
@@ -1240,6 +1344,8 @@ fn write_changes_only_the_targeted_leaf() {
         ("Health", "max", FieldValue::F32(11.0)),
         ("Velocity", "value.x", FieldValue::F32(-1.5)),
         ("Velocity", "value.y", FieldValue::F32(4.0)),
+        ("WorldWrap", "width", FieldValue::F32(640.0)),
+        ("WorldWrap", "height", FieldValue::F32(360.0)),
     ] {
         let before = entity_snapshot(&world, &registry, entity);
         {

@@ -13,7 +13,7 @@ visible: number, structure: number, script_available: boolean, elapsed: number, 
 /**
  * Whether the world is a play-session snapshot rather than authored state.
  */
-playing: boolean, arena_w: number, arena_h: number, frame_ms: number, script_errors: number, fuse_tripped: boolean, script_error: string | null, 
+playing: boolean, frame_ms: number, script_errors: number, fuse_tripped: boolean, script_error: string | null, 
 /**
  * Native calls addressed at one entity in the last host frame.
  */
