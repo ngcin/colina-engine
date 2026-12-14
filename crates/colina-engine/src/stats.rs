@@ -61,5 +61,16 @@ pub struct StatsPayload {
     pub particles_alive: u32,
     /// Particles dropped this session by the pool cap or a full burst queue.
     pub particles_dropped: u32,
+    /// Swarm members alive after the latest beat (display data; not part of
+    /// the world hash).
+    pub swarm_live: u32,
+    /// Swarm members whose profile did not resolve after the latest beat.
+    pub swarm_unresolved: u32,
+    /// Swarm beats run since the last host frame.
+    pub swarm_beats: f64,
+    /// Swarm grid candidates inspected since the last host frame.
+    pub swarm_candidate_tests: f64,
+    /// Swarm events dropped since the last host frame.
+    pub swarm_dropped: f64,
     pub gpu: GpuCounts,
 }

@@ -22,6 +22,7 @@ use crate::input::InputState;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
 use crate::soa::{BindingsDirty, SpriteSoa};
+use crate::swarm::SwarmMeters;
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -456,6 +457,10 @@ pub trait ScriptApi {
     /// `engine.swarm.recycle(team?) -> number`: despawn matching swarm members
     /// in ascending `OrderSerial` order and return how many were removed.
     fn api_swarm_recycle(&mut self, team: Option<u8>) -> usize;
+    /// `engine.swarm.stats() -> { live, beats, unresolved, candidate_tests, dropped }`:
+    /// copy the swarm beat meters without taking them, so the host's per-frame
+    /// reading is left untouched.
+    fn api_swarm_stats(&mut self) -> SwarmMeters;
 }
 
 /// The entity a script id names: the bits `engine.spawn` returned. Anything
@@ -987,6 +992,13 @@ impl ScriptApi for EngineWorld {
 
     fn api_swarm_recycle(&mut self, team: Option<u8>) -> usize {
         self.recycle_swarm(team)
+    }
+
+    fn api_swarm_stats(&mut self) -> SwarmMeters {
+        self.world()
+            .get_resource::<SwarmMeters>()
+            .copied()
+            .unwrap_or_default()
     }
 }
 

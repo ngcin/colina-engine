@@ -35,7 +35,8 @@ use colina_engine::{
     engine_10k, engine_anim, entity_hashes, AssetGuid, Camera2d, CameraTarget, EditError,
     EngineWorld, EntityHash, EntitySnapshot, Fit, GpuCounts, NewNode, OverlayQuad, SceneFile,
     ScriptApi, ScriptEvent, SnapshotPayload, SpriteFlashTable, SpriteTexture, StatsPayload,
-    StructureRev, TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    StructureRev, SwarmMeters, TextureBinding, TextureSlots, UiHover, UiPointerKind, UiScroll,
+    DEFAULT_SEED,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -354,6 +355,8 @@ pub struct EngineHost {
     script_error: Option<String>,
     /// Script cost of the last host frame (taken after `advance`).
     script_metrics: ScriptMetrics,
+    /// Swarm beat meters of the last host frame (taken after `advance`).
+    swarm_metrics: SwarmMeters,
     /// Last frame's panel-layer layout and paint time (ms, Date clock — for
     /// host UI and smoke assertions).
     ui_frame_ms: f64,
@@ -486,6 +489,7 @@ async fn create_host_on(
         script_applies: 0,
         script_error: None,
         script_metrics: ScriptMetrics::default(),
+        swarm_metrics: SwarmMeters::default(),
         ui_frame_ms: 0.0,
     };
     host.script_check = host.validate_script(BOOT_JS);
@@ -813,6 +817,7 @@ impl EngineHost {
             ui,
             last_frame_ms,
             script_metrics,
+            swarm_metrics,
             ..
         } = self;
         // The session's particles draw between the sprites and the world
@@ -825,6 +830,7 @@ impl EngineHost {
         });
         *last_frame_ms = js_sys::Date::now() - t0;
         *script_metrics = sim.take_script_metrics();
+        *swarm_metrics = sim.engine.borrow_mut().take_swarm_meters();
         let rendered = match (rendered, text_error) {
             (Err(error), _) => Err(error),
             (Ok(()), Some(error)) => Err(error),
@@ -2937,6 +2943,11 @@ impl EngineHost {
         } else {
             ScriptMetrics::default()
         };
+        let swarm = if playing {
+            self.swarm_metrics
+        } else {
+            SwarmMeters::default()
+        };
         let (particles_alive, particles_dropped) = self.fx.as_ref().map_or((0, 0), FxState::counts);
         let payload = StatsPayload {
             entities: engine.entity_count() as f64,
@@ -2962,6 +2973,11 @@ impl EngineHost {
             collision_ms: metrics.collision_ms,
             particles_alive: u32::try_from(particles_alive).unwrap_or(u32::MAX),
             particles_dropped: u32::try_from(particles_dropped).unwrap_or(u32::MAX),
+            swarm_live: swarm.live,
+            swarm_unresolved: swarm.unresolved,
+            swarm_beats: swarm.beats as f64,
+            swarm_candidate_tests: swarm.candidate_tests as f64,
+            swarm_dropped: swarm.dropped as f64,
             gpu: self.view.gpu_counts(),
         };
         to_js(&payload).unwrap_or_else(|| js_sys::Object::new().into())

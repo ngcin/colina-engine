@@ -73,6 +73,7 @@
 //
 //   engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?) -> bool
 //   engine.swarm.recycle(team?) -> bool
+//   engine.swarm.stats() -> { live, beats, unresolved, candidate_tests, dropped }
 //
 // Wrong argument types throw; a value the engine refuses answers false and
 // is logged.

@@ -386,6 +386,65 @@ fn spawn_and_recycle_each_count_as_one_entity_call() {
     );
 }
 
+#[test]
+fn swarm_stats_reports_five_numbers_is_read_only_and_sees_the_first_beat() {
+    let mut sim = sim();
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const s = engine.swarm.stats(); \
+             const keys = ['live', 'beats', 'unresolved', 'candidate_tests', 'dropped']; \
+             return Object.keys(s).length === keys.length && \
+               keys.every((key) => typeof s[key] === 'number') ? 1 : 0; })()"
+        )
+        .expect("stats answers an object"),
+        1.0,
+        "stats returns five number fields"
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "stats is a read, not an entity call"
+    );
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 0, 12, 0, 0) ? 1 : 0")
+            .expect("spawn answers a boolean"),
+        1.0
+    );
+    let _ = sim.take_script_metrics();
+    for _ in 0..6 {
+        sim.tick(STEP);
+    }
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.stats().live")
+            .expect("stats answers live"),
+        12.0,
+        "the first beat sees the twelve spawned members"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.stats().beats")
+            .expect("stats answers beats"),
+        1.0,
+        "tick six runs the first beat"
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const a = engine.swarm.stats(); const b = engine.swarm.stats(); \
+             return a.live === b.live && a.beats === b.beats && a.unresolved === b.unresolved && \
+               a.candidate_tests === b.candidate_tests && a.dropped === b.dropped && \
+               a.beats === 1 ? 1 : 0; })()"
+        )
+        .expect("two stats reads match"),
+        1.0,
+        "stats copies the meters without taking them"
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "repeated stats reads never count as entity calls"
+    );
+}
+
 fn spawn_allocs(count: u32) -> u64 {
     let mut sim = sim();
     sim.eval_script(&format!("globalThis.n = {count};"))

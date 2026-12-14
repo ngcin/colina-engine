@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use colina_engine::{
     pack_save, script_digest, CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue,
-    UiEdit, UserValue, MAX_SWARM_SPAWN,
+    SwarmMeters, UiEdit, UserValue, MAX_SWARM_SPAWN,
 };
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
@@ -792,15 +792,18 @@ const USER_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?)` and
-/// `engine.swarm.recycle(team?)`: bulk swarm commands over the batch
-/// primitives. Argument types are English throws; a value the engine refuses
-/// answers `false` with one `engine.swarm.<call>:` log line.
+/// `engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?)`,
+/// `engine.swarm.recycle(team?)` and `engine.swarm.stats()`: bulk swarm
+/// commands and meters over the batch primitives. Argument types are English
+/// throws; a value the engine refuses answers `false` with one
+/// `engine.swarm.<call>:` log line.
 const SWARM_SHIM: &str = r#"{
     const spawnSwarm = engine._swarm_spawn;
     const recycleSwarm = engine._swarm_recycle;
+    const statsSwarm = engine._swarm_stats;
     delete engine._swarm_spawn;
     delete engine._swarm_recycle;
+    delete engine._swarm_stats;
     const swarm = {};
     engine.swarm = swarm;
     swarm.spawn = (profileId, team, count, x, y, cols, gap) => {
@@ -817,6 +820,7 @@ const SWARM_SHIM: &str = r#"{
         if (team !== undefined && typeof team !== "number") throw new Error("engine.swarm.recycle: team must be a number");
         return recycleSwarm(team);
     };
+    swarm.stats = () => statsSwarm();
 }
 "#;
 
@@ -1022,6 +1026,21 @@ fn swarm_integer(ctx: &Ctx<'_>, value: f64, call: &str, name: &str) -> Result<i6
             ctx,
             &format!("{call}: {name} must be an integer"),
         ))
+    }
+}
+
+/// `engine.swarm.stats()`: the swarm meters as a fresh object.
+struct JsSwarmStats(SwarmMeters);
+
+impl<'js> IntoJs<'js> for JsSwarmStats {
+    fn into_js(self, ctx: &Ctx<'js>) -> JsResult<Value<'js>> {
+        let stats = Object::new(ctx.clone())?;
+        stats.set("live", self.0.live)?;
+        stats.set("beats", self.0.beats)?;
+        stats.set("unresolved", self.0.unresolved)?;
+        stats.set("candidate_tests", self.0.candidate_tests)?;
+        stats.set("dropped", self.0.dropped)?;
+        Ok(stats.into_value())
     }
 }
 
@@ -2246,6 +2265,15 @@ impl QuickJsVm {
                     },
                 )?;
                 table.set("_swarm_recycle", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move || -> JsSwarmStats {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    JsSwarmStats(api.borrow_mut().api_swarm_stats())
+                })?;
+                table.set("_swarm_stats", f)?;
             }
 
             // `engine.user.*`: six per-entity component natives. The shim
