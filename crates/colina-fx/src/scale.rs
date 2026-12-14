@@ -488,6 +488,30 @@ impl FloatTexts {
         (self.len, self.dropped, self.skipped)
     }
 
+    /// Floats alive in the pool.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no float is alive.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The formatted text of one live float, or `None` outside the pool.
+    pub fn text_at(&self, index: usize) -> Option<&str> {
+        if index >= self.len {
+            return None;
+        }
+        let len = self.text_len[index] as usize;
+        Some(std::str::from_utf8(&self.text[index][..len]).unwrap_or(""))
+    }
+
+    /// Whether float `index` has no glyphs for the current atlas generation.
+    pub fn needs_layout(&self, index: usize) -> bool {
+        index < self.len && self.generation[index] != self.current_generation
+    }
+
     fn swap_remove(&mut self, index: usize) {
         let last = self.len - 1;
         if index != last {

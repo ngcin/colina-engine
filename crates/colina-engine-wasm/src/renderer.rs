@@ -7,7 +7,7 @@
 //! cannot drift apart.
 
 use colina_engine::{
-    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, SpriteCols, TextCols, UiCols,
+    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, ScaleCols, SpriteCols, TextCols, UiCols,
 };
 use colina_render::{Renderer, Target, TextureFilter};
 use web_sys::HtmlCanvasElement;
@@ -271,7 +271,7 @@ impl CanvasRenderer {
         (self.config.width, self.config.height)
     }
 
-    /// Draw one frame and present it (see [`Renderer::render`]).
+    /// Draw one frame and present it (see [`Renderer::render_with_scale`]).
     pub fn render(
         &mut self,
         cols: SpriteCols<'_>,
@@ -279,6 +279,7 @@ impl CanvasRenderer {
         particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
         ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
     ) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -289,7 +290,7 @@ impl CanvasRenderer {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.renderer.render(
+            self.renderer.render_with_scale(
                 Target {
                     view: &view,
                     width: self.config.width,
@@ -300,6 +301,7 @@ impl CanvasRenderer {
                 particles,
                 text,
                 ui,
+                scale,
             )?;
         }
         self.queue.present(frame);

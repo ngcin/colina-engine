@@ -38,6 +38,10 @@ mod limits;
 /// tests can pin the shifting rule. Only the wasm host calls it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod play_shift;
+/// The session's scale-layer pools have no target dependency, so native tests
+/// can pin event draining, stepping and bar packing.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod scale_state;
 /// Sandbox validation of the authoring script has no target dependency: it
 /// assembles a throwaway world and evaluates there, so native tests pin it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

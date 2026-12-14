@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 
 use colina_engine::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
+use colina_fx::{FloatTexts, FLOAT_PX};
 use colina_text::{
     layout_line, layout_rich, measure_rich, Align, FaceId, Faces, GlyphAtlas, RichLayout, RichSpan,
     RichStyle,
@@ -223,6 +224,43 @@ impl TextState {
             }
         }
         self.skipped = u32::try_from(self.atlas.skipped()).unwrap_or(u32::MAX);
+    }
+
+    /// Lay every pending float out against the glyph pages with the default
+    /// face at `FLOAT_PX` from the origin `(0, 0)`. The pool's generation is
+    /// stamped from the atlas first, so glyphs cached before a page recycling
+    /// count as pending again; without a face nothing is laid out.
+    pub fn layout_floats(&mut self, floats: &mut FloatTexts) {
+        floats.set_generation(self.atlas.evictions() as u32);
+        let Some(face) = self.default_face else {
+            return;
+        };
+        let Self { faces, atlas, .. } = self;
+        for index in 0..floats.len() {
+            if !floats.needs_layout(index) {
+                continue;
+            }
+            let Some(text) = floats.text_at(index) else {
+                continue;
+            };
+            if let Ok(layout) = layout_line(
+                faces,
+                atlas,
+                face,
+                text,
+                FLOAT_PX,
+                [1.0, 1.0, 1.0, 1.0],
+                (0.0, 0.0),
+            ) {
+                floats.store_layout(index, &layout.quads);
+            }
+        }
+    }
+
+    /// Append the scale layer's float quads after the world labels, so one
+    /// [`TextCols`] carries labels first and floats second.
+    pub fn append_quads(&mut self, quads: &[TextQuad]) {
+        self.quads.extend_from_slice(quads);
     }
 
     /// Upload every page that changed since the last call. The upload closure
@@ -850,6 +888,86 @@ mod tests {
             (x1 - x0 - 28.0).abs() < 1.0 && (y1 - y0 - 28.0).abs() < 1.0,
             "the box is 14 logical px, scaled by two: {:?}",
             icons[0].rect
+        );
+    }
+
+    #[test]
+    fn layout_floats_lays_numbers_out_with_the_default_face() {
+        let (mut state, face) = state_with_font();
+        state
+            .add_label(face, "Hi".to_owned(), 0.0, 0.0, 16.0)
+            .expect("the label is valid");
+        let mut floats = FloatTexts::new(1);
+        assert!(floats.push(10.0, 20.0, 7.0, 0));
+        state.begin_frame();
+        state.layout_world();
+        let label_quads = state.counts().quads as usize;
+        assert_eq!(label_quads, 2);
+        state.layout_floats(&mut floats);
+        assert_eq!(floats.pending_layout().count(), 0, "the face laid it out");
+        let float_quads = floats.quads().len();
+        assert!(float_quads > 0, "the digit produced glyph quads");
+        state.append_quads(floats.quads());
+        assert_eq!(state.counts().quads as usize, label_quads + float_quads);
+        let cols = state.cols().expect("labels and floats share one run");
+        assert_eq!(cols.quads.len(), label_quads + float_quads);
+    }
+
+    #[test]
+    fn layout_floats_without_a_font_keeps_them_pending() {
+        let mut state = TextState::new();
+        let mut floats = FloatTexts::new(2);
+        assert!(floats.push(10.0, 20.0, 7.0, 0));
+        state.begin_frame();
+        state.layout_floats(&mut floats);
+        assert_eq!(
+            floats.pending_layout().count(),
+            1,
+            "still waiting for a face"
+        );
+        assert!(floats.quads().is_empty(), "no glyphs without a face");
+        state.append_quads(floats.quads());
+        assert!(state.cols().is_none(), "nothing to draw yet");
+    }
+
+    #[test]
+    fn layout_floats_relays_out_after_an_atlas_eviction() {
+        let (mut state, face) = state_with_font();
+        state.atlas = GlyphAtlas::with_pages(1, 16);
+        let mut floats = FloatTexts::new(3);
+        assert!(floats.push(10.0, 20.0, 7.0, 0));
+        state.begin_frame();
+        state.layout_floats(&mut floats);
+        assert!(!floats.quads().is_empty(), "the first layout draws");
+        let before = state.atlas.evictions();
+        // Spend the single small page until the atlas recycles it.
+        for px in 1..=256u32 {
+            state.atlas.begin_frame();
+            let _ = layout_line(
+                &mut state.faces,
+                &mut state.atlas,
+                FaceId::from_index(face),
+                "H",
+                px as f32,
+                [1.0; 4],
+                (0.0, 0.0),
+            );
+        }
+        assert!(
+            state.atlas.evictions() > before,
+            "the small page must recycle"
+        );
+        floats.set_generation(state.atlas.evictions() as u32);
+        assert!(
+            floats.quads().is_empty(),
+            "glyphs from a recycled page are not drawn"
+        );
+        assert_eq!(floats.pending_layout().count(), 1);
+        state.layout_floats(&mut floats);
+        assert_eq!(floats.pending_layout().count(), 0, "laid out again");
+        assert!(
+            !floats.quads().is_empty(),
+            "the double draws at the new generation"
         );
     }
 }
