@@ -59,6 +59,7 @@ use crate::fx_state::FxState;
 use crate::limits;
 use crate::play_shift::shift_for_uploads;
 use crate::renderer::{BackendChoice, CanvasRenderer};
+use crate::scale_state::ScaleState;
 use crate::session::{self, ScriptCheck};
 use crate::text_state::TextState;
 use crate::ui_state::UiState;
@@ -316,6 +317,11 @@ pub struct EngineHost {
     /// play session runs; Play entry, Stop and a loaded save rebuild it.
     /// Display state: it never enters a world, a save or the digest.
     fx: Option<FxState>,
+    /// The running session's scale-layer pools (health bars, fading corpses,
+    /// floating damage numbers). `Some` exactly while a play session runs;
+    /// Play entry, Stop and a loaded save rebuild it. Display state: it never
+    /// enters a world, a save or the digest.
+    scale: Option<ScaleState>,
     /// Host-owned audio: the project index, the decoded clips and one play
     /// session's policy. Display state, host-owned like the textures.
     audio: AudioState,
@@ -467,6 +473,7 @@ async fn create_host_on(
         ui: UiState::new(),
         flashes: SpriteFlashTable::default(),
         fx: None,
+        scale: None,
         audio: AudioState::new(),
         audio_sink: match WebAudioSink::new() {
             Ok(sink) => {
@@ -644,6 +651,11 @@ impl EngineHost {
                 if self.fx.is_some() {
                     self.fx = Some(FxState::new(self.sim.engine.borrow().seed()));
                 }
+                // The scale-layer pools belong to the replaced session too:
+                // rebuild them from the loaded world's seed, empty.
+                if self.scale.is_some() {
+                    self.scale = Some(ScaleState::new(self.sim.engine.borrow().seed()));
+                }
                 // The audio ledger belongs to the replaced script context:
                 // every voice stops and the tick anchor follows the load.
                 let loaded_tick = self.sim.engine.borrow().sim_tick().tick;
@@ -668,6 +680,13 @@ impl EngineHost {
         if let Some(fx) = &mut self.fx {
             let mut engine = self.sim.engine.borrow_mut();
             fx.frame(&mut engine, (!self.paused).then_some(step_dt));
+        }
+        // The scale layer is display data too: drain the combat events the
+        // tick queued, step corpses and floats (frozen while paused) and
+        // refresh the health-bar buffer from the live members.
+        if let Some(scale) = &mut self.scale {
+            let mut engine = self.sim.engine.borrow_mut();
+            scale.frame(&mut engine, (!self.paused).then_some(step_dt));
         }
         // Audio is display data too: decodes land here, then the session
         // policy drains the tick's commands and hands the ops to the sink.
@@ -774,10 +793,16 @@ impl EngineHost {
                 text,
                 ui,
                 textures,
+                scale: scale_state,
                 ..
             } = self;
             text.begin_frame();
             text.layout_world();
+            if let Some(scale_state) = scale_state.as_mut() {
+                text.layout_floats(scale_state.floats_mut());
+                let float_quads = scale_state.floats_mut().quads();
+                text.append_quads(float_quads);
+            }
             let (commands, dropped) = sim.drain_ui_commands();
             let (width, height) = view.size();
             let scale = ui.scale();
@@ -815,6 +840,7 @@ impl EngineHost {
             fx,
             text,
             ui,
+            scale,
             last_frame_ms,
             script_metrics,
             swarm_metrics,
@@ -826,7 +852,11 @@ impl EngineHost {
         let text_cols = text.cols();
         let ui_cols = if in_play { ui.cols() } else { None };
         let rendered = sim.with_sprite_columns(|cols| {
-            view.render(cols, overlay, particle_cols, text_cols, ui_cols)
+            let scale_cols = scale.as_mut().map(|scale| {
+                scale.pack(&cols);
+                scale.cols()
+            });
+            view.render(cols, overlay, particle_cols, text_cols, ui_cols, scale_cols)
         });
         *last_frame_ms = js_sys::Date::now() - t0;
         *script_metrics = sim.take_script_metrics();
@@ -2376,6 +2406,7 @@ impl EngineHost {
         self.reset_ui_input();
         self.selected = None;
         self.fx = Some(FxState::new(session_seed));
+        self.scale = Some(ScaleState::new(session_seed));
         // The audio policy starts from the session seed; every voice is new.
         let session_tick = self.sim.engine.borrow().sim_tick().tick;
         self.audio.begin_session(session_seed, session_tick);
@@ -2424,6 +2455,8 @@ impl EngineHost {
         self.clear_sprite_flash();
         // The particle pool belongs to the session and is dropped whole.
         self.fx = None;
+        // The scale-layer pools belong to the session and are dropped whole.
+        self.scale = None;
         // The session's voices end with it: Stop and a cleared ledger.
         self.audio.end_session(&mut self.audio_sink);
         self.sim = parked.sim;

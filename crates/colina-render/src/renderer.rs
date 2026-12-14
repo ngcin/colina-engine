@@ -20,7 +20,8 @@
 //! window or canvas, or an offscreen texture for a capture.
 
 use colina_engine::{
-    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, SpriteCols, TextCols, UiCols,
+    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, QuadCols, ScaleCols, SpriteCols, TextCols,
+    UiCols,
 };
 use glam::{Mat2, Mat4, Vec2};
 
@@ -640,6 +641,24 @@ impl Renderer {
         text: Option<TextCols<'_>>,
         ui: Option<UiCols<'_>>,
     ) -> Result<(), String> {
+        self.render_with_scale(target, cols, overlay, particles, text, ui, None)
+    }
+
+    /// Draw one frame including the optional scale layer: fading corpses
+    /// under every sprite and health bars over every particle, both through
+    /// the same pipeline and instance buffer. `None` or empty runs add no
+    /// instances and no draws, so the frame matches [`Self::render`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_scale(
+        &mut self,
+        target: Target<'_>,
+        cols: SpriteCols<'_>,
+        overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
+        text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
+    ) -> Result<(), String> {
         if target.width == 0 || target.height == 0 {
             return Err("frame target has a zero dimension".to_owned());
         }
@@ -669,8 +688,11 @@ impl Renderer {
         });
         let text_quads = text.map_or(&[][..], |text| text.quads);
         let ui_quads = ui.map_or(&[][..], |ui| ui.quads);
-        let upper =
-            (n + usize::from(overlay.is_some()) + particle_rows) as u64 + text_quads.len() as u64;
+        let ghost_rows = scale.map_or(0, |scale| quad_rows(scale.ghosts));
+        let bar_rows = scale.map_or(0, |scale| quad_rows(scale.bars));
+        let upper = (n + usize::from(overlay.is_some()) + ghost_rows + particle_rows + bar_rows)
+            as u64
+            + text_quads.len() as u64;
         if upper > self.capacity {
             let capacity = upper.next_power_of_two();
             let size = capacity * STRIDE;
@@ -701,6 +723,11 @@ impl Renderer {
         let mut sprite_count = 0u32;
         let mut particle_start = 0u32;
         let mut particle_count = 0u32;
+        let mut overlay_count = 0u32;
+        let mut ghost_start = 0u32;
+        let mut ghost_count = 0u32;
+        let mut bar_start = 0u32;
+        let mut bar_count = 0u32;
         if upper > 0 {
             self.pack.clear();
             self.runs.clear();
@@ -708,7 +735,7 @@ impl Renderer {
             self.pack.reserve(upper as usize * INSTANCE_FLOATS);
             if let Some(o) = overlay {
                 let (r, g, b) = palette::team_color_linear(o.team);
-                self.runs.push((DEFAULT_TEXTURE_SLOT, 0));
+                overlay_count = 1;
                 push_instance(
                     &mut self.pack,
                     o.x,
@@ -719,6 +746,17 @@ impl Renderer {
                     FULL_UV,
                     0.0,
                 );
+            }
+            // Corpses draw after the selection overlay and before the
+            // sprites. When they are present they split the overlay into its
+            // own draw, so the overlay keeps its slot-0 sprite run only when
+            // no corpse segment precedes the sprites.
+            if let Some(scale) = scale {
+                ghost_start = (self.pack.len() / INSTANCE_FLOATS) as u32;
+                ghost_count = push_quad_group(&mut self.pack, scale.ghosts);
+            }
+            if overlay_count > 0 && ghost_count == 0 {
+                self.runs.push((DEFAULT_TEXTURE_SLOT, 0));
             }
             // Visible rows in draw order: `render_index` filtered by the
             // frame's world rectangle (a subsequence, never a re-sort).
@@ -786,6 +824,12 @@ impl Renderer {
                     );
                     particle_count += 1;
                 }
+            }
+            // Health bars are one contiguous run after the particles and
+            // before the world text, on the built-in white texture.
+            bar_start = (self.pack.len() / INSTANCE_FLOATS) as u32;
+            if let Some(scale) = scale {
+                bar_count = push_quad_group(&mut self.pack, scale.bars);
             }
             for quad in text_quads {
                 // A quad whose page is not uploaded is skipped; it must not
@@ -902,6 +946,18 @@ impl Renderer {
             }
             if count > 0 && frame.draw_world {
                 pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+                if ghost_count > 0 {
+                    if overlay_count > 0 {
+                        if let Some(entry) = self.texture_entry(DEFAULT_TEXTURE_SLOT) {
+                            pass.set_bind_group(1, &*entry.bind_group, &[]);
+                            pass.draw(0..6, 0..overlay_count);
+                        }
+                    }
+                    if let Some(entry) = self.texture_entry(DEFAULT_TEXTURE_SLOT) {
+                        pass.set_bind_group(1, &*entry.bind_group, &[]);
+                        pass.draw(0..6, ghost_start..ghost_start + ghost_count);
+                    }
+                }
                 for (index, &(texture, start)) in self.runs.iter().enumerate() {
                     // The last sprite run ends where the text instances start.
                     let end = self
@@ -926,6 +982,12 @@ impl Renderer {
                         pass.draw(0..6, particle_start..particle_start + particle_count);
                     }
                     pass.set_pipeline(&self.pipeline);
+                }
+                if bar_count > 0 {
+                    if let Some(entry) = self.texture_entry(DEFAULT_TEXTURE_SLOT) {
+                        pass.set_bind_group(1, &*entry.bind_group, &[]);
+                        pass.draw(0..6, bar_start..bar_start + bar_count);
+                    }
                 }
                 for (index, &(page, start)) in self.text_runs.iter().enumerate() {
                     // Text runs sit after every sprite and are contiguous, so
@@ -1112,6 +1174,51 @@ fn make_texture(
         width,
         height,
     })
+}
+
+/// Rows one quad group can contribute at most: the shortest of its five
+/// columns (the same defense the sprite columns apply).
+fn quad_rows(cols: QuadCols<'_>) -> usize {
+    cols.x
+        .len()
+        .min(cols.y.len())
+        .min(cols.width.len())
+        .min(cols.height.len())
+        .min(cols.color.len())
+}
+
+/// Append every finite row of `cols` as an upright solid quad instance and
+/// answer how many rows were appended. A row with a non-finite centre, size
+/// or colour is skipped, the bubble rule particle rows already follow.
+fn push_quad_group(pack: &mut Vec<f32>, cols: QuadCols<'_>) -> u32 {
+    let rows = quad_rows(cols);
+    let mut added = 0u32;
+    for row in 0..rows {
+        let (x, y) = (cols.x[row], cols.y[row]);
+        let width = cols.width[row];
+        let height = cols.height[row];
+        let color = cols.color[row];
+        let finite = x.is_finite()
+            && y.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && color.iter().all(|channel| channel.is_finite());
+        if !finite {
+            continue;
+        }
+        push_instance(
+            pack,
+            x,
+            y,
+            Mat2::IDENTITY,
+            Vec2::new(width, height),
+            color,
+            FULL_UV,
+            0.0,
+        );
+        added += 1;
+    }
+    added
 }
 
 /// Append one instance: the quad of full `size` (width, height) centred on
@@ -1611,6 +1718,70 @@ mod tests {
         assert_eq!(pack.len(), INSTANCE_FLOATS);
         assert_eq!(INSTANCE_FLOATS, 17);
         assert_eq!(pack.last(), Some(&0.5), "the flash is the last float");
+    }
+
+    #[test]
+    fn push_quad_group_packs_solid_instance_layout_and_skips_non_finite() {
+        let x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let y = [10.0, f32::NAN, 30.0, 40.0, 50.0, 60.0];
+        let width = [16.0, 8.0, f32::INFINITY, 10.0, 11.0, 12.0];
+        let height = [2.0, 2.0, 2.0, f32::NEG_INFINITY, 2.0, 2.0];
+        let color = [
+            [0.25, 0.5, 0.75, 0.5],
+            [1.0; 4],
+            [1.0; 4],
+            [1.0; 4],
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [0.5, 0.25, 0.125, 1.0],
+        ];
+        let cols = QuadCols {
+            x: &x,
+            y: &y,
+            width: &width,
+            height: &height,
+            color: &color,
+        };
+        let mut pack = Vec::new();
+        assert_eq!(push_quad_group(&mut pack, cols), 2, "rows 0 and 5 survive");
+        assert_eq!(pack.len(), 2 * INSTANCE_FLOATS);
+        assert_eq!(
+            &pack[..INSTANCE_FLOATS],
+            &[
+                1.0, 10.0, 1.0, 0.0, 0.0, 1.0, 16.0, 2.0, 0.25, 0.5, 0.75, 0.5, 0.0, 0.0, 1.0, 1.0,
+                0.0,
+            ],
+            "centre, identity axes, size, colour, full uv, no flash"
+        );
+        assert_eq!(
+            &pack[INSTANCE_FLOATS..],
+            &[
+                6.0, 60.0, 1.0, 0.0, 0.0, 1.0, 12.0, 2.0, 0.5, 0.25, 0.125, 1.0, 0.0, 0.0, 1.0,
+                1.0, 0.0,
+            ]
+        );
+
+        // A short column clamps the row count: the last row is out of range.
+        let short = QuadCols {
+            x: &x,
+            y: &y,
+            width: &width[..1],
+            height: &height,
+            color: &color,
+        };
+        pack.clear();
+        assert_eq!(push_quad_group(&mut pack, short), 1);
+
+        // A fully non-finite group appends nothing.
+        let bad = QuadCols {
+            x: &[f32::NAN],
+            y: &[0.0],
+            width: &[1.0],
+            height: &[1.0],
+            color: &[[1.0; 4]],
+        };
+        pack.clear();
+        assert_eq!(push_quad_group(&mut pack, bad), 0);
+        assert!(pack.is_empty());
     }
 
     #[test]

@@ -201,6 +201,7 @@ pub struct GlyphAtlas {
     frame: u64,
     rasterized: u64,
     skipped: u64,
+    evictions: u64,
 }
 
 impl Default for GlyphAtlas {
@@ -242,6 +243,7 @@ impl GlyphAtlas {
             frame: 0,
             rasterized: 0,
             skipped: 0,
+            evictions: 0,
         }
     }
 
@@ -318,6 +320,12 @@ impl GlyphAtlas {
     /// capacity skips (counted once per glyph per capacity).
     pub fn skipped(&self) -> u64 {
         self.skipped
+    }
+
+    /// Pages recycled (cleared and reused) so far: one increment per evicted
+    /// page. A generation counter for caches that hold atlas texel slots.
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// Rasterize one shaped glyph on first use.
@@ -481,6 +489,7 @@ impl GlyphAtlas {
         // the atlas was full. Blank and skipped outcomes have no page and are
         // cheap to recompute, so they go with the victim's bitmaps.
         self.pages[victim] = Page::new(START_PAGE.min(self.max_page));
+        self.evictions += 1;
         self.slots.retain(
             |_, draw| matches!(draw, GlyphDraw::Bitmap(slot) if slot.page as usize != victim),
         );
@@ -555,6 +564,34 @@ mod tests {
             atlas.slots.len() < 64,
             "the cache stays bounded across evictions: {} entries",
             atlas.slots.len()
+        );
+    }
+
+    #[test]
+    fn evictions_counts_each_recycled_page() {
+        let mut faces = Faces::new();
+        let mut atlas = GlyphAtlas::with_page(32);
+        let keys = keys_of(&mut faces, &mut atlas, "H ");
+        assert_eq!(atlas.evictions(), 0, "a fresh atlas recycled nothing");
+        let base = 16.0f32.to_bits();
+        for step in 1..=10_000u32 {
+            if atlas.evictions() >= 2 {
+                break;
+            }
+            atlas.begin_frame();
+            for key in &keys {
+                let mut key = *key;
+                key.font_size_bits = base + step;
+                let before = atlas.evictions();
+                atlas.glyph(&mut faces, key);
+                let delta = atlas.evictions() - before;
+                assert!(delta <= 1, "one glyph recycles at most one page");
+            }
+        }
+        assert!(
+            atlas.evictions() >= 2,
+            "each recycled page counts again: {}",
+            atlas.evictions()
         );
     }
 
