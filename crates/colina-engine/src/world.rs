@@ -35,6 +35,7 @@ use crate::sim_order::{
 use crate::soa::{
     bump_structure_on_add, bump_structure_on_remove, BindingsDirty, SpriteSoa, StructureRev,
 };
+use crate::swarm::{swarm, SwarmEvents, SwarmMeters, SwarmScratch};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
 use crate::ui::{
     UiCommand, UiCommands, UiEvents, UiHover, UiPointerEvent, UiPointerKind, UiScroll,
@@ -135,6 +136,7 @@ fn install_sim_schedule(app: &mut App) -> Result<SimOrderReport, SimOrderViolati
             wrap_bounds,
             propagate_transforms,
             animate,
+            swarm,
             despawn_dead,
         )
             .chain(),
@@ -144,7 +146,8 @@ fn install_sim_schedule(app: &mut App) -> Result<SimOrderReport, SimOrderViolati
         SystemPin::new(wrap_bounds, SIM_SYSTEM_NAMES[1]),
         SystemPin::new(propagate_transforms, SIM_SYSTEM_NAMES[2]),
         SystemPin::new(animate, SIM_SYSTEM_NAMES[3]),
-        SystemPin::new(despawn_dead, SIM_SYSTEM_NAMES[4]),
+        SystemPin::new(swarm, SIM_SYSTEM_NAMES[4]),
+        SystemPin::new(despawn_dead, SIM_SYSTEM_NAMES[5]),
     ];
     let report = audit_schedule(&mut schedule, app.world_mut(), &pins);
     if report.is_ok() {
@@ -204,6 +207,9 @@ impl EngineWorld {
         app.init_resource::<UiEvents>();
         app.init_resource::<LayerMask>();
         app.init_resource::<crate::collision::CollisionMeters>();
+        app.init_resource::<SwarmScratch>();
+        app.init_resource::<SwarmEvents>();
+        app.init_resource::<SwarmMeters>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
         app.insert_resource(SimRng { seed });

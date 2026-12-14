@@ -1,0 +1,1186 @@
+//! Swarm behaviour: the 10 Hz beat, combat events, meters and determinism.
+
+use std::collections::HashMap;
+
+use bevy_ecs::prelude::*;
+use glam::Vec2;
+
+use colina_engine::components::{SwarmMember, SwarmProfile, Team, Velocity};
+use colina_engine::identity::OrderSerialAllocator;
+use colina_engine::state_hash::state_hash;
+use colina_engine::transform::{GlobalTransform, LocalTransform};
+use colina_engine::{
+    EngineWorld, OrderSerial, SwarmEvent, SwarmEventKind, SwarmEvents, SwarmMeters, SwarmScratch,
+    SWARM_CELL, SWARM_EVENT_CAPACITY, WORLD_SAVE_VERSION,
+};
+
+const STEP: f32 = 1.0 / 60.0;
+
+fn tick(world: &mut EngineWorld, ticks: u32) {
+    for _ in 0..ticks {
+        world.tick(STEP);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swarm_profile(
+    speed: f32,
+    health: f32,
+    damage: f32,
+    reach: f32,
+    attack_ticks: i32,
+    separation: f32,
+    sight: f32,
+) -> SwarmProfile {
+    SwarmProfile {
+        speed,
+        health,
+        damage,
+        reach,
+        attack_ticks,
+        radius: 8.0,
+        separation,
+        sight,
+    }
+}
+
+fn remember_serial(world: &mut EngineWorld, serial: u64) {
+    let mut allocator = world.world_mut().resource_mut::<OrderSerialAllocator>();
+    if allocator.next_value() <= serial {
+        *allocator = OrderSerialAllocator::with_next(serial + 1);
+    }
+}
+
+fn spawn_profile(world: &mut EngineWorld, serial: u64, profile: SwarmProfile) -> Entity {
+    remember_serial(world, serial);
+    world.world_mut().spawn((OrderSerial(serial), profile)).id()
+}
+
+fn spawn_member(
+    world: &mut EngineWorld,
+    serial: u64,
+    team: u8,
+    profile_serial: u64,
+    x: f32,
+    y: f32,
+    hp: f32,
+) -> Entity {
+    remember_serial(world, serial);
+    let local = LocalTransform::from_translation(Vec2::new(x, y));
+    world
+        .world_mut()
+        .spawn((
+            local,
+            GlobalTransform::from_local(local),
+            OrderSerial(serial),
+            Team(team),
+            Velocity(Vec2::ZERO),
+            SwarmMember {
+                profile: profile_serial,
+                hp,
+                cooldown: 0,
+            },
+        ))
+        .id()
+}
+
+fn members(world: &EngineWorld) -> Vec<(u64, Entity)> {
+    let mut rows: Vec<(u64, Entity)> = world
+        .world()
+        .iter_entities()
+        .filter(|entity| entity.contains::<SwarmMember>())
+        .map(|entity| {
+            (
+                entity.get::<OrderSerial>().expect("a member is keyed").0,
+                entity.id(),
+            )
+        })
+        .collect();
+    rows.sort_unstable_by_key(|(serial, _)| *serial);
+    rows
+}
+
+fn member(world: &EngineWorld, entity: Entity) -> SwarmMember {
+    *world
+        .world()
+        .get::<SwarmMember>(entity)
+        .expect("the member is live")
+}
+
+fn velocity(world: &EngineWorld, entity: Entity) -> Vec2 {
+    world
+        .world()
+        .get::<Velocity>(entity)
+        .expect("the member has a velocity")
+        .0
+}
+
+fn position(world: &EngineWorld, entity: Entity) -> Vec2 {
+    world
+        .world()
+        .get::<LocalTransform>(entity)
+        .expect("the member has a local transform")
+        .translation
+}
+
+fn global_position(world: &EngineWorld, entity: Entity) -> Vec2 {
+    world
+        .world()
+        .get::<GlobalTransform>(entity)
+        .expect("the member has a global transform")
+        .translation()
+}
+
+#[derive(Resource, Default)]
+struct RemovalLog {
+    /// Removed entity plus the queued event count at the moment of removal.
+    entries: Vec<(Entity, usize)>,
+}
+
+fn log_removal(
+    trigger: On<Remove<SwarmMember>>,
+    events: Res<SwarmEvents>,
+    mut log: ResMut<RemovalLog>,
+) {
+    log.entries.push((trigger.event().entity, events.len()));
+}
+
+#[test]
+fn sim_schedule_lists_six_audited_systems() {
+    let engine = EngineWorld::new();
+    assert_eq!(engine.sim_order_violation(), None);
+    assert_eq!(
+        engine.sim_system_order(),
+        [
+            "movement",
+            "wrap_bounds",
+            "propagate_transforms",
+            "animate",
+            "swarm",
+            "despawn_dead",
+        ]
+    );
+}
+
+#[test]
+fn two_armies_advance_make_contact_damage_and_reap_with_profile_kept() {
+    let mut world = EngineWorld::new();
+    let profile = swarm_profile(120.0, 2.0, 1.0, 16.0, 1, 0.0, 512.0);
+    let profile_entity = spawn_profile(&mut world, 1, profile);
+    world
+        .spawn_swarm(profile_entity, 0, 1, -30.0, 0.0, None, None)
+        .expect("team 0 spawns");
+    world
+        .spawn_swarm(profile_entity, 1, 1, 30.0, 0.0, None, None)
+        .expect("team 1 spawns");
+    let opened = members(&world);
+    assert_eq!(opened.len(), 2);
+    let team0 = opened[0].1;
+    let team1 = opened[1].1;
+    assert_eq!(opened[0].0, 2);
+    assert_eq!(opened[1].0, 3);
+
+    tick(&mut world, 12);
+    assert!(
+        position(&world, team0).x > -30.0 && position(&world, team1).x < 30.0,
+        "both sides advance toward each other"
+    );
+    let gap = global_position(&world, team1).x - global_position(&world, team0).x;
+    assert!(gap < 60.0, "the gap closed before contact: {gap}");
+    assert_eq!(member(&world, team0).hp, 2.0);
+    assert_eq!(member(&world, team1).hp, 2.0);
+    assert_eq!(world.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+
+    // Two more beats: the first scores a hit on each side, the second is lethal.
+    tick(&mut world, 12);
+    assert!(members(&world).is_empty(), "both sides were reaped");
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    let kinds: Vec<SwarmEventKind> = events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            SwarmEventKind::Damage,
+            SwarmEventKind::Damage,
+            SwarmEventKind::Damage,
+            SwarmEventKind::Death,
+            SwarmEventKind::Damage,
+            SwarmEventKind::Death,
+        ]
+    );
+    let teams: Vec<u8> = events.iter().map(|event| event.team).collect();
+    assert_eq!(teams, vec![1, 0, 1, 1, 0, 0]);
+    let amounts: Vec<f32> = events.iter().map(|event| event.amount).collect();
+    assert_eq!(amounts, vec![1.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+    assert!(events.iter().all(|event| event.profile == 1));
+    assert!(world.take_swarm_events().0.is_empty(), "drained once");
+
+    assert!(
+        world.world().get_entity(profile_entity).is_ok(),
+        "the profile node is never reaped"
+    );
+    assert_eq!(
+        world.world().get::<SwarmProfile>(profile_entity),
+        Some(&profile)
+    );
+}
+
+#[test]
+fn behaviour_runs_only_on_every_sixth_tick() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(10.0, 10.0, 1.0, 32.0, 2, 0.0, 256.0),
+    );
+    let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let target = spawn_member(&mut world, 11, 1, 1, 20.0, 0.0, 10.0);
+
+    // Ticks 1..=5 precede the first beat: nothing moves or fires.
+    for _ in 0..5 {
+        world.tick(STEP);
+        assert_eq!(velocity(&world, attacker), Vec2::ZERO);
+        assert_eq!(velocity(&world, target), Vec2::ZERO);
+        for entity in [attacker, target] {
+            assert_eq!(member(&world, entity).hp, 10.0);
+            assert_eq!(member(&world, entity).cooldown, 0);
+        }
+        assert_eq!(world.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+        assert_eq!(
+            world.take_swarm_meters(),
+            SwarmMeters {
+                beats: 0,
+                live: 0,
+                unresolved: 0,
+                candidate_tests: 0,
+                dropped: 0,
+            }
+        );
+    }
+
+    // Tick 6 is the first beat: velocities, both hits, cooldowns and events.
+    world.tick(STEP);
+    assert_eq!(velocity(&world, attacker), Vec2::new(10.0, 0.0));
+    assert_eq!(velocity(&world, target), Vec2::new(-10.0, 0.0));
+    for entity in [attacker, target] {
+        assert_eq!(member(&world, entity).hp, 9.0);
+        assert_eq!(member(&world, entity).cooldown, 1);
+    }
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        world.take_swarm_meters(),
+        SwarmMeters {
+            beats: 1,
+            live: 2,
+            unresolved: 0,
+            candidate_tests: 2,
+            dropped: 0,
+        }
+    );
+
+    // Ticks 7..=11 are between beats: the beat values stay untouched.
+    for _ in 0..5 {
+        world.tick(STEP);
+        assert_eq!(velocity(&world, attacker), Vec2::new(10.0, 0.0));
+        assert_eq!(velocity(&world, target), Vec2::new(-10.0, 0.0));
+        for entity in [attacker, target] {
+            assert_eq!(member(&world, entity).hp, 9.0);
+            assert_eq!(member(&world, entity).cooldown, 1);
+        }
+        assert_eq!(world.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+        let meters = world.take_swarm_meters();
+        assert_eq!(
+            meters,
+            SwarmMeters {
+                beats: 0,
+                live: 2,
+                unresolved: 0,
+                candidate_tests: 0,
+                dropped: 0,
+            }
+        );
+    }
+
+    // Tick 12 is the second beat: only the cooldown ticks down.
+    world.tick(STEP);
+    for entity in [attacker, target] {
+        assert_eq!(member(&world, entity).hp, 9.0);
+        assert_eq!(member(&world, entity).cooldown, 0);
+    }
+    assert_eq!(world.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    let meters = world.take_swarm_meters();
+    assert_eq!(meters.beats, 1);
+    assert_eq!(meters.live, 2);
+    assert_eq!(meters.candidate_tests, 2);
+}
+
+#[test]
+fn cooldown_spacing_attack_ticks_and_idle_cases_keep_it_ready() {
+    // Attacker-only fixture: the target carries no resolvable profile, so it is
+    // hit but never acts itself.
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 20.0, 1.0, 32.0, 3, 0.0, 256.0),
+    );
+    let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 20.0);
+    let target = spawn_member(&mut world, 11, 1, 999, 10.0, 0.0, 20.0);
+    for beat in 1..=6 {
+        tick(&mut world, 6);
+        let state = member(&world, attacker);
+        let (events, dropped) = world.take_swarm_events();
+        assert_eq!(dropped, 0);
+        match beat {
+            1 | 4 => {
+                assert_eq!(state.cooldown, 2);
+                assert_eq!(events.len(), 1, "the hit lands into a surviving target");
+                assert_eq!(events[0].kind, SwarmEventKind::Damage);
+                assert_eq!(events[0].amount, 1.0);
+            }
+            2 | 5 => {
+                assert_eq!(state.cooldown, 1);
+                assert!(events.is_empty(), "a cooling attacker never hits");
+            }
+            _ => {
+                assert_eq!(state.cooldown, 0);
+                assert!(events.is_empty());
+            }
+        }
+    }
+    assert_eq!(
+        member(&world, target).hp,
+        18.0,
+        "one hit per attack_ticks beats"
+    );
+
+    // No target at all: the cooldown stays ready and nothing fires.
+    let mut lonely = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut lonely,
+        1,
+        swarm_profile(60.0, 10.0, 1.0, 32.0, 3, 0.0, 256.0),
+    );
+    let solo = spawn_member(&mut lonely, 10, 0, 1, 0.0, 0.0, 10.0);
+    for _ in 0..3 {
+        tick(&mut lonely, 6);
+        assert_eq!(member(&lonely, solo).cooldown, 0);
+        assert_eq!(velocity(&lonely, solo), Vec2::ZERO);
+        assert_eq!(lonely.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    }
+
+    // Target in sight but outside reach: the cooldown stays ready.
+    let mut far = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut far,
+        1,
+        swarm_profile(0.0, 10.0, 1.0, 16.0, 3, 0.0, 256.0),
+    );
+    let watcher = spawn_member(&mut far, 10, 0, 1, 0.0, 0.0, 10.0);
+    let bystander = spawn_member(&mut far, 11, 1, 1, 100.0, 0.0, 10.0);
+    for _ in 0..3 {
+        tick(&mut far, 6);
+        assert_eq!(member(&far, watcher).cooldown, 0);
+        assert_eq!(member(&far, bystander).cooldown, 0);
+        assert_eq!(member(&far, bystander).hp, 10.0);
+        assert_eq!(far.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    }
+
+    // A target killed earlier in the same beat does not consume the later
+    // attacker's cooldown.
+    let mut dead = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut dead,
+        1,
+        swarm_profile(0.0, 10.0, 5.0, 32.0, 2, 0.0, 256.0),
+    );
+    let first = spawn_member(&mut dead, 10, 0, 1, 0.0, 0.0, 10.0);
+    let second = spawn_member(&mut dead, 11, 0, 1, 4.0, 0.0, 10.0);
+    let victim = spawn_member(&mut dead, 12, 1, 999, 10.0, 0.0, 3.0);
+    tick(&mut dead, 6);
+    assert_eq!(member(&dead, first).cooldown, 1);
+    assert_eq!(member(&dead, second).cooldown, 0);
+    assert!(
+        dead.world().get_entity(victim).is_err(),
+        "the victim is reaped"
+    );
+    let (events, _) = dead.take_swarm_events();
+    assert_eq!(events.len(), 2, "one hit and one death, never a second hit");
+    assert_eq!(events[0].kind, SwarmEventKind::Damage);
+    assert_eq!(events[0].amount, 5.0);
+    assert_eq!(events[1].kind, SwarmEventKind::Death);
+    assert_eq!(events[1].amount, 0.0);
+}
+
+#[test]
+fn same_seed_and_parameters_give_the_same_hash() {
+    fn build() -> EngineWorld {
+        let mut world = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut world,
+            1,
+            swarm_profile(60.0, 3.0, 1.0, 20.0, 2, 0.0, 256.0),
+        );
+        let specs = [
+            (10u64, 0u8, -20.0f32, 0.0f32),
+            (11, 0, -15.0, 0.0),
+            (12, 1, 20.0, 0.0),
+            (13, 1, 15.0, 0.0),
+        ];
+        for (serial, team, x, y) in specs {
+            spawn_member(&mut world, serial, team, 1, x, y, 3.0);
+        }
+        world
+    }
+    let mut first = build();
+    let mut second = build();
+    tick(&mut first, 90);
+    tick(&mut second, 90);
+    assert_eq!(
+        state_hash(first.world()).expect("first hashes"),
+        state_hash(second.world()).expect("second hashes")
+    );
+    let (first_events, first_dropped) = first.take_swarm_events();
+    let (second_events, second_dropped) = second.take_swarm_events();
+    assert!(!first_events.is_empty(), "the armies fought");
+    assert_eq!(first_events, second_events);
+    assert_eq!(first_dropped, second_dropped);
+}
+
+#[derive(Component)]
+struct LayoutTagA;
+
+#[derive(Component)]
+struct LayoutTagB;
+
+struct Built {
+    world: EngineWorld,
+    serials: HashMap<Entity, u64>,
+}
+
+fn build_layout_world(varied: bool) -> Built {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(40.0, 5.0, 1.0, 24.0, 2, 8.0, 256.0),
+    );
+    let specs: [(u64, u8, f32, f32, f32); 4] = [
+        (10, 0, 0.0, 0.0, 5.0),
+        (11, 1, 34.0, 0.0, 1.0),
+        (12, 0, 5.0, 0.0, 5.0),
+        (13, 1, 39.0, 0.0, 1.0),
+    ];
+    let order: [usize; 4] = if varied { [3, 1, 0, 2] } else { [0, 1, 2, 3] };
+    let mut serials = HashMap::new();
+    for index in order {
+        let (serial, team, x, y, hp) = specs[index];
+        let entity = spawn_member(&mut world, serial, team, 1, x, y, hp);
+        if varied {
+            match serial {
+                10 => {
+                    world.world_mut().entity_mut(entity).insert(LayoutTagA);
+                }
+                11 => {
+                    world.world_mut().entity_mut(entity).insert(LayoutTagB);
+                }
+                12 => {
+                    world
+                        .world_mut()
+                        .entity_mut(entity)
+                        .insert((LayoutTagA, LayoutTagB));
+                }
+                _ => {}
+            }
+        }
+        serials.insert(entity, serial);
+    }
+    world.world_mut().insert_resource(RemovalLog::default());
+    world.world_mut().add_observer(log_removal);
+    Built { world, serials }
+}
+
+#[derive(Debug, PartialEq)]
+struct Observables {
+    alive: Vec<(u64, Vec2, Vec2, SwarmMember, Vec2)>,
+    removed: Vec<u64>,
+    events: Vec<SwarmEvent>,
+    dropped: u64,
+    meters: SwarmMeters,
+}
+
+fn observe(built: &mut Built) -> Observables {
+    let entities: Vec<Entity> = built
+        .world
+        .world()
+        .iter_entities()
+        .filter(|entity| entity.contains::<SwarmMember>())
+        .map(|entity| entity.id())
+        .collect();
+    let mut alive: Vec<(u64, Vec2, Vec2, SwarmMember, Vec2)> = entities
+        .into_iter()
+        .map(|entity| {
+            let serial = *built.serials.get(&entity).expect("a spawned member");
+            (
+                serial,
+                position(&built.world, entity),
+                global_position(&built.world, entity),
+                member(&built.world, entity),
+                velocity(&built.world, entity),
+            )
+        })
+        .collect();
+    alive.sort_unstable_by_key(|row| row.0);
+    let entries = std::mem::take(&mut built.world.world_mut().resource_mut::<RemovalLog>().entries);
+    let removed: Vec<u64> = entries
+        .into_iter()
+        .map(|(entity, _)| *built.serials.get(&entity).expect("a spawned member"))
+        .collect();
+    let (events, dropped) = built.world.take_swarm_events();
+    let meters = built.world.take_swarm_meters();
+    Observables {
+        alive,
+        removed,
+        events,
+        dropped,
+        meters,
+    }
+}
+
+#[test]
+fn layout_and_spawn_order_do_not_change_the_beat_result() {
+    let mut plain = build_layout_world(false);
+    let mut varied = build_layout_world(true);
+    tick(&mut plain.world, 120);
+    tick(&mut varied.world, 120);
+    let expected = observe(&mut plain);
+    let actual = observe(&mut varied);
+    assert!(!expected.events.is_empty(), "the armies fought");
+    assert!(!expected.removed.is_empty(), "at least one member died");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn death_reap_order_is_serial_at_beat_end() {
+    let mut world = EngineWorld::new();
+    let profile_entity = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 1.0, 5.0, 32.0, 5, 0.0, 64.0),
+    );
+    let mut serials = HashMap::new();
+    let specs = [
+        (5u64, 0u8, 0.0f32, 10.0f32, 1u64),
+        (6, 0, 1000.0, 10.0, 1),
+        (7, 0, 2000.0, 10.0, 1),
+        (30, 1, 10.0, 1.0, 999),
+        (10, 1, 1010.0, 1.0, 999),
+        (20, 1, 2010.0, 1.0, 999),
+    ];
+    for (serial, team, x, hp, profile_serial) in specs {
+        let entity = spawn_member(&mut world, serial, team, profile_serial, x, 0.0, hp);
+        serials.insert(entity, serial);
+    }
+    let victims: Vec<Entity> = serials
+        .iter()
+        .filter(|(_, serial)| matches!(serial, 10 | 20 | 30))
+        .map(|(entity, _)| *entity)
+        .collect();
+    assert_eq!(victims.len(), 3);
+    world.world_mut().insert_resource(RemovalLog::default());
+    world.world_mut().add_observer(log_removal);
+
+    tick(&mut world, 6);
+
+    for (entity, serial) in &serials {
+        if matches!(serial, 5..=7) {
+            assert!(world.world().get_entity(*entity).is_ok());
+        } else {
+            assert!(
+                world.world().get_entity(*entity).is_err(),
+                "victim {serial} is reaped"
+            );
+        }
+    }
+    assert!(world.world().get_entity(profile_entity).is_ok());
+
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    let kinds: Vec<SwarmEventKind> = events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            SwarmEventKind::Damage,
+            SwarmEventKind::Death,
+            SwarmEventKind::Damage,
+            SwarmEventKind::Death,
+            SwarmEventKind::Damage,
+            SwarmEventKind::Death,
+        ]
+    );
+    let xs: Vec<f32> = events.iter().map(|event| event.x).collect();
+    assert_eq!(xs, vec![10.0, 10.0, 1010.0, 1010.0, 2010.0, 2010.0]);
+    let amounts: Vec<f32> = events.iter().map(|event| event.amount).collect();
+    assert_eq!(amounts, vec![5.0, 0.0, 5.0, 0.0, 5.0, 0.0]);
+    assert!(events
+        .iter()
+        .all(|event| event.team == 1 && event.profile == 999 && event.y == 0.0));
+
+    let entries = std::mem::take(&mut world.world_mut().resource_mut::<RemovalLog>().entries);
+    assert_eq!(entries.len(), 3);
+    assert!(
+        entries.iter().all(|(_, queued)| *queued == 6),
+        "events are queued before the beat-end reap"
+    );
+    let removed: Vec<u64> = entries.iter().map(|(entity, _)| serials[entity]).collect();
+    assert_eq!(
+        removed,
+        vec![10, 20, 30],
+        "reaped in ascending serial order"
+    );
+
+    assert_eq!(
+        world.take_swarm_meters(),
+        SwarmMeters {
+            beats: 1,
+            live: 3,
+            unresolved: 0,
+            candidate_tests: 3,
+            dropped: 0,
+        }
+    );
+}
+
+#[test]
+fn separation_zero_and_single_team_stay_put() {
+    let mut still = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut still,
+        1,
+        swarm_profile(60.0, 10.0, 0.0, 16.0, 10, 0.0, 256.0),
+    );
+    let left = spawn_member(&mut still, 10, 0, 1, 0.0, 0.0, 10.0);
+    let right = spawn_member(&mut still, 11, 0, 1, 10.0, 0.0, 10.0);
+    tick(&mut still, 30);
+    assert_eq!(position(&still, left), Vec2::new(0.0, 0.0));
+    assert_eq!(position(&still, right), Vec2::new(10.0, 0.0));
+    assert_eq!(velocity(&still, left), Vec2::ZERO);
+    assert_eq!(velocity(&still, right), Vec2::ZERO);
+    assert_eq!(still.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    let meters = still.take_swarm_meters();
+    assert_eq!(meters.beats, 5);
+    assert_eq!(meters.live, 2);
+    assert_eq!(meters.candidate_tests, 10);
+
+    let mut pushed = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut pushed,
+        1,
+        swarm_profile(60.0, 10.0, 0.0, 16.0, 10, 16.0, 256.0),
+    );
+    let left = spawn_member(&mut pushed, 10, 0, 1, 0.0, 0.0, 10.0);
+    let right = spawn_member(&mut pushed, 11, 0, 1, 10.0, 0.0, 10.0);
+    tick(&mut pushed, 6);
+    let left_velocity = velocity(&pushed, left);
+    let right_velocity = velocity(&pushed, right);
+    assert!(
+        left_velocity.x < 0.0 && left_velocity.y == 0.0,
+        "the smaller serial is pushed to -x: {left_velocity:?}"
+    );
+    assert!(
+        right_velocity.x > 0.0 && right_velocity.y == 0.0,
+        "the larger serial is pushed to +x: {right_velocity:?}"
+    );
+    tick(&mut pushed, 6);
+    let left_after = position(&pushed, left);
+    let right_after = position(&pushed, right);
+    assert!(
+        left_after.x < -4.0 && right_after.x > 14.0,
+        "separation kept pushing: {left_after:?} {right_after:?}"
+    );
+    assert_eq!(velocity(&pushed, left), Vec2::ZERO, "apart: no push left");
+    assert_eq!(velocity(&pushed, right), Vec2::ZERO);
+    assert_eq!(pushed.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+}
+
+#[test]
+fn missing_or_invalid_profile_skips_behaviour_and_counts_unresolved() {
+    // Deleted profile node: both members skip their own behaviour.
+    let mut deleted = EngineWorld::new();
+    let profile_entity = spawn_profile(
+        &mut deleted,
+        1,
+        swarm_profile(60.0, 10.0, 1.0, 16.0, 10, 16.0, 256.0),
+    );
+    let a = spawn_member(&mut deleted, 10, 0, 1, 0.0, 0.0, 10.0);
+    let b = spawn_member(&mut deleted, 11, 1, 1, 20.0, 0.0, 10.0);
+    deleted.world_mut().entity_mut(profile_entity).despawn();
+    tick(&mut deleted, 6);
+    assert_eq!(position(&deleted, a), Vec2::new(0.0, 0.0));
+    assert_eq!(position(&deleted, b), Vec2::new(20.0, 0.0));
+    assert_eq!(velocity(&deleted, a), Vec2::ZERO);
+    assert_eq!(velocity(&deleted, b), Vec2::ZERO);
+    assert_eq!(member(&deleted, a).hp, 10.0);
+    assert_eq!(member(&deleted, a).cooldown, 0);
+    assert_eq!(deleted.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    assert_eq!(
+        deleted.take_swarm_meters(),
+        SwarmMeters {
+            beats: 1,
+            live: 2,
+            unresolved: 2,
+            candidate_tests: 0,
+            dropped: 0,
+        }
+    );
+
+    // Invalid profile: excluded from the table, so the member is unresolved.
+    let mut invalid = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut invalid,
+        1,
+        SwarmProfile {
+            speed: -1.0,
+            ..SwarmProfile::DEFAULT
+        },
+    );
+    let member_entity = spawn_member(&mut invalid, 10, 0, 1, 5.0, 5.0, 10.0);
+    tick(&mut invalid, 6);
+    assert_eq!(velocity(&invalid, member_entity), Vec2::ZERO);
+    assert_eq!(position(&invalid, member_entity), Vec2::new(5.0, 5.0));
+    let meters = invalid.take_swarm_meters();
+    assert_eq!(meters.live, 1);
+    assert_eq!(meters.unresolved, 1);
+    assert_eq!(meters.candidate_tests, 0);
+
+    // An unresolved member still enters the grid: it can be targeted, hit and
+    // reaped, even though it never acts.
+    let mut targeted = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut targeted,
+        1,
+        swarm_profile(0.0, 10.0, 10.0, 32.0, 2, 0.0, 256.0),
+    );
+    let attacker = spawn_member(&mut targeted, 10, 0, 1, 0.0, 0.0, 10.0);
+    let victim = spawn_member(&mut targeted, 11, 1, 999, 10.0, 0.0, 3.0);
+    tick(&mut targeted, 6);
+    assert!(targeted.world().get_entity(attacker).is_ok());
+    assert!(targeted.world().get_entity(victim).is_err());
+    assert_eq!(member(&targeted, attacker).cooldown, 1);
+    let (events, dropped) = targeted.take_swarm_events();
+    assert_eq!(dropped, 0);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, SwarmEventKind::Damage);
+    assert_eq!(events[0].amount, 10.0);
+    assert_eq!(events[0].team, 1);
+    assert_eq!(events[0].profile, 999);
+    assert_eq!(events[0].x, 10.0);
+    assert_eq!(events[1].kind, SwarmEventKind::Death);
+    assert_eq!(events[1].amount, 0.0);
+    assert_eq!(
+        targeted.take_swarm_meters(),
+        SwarmMeters {
+            beats: 1,
+            live: 1,
+            unresolved: 0,
+            candidate_tests: 1,
+            dropped: 0,
+        }
+    );
+    tick(&mut targeted, 6);
+    let meters = targeted.take_swarm_meters();
+    assert_eq!(meters.live, 1);
+    assert_eq!(meters.unresolved, 0);
+    assert_eq!(member(&targeted, attacker).cooldown, 0);
+}
+
+#[test]
+fn unusable_members_are_skipped_and_removed_from_the_grid() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(30.0, 10.0, 1.0, 16.0, 10, 0.0, 256.0),
+    );
+    let good = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    // Missing Team.
+    remember_serial(&mut world, 11);
+    let local = LocalTransform::from_translation(Vec2::new(4.0, 0.0));
+    let missing_team = world
+        .world_mut()
+        .spawn((
+            local,
+            GlobalTransform::from_local(local),
+            OrderSerial(11),
+            Velocity(Vec2::ZERO),
+            SwarmMember {
+                profile: 1,
+                hp: 10.0,
+                cooldown: 0,
+            },
+        ))
+        .id();
+    // Missing GlobalTransform (and LocalTransform, so propagation cannot add it).
+    remember_serial(&mut world, 12);
+    let missing_transform = world
+        .world_mut()
+        .spawn((
+            OrderSerial(12),
+            Team(1),
+            SwarmMember {
+                profile: 1,
+                hp: 10.0,
+                cooldown: 0,
+            },
+        ))
+        .id();
+    // Non-finite position.
+    remember_serial(&mut world, 13);
+    let nan_local = LocalTransform::from_translation(Vec2::new(f32::NAN, 0.0));
+    let non_finite = world
+        .world_mut()
+        .spawn((
+            nan_local,
+            GlobalTransform::from_local(nan_local),
+            OrderSerial(13),
+            Team(1),
+            Velocity(Vec2::ZERO),
+            SwarmMember {
+                profile: 1,
+                hp: 10.0,
+                cooldown: 0,
+            },
+        ))
+        .id();
+
+    tick(&mut world, 6);
+    assert_eq!(position(&world, good), Vec2::new(0.0, 0.0));
+    assert_eq!(velocity(&world, good), Vec2::ZERO);
+    assert_eq!(position(&world, missing_team), Vec2::new(4.0, 0.0));
+    assert_eq!(velocity(&world, missing_team), Vec2::ZERO);
+    assert!(position(&world, non_finite).x.is_nan());
+    for entity in [good, missing_team, missing_transform, non_finite] {
+        assert!(world.world().get_entity(entity).is_ok());
+    }
+    assert_eq!(world.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    assert_eq!(
+        world.take_swarm_meters(),
+        SwarmMeters {
+            beats: 1,
+            live: 1,
+            unresolved: 0,
+            candidate_tests: 0,
+            dropped: 0,
+        }
+    );
+
+    // A huge finite position clamps its cell coordinate without panicking and
+    // stays out of every reachable candidate set.
+    let mut far = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut far,
+        1,
+        swarm_profile(0.0, 10.0, 1.0, 16.0, 10, 0.0, 256.0),
+    );
+    let near = spawn_member(&mut far, 10, 0, 1, 0.0, 0.0, 10.0);
+    let distant = spawn_member(&mut far, 11, 1, 1, 1.0e30, 0.0, 10.0);
+    tick(&mut far, 6);
+    assert_eq!(position(&far, near), Vec2::new(0.0, 0.0));
+    assert_eq!(velocity(&far, near), Vec2::ZERO);
+    assert_eq!(velocity(&far, distant), Vec2::ZERO);
+    assert!(far.world().get_entity(distant).is_ok());
+    let meters = far.take_swarm_meters();
+    assert_eq!(meters.live, 2);
+    assert_eq!(meters.unresolved, 0);
+    assert_eq!(meters.candidate_tests, 0);
+}
+
+#[test]
+fn no_target_chases_the_enemy_centroid() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(50.0, 10.0, 1.0, 16.0, 10, 0.0, 50.0),
+    );
+    let hunter = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let _enemy_a = spawn_member(&mut world, 11, 1, 1, 100.0, 0.0, 10.0);
+    let _enemy_b = spawn_member(&mut world, 12, 1, 1, 100.0, 40.0, 10.0);
+    tick(&mut world, 6);
+    let length = (100.0f32 * 100.0 + 20.0f32 * 20.0).sqrt();
+    let expected = Vec2::new(100.0 / length * 50.0, 20.0 / length * 50.0);
+    let actual = velocity(&world, hunter);
+    assert!(
+        (actual.x - expected.x).abs() < 1e-3 && (actual.y - expected.y).abs() < 1e-3,
+        "velocity {actual:?} should head for the enemy centroid: {expected:?}"
+    );
+    assert!(actual.x > 0.0 && actual.y > 0.0);
+}
+
+#[test]
+fn swarm_events_capacity_rejects_newest_and_clears_on_take() {
+    assert_eq!(SWARM_EVENT_CAPACITY, 8_192);
+    assert_eq!(SWARM_CELL, 64.0);
+    let mut world = EngineWorld::new();
+    assert!(world.world().get_resource::<SwarmScratch>().is_some());
+    assert_eq!(
+        world.world().get_resource::<SwarmMeters>().copied(),
+        Some(SwarmMeters::default())
+    );
+    {
+        let mut events = world.world_mut().resource_mut::<SwarmEvents>();
+        for i in 0..SWARM_EVENT_CAPACITY {
+            let event = SwarmEvent {
+                kind: SwarmEventKind::Damage,
+                x: i as f32,
+                y: 0.0,
+                amount: i as f32,
+                team: 0,
+                profile: 1,
+            };
+            assert!(events.push(event), "slot {i} is free");
+        }
+        let newest = SwarmEvent {
+            kind: SwarmEventKind::Death,
+            x: -1.0,
+            y: -1.0,
+            amount: 0.0,
+            team: 1,
+            profile: 2,
+        };
+        assert!(!events.push(newest));
+        assert!(!events.push(newest));
+        assert_eq!(events.len(), SWARM_EVENT_CAPACITY);
+    }
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(events.len(), SWARM_EVENT_CAPACITY);
+    assert_eq!(dropped, 2);
+    assert_eq!(events[0].amount, 0.0);
+    assert_eq!(events[SWARM_EVENT_CAPACITY - 1].amount, 8191.0);
+    assert!(events
+        .iter()
+        .all(|event| event.kind == SwarmEventKind::Damage));
+    assert_eq!(world.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+
+    // The beat's own events are refused into a full queue and counted in the
+    // meters as well.
+    let mut attacking = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut attacking,
+        1,
+        swarm_profile(0.0, 10.0, 5.0, 32.0, 2, 0.0, 256.0),
+    );
+    let _attacker = spawn_member(&mut attacking, 10, 0, 1, 0.0, 0.0, 10.0);
+    let target = spawn_member(&mut attacking, 11, 1, 999, 10.0, 0.0, 1.0);
+    {
+        let mut events = attacking.world_mut().resource_mut::<SwarmEvents>();
+        for i in 0..SWARM_EVENT_CAPACITY {
+            assert!(events.push(SwarmEvent {
+                kind: SwarmEventKind::Damage,
+                x: i as f32,
+                y: 0.0,
+                amount: 7.0,
+                team: 0,
+                profile: 1,
+            }));
+        }
+    }
+    tick(&mut attacking, 6);
+    assert!(attacking.world().get_entity(target).is_err());
+    let (events, dropped) = attacking.take_swarm_events();
+    assert_eq!(events.len(), SWARM_EVENT_CAPACITY);
+    assert_eq!(dropped, 2);
+    assert!(events.iter().all(|event| event.amount == 7.0));
+    let meters = attacking.take_swarm_meters();
+    assert_eq!(
+        meters,
+        SwarmMeters {
+            beats: 1,
+            live: 1,
+            unresolved: 0,
+            candidate_tests: 1,
+            dropped: 2,
+        }
+    );
+    let again = attacking.take_swarm_meters();
+    assert_eq!(
+        again,
+        SwarmMeters {
+            beats: 0,
+            live: 1,
+            unresolved: 0,
+            candidate_tests: 0,
+            dropped: 0,
+        }
+    );
+}
+
+#[test]
+fn events_stay_out_of_digest_save_and_snapshot_and_reload_empty() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 1.0, 32.0, 5, 0.0, 256.0),
+    );
+    let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let _target = spawn_member(&mut world, 11, 1, 1, 10.0, 0.0, 10.0);
+    tick(&mut world, 6);
+    assert_eq!(
+        world.world().resource::<SwarmEvents>().len(),
+        2,
+        "both sides hit once"
+    );
+    let digest = state_hash(world.world()).expect("the world hashes");
+    let body = world.save_body().expect("the world saves");
+    let mut copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(state_hash(copy.world()).expect("the copy hashes"), digest);
+    assert_eq!(copy.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    assert_eq!(copy.take_swarm_meters(), SwarmMeters::default());
+    assert_eq!(copy.save_body().expect("the copy saves"), body);
+
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        state_hash(world.world()).expect("the world hashes"),
+        digest,
+        "the event queue never enters the digest"
+    );
+    assert_eq!(
+        world.save_body().expect("the world saves"),
+        body,
+        "or the save body"
+    );
+    let _ = world.take_swarm_meters();
+    assert_eq!(
+        state_hash(world.world()).expect("the world hashes"),
+        digest,
+        "meters never enter the digest"
+    );
+
+    let mut loaded = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    assert_eq!(state_hash(loaded.world()).expect("the load hashes"), digest);
+    assert_eq!(loaded.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    assert_eq!(loaded.take_swarm_meters(), SwarmMeters::default());
+    assert_eq!(loaded.save_body().expect("the load saves"), body);
+}
+
+#[test]
+fn meters_report_accumulate_reset_and_keep_latest_readings() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 1.0, 32.0, 10, 0.0, 256.0),
+    );
+    let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let target = spawn_member(&mut world, 11, 1, 999, 10.0, 0.0, 10.0);
+    assert_eq!(world.take_swarm_meters(), SwarmMeters::default());
+
+    tick(&mut world, 6);
+    assert_eq!(
+        world.take_swarm_meters(),
+        SwarmMeters {
+            beats: 1,
+            live: 2,
+            unresolved: 1,
+            candidate_tests: 1,
+            dropped: 0,
+        }
+    );
+    assert_eq!(
+        world.take_swarm_meters(),
+        SwarmMeters {
+            beats: 0,
+            live: 2,
+            unresolved: 1,
+            candidate_tests: 0,
+            dropped: 0,
+        },
+        "live and unresolved survive the take, the counters reset"
+    );
+
+    tick(&mut world, 12);
+    assert_eq!(
+        world.take_swarm_meters(),
+        SwarmMeters {
+            beats: 2,
+            live: 2,
+            unresolved: 1,
+            candidate_tests: 2,
+            dropped: 0,
+        }
+    );
+    assert_eq!(member(&world, attacker).cooldown, 7);
+    assert_eq!(member(&world, target).hp, 9.0);
+
+    let mut empty = EngineWorld::new();
+    tick(&mut empty, 6);
+    assert_eq!(
+        empty.take_swarm_meters(),
+        SwarmMeters {
+            beats: 1,
+            live: 0,
+            unresolved: 0,
+            candidate_tests: 0,
+            dropped: 0,
+        }
+    );
+    assert_eq!(empty.take_swarm_meters(), SwarmMeters::default());
+}
+
+#[test]
+fn empty_and_memberless_worlds_keep_their_digest_and_save() {
+    let empty = EngineWorld::new();
+    assert!(empty.world().get_resource::<SwarmScratch>().is_some());
+    assert!(empty.world().get_resource::<SwarmEvents>().is_some());
+    assert_eq!(
+        empty.world().get_resource::<SwarmMeters>().copied(),
+        Some(SwarmMeters::default())
+    );
+    assert_eq!(
+        state_hash(empty.world())
+            .expect("the empty world hashes")
+            .to_hex(),
+        "c18af07042a1bc3313da134763efaa7c"
+    );
+    assert_eq!(
+        empty.save_body().expect("the empty world saves"),
+        vec![
+            0x00, 0x00, 0xb1, 0xe0, 0xb0, 0x8b, 0xd6, 0xcc, 0xdc, 0xb7, 0x6d, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f,
+            0xfc, 0xd4, 0xbe, 0x9f, 0xf6, 0xe8, 0x84, 0xed, 0x93, 0xe6, 0xf0, 0x8d, 0xaa, 0x88,
+            0x9c, 0xf8, 0x8a, 0x83, 0x03, 0x00, 0x00,
+        ]
+    );
+
+    let mut old = EngineWorld::new();
+    old.spawn_player(10.0, 20.0);
+    old.tick(STEP);
+    assert!(members(&old).is_empty());
+    assert_eq!(
+        state_hash(old.world())
+            .expect("the old world hashes")
+            .to_hex(),
+        "046e605dd5017a364799576978a1e692"
+    );
+    assert_eq!(
+        old.save_body().expect("the old world saves"),
+        vec![
+            0x01, 0x00, 0xb1, 0xe0, 0xb0, 0x8b, 0xd6, 0xcc, 0xdc, 0xb7, 0x6d, 0x89, 0x88, 0x88,
+            0x3c, 0x89, 0x88, 0x88, 0x3c, 0x01, 0x01, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x0f,
+            0x92, 0xcd, 0x87, 0xc5, 0x97, 0xed, 0xd5, 0xcc, 0xc7, 0xec, 0xe8, 0x8b, 0xd0, 0xba,
+            0x97, 0xb0, 0xee, 0x08, 0x00, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x20, 0x41, 0x00,
+            0x00, 0xa0, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80,
+            0x3f, 0x01, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x20, 0x41, 0x00, 0x00, 0xa0, 0x41, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00, 0xc8, 0x42, 0x00, 0x00, 0xc8, 0x42, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ]
+    );
+}
