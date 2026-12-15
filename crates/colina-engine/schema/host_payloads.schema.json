@@ -693,7 +693,7 @@
           "type": "number"
         },
         "swarm_candidate_tests": {
-          "description": "Swarm grid candidates inspected since the last host frame.",
+          "description": "Swarm neighbours whose distance the chase and separation queries examined since the last host frame.",
           "format": "double",
           "type": "number"
         },

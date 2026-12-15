@@ -68,7 +68,7 @@ pub struct StatsPayload {
     pub swarm_unresolved: u32,
     /// Swarm beats run since the last host frame.
     pub swarm_beats: f64,
-    /// Swarm grid candidates inspected since the last host frame.
+    /// Swarm neighbours whose distance the chase and separation queries examined since the last host frame.
     pub swarm_candidate_tests: f64,
     /// Swarm events dropped since the last host frame.
     pub swarm_dropped: f64,

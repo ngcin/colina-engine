@@ -52,7 +52,7 @@ swarm_unresolved: number,
  */
 swarm_beats: number, 
 /**
- * Swarm grid candidates inspected since the last host frame.
+ * Swarm neighbours whose distance the chase and separation queries examined since the last host frame.
  */
 swarm_candidate_tests: number, 
 /**
