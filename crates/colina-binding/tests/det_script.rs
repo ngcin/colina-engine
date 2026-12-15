@@ -17,8 +17,8 @@ use colina_binding::{script_boot, AppSim, BOOT_JS, SCRIPT_FUSE_THRESHOLD, STEP};
 #[cfg(not(target_arch = "wasm32"))]
 use colina_engine::STATE_HASH_FORMAT;
 use colina_engine::{
-    mix, state_hash, to_unit_f64, AssetGuid, EngineWorld, RngDomain, ScriptState, SpriteKeyTable,
-    StateValue, DET_SEED,
+    mix, state_hash, to_unit_f64, AssetGuid, EngineWorld, PrefabLibrary, RngDomain, ScriptState,
+    SpriteKeyTable, StateValue, DET_SEED,
 };
 
 /// Compile-time copy: the tests do no file IO, only regeneration writes.
@@ -306,6 +306,91 @@ fn collision_pairs_match_golden() {
     );
     let again = collision_probe(DET_SEED, COLLISION_TICKS);
     assert_eq!(again, actual, "two collision probes must be reproducible");
+}
+
+/// The script-driven swarm scenario: two profile nodes, both teams spawned
+/// from the script, a first wave reaped by `engine.swarm.recycle` and a second
+/// wave spawned to keep running; the final digest pins the whole sequence.
+const SWARM_SCRIPT_TICKS: u32 = 300;
+const SWARM_SCENE: &str = r#"{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 3,
+  "nodes": [
+    {"id": 1, "parent": null, "order": 0, "name": "Grunt",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 120, "health": 24, "damage": 3, "reach": 20,
+         "attack_ticks": 4, "radius": 8, "separation": 16, "sight": 512
+       }}},
+    {"id": 2, "parent": null, "order": 1, "name": "Brute",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 90, "health": 36, "damage": 5, "reach": 22,
+         "attack_ticks": 6, "radius": 10, "separation": 20, "sight": 512
+       }}}
+  ]
+}"#;
+const SWARM_SCRIPT: &str = r#"
+const S = engine.state.declare({ waves: 0 });
+globalThis.grunt = engine.find("Grunt");
+globalThis.brute = engine.find("Brute");
+function spawn_wave() {
+  engine.swarm.spawn(grunt, 0, 40, 400, 360);
+  engine.swarm.spawn(brute, 1, 40, 800, 360);
+  S.waves = S.waves + 1;
+}
+function update(dt) {
+  const tick = engine.tick();
+  if (tick === 1) spawn_wave();
+  if (tick === 150) {
+    engine.swarm.recycle();
+    spawn_wave();
+  }
+}
+"#;
+
+fn swarm_script_world(seed: u64) -> EngineWorld {
+    let mut world = EngineWorld::with_seed(seed);
+    world
+        .spawn_scene_file(SWARM_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the swarm scene loads");
+    world
+}
+
+fn swarm_script_probe(seed: u64, ticks: u32) -> String {
+    let mut sim = AppSim::resume(swarm_script_world(seed), SWARM_SCRIPT);
+    for _ in 0..ticks {
+        sim.tick(STEP);
+    }
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "the swarm script must not throw: {:?}",
+        sim.last_script_error()
+    );
+    let engine = sim.engine.borrow();
+    state_hash(engine.world())
+        .expect("the swarm script world must hash cleanly")
+        .to_hex()
+}
+
+#[test]
+fn swarm_cycle_matches_golden() {
+    let golden = parse_record(GOLDEN, "swarm_cycle");
+    assert_eq!(golden.seed, DET_SEED, "the swarm fixture uses DET_SEED");
+    assert_eq!(
+        golden.ticks, SWARM_SCRIPT_TICKS,
+        "the swarm fixture pins {SWARM_SCRIPT_TICKS} ticks"
+    );
+    let actual = swarm_script_probe(DET_SEED, SWARM_SCRIPT_TICKS);
+    assert_eq!(
+        actual, golden.digest,
+        "the swarm script probe diverges from tests/fixtures/det_script_golden.txt"
+    );
+    let again = swarm_script_probe(DET_SEED, SWARM_SCRIPT_TICKS);
+    assert_eq!(
+        again, actual,
+        "two swarm script probes must be reproducible"
+    );
 }
 
 #[test]
@@ -624,6 +709,10 @@ fn regenerate_golden() {
     text.push_str(&format!(
         "collision_pairs seed=0x{DET_SEED:x} ticks={COLLISION_TICKS} {}\n",
         collision_probe(DET_SEED, COLLISION_TICKS)
+    ));
+    text.push_str(&format!(
+        "swarm_cycle seed=0x{DET_SEED:x} ticks={SWARM_SCRIPT_TICKS} {}\n",
+        swarm_script_probe(DET_SEED, SWARM_SCRIPT_TICKS)
     ));
     let path = fixture_path();
     std::fs::write(&path, text).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
