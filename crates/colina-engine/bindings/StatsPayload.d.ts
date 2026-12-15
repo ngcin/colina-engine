@@ -52,7 +52,7 @@ swarm_unresolved: number,
  */
 swarm_beats: number, 
 /**
- * Swarm neighbours whose distance the chase and separation queries examined since the last host frame.
+ * Swarm query tests since the last host frame: chase entries plus coarse separation neighbour cells, or fallback separation entries.
  */
 swarm_candidate_tests: number, 
 /**

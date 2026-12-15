@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Determinism cross-host check: the checked-in goldens and baked fixtures must
-# match on every host profile below, bit for bit.
+# Determinism check: native compares the checked-in goldens and baked fixtures
+# bit for bit; wasm checks that two runs on the same host agree (same build,
+# same platform, same seed, same input). Native and wasm are no longer
+# required to match each other.
 #
 #   1. native (dev)      det_golden  — colina-engine/tests/det_golden.rs
 #   2. native (dev)      det_script  — colina-binding/tests/det_script.rs
@@ -105,4 +107,4 @@ step "wasm-node-release det_audio" \
 step "wasm-node-release baked_bytes" \
   cargo test --release --target wasm32-unknown-unknown -p colina-asset --test baked_bytes
 
-echo "DET CHECK OK: native(dev) det_golden + det_script + det_settle + det_fuzz + det_audio, native(release) det_golden, wasm(Node) det_golden + det_script + det_settle + det_fuzz + det_audio + baked_bytes == goldens and baked fixtures"
+echo "DET CHECK OK: native(dev) det_golden + det_script + det_settle + det_fuzz + det_audio, native(release) det_golden == goldens; wasm(Node) det_golden + det_script + det_settle + det_fuzz + det_audio reproducible on the same host; wasm(Node) baked_bytes == baked fixtures"

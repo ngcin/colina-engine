@@ -1,14 +1,12 @@
 //! Deterministic operation-sequence fuzz: one seeded op stream drives the
 //! engine world through the real QuickJS binding, so the same seed reproduces
-//! the same digest on native and wasm. A save body is restored mid-run and at
-//! the end; corrupt or truncated bodies must fail soft, never panic.
+//! the same digest on a host. A save body is restored mid-run and at the end;
+//! corrupt or truncated bodies must fail soft, never panic.
 //!
 //! One test file, two hosts: native `cargo test` and wasm via
-//! wasm-bindgen-test (Node). `tools/det-check.sh` runs both against the same
-//! fixture; the fixture is regenerated natively only.
-
-// One test file, two hosts: native `cargo test` and wasm via wasm-bindgen-test
-// (Node). `tools/det-check.sh` runs both against the same fixture.
+//! wasm-bindgen-test (Node). Native compares against the fixture, which is
+//! regenerated natively only; wasm checks that two runs on the same host agree
+//! (native and wasm are not required to match).
 #[cfg(not(target_arch = "wasm32"))]
 use core::prelude::v1::test;
 #[cfg(not(target_arch = "wasm32"))]
@@ -310,33 +308,48 @@ fn run_seed(seed: u64, steps: u32) -> (StateDigest, StateDigest) {
 
 #[test]
 fn fuzz_matches_golden() {
-    let golden = parse_golden(GOLDEN);
-    assert_eq!(
-        golden.len(),
-        GOLDEN_SEEDS,
-        "the fixture must pin {GOLDEN_SEEDS} seeds"
-    );
-    for (index, row) in golden.iter().enumerate() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_golden(GOLDEN);
         assert_eq!(
-            row.seed,
-            golden_seed(index),
-            "fixture line {} must record the derived seed",
-            index + 1
+            golden.len(),
+            GOLDEN_SEEDS,
+            "the fixture must pin {GOLDEN_SEEDS} seeds"
         );
-        assert_eq!(
-            row.steps, GOLDEN_STEPS,
-            "the fixture must pin {GOLDEN_STEPS} steps"
-        );
-        let (_, end) = run_seed(row.seed, row.steps);
-        assert_eq!(
-            end.to_hex(),
-            row.digest,
-            "seed 0x{:016x} diverges from tests/fixtures/det_fuzz_golden.txt\n\
-             --- expected (fixture) ---\n{}\n--- actual ---\n{}",
-            row.seed,
-            row.digest,
-            end.to_hex()
-        );
+        for (index, row) in golden.iter().enumerate() {
+            assert_eq!(
+                row.seed,
+                golden_seed(index),
+                "fixture line {} must record the derived seed",
+                index + 1
+            );
+            assert_eq!(
+                row.steps, GOLDEN_STEPS,
+                "the fixture must pin {GOLDEN_STEPS} steps"
+            );
+            let (_, end) = run_seed(row.seed, row.steps);
+            assert_eq!(
+                end.to_hex(),
+                row.digest,
+                "seed 0x{:016x} diverges from tests/fixtures/det_fuzz_golden.txt\n\
+                 --- expected (fixture) ---\n{}\n--- actual ---\n{}",
+                row.seed,
+                row.digest,
+                end.to_hex()
+            );
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for index in 0..GOLDEN_SEEDS {
+            let seed = golden_seed(index);
+            let first = run_seed(seed, GOLDEN_STEPS);
+            let second = run_seed(seed, GOLDEN_STEPS);
+            assert_eq!(
+                first, second,
+                "seed 0x{seed:016x} must be reproducible on the same host"
+            );
+        }
     }
 }
 

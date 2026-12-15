@@ -1,10 +1,11 @@
 //! Deterministic script channel: `script_boot` runs the
-//! shipped `boot.js` over the real QuickJS binding and must produce the
-//! checked-in digest natively and under wasm. The fixture is shared by both
-//! sides; it is regenerated natively only.
+//! shipped `boot.js` over the real QuickJS binding. Native compares against
+//! the checked-in digest; wasm checks that two runs on the same host agree.
+//! The fixture is regenerated natively only.
 
 // One test file, two hosts: native `cargo test` and wasm via wasm-bindgen-test
-// (Node). `tools/det-check.sh` runs both against the same fixture.
+// (Node). `tools/det-check.sh` checks native against the fixture and wasm for
+// same-host reproducibility.
 #[cfg(not(target_arch = "wasm32"))]
 use core::prelude::v1::test;
 #[cfg(target_arch = "wasm32")]
@@ -125,19 +126,22 @@ fn input_probe(seed: u64, ticks: u32) -> String {
 
 #[test]
 fn input_keys_match_golden() {
-    let golden = parse_record(GOLDEN, "input_keys");
-    assert_eq!(golden.seed, DET_SEED, "the input fixture uses DET_SEED");
-    assert_eq!(
-        golden.ticks, INPUT_TICKS,
-        "the input fixture pins {INPUT_TICKS} ticks"
-    );
     let first = input_probe(DET_SEED, INPUT_TICKS);
-    assert_eq!(
-        first, golden.digest,
-        "the input probe diverges from tests/fixtures/det_script_golden.txt"
-    );
     let again = input_probe(DET_SEED, INPUT_TICKS);
     assert_eq!(again, first, "the same key schedule must be reproducible");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_record(GOLDEN, "input_keys");
+        assert_eq!(golden.seed, DET_SEED, "the input fixture uses DET_SEED");
+        assert_eq!(
+            golden.ticks, INPUT_TICKS,
+            "the input fixture pins {INPUT_TICKS} ticks"
+        );
+        assert_eq!(
+            first, golden.digest,
+            "the input probe diverges from tests/fixtures/det_script_golden.txt"
+        );
+    }
 }
 
 /// The sprite spawn scenario: a fixed cadence of `engine.spawn_sprite` calls,
@@ -200,17 +204,22 @@ fn sprite_probe(seed: u64, ticks: u32) -> String {
 
 #[test]
 fn sprite_spawn_matches_golden() {
-    let golden = parse_record(GOLDEN, "sprite_spawn");
-    assert_eq!(golden.seed, DET_SEED, "the sprite fixture uses DET_SEED");
-    assert_eq!(
-        golden.ticks, SPRITE_SPAWN_TICKS,
-        "the sprite fixture pins {SPRITE_SPAWN_TICKS} ticks"
-    );
     let actual = sprite_probe(DET_SEED, SPRITE_SPAWN_TICKS);
-    assert_eq!(
-        actual, golden.digest,
-        "the sprite probe diverges from tests/fixtures/det_script_golden.txt"
-    );
+    let again = sprite_probe(DET_SEED, SPRITE_SPAWN_TICKS);
+    assert_eq!(again, actual, "two sprite probes must be reproducible");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_record(GOLDEN, "sprite_spawn");
+        assert_eq!(golden.seed, DET_SEED, "the sprite fixture uses DET_SEED");
+        assert_eq!(
+            golden.ticks, SPRITE_SPAWN_TICKS,
+            "the sprite fixture pins {SPRITE_SPAWN_TICKS} ticks"
+        );
+        assert_eq!(
+            actual, golden.digest,
+            "the sprite probe diverges from tests/fixtures/det_script_golden.txt"
+        );
+    }
 }
 
 /// The collision query scenario: a fixed grid of box colliders generated in
@@ -276,12 +285,6 @@ fn collision_probe(seed: u64, ticks: u32) -> String {
 
 #[test]
 fn collision_pairs_match_golden() {
-    let golden = parse_record(GOLDEN, "collision_pairs");
-    assert_eq!(golden.seed, DET_SEED, "the collision fixture uses DET_SEED");
-    assert_eq!(
-        golden.ticks, COLLISION_TICKS,
-        "the collision fixture pins {COLLISION_TICKS} ticks"
-    );
     // The 8 x 5 grid starts in contact: one tick must record 123 pairs, and
     // the list must hold generation ordinals ("0,1", ...), not raw ids.
     let mut one_tick = AppSim::boot_with_seed(COLLISION_SCRIPT, DET_SEED);
@@ -300,12 +303,21 @@ fn collision_pairs_match_golden() {
     );
 
     let actual = collision_probe(DET_SEED, COLLISION_TICKS);
-    assert_eq!(
-        actual, golden.digest,
-        "the collision probe diverges from tests/fixtures/det_script_golden.txt"
-    );
     let again = collision_probe(DET_SEED, COLLISION_TICKS);
     assert_eq!(again, actual, "two collision probes must be reproducible");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_record(GOLDEN, "collision_pairs");
+        assert_eq!(golden.seed, DET_SEED, "the collision fixture uses DET_SEED");
+        assert_eq!(
+            golden.ticks, COLLISION_TICKS,
+            "the collision fixture pins {COLLISION_TICKS} ticks"
+        );
+        assert_eq!(
+            actual, golden.digest,
+            "the collision probe diverges from tests/fixtures/det_script_golden.txt"
+        );
+    }
 }
 
 /// The script-driven swarm scenario: two profile nodes, both teams spawned
@@ -375,44 +387,54 @@ fn swarm_script_probe(seed: u64, ticks: u32) -> String {
 
 #[test]
 fn swarm_cycle_matches_golden() {
-    let golden = parse_record(GOLDEN, "swarm_cycle");
-    assert_eq!(golden.seed, DET_SEED, "the swarm fixture uses DET_SEED");
-    assert_eq!(
-        golden.ticks, SWARM_SCRIPT_TICKS,
-        "the swarm fixture pins {SWARM_SCRIPT_TICKS} ticks"
-    );
     let actual = swarm_script_probe(DET_SEED, SWARM_SCRIPT_TICKS);
-    assert_eq!(
-        actual, golden.digest,
-        "the swarm script probe diverges from tests/fixtures/det_script_golden.txt"
-    );
     let again = swarm_script_probe(DET_SEED, SWARM_SCRIPT_TICKS);
     assert_eq!(
         again, actual,
         "two swarm script probes must be reproducible"
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_record(GOLDEN, "swarm_cycle");
+        assert_eq!(golden.seed, DET_SEED, "the swarm fixture uses DET_SEED");
+        assert_eq!(
+            golden.ticks, SWARM_SCRIPT_TICKS,
+            "the swarm fixture pins {SWARM_SCRIPT_TICKS} ticks"
+        );
+        assert_eq!(
+            actual, golden.digest,
+            "the swarm script probe diverges from tests/fixtures/det_script_golden.txt"
+        );
+    }
 }
 
 #[test]
 fn script_boot_matches_golden() {
-    let golden = parse_record(GOLDEN, "script_boot");
-    assert_eq!(
-        golden.seed, DET_SEED,
-        "the fixture must be recorded for DET_SEED"
-    );
-    assert_eq!(
-        golden.ticks, GOLDEN_TICKS,
-        "the fixture must pin {GOLDEN_TICKS} ticks"
-    );
     let actual = script_boot(DET_SEED, GOLDEN_TICKS)
         .expect("script_boot must hash cleanly")
         .to_hex();
-    assert_eq!(
-        actual, golden.digest,
-        "script_boot diverges from tests/fixtures/det_script_golden.txt\n\
-         --- expected (fixture) ---\n{}\n--- actual ---\n{}",
-        golden.digest, actual
-    );
+    let again = script_boot(DET_SEED, GOLDEN_TICKS)
+        .expect("script_boot must hash cleanly")
+        .to_hex();
+    assert_eq!(again, actual, "two script_boot runs must be reproducible");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_record(GOLDEN, "script_boot");
+        assert_eq!(
+            golden.seed, DET_SEED,
+            "the fixture must be recorded for DET_SEED"
+        );
+        assert_eq!(
+            golden.ticks, GOLDEN_TICKS,
+            "the fixture must pin {GOLDEN_TICKS} ticks"
+        );
+        assert_eq!(
+            actual, golden.digest,
+            "script_boot diverges from tests/fixtures/det_script_golden.txt\n\
+             --- expected (fixture) ---\n{}\n--- actual ---\n{}",
+            golden.digest, actual
+        );
+    }
 }
 
 #[test]

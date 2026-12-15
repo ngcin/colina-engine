@@ -8,8 +8,8 @@
 #             exist only on that target)
 #   tests     cargo test --workspace
 #   redlines  every tools/redline_*.sh
-#   golden    tools/det-check.sh + tools/save-check.sh (native and wasm against
-#             the determinism and save fixtures)
+#   golden    tools/det-check.sh + tools/save-check.sh (native against the
+#             determinism and save fixtures; wasm same-host reproducibility)
 #
 # Usage: bash tools/gate.sh                 all groups, in the order above
 #        bash tools/gate.sh l0 tests        only these groups, any order
