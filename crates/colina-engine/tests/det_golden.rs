@@ -12,9 +12,11 @@ use core::prelude::v1::test;
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use bevy_ecs::prelude::ChildOf;
+use colina_engine::pick::resolve_handle;
 use colina_engine::{
-    engine_10k, engine_anim, global_of, mix, spawn_hierarchy, EngineWorld, GlobalTransform,
-    RngDomain, DET_SEED, ENGINE_ANIM_CHECKPOINTS, STATE_HASH_FORMAT,
+    engine_10k, engine_anim, global_of, mix, spawn_hierarchy, state_hash, AssetGuid, EngineWorld,
+    EntityHandle, GlobalTransform, PrefabLibrary, RngDomain, SwarmMeters, DET_SEED,
+    ENGINE_ANIM_CHECKPOINTS, STATE_HASH_FORMAT,
 };
 use glam::Vec2;
 
@@ -23,11 +25,36 @@ const GOLDEN: &str = include_str!("fixtures/det_golden.txt");
 const STEP: f32 = 1.0 / 60.0;
 const TOLERANCE: f32 = 1e-2;
 
+/// Ticks at which the swarm probe records a digest and beat meters.
+const SWARM_CHECKPOINTS: [u32; 4] = [1, 60, 120, 180];
+/// Members spawned per team by the swarm probe.
+const SWARM_PER_TEAM: u32 = 200;
+
+/// Two profile nodes; the armies march from opposite sides into contact.
+const SWARM_SCENE: &str = r#"{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 3,
+  "nodes": [
+    {"id": 1, "parent": null, "order": 0, "name": "Grunt",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 120, "health": 24, "damage": 3, "reach": 20,
+         "attack_ticks": 4, "radius": 8, "separation": 16, "sight": 512
+       }}},
+    {"id": 2, "parent": null, "order": 1, "name": "Brute",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 90, "health": 36, "damage": 5, "reach": 22,
+         "attack_ticks": 6, "radius": 10, "separation": 20, "sight": 512
+       }}}
+  ]
+}"#;
+
 struct Golden {
     format: u64,
     rng: Vec<u64>,
     engine_10k: Vec<(u64, u32, String)>,
     anim: Vec<(u64, u32, String)>,
+    swarm: Vec<(u64, u32, String, SwarmMeters)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,6 +79,7 @@ fn parse_golden(text: &str) -> Golden {
         rng: Vec::new(),
         engine_10k: Vec::new(),
         anim: Vec::new(),
+        swarm: Vec::new(),
     };
     for (line_number, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -83,6 +111,39 @@ fn parse_golden(text: &str) -> Golden {
                         panic!("line {}: bad tick value: {err}", line_number + 1)
                     });
                 golden.anim.push((seed, tick, fields[3].to_string()));
+            }
+            "swarm" => {
+                assert_eq!(
+                    fields.len(),
+                    9,
+                    "line {}: expected 9 fields, got {}",
+                    line_number + 1,
+                    fields.len()
+                );
+                let seed = parse_hex(parse_field(fields[1], "seed="));
+                let tick = parse_field(fields[2], "tick=")
+                    .parse()
+                    .unwrap_or_else(|err| {
+                        panic!("line {}: bad tick value: {err}", line_number + 1)
+                    });
+                let number = |index: usize, prefix: &str| -> u64 {
+                    parse_field(fields[index], prefix)
+                        .parse()
+                        .unwrap_or_else(|err| {
+                            panic!("line {}: bad {prefix} value: {err}", line_number + 1)
+                        })
+                };
+                let meters = SwarmMeters {
+                    beats: number(4, "beats="),
+                    live: u32::try_from(number(5, "live=")).expect("live fits u32"),
+                    unresolved: u32::try_from(number(6, "unresolved="))
+                        .expect("unresolved fits u32"),
+                    candidate_tests: number(7, "candidate_tests="),
+                    dropped: number(8, "dropped="),
+                };
+                golden
+                    .swarm
+                    .push((seed, tick, fields[3].to_string(), meters));
             }
             other => panic!("line {}: unknown record {other}", line_number + 1),
         }
@@ -192,6 +253,79 @@ fn engine_anim_matches_golden() {
     );
 }
 
+fn swarm_probe(seed: u64, ticks: u32) -> Vec<(u32, String, SwarmMeters)> {
+    let mut world = EngineWorld::with_seed(seed);
+    world
+        .spawn_scene_file(SWARM_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the swarm scene loads");
+    let grunt = resolve_handle(world.world(), EntityHandle::Local(1))
+        .expect("the Grunt profile node is live");
+    let brute = resolve_handle(world.world(), EntityHandle::Local(2))
+        .expect("the Brute profile node is live");
+    world
+        .spawn_swarm(grunt, 0, SWARM_PER_TEAM, 400.0, 360.0, None, None)
+        .expect("team 0 spawns");
+    world
+        .spawn_swarm(brute, 1, SWARM_PER_TEAM, 760.0, 360.0, None, None)
+        .expect("team 1 spawns");
+    let mut checkpoints = Vec::with_capacity(SWARM_CHECKPOINTS.len());
+    for tick in 1..=ticks {
+        world.tick(STEP);
+        if SWARM_CHECKPOINTS.contains(&tick) {
+            let digest = state_hash(world.world())
+                .expect("the swarm probe must hash cleanly")
+                .to_hex();
+            let meters = world
+                .world()
+                .get_resource::<SwarmMeters>()
+                .copied()
+                .unwrap_or_default();
+            checkpoints.push((tick, digest, meters));
+        }
+    }
+    checkpoints
+}
+
+/// The swarm probe: two profile nodes, 200 members per team marching into
+/// contact; the digest and beat meters are pinned at every checkpoint.
+#[test]
+fn engine_swarm_matches_golden() {
+    let golden = parse_golden(GOLDEN);
+    assert_eq!(
+        golden.format, STATE_HASH_FORMAT,
+        "the fixture was recorded for another state-hash format; re-record it"
+    );
+    let expected: Vec<(u32, String, SwarmMeters)> = golden
+        .swarm
+        .iter()
+        .filter(|(seed, _, _, _)| *seed == DET_SEED)
+        .map(|(_, tick, digest, meters)| (*tick, digest.clone(), *meters))
+        .collect();
+    assert_eq!(
+        expected
+            .iter()
+            .map(|(tick, _, _)| *tick)
+            .collect::<Vec<_>>(),
+        SWARM_CHECKPOINTS,
+        "the fixture pins every swarm checkpoint"
+    );
+    let actual = swarm_probe(DET_SEED, SWARM_CHECKPOINTS[SWARM_CHECKPOINTS.len() - 1]);
+    assert_eq!(
+        actual, expected,
+        "engine_swarm digests or meters diverge from tests/fixtures/det_golden.txt\n\
+         --- expected (fixture) ---\n{expected:#?}\n--- actual ---\n{actual:#?}"
+    );
+    let last = actual
+        .last()
+        .expect("the probe records its final checkpoint");
+    assert_eq!(last.2.unresolved, 0, "both profiles resolve on every beat");
+    assert!(
+        last.2.live < 2 * SWARM_PER_TEAM,
+        "the armies must have made contact and reaped members: {} live",
+        last.2.live
+    );
+}
+
 /// ≈4 s by design: two full runs of the 600-tick scenario.
 #[test]
 fn engine_10k_is_reproducible() {
@@ -293,6 +427,14 @@ fn regenerate_golden() {
             "anim seed=0x{DET_SEED:x} tick={} {}\n",
             checkpoint.tick,
             checkpoint.digest.to_hex()
+        ));
+    }
+    for (tick, digest, meters) in
+        swarm_probe(DET_SEED, SWARM_CHECKPOINTS[SWARM_CHECKPOINTS.len() - 1])
+    {
+        text.push_str(&format!(
+            "swarm seed=0x{DET_SEED:x} tick={tick} {digest} beats={} live={} unresolved={} candidate_tests={} dropped={}\n",
+            meters.beats, meters.live, meters.unresolved, meters.candidate_tests, meters.dropped
         ));
     }
     let path = fixture_path();
