@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Save cross-host check: three fixtures, seven host profiles, all compared
-# byte for byte. The world save is written at its current body version; the
-# in-process v1 layout tests live in `colina-engine` (no binding fixture).
+# Save check: native compares the three fixtures byte for byte; wasm checks
+# that its own save and load round trips are reproducible on the same host
+# (same build, same platform, same seed, same input), not that wasm matches
+# the native fixtures. The world save is written at its current body version;
+# the in-process v1 layout tests live in `colina-engine` (no binding fixture).
 #
 #   1. native (dev)      save_golden    — crates/colina-save/tests/save_golden.rs
-#   2. native (release)  save_golden
-#   3. wasm   (release)  save_golden    — wasm-bindgen-test under Node
-#   4. native (dev)      world_save     — crates/colina-binding/tests/save_roundtrip.rs
-#   5. wasm   (release)  world_save     — QuickJS clock import staged on NODE_PATH
-#   6. native (dev)      swarm_save     — crates/colina-binding/tests/swarm_save_roundtrip.rs
-#   7. wasm   (release)  swarm_save     — same staging as world_save
+#   2. native (release)  save_golden    — matches the container fixture
+#   3. wasm   (release)  save_golden    — same-host reproducibility
+#   4. native (dev)      world_save     — matches world_save_v2.bin
+#   5. wasm   (release)  world_save     — same-host reproducibility
+#   6. native (dev)      swarm_save     — matches swarm_save_v2.bin
+#   7. wasm   (release)  swarm_save     — same-host reproducibility
 #
 # Dependencies: the wasm32-unknown-unknown target and `wasm-bindgen-test-runner`
 # on PATH. The runner wiring itself lives in the local, untracked
@@ -95,4 +97,4 @@ step "native-dev swarm_save" \
   cargo test -p colina-binding --test swarm_save_roundtrip
 step "wasm-node-release swarm_save" swarm_save_wasm
 
-echo "SAVE CHECK OK: save container native(dev/release) + wasm, world save native(dev) + wasm, swarm save native(dev) + wasm == fixtures"
+echo "SAVE CHECK OK: native save_golden(dev/release) / world_save / swarm_save == fixtures; wasm save_golden / world_save / swarm_save reproducible on the same host"

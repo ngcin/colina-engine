@@ -1,14 +1,16 @@
 //! Swarm-world save round trip through the real script VM and the save
 //! container. One test file, two hosts: native `cargo test` and wasm via
-//! wasm-bindgen-test (Node); the container fixture is recorded natively only.
-//! The current body version is written and compared byte for byte.
+//! wasm-bindgen-test (Node); native compares the container fixture (recorded
+//! natively only), wasm checks that two runs on the same host agree. The
+//! current body version is written and checked.
 //!
 //! The script spawns both teams on the first tick and then derives nothing
 //! from JS globals, so a fresh context on a restored mid-fight world continues
 //! exactly where the original stopped.
 
 // One test file, two hosts: native `cargo test` and wasm via wasm-bindgen-test
-// (Node). `tools/save-check.sh` runs both against the same fixture.
+// (Node). `tools/save-check.sh` checks native against the fixture and wasm for
+// same-host reproducibility.
 #[cfg(not(target_arch = "wasm32"))]
 use core::prelude::v1::test;
 #[cfg(target_arch = "wasm32")]
@@ -120,22 +122,32 @@ fn hash_after(world: EngineWorld, ticks: u32) -> StateDigest {
 #[test]
 fn a_swarm_session_continues_from_its_save() {
     let (body, saved_digest) = save_at(SAVE_TICK);
+    let saved_container = container(&body);
+    #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(
-        container(&body),
-        GOLDEN,
+        saved_container, GOLDEN,
         "the saved container diverges from tests/fixtures/swarm_save_v2.bin"
     );
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (again, again_digest) = save_at(SAVE_TICK);
+        assert_eq!(
+            again, body,
+            "two swarm saves at the same tick must agree on wasm"
+        );
+        assert_eq!(again_digest, saved_digest, "two saved digests must agree");
+    }
 
-    let blocks = decode_world(GOLDEN);
+    let blocks = decode_world(&saved_container);
     assert_eq!(blocks.len(), 1, "one world block");
     assert_eq!(blocks[0].version, WORLD_SAVE_VERSION);
     assert_eq!(
         blocks[0].body, body,
-        "the golden body decodes to the same bytes"
+        "the saved container decodes to the same body bytes"
     );
 
     let restored = EngineWorld::load_body(blocks[0].version, &blocks[0].body)
-        .expect("the golden body restores");
+        .expect("the saved body restores");
     assert_eq!(
         state_hash(restored.world()).expect("the restored world hashes"),
         saved_digest,

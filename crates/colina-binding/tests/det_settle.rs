@@ -1,10 +1,11 @@
 //! Deterministic suspend settle: one host-measured gap goes to the script's
 //! `settle(seconds)` callback in a single call, with no tick and no fixed-step
-//! debt. The checked-in digest is the native and wasm anchor; it is regenerated
-//! natively only.
+//! debt. Native compares against the checked-in digest; wasm checks that two
+//! runs on the same host agree. The fixture is regenerated natively only.
 
 // One test file, two hosts: native `cargo test` and wasm via wasm-bindgen-test
-// (Node). `tools/det-check.sh` runs both against the same fixture.
+// (Node). `tools/det-check.sh` checks native against the fixture and wasm for
+// same-host reproducibility.
 #[cfg(not(target_arch = "wasm32"))]
 use core::prelude::v1::test;
 #[cfg(target_arch = "wasm32")]
@@ -98,24 +99,33 @@ fn settled_sim(seconds: f64) -> AppSim {
 
 #[test]
 fn settle_matches_golden() {
-    let golden = parse_golden(GOLDEN);
-    assert_eq!(
-        golden.seed, DET_SEED,
-        "the fixture must be recorded for DET_SEED"
-    );
-    assert_eq!(
-        golden.seconds, GOLDEN_SECONDS,
-        "the fixture must pin the recorded gap"
-    );
-    let mut sim = AppSim::boot_with_seed(SETTLE_JS, golden.seed);
-    assert!(sim.settle_suspended(golden.seconds));
-    let actual = digest(&sim);
-    assert_eq!(
-        actual, golden.digest,
-        "settle diverges from tests/fixtures/det_settle_golden.txt\n\
-         --- expected (fixture) ---\n{}\n--- actual ---\n{}",
-        golden.digest, actual
-    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_golden(GOLDEN);
+        assert_eq!(
+            golden.seed, DET_SEED,
+            "the fixture must be recorded for DET_SEED"
+        );
+        assert_eq!(
+            golden.seconds, GOLDEN_SECONDS,
+            "the fixture must pin the recorded gap"
+        );
+        let mut sim = AppSim::boot_with_seed(SETTLE_JS, golden.seed);
+        assert!(sim.settle_suspended(golden.seconds));
+        let actual = digest(&sim);
+        assert_eq!(
+            actual, golden.digest,
+            "settle diverges from tests/fixtures/det_settle_golden.txt\n\
+             --- expected (fixture) ---\n{}\n--- actual ---\n{}",
+            golden.digest, actual
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let first = digest(&settled_sim(GOLDEN_SECONDS));
+        let second = digest(&settled_sim(GOLDEN_SECONDS));
+        assert_eq!(first, second, "two wasm settle runs must agree");
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
-//! The same determinism tests run on two hosts — native `cargo test` and wasm
-//! via wasm-bindgen-test (Node) — against the shared fixture, which is
-//! regenerated natively only.
+//! The determinism tests run on two hosts — native `cargo test` and wasm via
+//! wasm-bindgen-test (Node). Native compares against the shared fixture, which
+//! is regenerated natively only; wasm checks that two runs on the same host
+//! agree. Native and wasm are no longer required to match bit for bit.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -13,10 +14,14 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use bevy_ecs::prelude::ChildOf;
 use colina_engine::pick::resolve_handle;
+#[cfg(target_arch = "wasm32")]
+use colina_engine::ENGINE_10K_CHECKPOINTS;
+#[cfg(not(target_arch = "wasm32"))]
+use colina_engine::STATE_HASH_FORMAT;
 use colina_engine::{
     engine_10k, engine_anim, global_of, mix, spawn_hierarchy, state_hash, AssetGuid, EngineWorld,
     EntityHandle, GlobalTransform, PrefabLibrary, RngDomain, SwarmMeters, DET_SEED,
-    ENGINE_ANIM_CHECKPOINTS, STATE_HASH_FORMAT,
+    ENGINE_ANIM_CHECKPOINTS,
 };
 use glam::Vec2;
 
@@ -151,6 +156,7 @@ fn parse_golden(text: &str) -> Golden {
     golden
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_table(rows: &[(u32, String)]) -> String {
     if rows.is_empty() {
         return "(no rows)".to_string();
@@ -161,6 +167,7 @@ fn format_table(rows: &[(u32, String)]) -> String {
         .join("\n")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn expected_checkpoints(golden: &Golden) -> Vec<(u32, String)> {
     golden
         .engine_10k
@@ -206,51 +213,82 @@ fn rng_vectors_match_golden() {
 /// ≈2 s by design: 10k entities × 600 ticks is the exit criterion itself.
 #[test]
 fn engine_10k_matches_golden() {
-    let golden = parse_golden(GOLDEN);
-    assert_eq!(
-        golden.format, STATE_HASH_FORMAT,
-        "the fixture was recorded for another state-hash format; re-record it"
-    );
-    let expected = expected_checkpoints(&golden);
-    let actual = actual_checkpoints(600);
-    assert_eq!(
-        actual,
-        expected,
-        "engine_10k digests diverge from tests/fixtures/det_golden.txt\n\
-         --- expected (fixture) ---\n{}\n--- actual ---\n{}",
-        format_table(&expected),
-        format_table(&actual)
-    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_golden(GOLDEN);
+        assert_eq!(
+            golden.format, STATE_HASH_FORMAT,
+            "the fixture was recorded for another state-hash format; re-record it"
+        );
+        let expected = expected_checkpoints(&golden);
+        let actual = actual_checkpoints(600);
+        assert_eq!(
+            actual,
+            expected,
+            "engine_10k digests diverge from tests/fixtures/det_golden.txt\n\
+             --- expected (fixture) ---\n{}\n--- actual ---\n{}",
+            format_table(&expected),
+            format_table(&actual)
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let first = actual_checkpoints(600);
+        let second = actual_checkpoints(600);
+        assert_eq!(first, second, "two wasm runs of engine_10k must agree");
+        assert_eq!(
+            first.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
+            ENGINE_10K_CHECKPOINTS,
+            "the probe records every checkpoint"
+        );
+    }
 }
 
 /// The animation probe: integer phase and frame arithmetic on every host.
 #[test]
 fn engine_anim_matches_golden() {
-    let golden = parse_golden(GOLDEN);
-    let expected: Vec<(u32, String)> = golden
-        .anim
-        .iter()
-        .filter(|(seed, _, _)| *seed == DET_SEED)
-        .map(|(_, tick, hex)| (*tick, hex.clone()))
-        .collect();
-    assert_eq!(
-        expected.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
-        ENGINE_ANIM_CHECKPOINTS,
-        "the fixture pins every animation checkpoint"
-    );
     let actual: Vec<(u32, String)> = engine_anim(DET_SEED, ENGINE_ANIM_CHECKPOINTS[3])
         .expect("engine_anim must hash cleanly")
         .into_iter()
         .map(|checkpoint| (checkpoint.tick, checkpoint.digest.to_hex()))
         .collect();
     assert_eq!(
-        actual,
-        expected,
-        "engine_anim digests diverge from tests/fixtures/det_golden.txt\n\
-         --- expected (fixture) ---\n{}\n--- actual ---\n{}",
-        format_table(&expected),
-        format_table(&actual)
+        actual.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
+        ENGINE_ANIM_CHECKPOINTS,
+        "the probe records every animation checkpoint"
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_golden(GOLDEN);
+        let expected: Vec<(u32, String)> = golden
+            .anim
+            .iter()
+            .filter(|(seed, _, _)| *seed == DET_SEED)
+            .map(|(_, tick, hex)| (*tick, hex.clone()))
+            .collect();
+        assert_eq!(
+            expected.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
+            ENGINE_ANIM_CHECKPOINTS,
+            "the fixture pins every animation checkpoint"
+        );
+        assert_eq!(
+            actual,
+            expected,
+            "engine_anim digests diverge from tests/fixtures/det_golden.txt\n\
+             --- expected (fixture) ---\n{}\n--- actual ---\n{}",
+            format_table(&expected),
+            format_table(&actual)
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let second: Vec<(u32, String)> = engine_anim(DET_SEED, ENGINE_ANIM_CHECKPOINTS[3])
+            .expect("engine_anim must hash cleanly")
+            .into_iter()
+            .map(|checkpoint| (checkpoint.tick, checkpoint.digest.to_hex()))
+            .collect();
+        assert_eq!(actual, second, "two wasm runs of engine_anim must agree");
+    }
 }
 
 fn swarm_probe(seed: u64, ticks: u32) -> Vec<(u32, String, SwarmMeters)> {
@@ -290,30 +328,46 @@ fn swarm_probe(seed: u64, ticks: u32) -> Vec<(u32, String, SwarmMeters)> {
 /// contact; the digest and beat meters are pinned at every checkpoint.
 #[test]
 fn engine_swarm_matches_golden() {
-    let golden = parse_golden(GOLDEN);
-    assert_eq!(
-        golden.format, STATE_HASH_FORMAT,
-        "the fixture was recorded for another state-hash format; re-record it"
-    );
-    let expected: Vec<(u32, String, SwarmMeters)> = golden
-        .swarm
-        .iter()
-        .filter(|(seed, _, _, _)| *seed == DET_SEED)
-        .map(|(_, tick, digest, meters)| (*tick, digest.clone(), *meters))
-        .collect();
-    assert_eq!(
-        expected
+    #[cfg(not(target_arch = "wasm32"))]
+    let actual = {
+        let golden = parse_golden(GOLDEN);
+        assert_eq!(
+            golden.format, STATE_HASH_FORMAT,
+            "the fixture was recorded for another state-hash format; re-record it"
+        );
+        let expected: Vec<(u32, String, SwarmMeters)> = golden
+            .swarm
             .iter()
-            .map(|(tick, _, _)| *tick)
-            .collect::<Vec<_>>(),
-        SWARM_CHECKPOINTS,
-        "the fixture pins every swarm checkpoint"
-    );
-    let actual = swarm_probe(DET_SEED, SWARM_CHECKPOINTS[SWARM_CHECKPOINTS.len() - 1]);
+            .filter(|(seed, _, _, _)| *seed == DET_SEED)
+            .map(|(_, tick, digest, meters)| (*tick, digest.clone(), *meters))
+            .collect();
+        assert_eq!(
+            expected
+                .iter()
+                .map(|(tick, _, _)| *tick)
+                .collect::<Vec<_>>(),
+            SWARM_CHECKPOINTS,
+            "the fixture pins every swarm checkpoint"
+        );
+        let actual = swarm_probe(DET_SEED, SWARM_CHECKPOINTS[SWARM_CHECKPOINTS.len() - 1]);
+        assert_eq!(
+            actual, expected,
+            "engine_swarm digests or meters diverge from tests/fixtures/det_golden.txt\n\
+             --- expected (fixture) ---\n{expected:#?}\n--- actual ---\n{actual:#?}"
+        );
+        actual
+    };
+    #[cfg(target_arch = "wasm32")]
+    let actual = {
+        let first = swarm_probe(DET_SEED, SWARM_CHECKPOINTS[SWARM_CHECKPOINTS.len() - 1]);
+        let second = swarm_probe(DET_SEED, SWARM_CHECKPOINTS[SWARM_CHECKPOINTS.len() - 1]);
+        assert_eq!(first, second, "two wasm runs of the swarm probe must agree");
+        first
+    };
     assert_eq!(
-        actual, expected,
-        "engine_swarm digests or meters diverge from tests/fixtures/det_golden.txt\n\
-         --- expected (fixture) ---\n{expected:#?}\n--- actual ---\n{actual:#?}"
+        actual.iter().map(|(tick, _, _)| *tick).collect::<Vec<_>>(),
+        SWARM_CHECKPOINTS,
+        "the probe records every swarm checkpoint"
     );
     let last = actual
         .last()

@@ -98,8 +98,8 @@ if ! grep -q 'from "./env.js"' "$STAGE/$BIN.js"; then
   exit 1
 fi
 
-# The consumer checks determinism against these two goldens; ship them so the
-# package is self-describing.
+# The hand-off ships the two native determinism goldens for reference; the web
+# host checks its own same-host reproducibility rather than matching them.
 mkdir -p "$STAGE/golden"
 cp "$ROOT/crates/colina-engine/tests/fixtures/det_golden.txt" "$STAGE/golden/"
 cp "$ROOT/crates/colina-binding/tests/fixtures/det_script_golden.txt" "$STAGE/golden/"

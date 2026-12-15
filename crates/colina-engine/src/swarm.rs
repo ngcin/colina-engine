@@ -1,13 +1,18 @@
-//! Deterministic swarm spawning, recycling and per-beat behaviour.
+//! Deterministic swarm spawning, recycling and per-phase behaviour.
 //!
 //! One authoring profile node drives a whole formation: [`EngineWorld::spawn_swarm`]
 //! creates `count` members in one deterministic grid around a centre and
 //! [`EngineWorld::recycle_swarm`] removes them again in `OrderSerial` order.
-//! The audited [`swarm`] system is the 10 Hz behaviour beat: every sixth fixed
-//! tick it rebuilds the profile table, the canonical member rows, a chase grid
-//! per team and a separation grid, picks targets, writes `Velocity`, settles
-//! attacks into the bounded [`SwarmEvents`] queue and reaps members whose `hp`
-//! reached zero, all in ascending `OrderSerial` row order.
+//! The audited [`swarm`] system spreads member behaviour over the six fixed
+//! ticks of a 10 Hz beat: every tick (`phase = SimTick.tick % 6`) rebuilds the
+//! profile table, the canonical member rows, a chase grid per team, a coarse
+//! separation density grid (or an exact hash separation grid when the flat
+//! grids do not fit) and the team sums from the current ECS state, then
+//! processes the rows whose `OrderSerial % 6` matches the phase in ascending
+//! `OrderSerial` order. Queries, `Velocity` writes, cooldowns, damage and
+//! events settle into components and the bounded [`SwarmEvents`] queue during
+//! that phase; phase 5 reaps members whose `hp` reached zero in ascending
+//! `OrderSerial` order. No simulation state survives between ticks.
 //!
 //! Positions use only `f32` arithmetic on integer indices and the column count
 //! uses an integer square root, so the same parameters and serials produce the
@@ -47,6 +52,11 @@ const CHASE_STOP_MIN_LOWER2: f64 = f32::MIN_POSITIVE as f64;
 /// Smallest separation grid cell edge: `2^-74`, about the largest radius whose
 /// squared distance can underflow to zero in `f32`.
 const MIN_SEPARATION_EDGE: f32 = 5.293_956e-23;
+/// Smallest coarse separation density cell edge, in world units.
+const MIN_COARSE_SEPARATION_CELL: f32 = 32.0;
+/// Most neighbour members one coarse separation query counts before scaling
+/// its push down.
+const MAX_SEPARATION_NEIGHBORS: u32 = 8;
 
 /// Kind of one [`SwarmEvent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +67,7 @@ pub enum SwarmEventKind {
     Death,
 }
 
-/// One combat event the swarm beat produced for the host's presentation pool.
+/// One combat event a swarm phase produced for the host's presentation pool.
 ///
 /// `x` and `y` are the victim's world position, `team` its team and `profile`
 /// its `SwarmMember.profile` serial. Events are presentation data: they never
@@ -76,7 +86,7 @@ pub struct SwarmEvent {
 ///
 /// A full queue refuses the newest event and counts it: the host draws the
 /// numbers and corpses in the order they happened, so dropping the oldest
-/// would silently rewrite the beat. The host drains the queue with
+/// would silently rewrite the sequence. The host drains the queue with
 /// [`EngineWorld::take_swarm_events`]; it is never hashed, saved or
 /// snapshotted.
 #[derive(Resource, Default)]
@@ -116,28 +126,30 @@ impl SwarmEvents {
     }
 }
 
-/// Swarm beat counters for the host's stats page.
+/// Swarm phase counters for the host's stats page.
 ///
 /// `beats`, `candidate_tests` and `dropped` accumulate since the last
 /// [`EngineWorld::take_swarm_meters`]; `live` and `unresolved` are the latest
-/// beat's readings and survive a take. None of these enter the state digest, a
+/// tick's readings and survive a take. None of these enter the state digest, a
 /// save or a play snapshot.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SwarmMeters {
-    /// Beats executed since the last take.
+    /// Beats executed since the last take (incremented on phase 0).
     pub beats: u64,
-    /// Live usable members after the latest beat's combat (`hp > 0`).
+    /// Live usable members after the latest phase's combat (`hp > 0`).
     pub live: u32,
-    /// Members whose profile failed to resolve after the latest beat's combat.
+    /// Members whose profile failed to resolve after the latest phase's combat.
     pub unresolved: u32,
-    /// Entries whose squared distance the chase and separation queries examined
-    /// since the last take.
+    /// Query tests accumulated since the last take: chase counts examined
+    /// entries; separation counts non-empty neighbour cells whose coarse
+    /// distance was computed on the flat path and examined entries on the
+    /// fallback path.
     pub candidate_tests: u64,
     /// Events refused by `SwarmEvents` since the last take.
     pub dropped: u64,
 }
 
-/// One live usable member of the current beat, in canonical row order.
+/// One live usable member of the current tick, in canonical row order.
 #[derive(Clone, Copy, Debug)]
 struct SwarmRow {
     entity: Entity,
@@ -203,19 +215,15 @@ impl Hasher for CellHasher {
 /// Cell -> bucket entries for one spatial grid, keyed with [`CellHasher`].
 type CellMap<T> = HashMap<(i64, i64), Vec<T>, BuildHasherDefault<CellHasher>>;
 
-/// One row stored in a spatial bucket: its position, canonical row index and
-/// the row profile's separation radius (`0` when unresolved).
+/// One row stored in a spatial bucket: its position and canonical row index.
 #[derive(Clone, Copy, Debug)]
 struct BucketEntry {
     x: f32,
     y: f32,
     row: u32,
-    /// Row profile separation radius, `0` when unresolved, so queries can read
-    /// a neighbour's radius without fetching its row.
-    sep: f32,
 }
 
-/// Dense row-major spatial grid over one beat's bounding box.
+/// Dense row-major spatial grid over one tick's bounding box.
 ///
 /// Cell `(cx, cy)` lives at `(cy - y0) * w + (cx - x0)`; its entries are
 /// `entries[starts[cell]..starts[cell + 1]]`. Entries are written in canonical
@@ -243,12 +251,6 @@ impl FlatGrid {
         self.entries.clear();
     }
 
-    /// Whether the grid holds no entries.
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Entries of one cell; empty when the cell lies outside the grid.
     #[inline(always)]
     fn cell_entries(&self, cx: i64, cy: i64) -> &[BucketEntry] {
@@ -264,6 +266,57 @@ impl FlatGrid {
     }
 }
 
+/// One coarse separation cell: member count and position sum of the
+/// contributing rows accumulated in canonical row order.
+#[derive(Clone, Copy, Debug, Default)]
+struct DensityCell {
+    count: u32,
+    sum_x: f32,
+    sum_y: f32,
+}
+
+/// Dense coarse separation density grid over one tick's bounding box.
+///
+/// Cell `(cx, cy)` lives at `(cy - y0) * w + (cx - x0)`. Only rows with a
+/// resolved profile and `separation > 0` are accumulated, in canonical row
+/// order.
+#[derive(Default)]
+struct DensityGrid {
+    x0: i64,
+    y0: i64,
+    w: usize,
+    h: usize,
+    cells: Vec<DensityCell>,
+}
+
+impl DensityGrid {
+    /// Clear the grid's bounds and cells, keeping the cell capacity.
+    fn clear(&mut self) {
+        self.x0 = 0;
+        self.y0 = 0;
+        self.w = 0;
+        self.h = 0;
+        self.cells.clear();
+    }
+
+    /// Cell contents; the empty cell when `(cx, cy)` lies outside the grid.
+    #[inline(always)]
+    fn cell(&self, cx: i64, cy: i64) -> DensityCell {
+        let dx = cx - self.x0;
+        let dy = cy - self.y0;
+        if dx < 0 || dy < 0 || dx >= self.w as i64 || dy >= self.h as i64 {
+            return DensityCell::default();
+        }
+        self.cells[dy as usize * self.w + dx as usize]
+    }
+
+    /// Whether the grid holds no cells.
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+}
+
 /// Chase result accumulated while scanning rings of cells.
 struct ChaseState {
     target: Option<u32>,
@@ -271,36 +324,33 @@ struct ChaseState {
     tests: u64,
 }
 
-/// Persistent per-beat scratch for the swarm system: the chase and separation
-/// grids, the canonical member rows and the reusable buffers of one 10 Hz beat.
+/// Persistent scratch for the swarm system: reusable buffers for the rows,
+/// profiles, grids and team sums rebuilt at the start of every fixed tick.
 ///
 /// Derived data only: default empty, never hashed, saved or copied into a play
-/// snapshot. The grids keep their bucket capacities across beats and are
-/// cleared and rebuilt from components at the start of each beat; queries never
-/// walk `HashMap` key order.
+/// snapshot. Every field is cleared and rebuilt from components on each tick;
+/// no simulation state carries from one tick to the next. The grids keep their
+/// bucket capacities across ticks and queries never walk `HashMap` key order.
 #[derive(Resource, Default)]
 pub struct SwarmScratch {
     /// Per-team chase grids, sorted by team value, for the flat path.
     chase: Vec<(u8, FlatGrid)>,
-    /// Separation grid for the flat path.
-    separation: FlatGrid,
+    /// Coarse separation density grid for the flat path.
+    separation: DensityGrid,
     /// Per-team chase hash grids, sorted by team value, for the fallback path.
     chase_fallback: Vec<(u8, CellMap<BucketEntry>)>,
     /// Separation hash grid for the fallback path.
     separation_fallback: CellMap<BucketEntry>,
-    /// Reusable contributing-neighbour buffer for one separation query.
+    /// Reusable contributing-neighbour buffer for one fallback separation
+    /// query.
     separation_neighbors: Vec<(u32, f32, f32)>,
-    /// Live usable members in canonical (`OrderSerial`) order for this beat.
+    /// Live usable members in canonical (`OrderSerial`) order for this tick.
     rows: Vec<SwarmRow>,
     /// `serial -> SwarmProfile` table, sorted by serial for binary search.
     profiles: Vec<(u64, SwarmProfile)>,
-    /// Target row chosen in the movement pass, per canonical row.
-    targets: Vec<Option<u32>>,
-    /// Separation push chosen in the movement pass, per canonical row.
-    push: Vec<(f32, f32)>,
     /// Cached chase cell coordinates per canonical row.
     chase_coords: Vec<(i64, i64)>,
-    /// Cached separation cell coordinates per canonical row.
+    /// Cached coarse separation cell coordinates per canonical row.
     separation_coords: Vec<(i64, i64)>,
     /// Reusable `(serial, index)` buffer for stable row-table ordering.
     order: Vec<(u64, u32)>,
@@ -308,20 +358,18 @@ pub struct SwarmScratch {
     sort_buffer: Vec<(u64, u32)>,
     /// Reusable target-position buffer for in-place row-table cycle swaps.
     row_positions: Vec<u32>,
-    /// Reusable `(serial, entity index)` buffer for beat-end reaping.
+    /// Reusable `(serial, entity index)` buffer for phase-five reaping.
     dead: Vec<(u64, u32)>,
     /// Entities paired with `dead` by their index.
     dead_entities: Vec<Entity>,
     /// Per-team position sums accumulated in canonical row order, kept sorted
     /// by ascending team value.
     teams: Vec<(u8, TeamSum)>,
-    /// Combat events produced by this beat, pushed to `SwarmEvents` in order.
-    events: Vec<SwarmEvent>,
 }
 
 impl SwarmScratch {
-    /// Clear the per-beat state, keeping the grid buffers and capacities.
-    fn begin_beat(&mut self) {
+    /// Clear the per-tick state, keeping the grid buffers and capacities.
+    fn begin_tick(&mut self) {
         for (_, grid) in self.chase.iter_mut() {
             grid.clear();
         }
@@ -337,8 +385,6 @@ impl SwarmScratch {
         self.separation_neighbors.clear();
         self.rows.clear();
         self.profiles.clear();
-        self.targets.clear();
-        self.push.clear();
         self.chase_coords.clear();
         self.separation_coords.clear();
         self.order.clear();
@@ -347,65 +393,84 @@ impl SwarmScratch {
         self.dead.clear();
         self.dead_entities.clear();
         self.teams.clear();
-        self.events.clear();
     }
 }
 
-/// Audited `Sim` system: the swarm behaviour beat.
+/// Per-tick grid configuration derived while rebuilding the tick snapshot.
+#[derive(Clone, Copy, Debug)]
+struct TickSnapshot {
+    /// Largest active separation radius of this tick.
+    separation_edge: f32,
+    /// Whether this tick uses the dense flat chase grid and the coarse
+    /// separation grid.
+    use_flat: bool,
+    /// Unresolved unusable members counted when this tick's rows were built.
+    unusable_unresolved: u32,
+}
+
+/// Audited `Sim` system: the swarm behaviour phases.
 ///
 /// Runs after `propagate_transforms` and before `despawn_dead` with no run
-/// condition. Only every sixth fixed tick (`SimTick.tick % 6 == 0`, the first
-/// beat is tick 6) does a beat run: rebuild the profile table, the canonical
-/// member rows, the per-team chase grids and the separation grid, pick targets,
-/// write `Velocity`, settle attacks and reap members with `hp <= 0` at the beat
-/// end. Every pass walks the canonical `OrderSerial` row order; no `HashMap`
-/// key order, wall clock or stateful RNG is read.
+/// condition. Every fixed tick (`phase = SimTick.tick % 6`) rebuilds the
+/// profile table, the canonical member rows, the per-team chase grids, the
+/// separation grid and the team sums from the current ECS state, then processes
+/// the rows whose `OrderSerial % 6` matches the phase in canonical row order:
+/// it picks a target, computes separation, writes `Velocity`, settles cooldown
+/// and attack damage into the member components and queues combat events. Phase
+/// 0 advances the beat counter and phase 5 reaps members with `hp <= 0` in
+/// ascending `OrderSerial` order. No `HashMap` key order, wall clock or stateful
+/// RNG is read.
 pub fn swarm(world: &mut World) {
     let Some(tick) = world.get_resource::<SimTick>().copied() else {
         return;
     };
-    if tick.tick % BEAT_TICKS != 0 {
-        return;
+    let phase = tick.tick % BEAT_TICKS;
+    if phase == 0 {
+        if let Some(mut meters) = world.get_resource_mut::<SwarmMeters>() {
+            meters.beats = meters.beats.saturating_add(1);
+        }
     }
     let Some(mut scratch) = world.remove_resource::<SwarmScratch>() else {
         return;
     };
-    if let Some(mut meters) = world.get_resource_mut::<SwarmMeters>() {
-        meters.beats = meters.beats.saturating_add(1);
+    let snapshot = rebuild_tick(world, &mut scratch);
+    let candidate_tests = if scratch.rows.is_empty() {
+        0
+    } else {
+        run_phase(world, &mut scratch, &snapshot, phase)
+    };
+    update_meters(world, &scratch, &snapshot, candidate_tests);
+    if phase + 1 == BEAT_TICKS {
+        reap_dead(world, &mut scratch);
     }
-    run_beat(world, &mut scratch);
     world.insert_resource(scratch);
 }
 
-/// Run one 10 Hz beat with the persistent scratch taken out of the world.
-fn run_beat(world: &mut World, scratch: &mut SwarmScratch) {
-    scratch.begin_beat();
+/// Rebuild the tick snapshot with the persistent scratch taken out of the
+/// world: profiles, canonical rows in `OrderSerial` order, spatial grids and
+/// team sums.
+fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
+    scratch.begin_tick();
     let SwarmScratch {
         chase,
         separation,
         chase_fallback,
         separation_fallback,
-        separation_neighbors,
         rows,
         profiles,
-        targets,
-        push,
         chase_coords,
         separation_coords,
         order,
         sort_buffer,
         row_positions,
-        dead,
-        dead_entities,
         teams,
-        events,
         ..
     } = scratch;
 
     collect_profiles(world, profiles);
 
-    // Build the live usable rows in canonical order. A member enters the table
-    // only with positive hp, an `OrderSerial`, a `Team` and a finite
+    // Build this tick's live usable rows in canonical order. A member enters
+    // the table only with positive hp, an `OrderSerial`, a `Team` and a finite
     // `GlobalTransform`; a failed profile resolution counts as unresolved even
     // when the member still takes part as a target.
     let mut unusable_unresolved = 0u32;
@@ -446,8 +511,9 @@ fn run_beat(world: &mut World, scratch: &mut SwarmScratch) {
     }
     order_rows_by_serial(rows, order, row_positions, sort_buffer);
 
-    // Persistent grids: flat grids when every bounding box fits its cell
-    // budget, otherwise the hash grids. Both keep their buffers across beats.
+    // Grids: flat chase grids plus the coarse separation density grid when
+    // every bounding box fits its cell budget, otherwise the hash grids with
+    // exact separation. All keep their buffers across ticks.
     let separation_edge = max_separation(rows);
     let use_flat = build_grids(
         rows,
@@ -475,20 +541,52 @@ fn run_beat(world: &mut World, scratch: &mut SwarmScratch) {
         sum.count = sum.count.saturating_add(1);
     }
 
-    targets.resize(rows.len(), None);
-    push.resize(rows.len(), (0.0, 0.0));
+    TickSnapshot {
+        separation_edge,
+        use_flat,
+        unusable_unresolved,
+    }
+}
 
-    // Pass 1a, canonical row order: target selection.
+/// Run one phase against the rebuilt tick snapshot: process the rows whose
+/// `OrderSerial % 6` equals `phase`, in canonical row order, writing every
+/// result back immediately. Returns the query tests accumulated by this phase.
+fn run_phase(
+    world: &mut World,
+    scratch: &mut SwarmScratch,
+    snapshot: &TickSnapshot,
+    phase: u32,
+) -> u64 {
+    let SwarmScratch {
+        chase,
+        separation,
+        chase_fallback,
+        separation_fallback,
+        separation_neighbors,
+        rows,
+        chase_coords,
+        separation_coords,
+        teams,
+        ..
+    } = scratch;
+    let use_flat = snapshot.use_flat;
+    let separation_edge = snapshot.separation_edge;
     let mut candidate_tests = 0u64;
     for i in 0..rows.len() {
+        if rows[i].serial % u64::from(BEAT_TICKS) != u64::from(phase) {
+            continue;
+        }
+        if rows[i].hp <= 0.0 {
+            continue;
+        }
         let row = rows[i];
         let Some(profile) = row.profile else {
-            targets[i] = None;
             continue;
         };
         let (best_target, chase_tests) = if use_flat {
             chase_target(
                 ChaseGrids::Flat(chase),
+                rows,
                 &row,
                 profile.sight,
                 chase_coords[i],
@@ -496,33 +594,19 @@ fn run_beat(world: &mut World, scratch: &mut SwarmScratch) {
         } else {
             chase_target(
                 ChaseGrids::Hash(chase_fallback),
+                rows,
                 &row,
                 profile.sight,
                 chase_coords[i],
             )
         };
         candidate_tests = candidate_tests.saturating_add(chase_tests);
-        targets[i] = best_target;
-    }
 
-    // Pass 1b, canonical row order: separation pushes.
-    if separation_edge > 0.0 {
-        if use_flat {
-            candidate_tests = candidate_tests.saturating_add(separation_pass_pairs(
-                rows,
-                separation,
-                push,
-                separation_neighbors,
-                separation_coords,
-            ));
-        } else {
-            for i in 0..rows.len() {
-                let row = rows[i];
-                let Some(profile) = row.profile else {
-                    push[i] = (0.0, 0.0);
-                    continue;
-                };
-                let ((push_x, push_y), separation_tests) = separation_push_for_row(
+        let ((push_x, push_y), separation_tests) = if separation_edge > 0.0 {
+            if use_flat {
+                separation_push_coarse(separation, &row, separation_coords[i])
+            } else {
+                separation_push_for_row(
                     rows,
                     separation_fallback,
                     separation_neighbors,
@@ -530,21 +614,14 @@ fn run_beat(world: &mut World, scratch: &mut SwarmScratch) {
                     &row,
                     profile.separation,
                     separation_edge,
-                );
-                candidate_tests = candidate_tests.saturating_add(separation_tests);
-                push[i] = (push_x, push_y);
+                )
             }
-        }
-    }
-
-    // Pass 1c, canonical row order: chase, separation and `Velocity`.
-    for i in 0..rows.len() {
-        let row = rows[i];
-        let Some(profile) = row.profile else {
-            continue;
+        } else {
+            ((0.0, 0.0), 0)
         };
-        let (push_x, push_y) = push[i];
-        let (chase_x, chase_y) = match targets[i] {
+        candidate_tests = candidate_tests.saturating_add(separation_tests);
+
+        let (chase_x, chase_y) = match best_target {
             Some(index) => {
                 let target = rows[index as usize];
                 normalize(target.x - row.x, target.y - row.y)
@@ -567,19 +644,18 @@ fn run_beat(world: &mut World, scratch: &mut SwarmScratch) {
         if let Some(mut slot) = world.get_mut::<Velocity>(row.entity) {
             slot.0 = velocity;
         }
-    }
 
-    // Pass 2, canonical row order: attacks read the target's current hp, which
-    // includes hits landed earlier in this beat.
-    for i in 0..rows.len() {
-        let Some(profile) = rows[i].profile else {
-            continue;
-        };
+        // Attacks read the target's current hp, which includes hits landed by
+        // earlier rows of this phase and by earlier phases of this beat.
         if rows[i].cooldown > 0 {
-            rows[i].cooldown -= 1;
+            let cooldown = rows[i].cooldown - 1;
+            rows[i].cooldown = cooldown;
+            if let Some(mut member) = world.get_mut::<SwarmMember>(row.entity) {
+                member.cooldown = cooldown;
+            }
             continue;
         }
-        let Some(target) = targets[i] else {
+        let Some(target) = best_target else {
             continue;
         };
         let target_index = target as usize;
@@ -593,69 +669,92 @@ fn run_beat(world: &mut World, scratch: &mut SwarmScratch) {
         if d2 <= reach * reach {
             rows[target_index].hp -= profile.damage;
             let victim = rows[target_index];
-            events.push(SwarmEvent {
-                kind: SwarmEventKind::Damage,
-                x: victim.x,
-                y: victim.y,
-                amount: profile.damage,
-                team: victim.team,
-                profile: victim.profile_serial,
-            });
-            if victim.hp <= 0.0 {
-                events.push(SwarmEvent {
-                    kind: SwarmEventKind::Death,
+            if let Some(mut member) = world.get_mut::<SwarmMember>(victim.entity) {
+                member.hp = victim.hp;
+            }
+            queue_swarm_event(
+                world,
+                SwarmEvent {
+                    kind: SwarmEventKind::Damage,
                     x: victim.x,
                     y: victim.y,
-                    amount: 0.0,
+                    amount: profile.damage,
                     team: victim.team,
                     profile: victim.profile_serial,
-                });
+                },
+            );
+            if victim.hp <= 0.0 {
+                queue_swarm_event(
+                    world,
+                    SwarmEvent {
+                        kind: SwarmEventKind::Death,
+                        x: victim.x,
+                        y: victim.y,
+                        amount: 0.0,
+                        team: victim.team,
+                        profile: victim.profile_serial,
+                    },
+                );
             }
             // `attack_ticks` is validated in `1..=65535`, so the reload fits u16.
-            rows[i].cooldown = u16::try_from(profile.attack_ticks - 1).unwrap_or(0);
-        }
-    }
-
-    // Write the settled hp and cooldown back in canonical order.
-    for row in rows.iter() {
-        if let Some(mut member) = world.get_mut::<SwarmMember>(row.entity) {
-            member.hp = row.hp;
-            member.cooldown = row.cooldown;
-        }
-    }
-
-    let mut dropped = 0u64;
-    match world.get_resource_mut::<SwarmEvents>() {
-        Some(mut swarm_events) => {
-            for event in events.iter().copied() {
-                if !swarm_events.push(event) {
-                    dropped = dropped.saturating_add(1);
-                }
+            let cooldown = u16::try_from(profile.attack_ticks - 1).unwrap_or(0);
+            rows[i].cooldown = cooldown;
+            if let Some(mut member) = world.get_mut::<SwarmMember>(row.entity) {
+                member.cooldown = cooldown;
             }
         }
-        None => dropped = events.len() as u64,
     }
+    candidate_tests
+}
 
+/// Queue one combat event immediately; a missing or full queue counts the event
+/// as dropped in the meters.
+fn queue_swarm_event(world: &mut World, event: SwarmEvent) {
+    let queued = match world.get_resource_mut::<SwarmEvents>() {
+        Some(mut events) => events.push(event),
+        None => false,
+    };
+    if !queued {
+        if let Some(mut meters) = world.get_resource_mut::<SwarmMeters>() {
+            meters.dropped = meters.dropped.saturating_add(1);
+        }
+    }
+}
+
+/// Update the meter readings from the rows after this tick's phase.
+fn update_meters(
+    world: &mut World,
+    scratch: &SwarmScratch,
+    snapshot: &TickSnapshot,
+    candidate_tests: u64,
+) {
+    let mut live = 0u32;
+    let mut unresolved = snapshot.unusable_unresolved;
+    for row in scratch.rows.iter() {
+        if row.hp > 0.0 {
+            live = live.saturating_add(1);
+            if row.profile.is_none() {
+                unresolved = unresolved.saturating_add(1);
+            }
+        }
+    }
     if let Some(mut meters) = world.get_resource_mut::<SwarmMeters>() {
-        let mut live = 0u32;
-        let mut unresolved = unusable_unresolved;
-        for row in rows.iter() {
-            if row.hp > 0.0 {
-                live = live.saturating_add(1);
-                if row.profile.is_none() {
-                    unresolved = unresolved.saturating_add(1);
-                }
-            }
-        }
         meters.live = live;
         meters.unresolved = unresolved;
         meters.candidate_tests = meters.candidate_tests.saturating_add(candidate_tests);
-        meters.dropped = meters.dropped.saturating_add(dropped);
     }
+}
 
-    // Beat end: collect keyed members with `hp <= 0`, order the dead by
-    // ascending `OrderSerial` and reap them. Profile nodes carry no
-    // `SwarmMember` and stay.
+/// Phase-five reap: collect keyed members with `hp <= 0`, order the dead by
+/// ascending `OrderSerial` and despawn them once. Profile nodes carry no
+/// `SwarmMember` and stay.
+fn reap_dead(world: &mut World, scratch: &mut SwarmScratch) {
+    let SwarmScratch {
+        dead,
+        dead_entities,
+        sort_buffer,
+        ..
+    } = scratch;
     dead.clear();
     dead_entities.clear();
     if let Some(query) = QueryState::<(Entity, &OrderSerial, &SwarmMember)>::try_new(world) {
@@ -810,8 +909,8 @@ impl EngineWorld {
             .unwrap_or_default()
     }
 
-    /// Take the swarm beat counters, resetting `beats`, `candidate_tests` and
-    /// `dropped`; `live` and `unresolved` keep the latest beat's readings.
+    /// Take the swarm phase counters, resetting `beats`, `candidate_tests`
+    /// and `dropped`; `live` and `unresolved` keep the latest phase's readings.
     pub fn take_swarm_meters(&mut self) -> SwarmMeters {
         match self.world_mut().get_resource_mut::<SwarmMeters>() {
             Some(mut meters) => {
@@ -839,7 +938,7 @@ fn collect_profiles(world: &World, profiles: &mut Vec<(u64, SwarmProfile)>) {
     profiles.sort_unstable_by_key(|(serial, _)| *serial);
 }
 
-/// Resolve one profile serial from the sorted per-beat table.
+/// Resolve one profile serial from the sorted per-tick table.
 fn profile_of(profiles: &[(u64, SwarmProfile)], serial: u64) -> Option<SwarmProfile> {
     profiles
         .binary_search_by_key(&serial, |(key, _)| *key)
@@ -905,7 +1004,7 @@ fn cell_coord(value: f32) -> i64 {
     cell
 }
 
-/// Small-grid cell coordinate of a finite world coordinate for cell edge
+/// Spatial-grid cell coordinate of a finite world coordinate for cell edge
 /// `edge`, clamped to `+-CELL_LIMIT`. The division runs in `f64` so a cell
 /// edge that is not a power of two cannot land in the wrong cell far from the
 /// origin; a negative fractional cell steps down one, matching floor.
@@ -934,9 +1033,9 @@ fn cell_radius(radius: f32) -> i64 {
     cells
 }
 
-/// Edge of the separation grid for this beat: the largest `separation` among
-/// rows with a resolved profile, raised to `MIN_SEPARATION_EDGE` when any
-/// separation is active, or `0` when separation is off for every row.
+/// Largest active separation radius for this tick: the largest `separation`
+/// among rows with a resolved profile, raised to `MIN_SEPARATION_EDGE` when
+/// any separation is active, or `0` when separation is off for every row.
 fn max_separation(rows: &[SwarmRow]) -> f32 {
     let mut edge = 0.0f32;
     for row in rows {
@@ -953,7 +1052,9 @@ fn max_separation(rows: &[SwarmRow]) -> f32 {
     }
 }
 
-/// Compute the per-row cell coordinates once per beat for the flat grids.
+/// Compute the per-row cell coordinates once per tick for the flat grids. The
+/// coarse separation grid edge is the tick's largest separation raised to
+/// [`MIN_COARSE_SEPARATION_CELL`].
 fn cache_coords(
     rows: &[SwarmRow],
     separation_edge: f32,
@@ -969,12 +1070,13 @@ fn cache_coords(
     }
     separation_coords.clear();
     if separation_edge > 0.0 {
+        let coarse_edge = separation_edge.max(MIN_COARSE_SEPARATION_CELL);
         let mut index = 0usize;
         while index < rows.len() {
             let row = &rows[index];
             separation_coords.push((
-                separation_coord(row.x, separation_edge),
-                separation_coord(row.y, separation_edge),
+                separation_coord(row.x, coarse_edge),
+                separation_coord(row.y, coarse_edge),
             ));
             index += 1;
         }
@@ -982,9 +1084,9 @@ fn cache_coords(
 }
 
 /// Fill one flat grid from the rows matching `team` (all rows when `None`),
-/// using coordinates cached once for the beat. Returns `false` when the
+/// using coordinates cached once for the tick. Returns `false` when the
 /// bounding box exceeds `4096 + 64 * rows_in_grid` cells, asking for the hash
-/// fallback for the whole beat.
+/// fallback for the whole tick.
 fn fill_flat_grid(
     rows: &[SwarmRow],
     coords: &[(i64, i64)],
@@ -1048,7 +1150,6 @@ fn fill_flat_grid(
             x: 0.0,
             y: 0.0,
             row: 0,
-            sep: 0.0,
         },
     );
     for (index, row) in rows.iter().enumerate() {
@@ -1061,30 +1162,85 @@ fn fill_flat_grid(
         let cell = (cy - min_y) as usize * w + (cx - min_x) as usize;
         let slot = grid.cursor[cell] as usize;
         grid.cursor[cell] += 1;
-        let sep = match row.profile {
-            Some(profile) => profile.separation,
-            None => 0.0,
-        };
         grid.entries[slot] = BucketEntry {
             x: row.x,
             y: row.y,
             row: index as u32,
-            sep,
         };
     }
     true
 }
 
-/// Build the flat chase and separation grids for one beat, keeping the grids'
-/// buffers across beats. Returns `false` when any grid's bounding box exceeds
-/// its cell budget, asking for the hash fallback for the whole beat.
+/// Whether `row` takes part in separation: a resolved profile with a positive
+/// radius. Unresolved rows and zero-radius rows neither contribute nor feel a
+/// push.
+fn separation_active(row: &SwarmRow) -> bool {
+    row.profile.is_some_and(|profile| profile.separation > 0.0)
+}
+
+/// Fill the coarse separation density grid from the contributing rows,
+/// accumulating counts and position sums in canonical row order. Returns
+/// `false` when the bounding box exceeds `4096 + 64 * contributing_rows`
+/// cells, asking for the exact hash fallback for the whole tick.
+fn fill_density_grid(rows: &[SwarmRow], coords: &[(i64, i64)], grid: &mut DensityGrid) -> bool {
+    grid.clear();
+    let mut row_count = 0u64;
+    let mut min_x = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut min_y = i64::MAX;
+    let mut max_y = i64::MIN;
+    for (index, row) in rows.iter().enumerate() {
+        if !separation_active(row) {
+            continue;
+        }
+        let (cx, cy) = coords[index];
+        row_count += 1;
+        min_x = min_x.min(cx);
+        max_x = max_x.max(cx);
+        min_y = min_y.min(cy);
+        max_y = max_y.max(cy);
+    }
+    if row_count == 0 {
+        return true;
+    }
+    let width = (max_x - min_x + 1) as u64;
+    let height = (max_y - min_y + 1) as u64;
+    let cells = width.saturating_mul(height);
+    let limit = 4096u64 + 64u64 * row_count;
+    if cells > limit {
+        return false;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    grid.x0 = min_x;
+    grid.y0 = min_y;
+    grid.w = w;
+    grid.h = h;
+    grid.cells.resize(cells as usize, DensityCell::default());
+    for (index, row) in rows.iter().enumerate() {
+        if !separation_active(row) {
+            continue;
+        }
+        let (cx, cy) = coords[index];
+        let cell = &mut grid.cells[(cy - min_y) as usize * w + (cx - min_x) as usize];
+        cell.count = cell.count.saturating_add(1);
+        cell.sum_x += row.x;
+        cell.sum_y += row.y;
+    }
+    true
+}
+
+/// Build the flat chase grids and the coarse separation grid for one tick,
+/// keeping the grids' buffers across ticks. Returns `false` when any grid's
+/// bounding box exceeds its cell budget, asking for the exact hash fallback
+/// for the whole tick.
 fn build_flat_grids(
     rows: &[SwarmRow],
     chase_coords: &[(i64, i64)],
     separation_coords: &[(i64, i64)],
     separation_edge: f32,
     chase: &mut Vec<(u8, FlatGrid)>,
-    separation: &mut FlatGrid,
+    separation: &mut DensityGrid,
 ) -> bool {
     for row in rows {
         match chase.binary_search_by_key(&row.team, |(team, _)| *team) {
@@ -1096,22 +1252,23 @@ fn build_flat_grids(
     for (team, grid) in chase.iter_mut() {
         fits &= fill_flat_grid(rows, chase_coords, Some(*team), grid);
     }
-    if separation_edge > 0.0 {
-        fits &= fill_flat_grid(rows, separation_coords, None, separation);
+    if fits && separation_edge > 0.0 {
+        fits = fill_density_grid(rows, separation_coords, separation);
     } else {
         separation.clear();
     }
     fits
 }
 
-/// Build this beat's grids: dense flat grids when every bounding box fits its
-/// cell budget, otherwise fill the hash grids and return `false`.
+/// Build this tick's grids: dense flat chase grids plus the coarse separation
+/// density grid when every bounding box fits its cell budget, otherwise fill
+/// the hash chase and exact separation grids and return `false`.
 #[allow(clippy::too_many_arguments)]
 fn build_grids(
     rows: &[SwarmRow],
     separation_edge: f32,
     chase: &mut Vec<(u8, FlatGrid)>,
-    separation: &mut FlatGrid,
+    separation: &mut DensityGrid,
     chase_coords: &mut Vec<(i64, i64)>,
     separation_coords: &mut Vec<(i64, i64)>,
     chase_fallback: &mut Vec<(u8, CellMap<BucketEntry>)>,
@@ -1147,7 +1304,6 @@ fn fill_grids(
             x: row.x,
             y: row.y,
             row: index as u32,
-            sep: row.profile.map(|profile| profile.separation).unwrap_or(0.0),
         };
         let slot = match chase.iter().position(|(team, _)| *team == row.team) {
             Some(slot) => slot,
@@ -1177,6 +1333,7 @@ fn fill_grids(
 /// Visit one chase cell and fold its entries into `state`.
 fn scan_chase_cell(
     enemy: &CellMap<BucketEntry>,
+    rows: &[SwarmRow],
     row: &SwarmRow,
     sight2: f32,
     state: &mut ChaseState,
@@ -1186,6 +1343,9 @@ fn scan_chase_cell(
         return;
     };
     for entry in bucket {
+        if rows[entry.row as usize].hp <= 0.0 {
+            continue;
+        }
         state.tests += 1;
         let dx = row.x - entry.x;
         let dy = row.y - entry.y;
@@ -1206,6 +1366,7 @@ fn scan_chase_cell(
 /// Visit one ring of cells on one chase grid and fold its entries into `state`.
 fn scan_chase_ring(
     grid: &CellMap<BucketEntry>,
+    rows: &[SwarmRow],
     row: &SwarmRow,
     sight2: f32,
     state: &mut ChaseState,
@@ -1213,16 +1374,44 @@ fn scan_chase_ring(
     ring: i64,
 ) {
     if ring == 0 {
-        scan_chase_cell(grid, row, sight2, state, center);
+        scan_chase_cell(grid, rows, row, sight2, state, center);
         return;
     }
     for dx in -ring..=ring {
-        scan_chase_cell(grid, row, sight2, state, (center.0 + dx, center.1 - ring));
-        scan_chase_cell(grid, row, sight2, state, (center.0 + dx, center.1 + ring));
+        scan_chase_cell(
+            grid,
+            rows,
+            row,
+            sight2,
+            state,
+            (center.0 + dx, center.1 - ring),
+        );
+        scan_chase_cell(
+            grid,
+            rows,
+            row,
+            sight2,
+            state,
+            (center.0 + dx, center.1 + ring),
+        );
     }
     for dy in (-ring + 1)..ring {
-        scan_chase_cell(grid, row, sight2, state, (center.0 - ring, center.1 + dy));
-        scan_chase_cell(grid, row, sight2, state, (center.0 + ring, center.1 + dy));
+        scan_chase_cell(
+            grid,
+            rows,
+            row,
+            sight2,
+            state,
+            (center.0 - ring, center.1 + dy),
+        );
+        scan_chase_cell(
+            grid,
+            rows,
+            row,
+            sight2,
+            state,
+            (center.0 + ring, center.1 + dy),
+        );
     }
 }
 
@@ -1230,11 +1419,15 @@ fn scan_chase_ring(
 #[inline(always)]
 fn scan_chase_entries(
     entries: &[BucketEntry],
+    rows: &[SwarmRow],
     row: &SwarmRow,
     sight2: f32,
     state: &mut ChaseState,
 ) {
     for entry in entries {
+        if rows[entry.row as usize].hp <= 0.0 {
+            continue;
+        }
         state.tests += 1;
         let dx = row.x - entry.x;
         let dy = row.y - entry.y;
@@ -1253,9 +1446,11 @@ fn scan_chase_entries(
 }
 
 /// Visit a contiguous run of cells on one chase-grid row in one slice read.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_chase_row_segment(
     grid: &FlatGrid,
+    rows: &[SwarmRow],
     row: &SwarmRow,
     sight2: f32,
     state: &mut ChaseState,
@@ -1275,13 +1470,14 @@ fn scan_chase_row_segment(
     let base = dy as usize * grid.w;
     let start = grid.starts[base + (from - grid.x0) as usize] as usize;
     let end = grid.starts[base + (to - grid.x0) as usize + 1] as usize;
-    scan_chase_entries(&grid.entries[start..end], row, sight2, state);
+    scan_chase_entries(&grid.entries[start..end], rows, row, sight2, state);
 }
 
 /// Visit one ring of cells on one flat chase grid and fold its entries into
 /// `state`.
 fn scan_chase_ring_flat(
     grid: &FlatGrid,
+    rows: &[SwarmRow],
     row: &SwarmRow,
     sight2: f32,
     state: &mut ChaseState,
@@ -1289,7 +1485,7 @@ fn scan_chase_ring_flat(
     ring: i64,
 ) {
     if ring == 0 {
-        scan_chase_row_segment(grid, row, sight2, state, center.1, center.0, center.0);
+        scan_chase_row_segment(grid, rows, row, sight2, state, center.1, center.0, center.0);
         return;
     }
     let left = center.0 - ring;
@@ -1300,18 +1496,18 @@ fn scan_chase_ring_flat(
         } else {
             center.1 + ring
         };
-        scan_chase_row_segment(grid, row, sight2, state, cy, left, right);
+        scan_chase_row_segment(grid, rows, row, sight2, state, cy, left, right);
     }
     for dy in (-ring + 1)..ring {
         let cy = center.1 + dy;
         for side in 0..2i64 {
             let cx = if side == 0 { left } else { right };
-            scan_chase_entries(grid.cell_entries(cx, cy), row, sight2, state);
+            scan_chase_entries(grid.cell_entries(cx, cy), rows, row, sight2, state);
         }
     }
 }
 
-/// Chase grids of one beat: the dense flat grids or the hash fallback.
+/// Chase grids of one tick: the dense flat grids or the hash fallback.
 enum ChaseGrids<'a> {
     Flat(&'a [(u8, FlatGrid)]),
     Hash(&'a [(u8, CellMap<BucketEntry>)]),
@@ -1321,6 +1517,7 @@ impl ChaseGrids<'_> {
     /// Visit one ring of cells on every grid whose team differs from `row`'s.
     fn scan_ring(
         &self,
+        rows: &[SwarmRow],
         row: &SwarmRow,
         sight2: f32,
         state: &mut ChaseState,
@@ -1331,14 +1528,14 @@ impl ChaseGrids<'_> {
             ChaseGrids::Flat(chase) => {
                 for (team, grid) in chase.iter() {
                     if *team != row.team {
-                        scan_chase_ring_flat(grid, row, sight2, state, center, ring);
+                        scan_chase_ring_flat(grid, rows, row, sight2, state, center, ring);
                     }
                 }
             }
             ChaseGrids::Hash(chase) => {
                 for (team, grid) in chase.iter() {
                     if *team != row.team {
-                        scan_chase_ring(grid, row, sight2, state, center, ring);
+                        scan_chase_ring(grid, rows, row, sight2, state, center, ring);
                     }
                 }
             }
@@ -1354,6 +1551,7 @@ impl ChaseGrids<'_> {
 /// squared distances computed.
 fn chase_target(
     chase: ChaseGrids<'_>,
+    rows: &[SwarmRow],
     row: &SwarmRow,
     sight: f32,
     center: (i64, i64),
@@ -1395,7 +1593,7 @@ fn chase_target(
                 break;
             }
         }
-        chase.scan_ring(row, sight2, &mut state, center, ring);
+        chase.scan_ring(rows, row, sight2, &mut state, center, ring);
         ring += 1;
     }
     (state.target, state.tests)
@@ -1406,214 +1604,76 @@ fn sort_neighbors(neighbors: &mut [(u32, f32, f32)]) {
     neighbors.sort_unstable_by_key(|neighbor| neighbor.0);
 }
 
-/// Pairwise separation over the flat grid: visits every row `j` in ascending
-/// order and handles each pair `i < j` sharing a 3 x 3 window around `j`,
-/// updating both directions once. Rows with a positive radius accumulate
-/// directly on the smaller index and through a per-row contributing-neighbour
-/// buffer on the larger index, matching the per-row summation order bit for
-/// bit. Returns the number of squared distances computed.
-fn separation_pass_pairs(
-    rows: &[SwarmRow],
-    grid: &FlatGrid,
-    push: &mut [(f32, f32)],
-    neighbors: &mut Vec<(u32, f32, f32)>,
-    separation_coords: &[(i64, i64)],
-) -> u64 {
-    let mut tests = 0u64;
-    let right_edge = grid.x0 + grid.w as i64 - 1;
-    for j in 0..rows.len() {
-        let row = rows[j];
-        let sep_j = match row.profile {
-            Some(profile) => profile.separation,
-            None => 0.0,
-        };
-        let j_active = sep_j > 0.0;
-        neighbors.clear();
-        let center = separation_coords[j];
-        let from = (center.0 - 1).max(grid.x0);
-        let to = (center.0 + 1).min(right_edge);
-        if from <= to {
-            for dy in -1i64..=1 {
-                let cy = center.1 + dy;
-                let row_offset = cy - grid.y0;
-                if row_offset < 0 || row_offset >= grid.h as i64 {
-                    continue;
-                }
-                let base = row_offset as usize * grid.w;
-                let start = grid.starts[base + (from - grid.x0) as usize] as usize;
-                let end = grid.starts[base + (to - grid.x0) as usize + 1] as usize;
-                for entry in &grid.entries[start..end] {
-                    let i = entry.row as usize;
-                    if i >= j {
-                        continue;
-                    }
-                    let sep_i = entry.sep;
-                    let i_active = sep_i > 0.0;
-                    tests += (j_active as u64) + (i_active as u64);
-                    if !i_active && !j_active {
-                        continue;
-                    }
-                    let dx = entry.x - row.x;
-                    let dy = entry.y - row.y;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 == 0.0 {
-                        if i_active {
-                            push[i].0 += -1.0;
-                            push[i].1 += 0.0;
-                        }
-                        if j_active {
-                            neighbors.push((entry.row, 1.0, 0.0));
-                        }
-                        continue;
-                    }
-                    let mut dist = 0.0f32;
-                    let mut have_dist = false;
-                    let mut i_push = (0.0f32, 0.0f32);
-                    let mut i_pushed = false;
-                    if i_active && d2 < sep_i * sep_i {
-                        dist = libm::sqrtf(d2);
-                        have_dist = true;
-                        let weight = (sep_i - dist) / sep_i;
-                        let px = (dx / dist) * weight;
-                        let py = (dy / dist) * weight;
-                        if px != 0.0 || py != 0.0 {
-                            push[i].0 += px;
-                            push[i].1 += py;
-                            i_push = (px, py);
-                            i_pushed = true;
-                        }
-                    }
-                    if j_active && d2 < sep_j * sep_j {
-                        let (px, py) = if sep_i == sep_j && i_pushed {
-                            (-i_push.0, -i_push.1)
-                        } else {
-                            let dist = if have_dist { dist } else { libm::sqrtf(d2) };
-                            let weight = (sep_j - dist) / sep_j;
-                            ((-dx / dist) * weight, (-dy / dist) * weight)
-                        };
-                        if px != 0.0 || py != 0.0 {
-                            neighbors.push((entry.row, px, py));
-                        }
-                    }
-                }
-            }
-        }
-        sort_neighbors(neighbors);
-        let mut push_x = 0.0f32;
-        let mut push_y = 0.0f32;
-        for &(_, px, py) in neighbors.iter() {
-            push_x += px;
-            push_y += py;
-        }
-        push[j] = (push_x, push_y);
-    }
-    tests
-}
-
-/// One row's separation scan state over the flat grid.
-#[cfg(test)]
-struct SeparationScan<'a> {
-    rows: &'a [SwarmRow],
-    neighbors: &'a mut Vec<(u32, f32, f32)>,
-    index: usize,
-    row: SwarmRow,
-    separation_radius: f32,
-    radius_squared: f32,
-    tests: u64,
-}
-
-/// Fold one slice of separation-cell entries into `scan`, inlining the push
-/// formula without fetching the neighbour row unless positions coincide.
-#[cfg(test)]
-#[inline(always)]
-fn scan_separation_entries(entries: &[BucketEntry], scan: &mut SeparationScan<'_>) {
-    for entry in entries {
-        if entry.row as usize == scan.index {
-            continue;
-        }
-        scan.tests += 1;
-        let dx = scan.row.x - entry.x;
-        let dy = scan.row.y - entry.y;
-        let d2 = dx * dx + dy * dy;
-        if d2 > 0.0 && d2 < scan.radius_squared {
-            let dist = libm::sqrtf(d2);
-            let weight = (scan.separation_radius - dist) / scan.separation_radius;
-            let px = (dx / dist) * weight;
-            let py = (dy / dist) * weight;
-            if px != 0.0 || py != 0.0 {
-                scan.neighbors.push((entry.row, px, py));
-            }
-        } else if d2 == 0.0 {
-            let neighbor = scan.rows[entry.row as usize];
-            let sign = if scan.row.serial > neighbor.serial {
-                1.0
-            } else {
-                -1.0
-            };
-            scan.neighbors.push((entry.row, sign, 0.0));
-        }
-    }
-}
-
-/// Flat-grid separation query for one row: reads each of the three grid rows
-/// through the 3 x 3 window as one contiguous slice, gathers contributors,
-/// sorts them by row index and sums in that order.
-// The cached centre cell is passed alongside the query to avoid recomputing it.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn separation_push_for_row_flat(
-    rows: &[SwarmRow],
-    separation: &FlatGrid,
-    neighbors: &mut Vec<(u32, f32, f32)>,
-    index: usize,
+/// Coarse separation query for one row: walks the 3 x 3 cells around the
+/// row's cell in fixed row-major order (`dy` then `dx` from `-1` to `1`). The
+/// own cell first drops the row itself (`count - 1`, position sum minus the
+/// row's position); empty and self-only cells are skipped. Each remaining cell
+/// pushes away from its centroid by
+/// `unit * ((separation - dist) / separation) * count` for `0 < dist <
+/// separation`, skipping a coincident centroid. When the accumulated neighbour
+/// count `n_eff` exceeds [`MAX_SEPARATION_NEIGHBORS`], the whole push is scaled
+/// by `MAX_SEPARATION_NEIGHBORS / n_eff`. Returns the push and the number of
+/// non-empty cells whose centroid distance was examined.
+fn separation_push_coarse(
+    separation: &DensityGrid,
     row: &SwarmRow,
-    separation_radius: f32,
-    separation_edge: f32,
     center: (i64, i64),
 ) -> ((f32, f32), u64) {
-    neighbors.clear();
-    if separation_radius <= 0.0 || separation_edge <= 0.0 {
+    let Some(profile) = row.profile else {
+        return ((0.0, 0.0), 0);
+    };
+    let radius = profile.separation;
+    if radius <= 0.0 {
         return ((0.0, 0.0), 0);
     }
-    let mut scan = SeparationScan {
-        rows,
-        neighbors,
-        index,
-        row: *row,
-        separation_radius,
-        radius_squared: separation_radius * separation_radius,
-        tests: 0,
-    };
-    let from = (center.0 - 1).max(separation.x0);
-    let to = (center.0 + 1).min(separation.x0 + separation.w as i64 - 1);
-    if from <= to {
-        for dy in -1i64..=1 {
-            let cy = center.1 + dy;
-            let row_offset = cy - separation.y0;
-            if row_offset < 0 || row_offset >= separation.h as i64 {
-                continue;
-            }
-            let base = row_offset as usize * separation.w;
-            let start = separation.starts[base + (from - separation.x0) as usize] as usize;
-            let end = separation.starts[base + (to - separation.x0) as usize + 1] as usize;
-            scan_separation_entries(&separation.entries[start..end], &mut scan);
-        }
-    }
-    scan.neighbors.sort_unstable_by_key(|neighbor| neighbor.0);
     let mut push_x = 0.0f32;
     let mut push_y = 0.0f32;
-    for &(_, px, py) in scan.neighbors.iter() {
-        push_x += px;
-        push_y += py;
+    let mut neighbors = 0u32;
+    let mut tests = 0u64;
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let mut cell = separation.cell(center.0 + dx, center.1 + dy);
+            if dx == 0 && dy == 0 {
+                cell.count = cell.count.saturating_sub(1);
+                cell.sum_x -= row.x;
+                cell.sum_y -= row.y;
+            }
+            if cell.count == 0 {
+                continue;
+            }
+            tests += 1;
+            let centroid_x = cell.sum_x / cell.count as f32;
+            let centroid_y = cell.sum_y / cell.count as f32;
+            let offset_x = row.x - centroid_x;
+            let offset_y = row.y - centroid_y;
+            let d2 = offset_x * offset_x + offset_y * offset_y;
+            if d2 == 0.0 {
+                continue;
+            }
+            let dist = libm::sqrtf(d2);
+            if dist >= radius {
+                continue;
+            }
+            let weight = (radius - dist) / radius;
+            let scale = weight * cell.count as f32;
+            push_x += (offset_x / dist) * scale;
+            push_y += (offset_y / dist) * scale;
+            neighbors = neighbors.saturating_add(cell.count);
+        }
     }
-    ((push_x, push_y), scan.tests)
+    if neighbors > MAX_SEPARATION_NEIGHBORS {
+        let scale = MAX_SEPARATION_NEIGHBORS as f32 / neighbors as f32;
+        push_x *= scale;
+        push_y *= scale;
+    }
+    ((push_x, push_y), tests)
 }
 
 /// Sum the separation pushes of `row` against every neighbour in its 3 x 3
-/// separation cells. Contributing neighbours are gathered into `neighbors`,
-/// sorted by row index and accumulated in that order, matching the canonical
-/// `OrderSerial` summation order. Returns the push and the number of squared
-/// distances computed.
+/// separation cells on the exact hash grid. Contributing neighbours are
+/// gathered into `neighbors`, sorted by row index and accumulated in that
+/// order, matching the canonical `OrderSerial` summation order. Returns the
+/// push and the number of squared distances computed.
 fn separation_push_for_row(
     rows: &[SwarmRow],
     separation: &CellMap<BucketEntry>,
@@ -1995,7 +2055,7 @@ mod tests {
     fn build_scratch(rows: &mut [SwarmRow]) -> (SwarmScratch, f32) {
         rows.sort_unstable_by_key(|row| row.serial);
         let mut scratch = SwarmScratch::default();
-        scratch.begin_beat();
+        scratch.begin_tick();
         let edge = max_separation(rows);
         let flat = build_grids(
             rows,
@@ -2053,22 +2113,18 @@ mod tests {
             };
             let (target, _) = chase_target(
                 ChaseGrids::Flat(&scratch.chase),
+                &rows,
                 &row,
                 profile.sight,
                 scratch.chase_coords[i],
             );
-            let ((push_x, push_y), _) = separation_push_for_row_flat(
-                &rows,
-                &scratch.separation,
-                &mut neighbors,
-                i,
-                &row,
-                profile.separation,
-                edge,
-                scratch.separation_coords[i],
-            );
+            let ((push_x, push_y), coarse_tests) =
+                separation_push_coarse(&scratch.separation, &row, scratch.separation_coords[i]);
+            let ((again_x, again_y), again_tests) =
+                separation_push_coarse(&scratch.separation, &row, scratch.separation_coords[i]);
             let (hash_target, _) = chase_target(
                 ChaseGrids::Hash(&scratch.chase_fallback),
+                &rows,
                 &row,
                 profile.sight,
                 scratch.chase_coords[i],
@@ -2117,8 +2173,6 @@ mod tests {
             }
             assert_eq!(target, brute_target, "row {i} target");
             assert_eq!(hash_target, brute_target, "row {i} fallback target");
-            assert_eq!(push_x.to_bits(), brute_x.to_bits(), "row {i} push_x");
-            assert_eq!(push_y.to_bits(), brute_y.to_bits(), "row {i} push_y");
             assert_eq!(
                 hash_push_x.to_bits(),
                 brute_x.to_bits(),
@@ -2129,6 +2183,21 @@ mod tests {
                 brute_y.to_bits(),
                 "row {i} fallback push_y"
             );
+            assert_eq!(
+                push_x.to_bits(),
+                again_x.to_bits(),
+                "row {i} coarse push_x repeats bit for bit"
+            );
+            assert_eq!(
+                push_y.to_bits(),
+                again_y.to_bits(),
+                "row {i} coarse push_y repeats bit for bit"
+            );
+            assert_eq!(coarse_tests, again_tests, "row {i} coarse tests repeat");
+            if profile.separation == 0.0 {
+                assert_eq!(coarse_tests, 0, "row {i} zero radius has no tests");
+                assert_eq!((push_x, push_y), (0.0, 0.0));
+            }
             if target.is_some() {
                 targets_found += 1;
             }
@@ -2151,6 +2220,7 @@ mod tests {
         let (scratch, _) = build_scratch(&mut rows);
         let (target, _) = chase_target(
             ChaseGrids::Flat(&scratch.chase),
+            &rows,
             &rows[2],
             256.0,
             scratch.chase_coords[2],
@@ -2162,6 +2232,7 @@ mod tests {
         );
         let (hash_target, _) = chase_target(
             ChaseGrids::Hash(&scratch.chase_fallback),
+            &rows,
             &rows[2],
             256.0,
             scratch.chase_coords[2],
@@ -2174,7 +2245,7 @@ mod tests {
     }
 
     #[test]
-    fn separation_sums_contributors_in_row_order_across_cells() {
+    fn fallback_separation_sums_contributors_in_row_order_across_cells() {
         let profile = Some(test_profile(256.0, 16.0));
         let mut rows = vec![
             test_row(1, 0, 8.0, 8.0, profile),
@@ -2186,19 +2257,6 @@ mod tests {
         let (scratch, edge) = build_scratch(&mut rows);
         assert_eq!(edge.to_bits(), 16.0f32.to_bits());
         let mut neighbors = Vec::new();
-        let ((push_x, push_y), tests) = separation_push_for_row_flat(
-            &rows,
-            &scratch.separation,
-            &mut neighbors,
-            0,
-            &rows[0],
-            16.0,
-            edge,
-            scratch.separation_coords[0],
-        );
-        assert_eq!(tests, 4, "every fixture neighbour is tested");
-        let order: Vec<u32> = neighbors.iter().map(|neighbor| neighbor.0).collect();
-        assert_eq!(order, vec![1, 2, 3, 4], "contributors are sorted by row");
         let mut expected_x = 0.0f32;
         let mut expected_y = 0.0f32;
         for neighbor in &rows[1..] {
@@ -2218,8 +2276,6 @@ mod tests {
             expected_x += px;
             expected_y += py;
         }
-        assert_eq!(push_x.to_bits(), expected_x.to_bits());
-        assert_eq!(push_y.to_bits(), expected_y.to_bits());
         let ((hash_push_x, hash_push_y), hash_tests) = separation_push_for_row(
             &rows,
             &scratch.separation_fallback,
@@ -2244,71 +2300,130 @@ mod tests {
     }
 
     #[test]
-    fn pairs_separation_matches_the_per_row_query_bit_for_bit() {
-        let sep16 = Some(test_profile(200.0, 16.0));
-        let sep20 = Some(test_profile(200.0, 20.0));
-        let zero = Some(test_profile(200.0, 0.0));
+    fn coarse_separation_pushes_by_cell_centroid_in_fixed_order() {
+        let profile = Some(test_profile(256.0, 200.0));
         let mut rows = vec![
-            test_row(1, 0, 0.0, 0.0, sep16),
-            test_row(2, 1, 0.0, 0.0, sep20),
-            test_row(3, 0, 5.0, 0.0, sep20),
-            test_row(4, 1, 5.0, 0.0, sep20),
-            test_row(5, 0, 12.0, 7.0, zero),
-            test_row(6, 1, -10.0, 4.0, None),
-            test_row(7, 1, -10.0, 4.0, None),
-            test_row(8, 0, 3.0, 14.0, sep16),
-            test_row(9, 1, 14.0, 1.0, sep20),
-            test_row(10, 0, -2.0, -1.0, sep16),
+            test_row(1, 0, 150.0, 150.0, profile),
+            test_row(2, 1, 170.0, 160.0, profile),
+            test_row(3, 0, 250.0, 150.0, profile),
+            test_row(4, 1, 150.0, 250.0, profile),
+            test_row(5, 0, 260.0, 260.0, profile),
         ];
         let (scratch, edge) = build_scratch(&mut rows);
-        let mut expected_push = vec![(0.0f32, 0.0f32); rows.len()];
-        let mut expected_tests = 0u64;
-        let mut neighbors = Vec::new();
-        if edge > 0.0 {
-            for i in 0..rows.len() {
-                let row = rows[i];
-                let Some(profile) = row.profile else {
-                    expected_push[i] = (0.0, 0.0);
-                    continue;
-                };
-                let ((push_x, push_y), tests) = separation_push_for_row_flat(
-                    &rows,
-                    &scratch.separation,
-                    &mut neighbors,
-                    i,
-                    &row,
-                    profile.separation,
-                    edge,
-                    scratch.separation_coords[i],
-                );
-                expected_push[i] = (push_x, push_y);
-                expected_tests = expected_tests.saturating_add(tests);
-            }
-        }
-        let mut push = vec![(0.0f32, 0.0f32); rows.len()];
-        let tests = separation_pass_pairs(
-            &rows,
-            &scratch.separation,
-            &mut push,
-            &mut neighbors,
-            &scratch.separation_coords,
-        );
+        assert_eq!(edge.to_bits(), 200.0f32.to_bits());
+        assert_eq!(scratch.separation_coords[0], (0, 0));
+        let own = scratch.separation.cell(0, 0);
+        assert_eq!(own.count, 2, "own cell holds the row and its neighbour");
+        assert_eq!(own.sum_x.to_bits(), (150.0f32 + 170.0f32).to_bits());
+        assert_eq!(own.sum_y.to_bits(), (150.0f32 + 160.0f32).to_bits());
+        let ((push_x, push_y), tests) =
+            separation_push_coarse(&scratch.separation, &rows[0], (0, 0));
         assert_eq!(
-            tests, expected_tests,
-            "pairwise separation counts the same tests as the per-row query"
+            tests, 4,
+            "four non-empty cells have their distance computed"
         );
-        for i in 0..rows.len() {
-            assert_eq!(
-                push[i].0.to_bits(),
-                expected_push[i].0.to_bits(),
-                "row {i} push_x"
-            );
-            assert_eq!(
-                push[i].1.to_bits(),
-                expected_push[i].1.to_bits(),
-                "row {i} push_y"
-            );
+        // Non-empty cells in the fixed row-major order: own cell (self
+        // removed), right, up, up-right.
+        let cells = [
+            (170.0f32, 160.0f32, 1u32),
+            (250.0, 150.0, 1),
+            (150.0, 250.0, 1),
+            (260.0, 260.0, 1),
+        ];
+        let mut expected_x = 0.0f32;
+        let mut expected_y = 0.0f32;
+        for (centroid_x, centroid_y, count) in cells {
+            let offset_x = rows[0].x - centroid_x;
+            let offset_y = rows[0].y - centroid_y;
+            let dist = libm::sqrtf(offset_x * offset_x + offset_y * offset_y);
+            let weight = (200.0 - dist) / 200.0;
+            expected_x += (offset_x / dist) * (weight * count as f32);
+            expected_y += (offset_y / dist) * (weight * count as f32);
         }
+        assert_eq!(push_x.to_bits(), expected_x.to_bits());
+        assert_eq!(push_y.to_bits(), expected_y.to_bits());
+        let ((again_x, again_y), again_tests) =
+            separation_push_coarse(&scratch.separation, &rows[0], (0, 0));
+        assert_eq!(again_x.to_bits(), push_x.to_bits());
+        assert_eq!(again_y.to_bits(), push_y.to_bits());
+        assert_eq!(again_tests, tests);
+    }
+
+    #[test]
+    fn coarse_separation_skips_inactive_coincident_and_far_rows() {
+        let active = Some(test_profile(256.0, 100.0));
+        let zero = Some(test_profile(256.0, 0.0));
+        let mut rows = vec![
+            test_row(1, 0, 50.0, 50.0, active),
+            test_row(2, 1, 50.0, 50.0, active),
+            test_row(3, 0, 80.0, 50.0, zero),
+            test_row(4, 1, 80.0, 50.0, None),
+        ];
+        let (scratch, _) = build_scratch(&mut rows);
+        let ((push_x, push_y), tests) =
+            separation_push_coarse(&scratch.separation, &rows[0], (0, 0));
+        assert_eq!(tests, 1, "the coincident own cell is still examined");
+        assert_eq!(
+            (push_x, push_y),
+            (0.0, 0.0),
+            "unresolved and zero-radius rows neither contribute nor split the centroid"
+        );
+        let ((zero_x, zero_y), zero_tests) =
+            separation_push_coarse(&scratch.separation, &rows[2], scratch.separation_coords[2]);
+        assert_eq!((zero_x, zero_y), (0.0, 0.0));
+        assert_eq!(zero_tests, 0);
+        let ((none_x, none_y), none_tests) =
+            separation_push_coarse(&scratch.separation, &rows[3], scratch.separation_coords[3]);
+        assert_eq!((none_x, none_y), (0.0, 0.0));
+        assert_eq!(none_tests, 0);
+
+        let boundary = Some(test_profile(256.0, 10.0));
+        let mut rows = vec![
+            test_row(1, 0, 0.0, 0.0, boundary),
+            test_row(2, 1, 10.0, 0.0, boundary),
+        ];
+        let (scratch, _) = build_scratch(&mut rows);
+        let ((push_x, push_y), tests) =
+            separation_push_coarse(&scratch.separation, &rows[0], scratch.separation_coords[0]);
+        assert_eq!(tests, 1);
+        assert_eq!(
+            (push_x, push_y),
+            (0.0, 0.0),
+            "a centroid at exactly the separation radius pushes nothing"
+        );
+        let mut lone = vec![test_row(1, 0, 0.0, 0.0, boundary)];
+        let (lone_scratch, _) = build_scratch(&mut lone);
+        let ((push_x, push_y), tests) = separation_push_coarse(
+            &lone_scratch.separation,
+            &lone[0],
+            lone_scratch.separation_coords[0],
+        );
+        assert_eq!(tests, 0, "an isolated row has no non-empty neighbour cell");
+        assert_eq!((push_x, push_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn coarse_separation_caps_the_neighbor_count() {
+        let profile = Some(test_profile(256.0, 100.0));
+        let mut rows = vec![test_row(1, 0, 50.0, 50.0, profile)];
+        for i in 0..9u64 {
+            rows.push(test_row(2 + i, 1, 60.0 + i as f32, 50.0, profile));
+        }
+        let (scratch, _) = build_scratch(&mut rows);
+        let ((push_x, push_y), tests) =
+            separation_push_coarse(&scratch.separation, &rows[0], (0, 0));
+        assert_eq!(tests, 1);
+        let offset_x = -14.0f32;
+        let dist = libm::sqrtf(offset_x * offset_x);
+        let weight = (100.0f32 - dist) / 100.0;
+        let raw = (offset_x / dist) * (weight * 9.0f32);
+        let expected = raw * (MAX_SEPARATION_NEIGHBORS as f32 / 9.0f32);
+        assert_eq!(push_x.to_bits(), expected.to_bits());
+        assert_eq!(push_y, 0.0);
+        assert!(
+            expected.abs() < raw.abs(),
+            "more than {MAX_SEPARATION_NEIGHBORS} neighbours scales the push down"
+        );
     }
 
     #[test]
@@ -2326,27 +2441,19 @@ mod tests {
         ];
         let (scratch, edge) = build_scratch(&mut rows);
         assert_eq!(edge.to_bits(), 20.0f32.to_bits());
-        let cell = scratch.separation.cell_entries(0, 0);
-        assert!(
-            cell.iter().any(|entry| entry.row == 2),
-            "the row at 19.0 shares the edge-20 cell with the origin"
+        let cell = scratch.separation.cell(0, 0);
+        assert_eq!(
+            cell.count, 4,
+            "only resolved positive-radius rows enter the coarse cell"
         );
+        assert_eq!(cell.sum_x.to_bits(), 34.0f32.to_bits());
+        assert_eq!(cell.sum_y.to_bits(), 12.0f32.to_bits());
         let mut neighbors = Vec::new();
         for i in 0..rows.len() {
             let row = rows[i];
             let Some(profile) = row.profile else {
                 continue;
             };
-            let ((push_x, push_y), _) = separation_push_for_row_flat(
-                &rows,
-                &scratch.separation,
-                &mut neighbors,
-                i,
-                &row,
-                profile.separation,
-                edge,
-                scratch.separation_coords[i],
-            );
             let ((hash_push_x, hash_push_y), _) = separation_push_for_row(
                 &rows,
                 &scratch.separation_fallback,
@@ -2374,8 +2481,6 @@ mod tests {
                 expected_x += px;
                 expected_y += py;
             }
-            assert_eq!(push_x.to_bits(), expected_x.to_bits(), "row {i} push_x");
-            assert_eq!(push_y.to_bits(), expected_y.to_bits(), "row {i} push_y");
             assert_eq!(
                 hash_push_x.to_bits(),
                 expected_x.to_bits(),
@@ -2400,16 +2505,8 @@ mod tests {
             zero_scratch.separation.is_empty(),
             "no separation grid is built when every separation is zero"
         );
-        let ((push_x, push_y), tests) = separation_push_for_row_flat(
-            &zero_rows,
-            &zero_scratch.separation,
-            &mut neighbors,
-            0,
-            &zero_rows[0],
-            0.0,
-            zero_edge,
-            (0, 0),
-        );
+        let ((push_x, push_y), tests) =
+            separation_push_coarse(&zero_scratch.separation, &zero_rows[0], (0, 0));
         assert_eq!(push_x.to_bits(), 0.0f32.to_bits());
         assert_eq!(push_y.to_bits(), 0.0f32.to_bits());
         assert_eq!(tests, 0);
@@ -2481,12 +2578,14 @@ mod tests {
             let profile = row.profile.expect("every fixture row resolves");
             let (target, _) = chase_target(
                 ChaseGrids::Flat(&scratch.chase),
+                &rows,
                 &row,
                 profile.sight,
                 scratch.chase_coords[i],
             );
             let (hash_target, _) = chase_target(
                 ChaseGrids::Hash(&scratch.chase_fallback),
+                &rows,
                 &row,
                 profile.sight,
                 scratch.chase_coords[i],
@@ -2536,6 +2635,7 @@ mod tests {
         let (scratch, _) = build_scratch(&mut rows);
         let (target, _) = chase_target(
             ChaseGrids::Flat(&scratch.chase),
+            &rows,
             &rows[2],
             256.0,
             scratch.chase_coords[2],
@@ -2543,6 +2643,7 @@ mod tests {
         assert_eq!(target, Some(0), "the equal zero-distance tie goes to row 0");
         let (hash_target, _) = chase_target(
             ChaseGrids::Hash(&scratch.chase_fallback),
+            &rows,
             &rows[2],
             256.0,
             scratch.chase_coords[2],
@@ -2564,16 +2665,6 @@ mod tests {
         let (scratch, edge) = build_scratch(&mut rows);
         assert_eq!(edge.to_bits(), MIN_SEPARATION_EDGE.to_bits());
         let mut neighbors = Vec::new();
-        let ((push_x, push_y), _) = separation_push_for_row_flat(
-            &rows,
-            &scratch.separation,
-            &mut neighbors,
-            1,
-            &rows[1],
-            1.0e-25,
-            edge,
-            scratch.separation_coords[1],
-        );
         let (expected_x, expected_y) = separation_push(
             rows[1].x,
             rows[1].y,
@@ -2583,9 +2674,6 @@ mod tests {
             rows[0].serial,
             1.0e-25,
         );
-        assert_eq!(push_x.to_bits(), expected_x.to_bits());
-        assert_eq!(push_y.to_bits(), expected_y.to_bits());
-        assert_eq!((push_x, push_y), (1.0, 0.0));
         let ((hash_push_x, hash_push_y), _) = separation_push_for_row(
             &rows,
             &scratch.separation_fallback,
@@ -2598,6 +2686,14 @@ mod tests {
         assert_eq!(hash_push_x.to_bits(), expected_x.to_bits());
         assert_eq!(hash_push_y.to_bits(), expected_y.to_bits());
         assert_eq!((hash_push_x, hash_push_y), (1.0, 0.0));
+        let ((push_x, push_y), tests) =
+            separation_push_coarse(&scratch.separation, &rows[1], scratch.separation_coords[1]);
+        assert_eq!(tests, 1, "the neighbour cell distance is examined");
+        assert_eq!(
+            (push_x, push_y),
+            (0.0, 0.0),
+            "a centroid distance that underflows to zero is skipped"
+        );
     }
 
     #[test]
@@ -2621,7 +2717,7 @@ mod tests {
         ];
         rows.sort_unstable_by_key(|row| row.serial);
         let mut scratch = SwarmScratch::default();
-        scratch.begin_beat();
+        scratch.begin_tick();
         let edge = max_separation(&rows);
         let flat = build_grids(
             &rows,
@@ -2649,6 +2745,7 @@ mod tests {
             };
             let (target, _) = chase_target(
                 ChaseGrids::Hash(&scratch.chase_fallback),
+                &rows,
                 &row,
                 profile.sight,
                 scratch.chase_coords[i],
@@ -2699,6 +2796,60 @@ mod tests {
             assert_eq!(push_x.to_bits(), brute_x.to_bits(), "row {i} push_x");
             assert_eq!(push_y.to_bits(), brute_y.to_bits(), "row {i} push_y");
         }
+    }
+
+    #[test]
+    fn coarse_grid_over_budget_falls_back_to_exact_separation() {
+        let profile = Some(test_profile(256.0, 16.0));
+        let mut rows = vec![
+            test_row(1, 0, 0.0, 0.0, profile),
+            test_row(2, 0, 10.0, 0.0, profile),
+            test_row(3, 0, 4000.0, 4000.0, profile),
+        ];
+        rows.sort_unstable_by_key(|row| row.serial);
+        let mut scratch = SwarmScratch::default();
+        scratch.begin_tick();
+        let edge = max_separation(&rows);
+        let flat = build_grids(
+            &rows,
+            edge,
+            &mut scratch.chase,
+            &mut scratch.separation,
+            &mut scratch.chase_coords,
+            &mut scratch.separation_coords,
+            &mut scratch.chase_fallback,
+            &mut scratch.separation_fallback,
+        );
+        assert!(
+            !flat,
+            "the coarse grid bounding box selects the exact hash fallback"
+        );
+        assert!(
+            scratch.separation.is_empty(),
+            "the unused coarse grid stays empty on the fallback path"
+        );
+        let mut neighbors = Vec::new();
+        let row = rows[0];
+        let ((push_x, push_y), _) = separation_push_for_row(
+            &rows,
+            &scratch.separation_fallback,
+            &mut neighbors,
+            0,
+            &row,
+            16.0,
+            edge,
+        );
+        let (expected_x, expected_y) = separation_push(
+            row.x,
+            row.y,
+            row.serial,
+            rows[1].x,
+            rows[1].y,
+            rows[1].serial,
+            16.0,
+        );
+        assert_eq!(push_x.to_bits(), expected_x.to_bits());
+        assert_eq!(push_y.to_bits(), expected_y.to_bits());
     }
 
     #[test]

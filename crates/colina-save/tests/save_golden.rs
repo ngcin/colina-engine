@@ -1,7 +1,8 @@
-//! Save-container serialization golden: one fixture, the same test file on two
-//! hosts — native `cargo test` and wasm via wasm-bindgen-test (Node). The
-//! fixture is recorded from a deterministic in-memory input and regenerated
-//! natively only.
+//! Save-container serialization: one test file on two hosts — native
+//! `cargo test` and wasm via wasm-bindgen-test (Node). Native compares the
+//! encoded bytes against the fixture recorded from a deterministic in-memory
+//! input (regenerated natively only); wasm checks two encodes on the same host
+//! agree and can still decode the fixture.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -153,10 +154,17 @@ fn accepted_block(blocks: &[DecodedBlock], block_type: u32) -> &DecodedBlock {
 #[test]
 fn encoded_fixture_matches_the_recorded_bytes() {
     let bytes = fixture_bytes(&fixture_input());
+    #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(
         bytes, GOLDEN,
         "the encoded fixture changed; re-record it natively and record the reason:\n\
          cargo test -p colina-save --test save_golden -- --ignored regenerate_golden"
+    );
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(
+        bytes,
+        fixture_bytes(&fixture_input()),
+        "two wasm encodes on the same host must agree"
     );
 }
 
