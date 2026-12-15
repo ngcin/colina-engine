@@ -672,7 +672,7 @@ fn separation_zero_and_single_team_stay_put() {
     let meters = still.take_swarm_meters();
     assert_eq!(meters.beats, 5);
     assert_eq!(meters.live, 2);
-    assert_eq!(meters.candidate_tests, 10);
+    assert_eq!(meters.candidate_tests, 0);
 
     let mut pushed = EngineWorld::new();
     let _profile = spawn_profile(
