@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use bevy_ecs::prelude::{ChildOf, On, Remove, Res};
 use bevy_ecs::relationship::Relationship;
-use colina_engine::components::{Health, Monster};
+use colina_engine::components::{Health, Monster, Velocity};
 use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::world::EngineWorld;
-use colina_engine::SimTick;
+use colina_engine::{SimTick, SpriteTexture};
 use glam::Vec2;
 
 #[test]
@@ -174,6 +174,125 @@ fn tick_refuses_a_non_finite_or_non_positive_dt() {
     world.tick(1.0 / 60.0);
     assert_eq!(world.sim_tick().tick, tick.tick + 1);
     assert_eq!(world.elapsed(), elapsed + 1.0 / 60.0);
+}
+
+fn spawn_moving_sprite(
+    world: &mut EngineWorld,
+    scale: Vec2,
+    velocity: Vec2,
+    textured: bool,
+) -> bevy_ecs::entity::Entity {
+    let mut entity = world.world_mut().spawn((
+        LocalTransform {
+            translation: Vec2::ZERO,
+            rotation: 0.0,
+            scale,
+        },
+        Velocity(velocity),
+    ));
+    if textured {
+        entity.insert(SpriteTexture::default());
+    }
+    entity.id()
+}
+
+fn local_scale(world: &EngineWorld, entity: bevy_ecs::entity::Entity) -> Vec2 {
+    world
+        .world()
+        .get::<LocalTransform>(entity)
+        .expect("entity keeps its local transform")
+        .scale
+}
+
+#[test]
+fn textured_sprites_flip_with_velocity_sign_and_keep_scale_magnitude() {
+    let mut world = EngineWorld::new();
+    let entity = spawn_moving_sprite(&mut world, Vec2::new(2.0, 3.0), Vec2::new(24.0, 0.0), true);
+
+    world.tick(1.0 / 60.0);
+    assert_eq!(
+        local_scale(&world, entity),
+        Vec2::new(2.0, 3.0),
+        "moving right keeps the positive facing and the y scale"
+    );
+
+    world.world_mut().get_mut::<Velocity>(entity).unwrap().0.x = -24.0;
+    world.tick(1.0 / 60.0);
+    assert_eq!(
+        local_scale(&world, entity),
+        Vec2::new(-2.0, 3.0),
+        "moving left mirrors scale.x and preserves its magnitude"
+    );
+
+    world.world_mut().get_mut::<Velocity>(entity).unwrap().0.x = 24.0;
+    world.tick(1.0 / 60.0);
+    assert_eq!(
+        local_scale(&world, entity),
+        Vec2::new(2.0, 3.0),
+        "moving right again restores the positive facing"
+    );
+
+    // Zero horizontal velocity keeps the current facing; non-finite velocity
+    // and a zero scale leave the authored scale alone.
+    world.world_mut().get_mut::<Velocity>(entity).unwrap().0.x = 0.0;
+    world.tick(1.0 / 60.0);
+    assert_eq!(
+        local_scale(&world, entity),
+        Vec2::new(2.0, 3.0),
+        "zero horizontal velocity keeps the current facing"
+    );
+
+    world.world_mut().get_mut::<Velocity>(entity).unwrap().0.x = -24.0;
+    world.tick(1.0 / 60.0);
+    world.world_mut().get_mut::<Velocity>(entity).unwrap().0.x = f32::NAN;
+    world.tick(1.0 / 60.0);
+    assert_eq!(
+        local_scale(&world, entity),
+        Vec2::new(-2.0, 3.0),
+        "non-finite horizontal velocity keeps the current facing"
+    );
+
+    let zero = spawn_moving_sprite(&mut world, Vec2::new(0.0, 3.0), Vec2::new(-24.0, 0.0), true);
+    world.tick(1.0 / 60.0);
+    assert_eq!(
+        local_scale(&world, zero),
+        Vec2::new(0.0, 3.0),
+        "a zero scale is not turned into a negative zero or flipped"
+    );
+}
+
+#[test]
+fn untextured_sprites_do_not_flip_with_velocity() {
+    let mut world = EngineWorld::new();
+    let entity = spawn_moving_sprite(
+        &mut world,
+        Vec2::new(2.0, 3.0),
+        Vec2::new(-24.0, 0.0),
+        false,
+    );
+
+    world.tick(1.0 / 60.0);
+    assert_eq!(
+        local_scale(&world, entity),
+        Vec2::new(2.0, 3.0),
+        "an untextured entity keeps its authored scale"
+    );
+}
+
+#[test]
+fn textured_sprite_facing_is_deterministic_for_the_same_input() {
+    let run = || {
+        let mut world = EngineWorld::with_seed(11);
+        let entity =
+            spawn_moving_sprite(&mut world, Vec2::new(2.0, 3.0), Vec2::new(-24.0, 0.0), true);
+        world.tick(1.0 / 60.0);
+        let first = local_scale(&world, entity);
+        world.world_mut().get_mut::<Velocity>(entity).unwrap().0.x = 24.0;
+        world.tick(1.0 / 60.0);
+        let second = local_scale(&world, entity);
+        (first, second)
+    };
+    assert_eq!(run(), run(), "same input produces the same facing");
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 use bevy_ecs::prelude::*;
 
+use crate::assets::SpriteTexture;
 use crate::components::*;
 use crate::transform::LocalTransform;
 
@@ -12,9 +13,31 @@ pub struct SimTime {
     pub elapsed: f32,
 }
 
-pub fn movement(mut query: Query<(&mut LocalTransform, &Velocity)>, time: Res<SimTime>) {
-    for (mut transform, velocity) in &mut query {
+pub fn movement(
+    mut query: Query<(&mut LocalTransform, &Velocity, Option<&SpriteTexture>)>,
+    time: Res<SimTime>,
+) {
+    for (mut transform, velocity, texture) in &mut query {
         transform.translation += velocity.0 * time.dt;
+        // Textured sprites flip horizontally to face their travel direction
+        // through the negative-scale mirror contract used by rendering,
+        // picking and saves: the sign of `scale.x` follows `Velocity.x` while
+        // its magnitude is preserved. Zero or non-finite horizontal velocity
+        // keeps the current facing, and a zero or non-finite scale is left
+        // untouched. Untextured entities never flip automatically.
+        if texture.is_some()
+            && velocity.0.x.is_finite()
+            && velocity.0.x != 0.0
+            && transform.scale.x.is_finite()
+            && transform.scale.x != 0.0
+        {
+            let magnitude = transform.scale.x.abs();
+            transform.scale.x = if velocity.0.x > 0.0 {
+                magnitude
+            } else {
+                -magnitude
+            };
+        }
     }
 }
 
