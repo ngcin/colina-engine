@@ -173,15 +173,25 @@ fn write_global(world: &mut World, entity: Entity, global: GlobalTransform) {
 /// never entered: whatever is left after the last wave degrades to
 /// `Global = Local` (root semantics), so propagation always terminates.
 pub fn propagate_transforms(world: &mut World) {
-    let roots: Vec<(Entity, LocalTransform)> = {
-        let mut query = world.query_filtered::<(Entity, &LocalTransform), Without<ChildOf>>();
-        query
-            .iter(world)
-            .map(|(entity, local)| (entity, *local))
-            .collect()
-    };
-    for (entity, local) in roots {
-        write_global(world, entity, GlobalTransform::from_local(local));
+    let mut missing: Vec<(Entity, GlobalTransform)> = Vec::new();
+    {
+        let mut query = world.query_filtered::<
+            (Entity, &LocalTransform, Option<&mut GlobalTransform>),
+            Without<ChildOf>,
+        >();
+        for (entity, local, global) in query.iter_mut(world) {
+            let derived = GlobalTransform::from_local(*local);
+            if let Some(mut global) = global {
+                *global = derived;
+            } else {
+                missing.push((entity, derived));
+            }
+        }
+    }
+    for (entity, global) in missing {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.insert(global);
+        }
     }
 
     let children: Vec<(Entity, LocalTransform, Entity)> = {
@@ -349,4 +359,304 @@ pub fn reparent_preserving_world(
     }
     propagate_transforms(world);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn affine_bits(global: GlobalTransform) -> [u32; 6] {
+        let cols = global.affine().to_cols_array();
+        [
+            cols[0].to_bits(),
+            cols[1].to_bits(),
+            cols[2].to_bits(),
+            cols[3].to_bits(),
+            cols[4].to_bits(),
+            cols[5].to_bits(),
+        ]
+    }
+
+    fn assert_same_global(world: &World, entity: Entity, expected: GlobalTransform, context: &str) {
+        let got = global_of(world, entity).unwrap_or_else(|| panic!("{context}: missing global"));
+        assert_eq!(
+            affine_bits(got),
+            affine_bits(expected),
+            "{context}: got {got:?}, want {expected:?}"
+        );
+    }
+
+    #[test]
+    fn roots_are_written_from_local_and_missing_globals_are_inserted() {
+        let local = LocalTransform {
+            translation: Vec2::new(12.5, -7.25),
+            rotation: 0.37,
+            scale: Vec2::new(1.5, 0.75),
+        };
+        let mut world = World::new();
+        let root = world.spawn((local, GlobalTransform::default())).id();
+        *world.get_mut::<GlobalTransform>(root).expect("global") =
+            GlobalTransform(Affine2::from_translation(Vec2::new(999.0, 999.0)));
+        let missing = world.spawn(local).id();
+
+        propagate_transforms(&mut world);
+
+        let expected = GlobalTransform::from_local(local);
+        assert_same_global(&world, root, expected, "existing root global");
+        assert_same_global(&world, missing, expected, "inserted root global");
+        assert!(
+            world.get::<GlobalTransform>(missing).is_some(),
+            "a root without GlobalTransform gains one"
+        );
+    }
+
+    #[test]
+    fn children_follow_parents_in_dependency_order_and_insert_missing_globals() {
+        let root_local = LocalTransform {
+            translation: Vec2::new(10.0, 20.0),
+            rotation: 0.4,
+            scale: Vec2::new(1.5, 0.75),
+        };
+        let child_local = LocalTransform {
+            translation: Vec2::new(-3.0, 6.0),
+            rotation: -0.9,
+            scale: Vec2::new(2.0, 2.0),
+        };
+        let leaf_local = LocalTransform {
+            translation: Vec2::new(0.5, -1.5),
+            rotation: 1.7,
+            scale: Vec2::new(0.5, 3.0),
+        };
+        let mut world = World::new();
+        let root = world.spawn((root_local, GlobalTransform::default())).id();
+        let child = world.spawn((child_local, ChildOf(root))).id();
+        let leaf = world
+            .spawn((leaf_local, GlobalTransform::default(), ChildOf(child)))
+            .id();
+
+        propagate_transforms(&mut world);
+
+        let root_global = GlobalTransform::from_local(root_local);
+        let child_global = root_global * GlobalTransform::from_local(child_local);
+        let leaf_global = child_global * GlobalTransform::from_local(leaf_local);
+        assert_same_global(&world, root, root_global, "root");
+        assert_same_global(&world, child, child_global, "child with inserted global");
+        assert_same_global(&world, leaf, leaf_global, "leaf");
+        assert!(
+            world.get::<GlobalTransform>(child).is_some(),
+            "a child without GlobalTransform gains one"
+        );
+    }
+
+    #[test]
+    fn cycles_degrade_to_root_semantics_and_insert_missing_globals() {
+        let a_local = LocalTransform {
+            translation: Vec2::new(5.0, 6.0),
+            rotation: 0.2,
+            scale: Vec2::new(1.0, 2.0),
+        };
+        let b_local = LocalTransform {
+            translation: Vec2::new(-8.0, 3.0),
+            rotation: -0.6,
+            scale: Vec2::new(0.5, 1.0),
+        };
+        let hanging_local = LocalTransform {
+            translation: Vec2::new(2.0, 2.0),
+            rotation: 0.1,
+            scale: Vec2::ONE,
+        };
+        let normal_root_local = LocalTransform::from_translation(Vec2::new(100.0, 50.0));
+        let normal_child_local = LocalTransform::from_translation(Vec2::new(10.0, 0.0));
+        let mut world = World::new();
+        let a = world.spawn(a_local).id();
+        let b = world.spawn(b_local).id();
+        let hanging = world.spawn((hanging_local, ChildOf(a))).id();
+        let normal_root = world
+            .spawn((normal_root_local, GlobalTransform::default()))
+            .id();
+        let normal_child = world.spawn((normal_child_local, ChildOf(normal_root))).id();
+        world.entity_mut(a).insert(ChildOf(b));
+        world.entity_mut(b).insert(ChildOf(a));
+
+        propagate_transforms(&mut world);
+
+        assert_same_global(
+            &world,
+            a,
+            GlobalTransform::from_local(a_local),
+            "cycle member a",
+        );
+        assert_same_global(
+            &world,
+            b,
+            GlobalTransform::from_local(b_local),
+            "cycle member b",
+        );
+        assert_same_global(
+            &world,
+            hanging,
+            GlobalTransform::from_local(hanging_local),
+            "entity only reachable through the cycle",
+        );
+        let root_global = GlobalTransform::from_local(normal_root_local);
+        let child_global = root_global * GlobalTransform::from_local(normal_child_local);
+        assert_same_global(&world, normal_root, root_global, "normal root");
+        assert_same_global(&world, normal_child, child_global, "normal child");
+        for entity in [a, b, hanging] {
+            assert!(
+                world.get::<GlobalTransform>(entity).is_some(),
+                "cycle fallback inserts a missing GlobalTransform"
+            );
+        }
+    }
+
+    fn legacy_propagate_transforms(world: &mut World) {
+        let roots: Vec<(Entity, LocalTransform)> = {
+            let mut query = world.query_filtered::<(Entity, &LocalTransform), Without<ChildOf>>();
+            query
+                .iter(world)
+                .map(|(entity, local)| (entity, *local))
+                .collect()
+        };
+        for (entity, local) in roots {
+            write_global(world, entity, GlobalTransform::from_local(local));
+        }
+
+        let children: Vec<(Entity, LocalTransform, Entity)> = {
+            let mut query = world.query::<(Entity, &LocalTransform, &ChildOf)>();
+            query
+                .iter(world)
+                .map(|(entity, local, child_of)| (entity, *local, child_of.parent()))
+                .collect()
+        };
+        if children.is_empty() {
+            return;
+        }
+        let mut slot_of: EntityHashMap<u32> = EntityHashMap::default();
+        for (slot, (entity, _, _)) in children.iter().enumerate() {
+            slot_of.insert(*entity, slot as u32);
+        }
+        let mut resolved = vec![false; children.len()];
+        let mut remaining = children.len();
+        while remaining > 0 {
+            let mut progressed = false;
+            for (slot, (entity, local, parent)) in children.iter().enumerate() {
+                if resolved[slot] {
+                    continue;
+                }
+                let ready = match slot_of.get(parent) {
+                    Some(&parent_slot) => resolved[parent_slot as usize],
+                    None => true,
+                };
+                if !ready {
+                    continue;
+                }
+                let parent_global = world
+                    .get::<GlobalTransform>(*parent)
+                    .copied()
+                    .unwrap_or_default();
+                write_global(
+                    world,
+                    *entity,
+                    parent_global * GlobalTransform::from_local(*local),
+                );
+                resolved[slot] = true;
+                remaining -= 1;
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        for (slot, (entity, local, _)) in children.iter().enumerate() {
+            if !resolved[slot] {
+                write_global(world, *entity, GlobalTransform::from_local(*local));
+            }
+        }
+    }
+
+    fn build_mixed_world() -> (World, Vec<Entity>) {
+        let mut world = World::new();
+        let root = world
+            .spawn((
+                LocalTransform {
+                    translation: Vec2::new(10.0, 20.0),
+                    rotation: 0.4,
+                    scale: Vec2::new(1.5, 0.75),
+                },
+                GlobalTransform::default(),
+            ))
+            .id();
+        let child = world
+            .spawn((
+                LocalTransform {
+                    translation: Vec2::new(-3.0, 6.0),
+                    rotation: -0.9,
+                    scale: Vec2::new(2.0, 2.0),
+                },
+                ChildOf(root),
+            ))
+            .id();
+        let leaf = world
+            .spawn((
+                LocalTransform {
+                    translation: Vec2::new(0.5, -1.5),
+                    rotation: 1.7,
+                    scale: Vec2::new(0.5, 3.0),
+                },
+                GlobalTransform::default(),
+                ChildOf(child),
+            ))
+            .id();
+        let missing_root = world
+            .spawn(LocalTransform::from_translation(Vec2::new(-7.0, 4.0)))
+            .id();
+        let cycle_a = world
+            .spawn(LocalTransform {
+                translation: Vec2::new(5.0, 6.0),
+                rotation: 0.2,
+                scale: Vec2::new(1.0, 2.0),
+            })
+            .id();
+        let cycle_b = world
+            .spawn(LocalTransform {
+                translation: Vec2::new(-8.0, 3.0),
+                rotation: -0.6,
+                scale: Vec2::new(0.5, 1.0),
+            })
+            .id();
+        world.entity_mut(cycle_a).insert(ChildOf(cycle_b));
+        world.entity_mut(cycle_b).insert(ChildOf(cycle_a));
+        (
+            world,
+            vec![root, child, leaf, missing_root, cycle_a, cycle_b],
+        )
+    }
+
+    #[test]
+    fn propagation_matches_the_legacy_implementation_bit_for_bit() {
+        let (mut current, current_order) = build_mixed_world();
+        let (mut legacy, legacy_order) = build_mixed_world();
+        assert_eq!(current_order, legacy_order, "the fixture builds twice");
+
+        propagate_transforms(&mut current);
+        legacy_propagate_transforms(&mut legacy);
+
+        for (entity, legacy_entity) in current_order.iter().zip(legacy_order.iter()) {
+            let got = global_of(&current, *entity);
+            let want = global_of(&legacy, *legacy_entity);
+            assert_eq!(
+                got.is_some(),
+                want.is_some(),
+                "global presence for {entity}"
+            );
+            if let (Some(got), Some(want)) = (got, want) {
+                assert_eq!(
+                    affine_bits(got),
+                    affine_bits(want),
+                    "global bits for {entity} disagree with the legacy path"
+                );
+            }
+        }
+    }
 }

@@ -33,7 +33,8 @@ use crate::sim_order::{
     audit_schedule, Sim, SimOrderReport, SimOrderViolation, SystemPin, SIM_SYSTEM_NAMES,
 };
 use crate::soa::{
-    bump_structure_on_add, bump_structure_on_remove, BindingsDirty, SpriteSoa, StructureRev,
+    bump_structure_on_add, bump_structure_on_remove, BindingsDirty, SpriteSoa, StructureDelta,
+    StructureRev,
 };
 use crate::swarm::{swarm, SwarmEvents, SwarmMeters, SwarmScratch};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
@@ -194,6 +195,7 @@ impl EngineWorld {
         app.insert_resource(SimTime::default());
         app.init_resource::<SpawnCounter>();
         app.init_resource::<StructureRev>();
+        app.init_resource::<StructureDelta>();
         app.init_resource::<BindingsDirty>();
         app.init_resource::<ScriptLog>();
         app.init_resource::<ScriptEvents>();
