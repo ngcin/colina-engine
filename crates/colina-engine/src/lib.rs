@@ -100,7 +100,7 @@ pub use save::{
     MAX_SAVE_ENTITIES, SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, WORLD_SAVE_BLOCK_TYPE,
     WORLD_SAVE_VERSION, WORLD_SAVE_VERSION_V1,
 };
-pub use scale::{QuadCols, ScaleCols, SwarmBar};
+pub use scale::{QuadCols, ScaleCols, SwarmBar, SwarmBarScratch};
 pub use scene::{
     PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,
     SceneKind, SceneNode, SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,

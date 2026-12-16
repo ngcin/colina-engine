@@ -6,7 +6,9 @@
 //! buffer every frame. Nothing here enters the ECS, the digest or a save; a
 //! new session, Stop and a loaded save rebuild it from zero.
 
-use colina_engine::{EngineWorld, ScaleCols, SpriteCols, SwarmBar, SwarmEventKind};
+use colina_engine::{
+    EngineWorld, ScaleCols, SpriteCols, SwarmBar, SwarmBarScratch, SwarmEventKind,
+};
 use colina_fx::{BarQuads, FloatTexts, GhostRing};
 
 /// The running session's scale-layer pools and the reused bar buffer.
@@ -17,6 +19,8 @@ pub struct ScaleState {
     /// The damaged live members from the last [`Self::frame`], reused across
     /// frames so the query allocates nothing once warm.
     bars_buf: Vec<SwarmBar>,
+    /// Row-indexed scratch for the health-bar fill, reused across frames.
+    bar_scratch: SwarmBarScratch,
     /// Swarm events refused by a full engine queue since the session started.
     queue_dropped: u64,
 }
@@ -30,6 +34,7 @@ impl ScaleState {
             ghosts: GhostRing::new(),
             floats: FloatTexts::new(seed),
             bars_buf: Vec::new(),
+            bar_scratch: SwarmBarScratch::new(),
             queue_dropped: 0,
         }
     }
@@ -55,7 +60,7 @@ impl ScaleState {
             self.ghosts.step(dt);
             self.floats.step(dt);
         }
-        world.fill_swarm_bars(&mut self.bars_buf);
+        world.fill_swarm_bars_with_scratch(&mut self.bar_scratch, &mut self.bars_buf);
     }
 
     /// Pack this frame's health-bar quads from the sprite columns.
@@ -269,5 +274,108 @@ mod tests {
         let cols = world.sprites().cols();
         scale.pack(&cols);
         assert!(scale.cols().bars.x.is_empty());
+    }
+
+    #[test]
+    fn bar_scratch_follows_structural_changes_and_resets_with_a_new_session() {
+        let mut world = damaged_member_world();
+        let local = LocalTransform::from_translation(Vec2::new(70.0, 80.0));
+        world.world_mut().spawn((
+            local,
+            GlobalTransform::from_local(local),
+            RenderOrder::default(),
+            OrderSerial(2),
+            Team(1),
+            SwarmMember {
+                profile: 100,
+                hp: 2.5,
+                cooldown: 0,
+            },
+        ));
+        world.refresh_sprites();
+        let mut scale = ScaleState::new(world.seed());
+        scale.frame(&mut world, None);
+        assert_eq!(scale.bars_buf.len(), 2);
+        assert_eq!(
+            scale.bars_buf.iter().map(|bar| bar.row).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+
+        let first = world
+            .world()
+            .iter_entities()
+            .find(|entity| {
+                entity
+                    .get::<OrderSerial>()
+                    .is_some_and(|serial| serial.0 == 1)
+            })
+            .map(|entity| entity.id())
+            .expect("first member");
+        world.world_mut().entity_mut(first).despawn();
+        world.refresh_sprites();
+        scale.frame(&mut world, None);
+        assert_eq!(scale.bars_buf.len(), 1);
+        assert_eq!(scale.bars_buf[0].row, 0);
+        assert_eq!(scale.bars_buf[0].ratio, 0.25);
+        assert_eq!(scale.bars_buf[0].team, 1);
+
+        scale = ScaleState::new(world.seed());
+        assert!(scale.bars_buf.is_empty());
+        scale.frame(&mut world, None);
+        assert_eq!(scale.bars_buf.len(), 1);
+        assert_eq!(scale.bars_buf[0].row, 0);
+        let cols = world.sprites().cols();
+        scale.pack(&cols);
+        assert_eq!(scale.counts().0, 1);
+    }
+
+    #[test]
+    fn pack_keeps_cap_and_out_of_range_row_accounting() {
+        let mut scale = ScaleState::new(9);
+        scale.bars_buf = vec![
+            SwarmBar {
+                row: 0,
+                ratio: 0.5,
+                team: 0,
+            };
+            colina_fx::BAR_CAP + 3
+        ];
+        let x = [10.0f64];
+        let y = [20.0f64];
+        let cols = SpriteCols {
+            x: &x,
+            y: &y,
+            prev_x: &[],
+            prev_y: &[],
+            linear: &[],
+            width: &[],
+            height: &[],
+            team: &[],
+            texture: &[],
+            uv: &[],
+            anchor: &[],
+            tint: &[],
+            flash: &[],
+            render_index: &[],
+            generation: 0,
+            alpha: 1.0,
+        };
+        scale.pack(&cols);
+        assert_eq!(scale.bars.counts(), (colina_fx::BAR_CAP, 3, 0));
+
+        scale.bars_buf = vec![
+            SwarmBar {
+                row: 5,
+                ratio: 0.5,
+                team: 0,
+            },
+            SwarmBar {
+                row: 0,
+                ratio: 0.5,
+                team: 0,
+            },
+        ];
+        scale.pack(&cols);
+        assert_eq!(scale.bars.counts(), (1, 3, 1));
     }
 }

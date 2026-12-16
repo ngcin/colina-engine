@@ -44,12 +44,43 @@ use crate::transform::{GlobalTransform, LocalTransform};
 #[derive(Resource, Default, Clone, Copy)]
 pub struct StructureRev(pub u64);
 
-pub fn bump_structure_on_add(_t: On<Add<LocalTransform>>, mut rev: ResMut<StructureRev>) {
-    rev.0 += 1;
+/// Structural changes since the last consumed refresh: how many transforms
+/// were added and which entities lost one. Observers only record here; a
+/// structural refresh consumes and clears it. Display-cache bookkeeping only,
+/// never part of the simulation hash, save or snapshot.
+#[derive(Resource, Default)]
+pub struct StructureDelta {
+    added: u64,
+    removed: Vec<Entity>,
 }
 
-pub fn bump_structure_on_remove(_t: On<Remove<LocalTransform>>, mut rev: ResMut<StructureRev>) {
+impl StructureDelta {
+    fn clear(&mut self) {
+        self.added = 0;
+        self.removed.clear();
+    }
+}
+
+pub fn bump_structure_on_add(
+    _t: On<Add<LocalTransform>>,
+    mut rev: ResMut<StructureRev>,
+    delta: Option<ResMut<StructureDelta>>,
+) {
     rev.0 += 1;
+    if let Some(mut delta) = delta {
+        delta.added = delta.added.saturating_add(1);
+    }
+}
+
+pub fn bump_structure_on_remove(
+    trigger: On<Remove<LocalTransform>>,
+    mut rev: ResMut<StructureRev>,
+    delta: Option<ResMut<StructureDelta>>,
+) {
+    rev.0 += 1;
+    if let Some(mut delta) = delta {
+        delta.removed.push(trigger.entity);
+    }
 }
 
 /// Marker for a sprite binding written outside the engine tick: a script's
@@ -272,8 +303,13 @@ impl SpriteSoa {
                 self.refresh_columns_only(world, mask, slots.as_ref());
             }
         } else if structural {
-            let entries = Self::collect(world, slots.as_ref());
-            self.rebuild_rows(&entries, mask);
+            let delta = world
+                .get_resource_mut::<StructureDelta>()
+                .map(|mut delta| std::mem::take(&mut *delta));
+            if !self.refresh_removed(world, mask, slots.as_ref(), delta.as_ref()) {
+                let entries = Self::collect(world, slots.as_ref());
+                self.rebuild_rows(&entries, mask);
+            }
         } else {
             self.refresh_steady(world, mask, slots.as_ref());
         }
@@ -282,6 +318,171 @@ impl SpriteSoa {
         } else {
             Refresh::Steady(self.generation)
         }
+    }
+
+    /// Removal-only structural fast path: surviving rows are refreshed in
+    /// place by the steady query and then compacted in old survivor row order,
+    /// matching the full collect + rebuild rows item for item. Returns `false`
+    /// when the full path must run instead (first build, empty or unknown
+    /// delta, additions, hidden rows, or any mismatch between the delta and
+    /// the ECS).
+    fn refresh_removed(
+        &mut self,
+        world: &mut World,
+        mask: u32,
+        slots: Option<&TextureSlots>,
+        delta: Option<&StructureDelta>,
+    ) -> bool {
+        let Some(delta) = delta else {
+            return false;
+        };
+        if delta.added != 0 || delta.removed.is_empty() || self.is_empty() {
+            return false;
+        }
+        let mut removed_rows: Vec<usize> = Vec::with_capacity(delta.removed.len());
+        for entity in &delta.removed {
+            if let Some(row) = self.row_of.get(entity).copied() {
+                removed_rows.push(row as usize);
+            }
+        }
+        removed_rows.sort_unstable();
+        removed_rows.dedup();
+        if removed_rows.is_empty() {
+            return false;
+        }
+        // The full rebuild drops every hidden node; a hidden node that still
+        // owns a row means a visibility change the removal delta cannot see.
+        {
+            let mut query = world.query::<(Entity, &SceneNodeMeta)>();
+            if query
+                .iter(world)
+                .any(|(entity, meta)| meta.hidden && self.row_of.contains_key(&entity))
+            {
+                return false;
+            }
+        }
+        let old_len = self.len();
+        let survivor_count = old_len - removed_rows.len();
+        let mut matched = 0usize;
+        {
+            let mut query = world.query::<(
+                Entity,
+                &GlobalTransform,
+                Option<&SpriteRect>,
+                &Team,
+                &RenderOrder,
+                &OrderSerial,
+                Option<&VisibilityLayer>,
+                Option<&SpriteTexture>,
+                Option<&SpriteAnchor>,
+                Option<&SpriteColor>,
+            )>();
+            for (entity, global, rect, team, order, serial, visibility, texture, anchor, color) in
+                query.iter(world)
+            {
+                let Some(row) = self.row_of.get(&entity).copied() else {
+                    // A visible entity without a row is an addition the full
+                    // rebuild would append; hidden nodes are filtered there.
+                    if !world
+                        .get::<SceneNodeMeta>(entity)
+                        .is_some_and(|meta| meta.hidden)
+                    {
+                        return false;
+                    }
+                    continue;
+                };
+                let row = row as usize;
+                if removed_rows.binary_search(&row).is_ok() {
+                    // Still matching the row query after losing its local
+                    // transform: the full rebuild keeps the row.
+                    return false;
+                }
+                matched += 1;
+                let translation = global.translation();
+                self.x[row] = translation.x as f64;
+                self.y[row] = translation.y as f64;
+                self.linear[row] = global.linear();
+                let base = resolve_sprite_rect(texture, rect, slots);
+                self.width[row] = base.width;
+                self.height[row] = base.height;
+                self.team[row] = team.0;
+                let (texture, uv, tint) = resolve_texture(slots, texture, color, team.0);
+                self.texture[row] = texture;
+                self.uv[row] = uv;
+                self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
+                self.tint[row] = tint;
+                self.visibility[row] = visibility.copied().unwrap_or_default();
+                self.order[row] = *order;
+                self.serial[row] = *serial;
+                self.global_y[row] = translation.y;
+            }
+        }
+        if matched != survivor_count {
+            return false;
+        }
+        for &row in &removed_rows {
+            if let Some(entity) = self.entity_of.get(row).copied() {
+                self.row_of.remove(&entity);
+            }
+        }
+        // Each gap between removed rows is one contiguous segment; bulk-move
+        // the survivors of every column with `copy_within` instead of a
+        // per-row scalar copy.
+        let mut segments: Vec<(usize, usize, usize)> = Vec::with_capacity(removed_rows.len());
+        let mut start = 0usize;
+        let mut removed_before = 0usize;
+        for &row in &removed_rows {
+            if start < row && removed_before > 0 {
+                segments.push((start, row, start - removed_before));
+            }
+            removed_before += 1;
+            start = row + 1;
+        }
+        if start < old_len && removed_before > 0 {
+            segments.push((start, old_len, start - removed_before));
+        }
+        macro_rules! compact_column {
+            ($column:ident) => {{
+                for &(start, end, dest) in &segments {
+                    self.$column.copy_within(start..end, dest);
+                }
+                self.$column.truncate(survivor_count);
+            }};
+        }
+        compact_column!(x);
+        compact_column!(y);
+        compact_column!(linear);
+        compact_column!(width);
+        compact_column!(height);
+        compact_column!(team);
+        compact_column!(texture);
+        compact_column!(uv);
+        compact_column!(anchor);
+        compact_column!(tint);
+        compact_column!(visibility);
+        compact_column!(order);
+        compact_column!(serial);
+        compact_column!(global_y);
+        compact_column!(entity_of);
+        self.flash.truncate(survivor_count);
+        self.flash.fill(0.0);
+        // Surviving rows shift down by the removed rows before them; update
+        // the table in place instead of re-hashing every entity.
+        let first_removed = removed_rows[0];
+        for (_, row) in self.row_of.iter_mut() {
+            let old = *row as usize;
+            if old <= first_removed {
+                continue;
+            }
+            let shift = removed_rows.partition_point(|&removed| removed < old);
+            *row = (old - shift) as u32;
+        }
+        self.prev_x.resize(survivor_count, 0.0);
+        self.prev_x.copy_from_slice(&self.x);
+        self.prev_y.resize(survivor_count, 0.0);
+        self.prev_y.copy_from_slice(&self.y);
+        self.sort_render_index(mask);
+        true
     }
 
     fn collect(world: &mut World, slots: Option<&TextureSlots>) -> Vec<RowEntry> {
@@ -594,6 +795,9 @@ impl SpriteSoa {
     pub fn rebuild(&mut self, world: &mut World) -> u64 {
         let mask = layer_mask_of(world);
         let slots = world.get_resource::<TextureSlots>().cloned();
+        if let Some(mut delta) = world.get_resource_mut::<StructureDelta>() {
+            delta.clear();
+        }
         let entries = Self::collect(world, slots.as_ref());
         self.rebuild_rows(&entries, mask);
         self.lent = false;
@@ -653,5 +857,453 @@ impl SpriteSoa {
         } else {
             0.0
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::AssetGuid;
+    use crate::layers::LAYER_MASK_ALL;
+    use crate::world::EngineWorld;
+    use glam::Vec2;
+
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        x: Vec<f64>,
+        y: Vec<f64>,
+        prev_x: Vec<f64>,
+        prev_y: Vec<f64>,
+        linear: Vec<Mat2>,
+        width: Vec<f32>,
+        height: Vec<f32>,
+        team: Vec<u8>,
+        texture: Vec<u32>,
+        uv: Vec<[f32; 4]>,
+        anchor: Vec<[f32; 2]>,
+        tint: Vec<[f32; 4]>,
+        flash: Vec<f32>,
+        visibility: Vec<VisibilityLayer>,
+        order: Vec<RenderOrder>,
+        serial: Vec<OrderSerial>,
+        global_y: Vec<f32>,
+        entity_of: Vec<Entity>,
+        row_of: Vec<(u64, u32)>,
+        render_index: Vec<u32>,
+        generation: u64,
+        last_rev: u64,
+        lent: bool,
+        rebuild_pending: bool,
+    }
+
+    fn snapshot(sprites: &SpriteSoa) -> Snapshot {
+        let mut row_of: Vec<(u64, u32)> = sprites
+            .row_of
+            .iter()
+            .map(|(entity, row)| (entity.to_bits(), *row))
+            .collect();
+        row_of.sort_unstable();
+        Snapshot {
+            x: sprites.x.clone(),
+            y: sprites.y.clone(),
+            prev_x: sprites.prev_x.clone(),
+            prev_y: sprites.prev_y.clone(),
+            linear: sprites.linear.clone(),
+            width: sprites.width.clone(),
+            height: sprites.height.clone(),
+            team: sprites.team.clone(),
+            texture: sprites.texture.clone(),
+            uv: sprites.uv.clone(),
+            anchor: sprites.anchor.clone(),
+            tint: sprites.tint.clone(),
+            flash: sprites.flash.clone(),
+            visibility: sprites.visibility.clone(),
+            order: sprites.order.clone(),
+            serial: sprites.serial.clone(),
+            global_y: sprites.global_y.clone(),
+            entity_of: sprites.entity_of.clone(),
+            row_of,
+            render_index: sprites.render_index.clone(),
+            generation: sprites.generation,
+            last_rev: sprites.last_rev,
+            lent: sprites.lent,
+            rebuild_pending: sprites.rebuild_pending,
+        }
+    }
+
+    fn snapshot_row(snap: &Snapshot, entity: Entity) -> Option<u32> {
+        snap.row_of
+            .iter()
+            .find(|(bits, _)| *bits == entity.to_bits())
+            .map(|(_, row)| *row)
+    }
+
+    /// Run the structural refresh and then compare the resulting state with a
+    /// full `collect + rebuild_rows` pass over the same world.
+    fn refresh_and_compare_full(world: &mut EngineWorld) -> Snapshot {
+        let before = world.sprites().generation();
+        let refresh = world.refresh_sprites();
+        assert_eq!(refresh, Refresh::Structural(before + 1));
+        let state = snapshot(world.sprites());
+        let generation = world.sprites_rebuild();
+        assert_eq!(generation, state.generation);
+        assert_eq!(
+            snapshot(world.sprites()),
+            state,
+            "refresh state diverged from the full rebuild"
+        );
+        state
+    }
+
+    fn spawn_scene_sprite(
+        world: &mut EngineWorld,
+        x: f32,
+        y: f32,
+        serial: u64,
+        hidden: bool,
+    ) -> Entity {
+        let local = LocalTransform::from_translation(Vec2::new(x, y));
+        let meta = SceneNodeMeta {
+            source_id: serial as u32,
+            source_asset: AssetGuid::nil(),
+            local_id: serial as u32,
+            name: format!("node {serial}"),
+            order: serial as u32,
+            visible: !hidden,
+            locked: false,
+            hidden,
+        };
+        world
+            .world_mut()
+            .spawn((
+                local,
+                GlobalTransform::from_local(local),
+                Team(1),
+                RenderOrder::default(),
+                OrderSerial(serial),
+                VisibilityLayer::default(),
+                meta,
+            ))
+            .id()
+    }
+
+    #[test]
+    fn removal_fast_path_matches_full_rebuild_across_single_chain_and_partial_removals() {
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..8)
+            .map(|i| world.spawn_monster(i as f32 * 10.0, i as f32 * 5.0))
+            .collect();
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        let _ = world.tick(1.0 / 60.0);
+        let _ = world.tick(1.0 / 60.0);
+        let before = snapshot(world.sprites());
+        assert!(
+            before
+                .x
+                .iter()
+                .zip(before.prev_x.iter())
+                .any(|(x, prev)| x != prev),
+            "a steady tick leaves previous positions behind"
+        );
+        let flashed = entities[5];
+        let flashed_row = world.sprites().row_of(flashed).expect("row");
+        world.sprites_mut().set_flash(flashed_row, 0.75);
+
+        // Single removal.
+        world.world_mut().entity_mut(entities[2]).despawn();
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert_eq!(delta.added, 0);
+            assert!(delta.removed.contains(&entities[2]));
+        }
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 7);
+        assert!(snapshot_row(&fast, entities[2]).is_none());
+        let old_flashed_row = snapshot_row(&before, flashed).expect("old row");
+        let removed_old_row = snapshot_row(&before, entities[2]).expect("removed row");
+        let expected_flashed_row = if old_flashed_row > removed_old_row {
+            old_flashed_row - 1
+        } else {
+            old_flashed_row
+        };
+        assert_eq!(
+            snapshot_row(&fast, flashed),
+            Some(expected_flashed_row),
+            "surviving rows keep their old order"
+        );
+        assert_eq!(world.sprites().row_of(flashed), Some(expected_flashed_row));
+        assert!(
+            fast.flash.iter().all(|amount| *amount == 0.0),
+            "a structural refresh resets flash"
+        );
+        assert_eq!(
+            fast.prev_x, fast.x,
+            "a structural refresh starts with prev = current"
+        );
+        assert_eq!(fast.prev_y, fast.y);
+        assert_eq!(fast.render_index.len(), 7);
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert_eq!(delta.added, 0);
+            assert!(delta.removed.is_empty(), "the consumed delta is cleared");
+        }
+
+        // Chain: remove three consecutive rows.
+        let survivors = snapshot(world.sprites()).entity_of;
+        for entity in &survivors[1..4] {
+            world.world_mut().entity_mut(*entity).despawn();
+        }
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 4);
+        assert_eq!(fast.prev_x, fast.x);
+        assert_eq!(fast.prev_y, fast.y);
+        assert!(fast.flash.iter().all(|amount| *amount == 0.0));
+
+        // Partial: remove the first and last surviving rows.
+        let survivors = snapshot(world.sprites()).entity_of;
+        world
+            .world_mut()
+            .entity_mut(*survivors.first().expect("first row"))
+            .despawn();
+        world
+            .world_mut()
+            .entity_mut(*survivors.last().expect("last row"))
+            .despawn();
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 2);
+        assert_eq!(fast.prev_x, fast.x);
+        assert_eq!(fast.prev_y, fast.y);
+        assert!(fast.flash.iter().all(|amount| *amount == 0.0));
+    }
+
+    #[test]
+    fn removal_then_addition_takes_the_full_path_and_matches_rebuild() {
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..5)
+            .map(|i| world.spawn_monster(i as f32 * 10.0, 0.0))
+            .collect();
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        let old_order = snapshot(world.sprites()).entity_of;
+        world.world_mut().entity_mut(entities[1]).despawn();
+        let added = world.spawn_monster(200.0, 300.0);
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert!(delta.added > 0, "a spawn records an addition");
+            assert!(delta.removed.contains(&entities[1]));
+        }
+        let state = refresh_and_compare_full(&mut world);
+        assert_eq!(state.x.len(), 5);
+        let expected_survivors: Vec<Entity> = old_order
+            .iter()
+            .copied()
+            .filter(|entity| *entity != entities[1])
+            .collect();
+        assert_eq!(
+            state.entity_of[..4],
+            expected_survivors[..],
+            "surviving rows keep their old order"
+        );
+        assert_eq!(
+            state.entity_of[4], added,
+            "a new row appends after survivors"
+        );
+        assert!(world.sprites().row_of(entities[1]).is_none());
+        assert_eq!(world.sprites().row_of(added), Some(4));
+    }
+
+    #[test]
+    fn hidden_scene_nodes_match_full_rebuild_around_removals() {
+        let mut world = EngineWorld::new();
+        let visible = spawn_scene_sprite(&mut world, 10.0, 10.0, 1, false);
+        let hidden = spawn_scene_sprite(&mut world, 20.0, 20.0, 2, true);
+        let removable = spawn_scene_sprite(&mut world, 30.0, 30.0, 3, false);
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        assert_eq!(world.sprites().len(), 2);
+        assert!(world.sprites().row_of(hidden).is_none());
+
+        // A hidden scene node without a row does not block the fast path.
+        world.world_mut().entity_mut(removable).despawn();
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 1);
+        assert_eq!(snapshot_row(&fast, visible), Some(0));
+        assert!(snapshot_row(&fast, hidden).is_none());
+
+        // A row that became hidden without a structural rev forces the full
+        // path so the hidden row leaves like it does in a full rebuild.
+        let other = spawn_scene_sprite(&mut world, 40.0, 40.0, 4, false);
+        let _ = world.refresh_sprites();
+        assert_eq!(world.sprites().len(), 2);
+        world
+            .world_mut()
+            .get_mut::<SceneNodeMeta>(visible)
+            .expect("scene node meta")
+            .hidden = true;
+        world.world_mut().entity_mut(other).despawn();
+        let fast = refresh_and_compare_full(&mut world);
+        assert!(fast.x.is_empty(), "hidden and removed rows both leave");
+        assert!(world.sprites().row_of(visible).is_none());
+        assert!(world.sprites().row_of(other).is_none());
+    }
+
+    #[test]
+    fn empty_single_and_duplicate_removals_match_full_rebuild() {
+        let mut world = EngineWorld::new();
+        let plain = world.world_mut().spawn(LocalTransform::default()).id();
+        let refresh = world.refresh_sprites();
+        assert!(matches!(refresh, Refresh::Structural(_)));
+        assert!(world.sprites().is_empty());
+
+        // Empty row table with a removal delta falls back to the full path.
+        world.world_mut().entity_mut(plain).despawn();
+        let state = refresh_and_compare_full(&mut world);
+        assert!(state.x.is_empty());
+
+        // Single row removed to empty.
+        let single = world.spawn_monster(5.0, 6.0);
+        let _ = world.refresh_sprites();
+        assert_eq!(world.sprites().len(), 1);
+        world.world_mut().entity_mut(single).despawn();
+        let fast = refresh_and_compare_full(&mut world);
+        assert!(fast.x.is_empty());
+        assert!(fast.render_index.is_empty());
+        assert!(fast.row_of.is_empty());
+
+        // Duplicate removed ids remove the row once.
+        let kept = world.spawn_monster(10.0, 20.0);
+        let removed = world.spawn_monster(30.0, 40.0);
+        let _ = world.refresh_sprites();
+        assert_eq!(world.sprites().len(), 2);
+        world.world_mut().entity_mut(removed).despawn();
+        {
+            let mut delta = world.world_mut().resource_mut::<StructureDelta>();
+            delta.removed.push(removed);
+            delta.removed.push(removed);
+        }
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 1);
+        assert_eq!(snapshot_row(&fast, kept), Some(0));
+        assert!(snapshot_row(&fast, removed).is_none());
+    }
+
+    #[test]
+    fn removal_fast_path_applies_directly_on_a_bare_world() {
+        let mut world = World::new();
+        let mut sprites = SpriteSoa::default();
+        let mut entities = Vec::new();
+        for i in 0..4u64 {
+            let local = LocalTransform::from_translation(Vec2::new(i as f32 * 10.0, i as f32));
+            let entity = world
+                .spawn((
+                    local,
+                    GlobalTransform::from_local(local),
+                    Team(1),
+                    RenderOrder::default(),
+                    OrderSerial(i),
+                ))
+                .id();
+            entities.push(entity);
+        }
+        assert!(matches!(
+            sprites.refresh(&mut world, 1),
+            Refresh::Structural(1)
+        ));
+        assert_eq!(sprites.len(), 4);
+        world.entity_mut(entities[1]).despawn();
+        let delta = StructureDelta {
+            added: 0,
+            removed: vec![entities[1], entities[1]],
+        };
+        let applied = sprites.refresh_removed(&mut world, LAYER_MASK_ALL, None, Some(&delta));
+        assert!(applied, "a removal-only delta takes the fast path");
+        let fast = snapshot(&sprites);
+        assert_eq!(fast.x.len(), 3);
+        assert!(sprites.row_of(entities[1]).is_none());
+        assert_eq!(sprites.row_of(entities[0]), Some(0));
+        assert_eq!(sprites.row_of(entities[2]), Some(1));
+        assert_eq!(sprites.row_of(entities[3]), Some(2));
+        sprites.rebuild(&mut world);
+        assert_eq!(snapshot(&sprites), fast);
+    }
+
+    #[test]
+    fn missing_delta_resource_falls_back_to_the_full_path() {
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..3)
+            .map(|i| world.spawn_monster(i as f32 * 10.0, 0.0))
+            .collect();
+        let _ = world.refresh_sprites();
+        world.world_mut().remove_resource::<StructureDelta>();
+        world.world_mut().entity_mut(entities[0]).despawn();
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 2);
+        assert!(snapshot_row(&fast, entities[0]).is_none());
+    }
+
+    #[test]
+    fn removal_while_lent_waits_for_the_borrower_rebuild_and_keeps_the_delta() {
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..3)
+            .map(|i| world.spawn_monster(i as f32 * 10.0, 0.0))
+            .collect();
+        let _ = world.refresh_sprites();
+        let _buffers = world.sprites_mut().take_xy();
+        let removed = entities[1];
+        world.world_mut().entity_mut(removed).despawn();
+        let before = world.sprites().generation();
+        let refresh = world.refresh_sprites();
+        assert_eq!(refresh, Refresh::Structural(before + 1));
+        assert!(world.sprites().lent());
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert_eq!(delta.added, 0);
+            assert!(delta.removed.contains(&removed));
+        }
+        let generation = world.sprites_rebuild();
+        assert_eq!(generation, before + 1);
+        assert!(!world.sprites().lent());
+        assert_eq!(world.sprites().len(), 2);
+        assert!(world.sprites().row_of(removed).is_none());
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert_eq!(delta.added, 0);
+            assert!(
+                delta.removed.is_empty(),
+                "the full rebuild consumes the delta"
+            );
+        }
+        let state = snapshot(world.sprites());
+        let _ = world.sprites_rebuild();
+        assert_eq!(snapshot(world.sprites()), state);
+    }
+
+    #[test]
+    fn removal_fast_path_matches_full_rebuild_on_a_large_mixed_removal_set() {
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..512)
+            .map(|i| world.spawn_monster(i as f32 * 3.0, (i % 17) as f32 * 5.0))
+            .collect();
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        let _ = world.tick(1.0 / 60.0);
+        let order = snapshot(world.sprites()).entity_of;
+        let mut remove_indices = vec![0usize, 1, 2, 100, 255, 256, 511];
+        remove_indices.extend((10..500).step_by(17));
+        remove_indices.sort_unstable();
+        remove_indices.dedup();
+        for &index in &remove_indices {
+            world.world_mut().entity_mut(entities[index]).despawn();
+        }
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 512 - remove_indices.len());
+        assert_eq!(fast.prev_x, fast.x);
+        assert_eq!(fast.prev_y, fast.y);
+        assert!(fast.flash.iter().all(|amount| *amount == 0.0));
+        assert_eq!(fast.row_of.len(), fast.entity_of.len());
+        for (row, &entity) in fast.entity_of.iter().enumerate() {
+            assert_eq!(snapshot_row(&fast, entity), Some(row as u32));
+        }
+        for &index in &remove_indices {
+            assert!(snapshot_row(&fast, entities[index]).is_none());
+            assert!(snapshot_row(&fast, order[index]).is_none());
+        }
     }
 }
