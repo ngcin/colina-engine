@@ -153,19 +153,25 @@ pub struct SwarmMeters {
     pub dropped: u64,
 }
 
+/// Sentinel profile slot for rows whose profile serial did not resolve.
+const UNRESOLVED_PROFILE: u32 = u32::MAX;
+
 /// One live usable member of the current tick, in canonical row order.
 #[derive(Clone, Copy, Debug)]
 struct SwarmRow {
     entity: Entity,
     serial: u64,
+    profile_serial: u64,
     x: f32,
     y: f32,
-    team: u8,
-    profile_serial: u64,
-    /// Resolved, validated profile; `None` means unresolved (skip own behaviour).
-    profile: Option<SwarmProfile>,
+    /// Resolved profile separation radius; `0.0` when unresolved.
+    separation: f32,
     hp: f32,
+    /// Index into the tick's sorted `profiles` table, or `UNRESOLVED_PROFILE`
+    /// when the profile serial did not resolve.
+    profile_slot: u32,
     cooldown: u16,
+    team: u8,
 }
 
 /// Position sum of one team, accumulated in canonical row order.
@@ -174,6 +180,17 @@ struct TeamSum {
     sum_x: f32,
     sum_y: f32,
     count: u32,
+}
+
+/// Per-team cell bounds and row count collected during the grid discovery
+/// pass, aligned with the sorted team table.
+#[derive(Clone, Copy, Debug, Default)]
+struct TeamBox {
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    rows: u64,
 }
 
 /// Integer hash for cell-key lookups: FxHash-style word folding with a
@@ -360,6 +377,11 @@ pub struct SwarmScratch {
     order: Vec<(u64, u32)>,
     /// Reusable radix-sort scratch paired with `order` and `dead`.
     sort_buffer: Vec<(u64, u32)>,
+    /// Reusable serial-count table for the counting-sort row ordering path.
+    serial_counts: Vec<u32>,
+    /// Reusable row scatter buffer swapped with `rows` on the counting-sort
+    /// path; contents are overwritten before use and kept across ticks.
+    row_buffer: Vec<SwarmRow>,
     /// Reusable target-position buffer for in-place row-table cycle swaps.
     row_positions: Vec<u32>,
     /// Reusable `(serial, entity index)` buffer for phase-five reaping.
@@ -369,6 +391,8 @@ pub struct SwarmScratch {
     /// Per-team position sums accumulated in canonical row order, kept sorted
     /// by ascending team value.
     teams: Vec<(u8, TeamSum)>,
+    /// Per-team bounding boxes paired with `teams` during grid building.
+    team_boxes: Vec<TeamBox>,
 }
 
 impl SwarmScratch {
@@ -393,10 +417,12 @@ impl SwarmScratch {
         self.separation_coords.clear();
         self.order.clear();
         self.sort_buffer.clear();
+        self.serial_counts.clear();
         self.row_positions.clear();
         self.dead.clear();
         self.dead_entities.clear();
         self.teams.clear();
+        self.team_boxes.clear();
     }
 }
 
@@ -466,8 +492,11 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
         separation_coords,
         order,
         sort_buffer,
+        serial_counts,
+        row_buffer,
         row_positions,
         teams,
+        team_boxes,
         ..
     } = scratch;
 
@@ -488,7 +517,10 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
     {
         for (entity, serial, member, team, global) in query.iter_manual(world) {
             if member.hp > 0.0 {
-                let profile = profile_of(profiles, member.profile);
+                let profile_slot = profile_of(profiles, member.profile);
+                let separation = profile_slot
+                    .map(|slot| profiles[slot as usize].1.separation)
+                    .unwrap_or(0.0);
                 let mut usable = false;
                 if let (Some(team), Some(global)) = (team, global) {
                     let center = global.translation();
@@ -496,54 +528,48 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
                         rows.push(SwarmRow {
                             entity,
                             serial: serial.0,
+                            profile_serial: member.profile,
                             x: center.x,
                             y: center.y,
-                            team: team.0,
-                            profile_serial: member.profile,
-                            profile,
+                            separation,
                             hp: member.hp,
+                            profile_slot: profile_slot.unwrap_or(UNRESOLVED_PROFILE),
                             cooldown: member.cooldown,
+                            team: team.0,
                         });
                         usable = true;
                     }
                 }
-                if !usable && profile.is_none() {
+                if !usable && profile_slot.is_none() {
                     unusable_unresolved = unusable_unresolved.saturating_add(1);
                 }
             }
         }
     }
-    order_rows_by_serial(rows, order, row_positions, sort_buffer);
+    order_rows_by_serial(
+        rows,
+        order,
+        row_positions,
+        sort_buffer,
+        serial_counts,
+        row_buffer,
+    );
 
     // Grids: flat chase grids plus the coarse separation density grid when
     // every bounding box fits its cell budget, otherwise the hash grids with
-    // exact separation. All keep their buffers across ticks.
-    let separation_edge = max_separation(rows);
-    let use_flat = build_grids(
+    // exact separation. Team sums accumulate in the same discovery pass. All
+    // keep their buffers across ticks.
+    let (separation_edge, use_flat) = build_grids(
         rows,
-        separation_edge,
         chase,
         separation,
         chase_coords,
         separation_coords,
         chase_fallback,
         separation_fallback,
+        teams,
+        team_boxes,
     );
-
-    // Per-team position sums for the no-target centroid, in canonical order.
-    for row in rows.iter() {
-        let slot = match teams.binary_search_by_key(&row.team, |(team, _)| *team) {
-            Ok(slot) => slot,
-            Err(slot) => {
-                teams.insert(slot, (row.team, TeamSum::default()));
-                slot
-            }
-        };
-        let sum = &mut teams[slot].1;
-        sum.sum_x += row.x;
-        sum.sum_y += row.y;
-        sum.count = sum.count.saturating_add(1);
-    }
 
     TickSnapshot {
         separation_edge,
@@ -568,6 +594,7 @@ fn run_phase(
         separation_fallback,
         separation_neighbors,
         rows,
+        profiles,
         chase_coords,
         separation_coords,
         teams,
@@ -584,9 +611,10 @@ fn run_phase(
             continue;
         }
         let row = rows[i];
-        let Some(profile) = row.profile else {
+        if row.profile_slot == UNRESOLVED_PROFILE {
             continue;
-        };
+        }
+        let profile = profiles[row.profile_slot as usize].1;
         let (best_target, chase_tests) = if use_flat {
             chase_target(
                 ChaseGrids::Flat(chase),
@@ -737,7 +765,7 @@ fn update_meters(
     for row in scratch.rows.iter() {
         if row.hp > 0.0 {
             live = live.saturating_add(1);
-            if row.profile.is_none() {
+            if row.profile_slot == UNRESOLVED_PROFILE {
                 unresolved = unresolved.saturating_add(1);
             }
         }
@@ -982,12 +1010,12 @@ fn collect_profiles(world: &World, profiles: &mut Vec<(u64, SwarmProfile)>) {
     profiles.sort_unstable_by_key(|(serial, _)| *serial);
 }
 
-/// Resolve one profile serial from the sorted per-tick table.
-fn profile_of(profiles: &[(u64, SwarmProfile)], serial: u64) -> Option<SwarmProfile> {
+/// Resolve one profile serial to its slot in the sorted per-tick table.
+fn profile_of(profiles: &[(u64, SwarmProfile)], serial: u64) -> Option<u32> {
     profiles
         .binary_search_by_key(&serial, |(key, _)| *key)
         .ok()
-        .map(|index| profiles[index].1)
+        .map(|index| index as u32)
 }
 
 /// Keyed member row used by both recycle paths.
@@ -1077,133 +1105,244 @@ fn cell_radius(radius: f32) -> i64 {
     cells
 }
 
-/// Largest active separation radius for this tick: the largest `separation`
-/// among rows with a resolved profile, raised to `MIN_SEPARATION_EDGE` when
-/// any separation is active, or `0` when separation is off for every row.
-fn max_separation(rows: &[SwarmRow]) -> f32 {
-    let mut edge = 0.0f32;
-    for row in rows {
-        if let Some(profile) = row.profile {
-            if profile.separation > edge {
-                edge = profile.separation;
-            }
-        }
-    }
-    if edge > 0.0 {
-        edge.max(MIN_SEPARATION_EDGE)
-    } else {
-        0.0
-    }
+/// Whether `row` takes part in separation: a resolved profile with a positive
+/// radius. Unresolved rows and zero-radius rows neither contribute nor feel a
+/// push.
+fn separation_active(row: &SwarmRow) -> bool {
+    row.separation > 0.0
 }
 
-/// Compute the per-row cell coordinates once per tick for the flat grids. The
-/// coarse separation grid edge is the tick's largest separation raised to
-/// [`MIN_COARSE_SEPARATION_CELL`].
-fn cache_coords(
+/// Build this tick's grids, team table and team sums in three canonical-order
+/// passes: one discovery pass for teams, chase bounding boxes, separation
+/// bounds and the largest separation radius; one pass for separation
+/// coordinates, flat cell counts and density accumulation; and one pass
+/// writing the flat entries. Returns the tick's separation edge and whether
+/// the dense flat grids fit their cell budgets. When any team grid or the
+/// separation grid is over budget, fills the hash chase and exact separation
+/// grids and returns `false` for the whole tick.
+#[allow(clippy::too_many_arguments)]
+fn build_grids(
     rows: &[SwarmRow],
-    separation_edge: f32,
+    chase: &mut Vec<(u8, FlatGrid)>,
+    separation: &mut DensityGrid,
     chase_coords: &mut Vec<(i64, i64)>,
     separation_coords: &mut Vec<(i64, i64)>,
-) {
+    chase_fallback: &mut Vec<(u8, CellMap<BucketEntry>)>,
+    separation_fallback: &mut CellMap<BucketEntry>,
+    teams: &mut Vec<(u8, TeamSum)>,
+    team_boxes: &mut Vec<TeamBox>,
+) -> (f32, bool) {
     chase_coords.clear();
-    let mut index = 0usize;
-    while index < rows.len() {
-        let row = &rows[index];
-        chase_coords.push((cell_coord(row.x), cell_coord(row.y)));
-        index += 1;
-    }
     separation_coords.clear();
-    if separation_edge > 0.0 {
-        let coarse_edge = separation_edge.max(MIN_COARSE_SEPARATION_CELL);
-        let mut index = 0usize;
-        while index < rows.len() {
-            let row = &rows[index];
-            separation_coords.push((
-                separation_coord(row.x, coarse_edge),
-                separation_coord(row.y, coarse_edge),
-            ));
-            index += 1;
-        }
+    teams.clear();
+    team_boxes.clear();
+    for (_, grid) in chase.iter_mut() {
+        grid.clear();
     }
-}
+    separation.clear();
 
-/// Fill one flat grid from the rows matching `team` (all rows when `None`),
-/// using coordinates cached once for the tick. Returns `false` when the
-/// bounding box exceeds `4096 + 64 * rows_in_grid` cells, asking for the hash
-/// fallback for the whole tick.
-fn fill_flat_grid(
-    rows: &[SwarmRow],
-    coords: &[(i64, i64)],
-    team: Option<u8>,
-    grid: &mut FlatGrid,
-) -> bool {
-    grid.clear();
-    let mut row_count = 0u64;
-    let mut min_x = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut min_y = i64::MAX;
-    let mut max_y = i64::MIN;
-    for (index, row) in rows.iter().enumerate() {
-        if let Some(value) = team {
-            if row.team != value {
-                continue;
+    // Pass 1, canonical row order: discover the sorted team table and its
+    // chase bounding boxes, accumulate team position sums, cache chase
+    // coordinates, find the tick's largest separation and the raw bounding
+    // box of the separation-contributing rows.
+    let mut max_sep = 0.0f32;
+    let mut sep_rows = 0u64;
+    let mut sep_min_x = f32::INFINITY;
+    let mut sep_max_x = f32::NEG_INFINITY;
+    let mut sep_min_y = f32::INFINITY;
+    let mut sep_max_y = f32::NEG_INFINITY;
+    for row in rows.iter() {
+        let cx = cell_coord(row.x);
+        let cy = cell_coord(row.y);
+        chase_coords.push((cx, cy));
+        let slot = match teams.binary_search_by_key(&row.team, |(team, _)| *team) {
+            Ok(slot) => {
+                let bounds = &mut team_boxes[slot];
+                bounds.min_x = bounds.min_x.min(cx);
+                bounds.max_x = bounds.max_x.max(cx);
+                bounds.min_y = bounds.min_y.min(cy);
+                bounds.max_y = bounds.max_y.max(cy);
+                bounds.rows += 1;
+                slot
+            }
+            Err(slot) => {
+                teams.insert(slot, (row.team, TeamSum::default()));
+                team_boxes.insert(
+                    slot,
+                    TeamBox {
+                        min_x: cx,
+                        max_x: cx,
+                        min_y: cy,
+                        max_y: cy,
+                        rows: 1,
+                    },
+                );
+                slot
+            }
+        };
+        let sum = &mut teams[slot].1;
+        sum.sum_x += row.x;
+        sum.sum_y += row.y;
+        sum.count = sum.count.saturating_add(1);
+        if row.separation > max_sep {
+            max_sep = row.separation;
+        }
+        if separation_active(row) {
+            sep_rows += 1;
+            sep_min_x = sep_min_x.min(row.x);
+            sep_max_x = sep_max_x.max(row.x);
+            sep_min_y = sep_min_y.min(row.y);
+            sep_max_y = sep_max_y.max(row.y);
+        }
+    }
+    let separation_edge = if max_sep > 0.0 {
+        max_sep.max(MIN_SEPARATION_EDGE)
+    } else {
+        0.0
+    };
+
+    // Ensure each discovered team has a sorted flat grid slot; stale team
+    // entries stay in the vector with cleared grids, as before.
+    for (team, _) in teams.iter() {
+        if let Err(index) = chase.binary_search_by_key(team, |(entry, _)| *entry) {
+            chase.insert(index, (*team, FlatGrid::default()));
+        }
+    }
+    let mut grid_slots = [usize::MAX; 256];
+    for (team, _) in teams.iter() {
+        if let Ok(index) = chase.binary_search_by_key(team, |(entry, _)| *entry) {
+            grid_slots[*team as usize] = index;
+        }
+    }
+
+    // Check every team's bounding-box budget and derive the separation grid's
+    // bounds from the active rows' raw bounding box mapped through the same
+    // monotone cell-coordinate function.
+    let mut fits = true;
+    for bounds in team_boxes.iter() {
+        let width = (bounds.max_x - bounds.min_x + 1) as u64;
+        let height = (bounds.max_y - bounds.min_y + 1) as u64;
+        let cells = width.saturating_mul(height);
+        if cells > 4096u64 + 64u64 * bounds.rows {
+            fits = false;
+            break;
+        }
+    }
+    let coarse_edge = separation_edge.max(MIN_COARSE_SEPARATION_CELL);
+    let mut separation_bounds = None;
+    if separation_edge > 0.0 && sep_rows > 0 {
+        let min_x = separation_coord(sep_min_x, coarse_edge);
+        let max_x = separation_coord(sep_max_x, coarse_edge);
+        let min_y = separation_coord(sep_min_y, coarse_edge);
+        let max_y = separation_coord(sep_max_y, coarse_edge);
+        let width = (max_x - min_x + 1) as u64;
+        let height = (max_y - min_y + 1) as u64;
+        let cells = width.saturating_mul(height);
+        if cells > 4096u64 + 64u64 * sep_rows {
+            fits = false;
+        } else {
+            separation_bounds = Some((
+                min_x,
+                min_y,
+                width as usize,
+                height as usize,
+                cells as usize,
+            ));
+        }
+    }
+    if !fits {
+        if separation_edge > 0.0 {
+            for row in rows.iter() {
+                separation_coords.push((
+                    separation_coord(row.x, coarse_edge),
+                    separation_coord(row.y, coarse_edge),
+                ));
             }
         }
-        let (cx, cy) = coords[index];
-        row_count += 1;
-        min_x = min_x.min(cx);
-        max_x = max_x.max(cx);
-        min_y = min_y.min(cy);
-        max_y = max_y.max(cy);
-    }
-    if row_count == 0 {
-        return true;
-    }
-    let width = (max_x - min_x + 1) as u64;
-    let height = (max_y - min_y + 1) as u64;
-    let cells = width.saturating_mul(height);
-    let limit = 4096u64 + 64u64 * row_count;
-    if cells > limit {
-        return false;
-    }
-    let w = width as usize;
-    let h = height as usize;
-    grid.x0 = min_x;
-    grid.y0 = min_y;
-    grid.w = w;
-    grid.h = h;
-    grid.starts.resize(cells as usize + 1, 0);
-    for (index, row) in rows.iter().enumerate() {
-        if let Some(value) = team {
-            if row.team != value {
-                continue;
+        // Preserve the original fallback side effects: every fitting flat team
+        // grid is still filled while over-budget grids and the separation grid
+        // stay cleared, then the exact hash grids take over for the tick.
+        for (slot, (team, _)) in teams.iter().enumerate() {
+            let bounds = team_boxes[slot];
+            let width = (bounds.max_x - bounds.min_x + 1) as u64;
+            let height = (bounds.max_y - bounds.min_y + 1) as u64;
+            let cells = width.saturating_mul(height);
+            if cells <= 4096u64 + 64u64 * bounds.rows {
+                let grid = &mut chase[grid_slots[*team as usize]].1;
+                fill_fitting_flat_grid(rows, chase_coords, *team, bounds, grid);
             }
         }
-        let (cx, cy) = coords[index];
-        let cell = (cy - min_y) as usize * w + (cx - min_x) as usize;
+        separation.clear();
+        fill_grids(rows, chase_fallback, separation_fallback, separation_edge);
+        return (separation_edge, false);
+    }
+
+    // Reserve every flat grid and the density grid for this tick.
+    for (slot, (team, _)) in teams.iter().enumerate() {
+        let bounds = team_boxes[slot];
+        let width = (bounds.max_x - bounds.min_x + 1) as u64;
+        let height = (bounds.max_y - bounds.min_y + 1) as u64;
+        let cells = width.saturating_mul(height) as usize;
+        let grid = &mut chase[grid_slots[*team as usize]].1;
+        grid.x0 = bounds.min_x;
+        grid.y0 = bounds.min_y;
+        grid.w = width as usize;
+        grid.h = height as usize;
+        grid.starts.resize(cells + 1, 0);
+    }
+    if let Some((x0, y0, w, h, cells)) = separation_bounds {
+        separation.x0 = x0;
+        separation.y0 = y0;
+        separation.w = w;
+        separation.h = h;
+        separation.cells.resize(cells, DensityCell::default());
+    }
+
+    // Pass 2, canonical row order: count each row into its team's flat cell,
+    // cache separation coordinates and accumulate the coarse density cells.
+    for (index, row) in rows.iter().enumerate() {
+        let (cx, cy) = chase_coords[index];
+        let grid = &mut chase[grid_slots[row.team as usize]].1;
+        let cell = (cy - grid.y0) as usize * grid.w + (cx - grid.x0) as usize;
         grid.starts[cell + 1] += 1;
-    }
-    for cell in 0..cells as usize {
-        grid.starts[cell + 1] += grid.starts[cell];
-    }
-    grid.cursor
-        .extend_from_slice(&grid.starts[..cells as usize]);
-    grid.entries.resize(
-        row_count as usize,
-        BucketEntry {
-            x: 0.0,
-            y: 0.0,
-            row: 0,
-        },
-    );
-    for (index, row) in rows.iter().enumerate() {
-        if let Some(value) = team {
-            if row.team != value {
-                continue;
+        if separation_edge > 0.0 {
+            let sx = separation_coord(row.x, coarse_edge);
+            let sy = separation_coord(row.y, coarse_edge);
+            separation_coords.push((sx, sy));
+            if separation_active(row) {
+                let cell = &mut separation.cells
+                    [(sy - separation.y0) as usize * separation.w + (sx - separation.x0) as usize];
+                cell.count = cell.count.saturating_add(1);
+                cell.sum_x += row.x;
+                cell.sum_y += row.y;
             }
         }
-        let (cx, cy) = coords[index];
-        let cell = (cy - min_y) as usize * w + (cx - min_x) as usize;
+    }
+
+    // Per-team prefix sums and cursor/entry sizing.
+    for (slot, (team, _)) in teams.iter().enumerate() {
+        let grid = &mut chase[grid_slots[*team as usize]].1;
+        let cells = grid.w * grid.h;
+        for cell in 0..cells {
+            grid.starts[cell + 1] += grid.starts[cell];
+        }
+        grid.cursor.extend_from_slice(&grid.starts[..cells]);
+        let row_count = team_boxes[slot].rows as usize;
+        grid.entries.resize(
+            row_count,
+            BucketEntry {
+                x: 0.0,
+                y: 0.0,
+                row: 0,
+            },
+        );
+    }
+
+    // Pass 3, canonical row order: write the bucket entries.
+    for (index, row) in rows.iter().enumerate() {
+        let (cx, cy) = chase_coords[index];
+        let grid = &mut chase[grid_slots[row.team as usize]].1;
+        let cell = (cy - grid.y0) as usize * grid.w + (cx - grid.x0) as usize;
         let slot = grid.cursor[cell] as usize;
         grid.cursor[cell] += 1;
         grid.entries[slot] = BucketEntry {
@@ -1212,125 +1351,62 @@ fn fill_flat_grid(
             row: index as u32,
         };
     }
-    true
+    (separation_edge, true)
 }
 
-/// Whether `row` takes part in separation: a resolved profile with a positive
-/// radius. Unresolved rows and zero-radius rows neither contribute nor feel a
-/// push.
-fn separation_active(row: &SwarmRow) -> bool {
-    row.profile.is_some_and(|profile| profile.separation > 0.0)
-}
-
-/// Fill the coarse separation density grid from the contributing rows,
-/// accumulating counts and position sums in canonical row order. Returns
-/// `false` when the bounding box exceeds `4096 + 64 * contributing_rows`
-/// cells, asking for the exact hash fallback for the whole tick.
-fn fill_density_grid(rows: &[SwarmRow], coords: &[(i64, i64)], grid: &mut DensityGrid) -> bool {
-    grid.clear();
-    let mut row_count = 0u64;
-    let mut min_x = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut min_y = i64::MAX;
-    let mut max_y = i64::MIN;
-    for (index, row) in rows.iter().enumerate() {
-        if !separation_active(row) {
-            continue;
-        }
-        let (cx, cy) = coords[index];
-        row_count += 1;
-        min_x = min_x.min(cx);
-        max_x = max_x.max(cx);
-        min_y = min_y.min(cy);
-        max_y = max_y.max(cy);
-    }
-    if row_count == 0 {
-        return true;
-    }
-    let width = (max_x - min_x + 1) as u64;
-    let height = (max_y - min_y + 1) as u64;
+/// Fill one in-budget flat grid on the fallback path from the tick's cached
+/// chase coordinates and precomputed team bounds.
+fn fill_fitting_flat_grid(
+    rows: &[SwarmRow],
+    coords: &[(i64, i64)],
+    team: u8,
+    bounds: TeamBox,
+    grid: &mut FlatGrid,
+) {
+    let width = (bounds.max_x - bounds.min_x + 1) as u64;
+    let height = (bounds.max_y - bounds.min_y + 1) as u64;
     let cells = width.saturating_mul(height);
-    let limit = 4096u64 + 64u64 * row_count;
-    if cells > limit {
-        return false;
-    }
     let w = width as usize;
     let h = height as usize;
-    grid.x0 = min_x;
-    grid.y0 = min_y;
+    grid.x0 = bounds.min_x;
+    grid.y0 = bounds.min_y;
     grid.w = w;
     grid.h = h;
-    grid.cells.resize(cells as usize, DensityCell::default());
+    grid.starts.resize(cells as usize + 1, 0);
     for (index, row) in rows.iter().enumerate() {
-        if !separation_active(row) {
+        if row.team != team {
             continue;
         }
         let (cx, cy) = coords[index];
-        let cell = &mut grid.cells[(cy - min_y) as usize * w + (cx - min_x) as usize];
-        cell.count = cell.count.saturating_add(1);
-        cell.sum_x += row.x;
-        cell.sum_y += row.y;
+        let cell = (cy - bounds.min_y) as usize * w + (cx - bounds.min_x) as usize;
+        grid.starts[cell + 1] += 1;
     }
-    true
-}
-
-/// Build the flat chase grids and the coarse separation grid for one tick,
-/// keeping the grids' buffers across ticks. Returns `false` when any grid's
-/// bounding box exceeds its cell budget, asking for the exact hash fallback
-/// for the whole tick.
-fn build_flat_grids(
-    rows: &[SwarmRow],
-    chase_coords: &[(i64, i64)],
-    separation_coords: &[(i64, i64)],
-    separation_edge: f32,
-    chase: &mut Vec<(u8, FlatGrid)>,
-    separation: &mut DensityGrid,
-) -> bool {
-    for row in rows {
-        match chase.binary_search_by_key(&row.team, |(team, _)| *team) {
-            Ok(_) => {}
-            Err(slot) => chase.insert(slot, (row.team, FlatGrid::default())),
+    for cell in 0..cells as usize {
+        grid.starts[cell + 1] += grid.starts[cell];
+    }
+    grid.cursor
+        .extend_from_slice(&grid.starts[..cells as usize]);
+    grid.entries.resize(
+        bounds.rows as usize,
+        BucketEntry {
+            x: 0.0,
+            y: 0.0,
+            row: 0,
+        },
+    );
+    for (index, row) in rows.iter().enumerate() {
+        if row.team != team {
+            continue;
         }
-    }
-    let mut fits = true;
-    for (team, grid) in chase.iter_mut() {
-        fits &= fill_flat_grid(rows, chase_coords, Some(*team), grid);
-    }
-    if fits && separation_edge > 0.0 {
-        fits = fill_density_grid(rows, separation_coords, separation);
-    } else {
-        separation.clear();
-    }
-    fits
-}
-
-/// Build this tick's grids: dense flat chase grids plus the coarse separation
-/// density grid when every bounding box fits its cell budget, otherwise fill
-/// the hash chase and exact separation grids and return `false`.
-#[allow(clippy::too_many_arguments)]
-fn build_grids(
-    rows: &[SwarmRow],
-    separation_edge: f32,
-    chase: &mut Vec<(u8, FlatGrid)>,
-    separation: &mut DensityGrid,
-    chase_coords: &mut Vec<(i64, i64)>,
-    separation_coords: &mut Vec<(i64, i64)>,
-    chase_fallback: &mut Vec<(u8, CellMap<BucketEntry>)>,
-    separation_fallback: &mut CellMap<BucketEntry>,
-) -> bool {
-    cache_coords(rows, separation_edge, chase_coords, separation_coords);
-    if build_flat_grids(
-        rows,
-        chase_coords,
-        separation_coords,
-        separation_edge,
-        chase,
-        separation,
-    ) {
-        true
-    } else {
-        fill_grids(rows, chase_fallback, separation_fallback, separation_edge);
-        false
+        let (cx, cy) = coords[index];
+        let cell = (cy - bounds.min_y) as usize * w + (cx - bounds.min_x) as usize;
+        let slot = grid.cursor[cell] as usize;
+        grid.cursor[cell] += 1;
+        grid.entries[slot] = BucketEntry {
+            x: row.x,
+            y: row.y,
+            row: index as u32,
+        };
     }
 }
 
@@ -1663,10 +1739,7 @@ fn separation_push_coarse(
     row: &SwarmRow,
     center: (i64, i64),
 ) -> ((f32, f32), u64) {
-    let Some(profile) = row.profile else {
-        return ((0.0, 0.0), 0);
-    };
-    let radius = profile.separation;
+    let radius = row.separation;
     if radius <= 0.0 {
         return ((0.0, 0.0), 0);
     }
@@ -1889,11 +1962,21 @@ fn sort_pairs_by_serial(pairs: &mut [(u64, u32)], buffer: &mut Vec<(u64, u32)>) 
     }
 }
 
-/// Order the canonical member rows by serial in place. A stable sort of
-/// `(serial, index)` gives each incoming row its destination position; rows
-/// then move to their destinations in cycles with swaps, so only out-of-place
-/// rows are touched and equal serials keep their incoming order.
-fn order_rows_by_serial(
+/// Move rows to the destinations described by `positions` (one destination
+/// per incoming source index) using in-place cycle swaps.
+fn permute_rows_by_positions(rows: &mut [SwarmRow], positions: &mut [u32]) {
+    for start in 0..rows.len() {
+        while positions[start] as usize != start {
+            let target = positions[start] as usize;
+            rows.swap(start, target);
+            positions.swap(start, target);
+        }
+    }
+}
+
+/// Radix-sort ordering path: stable sort of `(serial, index)` gives each
+/// incoming row its destination position, then rows move in cycle swaps.
+fn order_rows_by_serial_radix(
     rows: &mut [SwarmRow],
     order: &mut Vec<(u64, u32)>,
     positions: &mut Vec<u32>,
@@ -1909,13 +1992,83 @@ fn order_rows_by_serial(
     for (position, &(_, source)) in order.iter().enumerate() {
         positions[source as usize] = position as u32;
     }
-    for start in 0..rows.len() {
-        while positions[start] as usize != start {
-            let target = positions[start] as usize;
-            rows.swap(start, target);
-            positions.swap(start, target);
+    permute_rows_by_positions(rows, positions);
+}
+
+/// Empty placeholder for growing the reusable scatter buffer; every slot is
+/// overwritten before the buffer is swapped into `rows`.
+fn placeholder_row() -> SwarmRow {
+    SwarmRow {
+        entity: Entity::PLACEHOLDER,
+        serial: 0,
+        profile_serial: 0,
+        x: 0.0,
+        y: 0.0,
+        separation: 0.0,
+        hp: 0.0,
+        profile_slot: UNRESOLVED_PROFILE,
+        cooldown: 0,
+        team: 0,
+    }
+}
+
+/// Order the canonical member rows by serial in place. When the serial range
+/// fits `usize` and stays within `4 * rows + 4096` slots, a stable counting
+/// sort scatters rows directly into the reusable row buffer and swaps the
+/// buffers, keeping equal serials in incoming order; otherwise the radix path
+/// runs with in-place cycle swaps. `counts` is the reusable serial-count table
+/// kept in the scratch.
+fn order_rows_by_serial(
+    rows: &mut Vec<SwarmRow>,
+    order: &mut Vec<(u64, u32)>,
+    positions: &mut Vec<u32>,
+    sort_buffer: &mut Vec<(u64, u32)>,
+    counts: &mut Vec<u32>,
+    row_buffer: &mut Vec<SwarmRow>,
+) {
+    counts.clear();
+    let n = rows.len();
+    if n > 1 {
+        let mut min = rows[0].serial;
+        let mut max = min;
+        for row in rows[1..].iter() {
+            let serial = row.serial;
+            if serial < min {
+                min = serial;
+            }
+            if serial > max {
+                max = serial;
+            }
+        }
+        let range = max
+            .checked_sub(min)
+            .and_then(|span| span.checked_add(1))
+            .and_then(|range| usize::try_from(range).ok());
+        if let Some(range) =
+            range.filter(|range| *range <= n.saturating_mul(4).saturating_add(4096))
+        {
+            counts.resize(range, 0);
+            for row in rows.iter() {
+                counts[(row.serial - min) as usize] += 1;
+            }
+            let mut sum = 0u32;
+            for count in counts.iter_mut() {
+                let current = *count;
+                *count = sum;
+                sum += current;
+            }
+            row_buffer.resize(n, placeholder_row());
+            for row in rows.iter() {
+                let slot = (row.serial - min) as usize;
+                let dest = counts[slot];
+                counts[slot] = dest + 1;
+                row_buffer[dest as usize] = *row;
+            }
+            std::mem::swap(rows, row_buffer);
+            return;
         }
     }
+    order_rows_by_serial_radix(rows.as_mut_slice(), order, positions, sort_buffer);
 }
 
 /// Summed position and count of every team other than `own_team`, walking the
@@ -2082,34 +2235,52 @@ mod tests {
     }
 
     fn test_row(serial: u64, team: u8, x: f32, y: f32, profile: Option<SwarmProfile>) -> SwarmRow {
-        let entity = Entity::try_from_bits(serial + 1).expect("index-only entity bits are valid");
+        let entity = Entity::try_from_bits(serial.wrapping_add(1).max(1))
+            .expect("index-only entity bits are valid");
+        let (profile_slot, separation) = match profile {
+            Some(profile) => (0, profile.separation),
+            None => (UNRESOLVED_PROFILE, 0.0),
+        };
         SwarmRow {
             entity,
             serial,
+            profile_serial: 1,
             x,
             y,
-            team,
-            profile_serial: 1,
-            profile,
+            separation,
             hp: 10.0,
+            profile_slot,
             cooldown: 0,
+            team,
         }
+    }
+
+    #[test]
+    fn swarm_row_stays_at_or_below_forty_eight_bytes() {
+        let size = std::mem::size_of::<SwarmRow>();
+        assert!(size <= 48, "SwarmRow is {size} bytes, expected at most 48");
+    }
+
+    fn row_signature(rows: &[SwarmRow]) -> Vec<(u64, f32, f32, u8)> {
+        rows.iter()
+            .map(|row| (row.serial, row.x, row.y, row.team))
+            .collect()
     }
 
     fn build_scratch(rows: &mut [SwarmRow]) -> (SwarmScratch, f32) {
         rows.sort_unstable_by_key(|row| row.serial);
         let mut scratch = SwarmScratch::default();
         scratch.begin_tick();
-        let edge = max_separation(rows);
-        let flat = build_grids(
+        let (edge, flat) = build_grids(
             rows,
-            edge,
             &mut scratch.chase,
             &mut scratch.separation,
             &mut scratch.chase_coords,
             &mut scratch.separation_coords,
             &mut scratch.chase_fallback,
             &mut scratch.separation_fallback,
+            &mut scratch.teams,
+            &mut scratch.team_boxes,
         );
         assert!(flat, "the test fixture fits the flat grids");
         fill_grids(
@@ -2123,7 +2294,7 @@ mod tests {
 
     #[test]
     fn queries_match_brute_force_on_a_crowded_field() {
-        let mut rows = Vec::with_capacity(600);
+        let mut fixtures = Vec::with_capacity(600);
         let profile_cycle = [
             test_profile(148.0, 16.0),
             test_profile(256.0, 20.0),
@@ -2144,15 +2315,20 @@ mod tests {
             } else {
                 Some(profile_cycle[(i % 3) as usize])
             };
-            rows.push(test_row(serial, team, x, y, profile));
+            fixtures.push((serial, team, x, y, profile));
         }
+        fixtures.sort_by_key(|fixture| fixture.0);
+        let mut rows: Vec<SwarmRow> = fixtures
+            .iter()
+            .map(|&(serial, team, x, y, profile)| test_row(serial, team, x, y, profile))
+            .collect();
         let (scratch, edge) = build_scratch(&mut rows);
         let mut neighbors = Vec::new();
         let mut targets_found = 0u32;
         let mut pushes_found = 0u32;
         for i in 0..rows.len() {
             let row = rows[i];
-            let Some(profile) = row.profile else {
+            let Some(profile) = fixtures[i].4 else {
                 continue;
             };
             let (target, _) = chase_target(
@@ -2495,16 +2671,16 @@ mod tests {
         let mut neighbors = Vec::new();
         for i in 0..rows.len() {
             let row = rows[i];
-            let Some(profile) = row.profile else {
+            if row.profile_slot == UNRESOLVED_PROFILE {
                 continue;
-            };
+            }
             let ((hash_push_x, hash_push_y), _) = separation_push_for_row(
                 &rows,
                 &scratch.separation_fallback,
                 &mut neighbors,
                 i,
                 &row,
-                profile.separation,
+                row.separation,
                 edge,
             );
             let mut expected_x = 0.0f32;
@@ -2520,7 +2696,7 @@ mod tests {
                     neighbor.x,
                     neighbor.y,
                     neighbor.serial,
-                    profile.separation,
+                    row.separation,
                 );
                 expected_x += px;
                 expected_y += py;
@@ -2588,13 +2764,13 @@ mod tests {
 
     #[test]
     fn chase_compares_every_other_team_value() {
-        let profile = Some(test_profile(256.0, 0.0));
+        let profile = test_profile(256.0, 0.0);
         let mut rows = vec![
-            test_row(1, 2, 0.0, 0.0, profile),
-            test_row(2, 0, 0.0, 10.0, profile),
-            test_row(3, 1, 10.0, 0.0, profile),
-            test_row(4, 0, 100.0, 0.0, profile),
-            test_row(5, 0, 0.0, -10.0, profile),
+            test_row(1, 2, 0.0, 0.0, Some(profile)),
+            test_row(2, 0, 0.0, 10.0, Some(profile)),
+            test_row(3, 1, 10.0, 0.0, Some(profile)),
+            test_row(4, 0, 100.0, 0.0, Some(profile)),
+            test_row(5, 0, 0.0, -10.0, Some(profile)),
         ];
         let (scratch, _) = build_scratch(&mut rows);
         assert_eq!(
@@ -2617,24 +2793,24 @@ mod tests {
         );
         let mut targets = Vec::new();
         let mut hash_targets = Vec::new();
+        let sight = profile.sight;
         for i in 0..rows.len() {
             let row = rows[i];
-            let profile = row.profile.expect("every fixture row resolves");
             let (target, _) = chase_target(
                 ChaseGrids::Flat(&scratch.chase),
                 &rows,
                 &row,
-                profile.sight,
+                sight,
                 scratch.chase_coords[i],
             );
             let (hash_target, _) = chase_target(
                 ChaseGrids::Hash(&scratch.chase_fallback),
                 &rows,
                 &row,
-                profile.sight,
+                sight,
                 scratch.chase_coords[i],
             );
-            let sight2 = profile.sight * profile.sight;
+            let sight2 = sight * sight;
             let mut brute_target = None;
             let mut brute_d2 = f32::INFINITY;
             for (j, neighbor) in rows.iter().enumerate() {
@@ -2747,6 +2923,18 @@ mod tests {
             test_profile(148.0, 20.0),
             test_profile(192.0, 0.0),
         ];
+        let row_profiles = [
+            Some(profile_cycle[0]),
+            Some(profile_cycle[1]),
+            Some(profile_cycle[2]),
+            None,
+            Some(profile_cycle[0]),
+            Some(profile_cycle[1]),
+            Some(profile_cycle[0]),
+            Some(profile_cycle[1]),
+            Some(profile_cycle[0]),
+            Some(profile_cycle[1]),
+        ];
         let mut rows = vec![
             test_row(1, 0, 0.0, 0.0, Some(profile_cycle[0])),
             test_row(2, 0, 10.0, 0.0, Some(profile_cycle[1])),
@@ -2762,16 +2950,16 @@ mod tests {
         rows.sort_unstable_by_key(|row| row.serial);
         let mut scratch = SwarmScratch::default();
         scratch.begin_tick();
-        let edge = max_separation(&rows);
-        let flat = build_grids(
+        let (edge, flat) = build_grids(
             &rows,
-            edge,
             &mut scratch.chase,
             &mut scratch.separation,
             &mut scratch.chase_coords,
             &mut scratch.separation_coords,
             &mut scratch.chase_fallback,
             &mut scratch.separation_fallback,
+            &mut scratch.teams,
+            &mut scratch.team_boxes,
         );
         assert!(
             !flat,
@@ -2784,7 +2972,7 @@ mod tests {
         let mut neighbors = Vec::new();
         for i in 0..rows.len() {
             let row = rows[i];
-            let Some(profile) = row.profile else {
+            let Some(profile) = row_profiles[i] else {
                 continue;
             };
             let (target, _) = chase_target(
@@ -2853,16 +3041,16 @@ mod tests {
         rows.sort_unstable_by_key(|row| row.serial);
         let mut scratch = SwarmScratch::default();
         scratch.begin_tick();
-        let edge = max_separation(&rows);
-        let flat = build_grids(
+        let (edge, flat) = build_grids(
             &rows,
-            edge,
             &mut scratch.chase,
             &mut scratch.separation,
             &mut scratch.chase_coords,
             &mut scratch.separation_coords,
             &mut scratch.chase_fallback,
             &mut scratch.separation_fallback,
+            &mut scratch.teams,
+            &mut scratch.team_boxes,
         );
         assert!(
             !flat,
@@ -2909,7 +3097,16 @@ mod tests {
         let mut order = Vec::new();
         let mut positions = Vec::new();
         let mut sort_buffer = Vec::new();
-        order_rows_by_serial(&mut rows, &mut order, &mut positions, &mut sort_buffer);
+        let mut counts = Vec::new();
+        let mut row_buffer = Vec::new();
+        order_rows_by_serial(
+            &mut rows,
+            &mut order,
+            &mut positions,
+            &mut sort_buffer,
+            &mut counts,
+            &mut row_buffer,
+        );
         let actual: Vec<(u64, f32)> = rows.iter().map(|row| (row.serial, row.x)).collect();
         let expected: Vec<(u64, f32)> = direct.iter().map(|row| (row.serial, row.x)).collect();
         assert_eq!(actual, expected, "out-of-place rows match a direct sort");
@@ -2926,6 +3123,8 @@ mod tests {
             &mut order,
             &mut positions,
             &mut sort_buffer,
+            &mut counts,
+            &mut row_buffer,
         );
         let serials: Vec<u64> = duplicates.iter().map(|row| row.serial).collect();
         let xs: Vec<f32> = duplicates.iter().map(|row| row.x).collect();
@@ -2943,7 +3142,14 @@ mod tests {
             test_row((2u64 << 56) | 7, 0, 20.0, 0.0, None),
             test_row(7, 0, 0.0, 0.0, None),
         ];
-        order_rows_by_serial(&mut high, &mut order, &mut positions, &mut sort_buffer);
+        order_rows_by_serial(
+            &mut high,
+            &mut order,
+            &mut positions,
+            &mut sort_buffer,
+            &mut counts,
+            &mut row_buffer,
+        );
         let high_serials: Vec<u64> = high.iter().map(|row| row.serial).collect();
         let high_xs: Vec<f32> = high.iter().map(|row| row.x).collect();
         assert_eq!(
@@ -2957,6 +3163,490 @@ mod tests {
             ]
         );
         assert_eq!(high_xs, vec![0.0, 10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn counting_sort_fast_path_matches_radix_for_dense_holes_and_duplicates() {
+        let cases = vec![
+            vec![
+                test_row(4, 0, 40.0, 0.0, None),
+                test_row(2, 0, 20.0, 0.0, None),
+                test_row(5, 0, 50.0, 0.0, None),
+                test_row(1, 0, 10.0, 0.0, None),
+                test_row(3, 0, 30.0, 0.0, None),
+            ],
+            vec![
+                test_row(100, 1, 1.0, 0.0, None),
+                test_row(5, 0, 2.0, 0.0, None),
+                test_row(50, 2, 3.0, 0.0, None),
+                test_row(1, 0, 4.0, 0.0, None),
+                test_row(77, 1, 5.0, 0.0, None),
+            ],
+            vec![
+                test_row(5, 0, 1.0, 0.0, None),
+                test_row(3, 0, 2.0, 0.0, None),
+                test_row(5, 1, 3.0, 0.0, None),
+                test_row(4, 0, 4.0, 0.0, None),
+                test_row(5, 2, 5.0, 0.0, None),
+            ],
+        ];
+        for input in cases {
+            let mut expected_rows = input.clone();
+            expected_rows.sort_by_key(|row| row.serial);
+            let expected = row_signature(&expected_rows);
+
+            let mut radix_rows = input.clone();
+            let mut radix_order = Vec::new();
+            let mut radix_positions = Vec::new();
+            let mut radix_buffer = Vec::new();
+            order_rows_by_serial_radix(
+                &mut radix_rows,
+                &mut radix_order,
+                &mut radix_positions,
+                &mut radix_buffer,
+            );
+            assert_eq!(row_signature(&radix_rows), expected);
+
+            let mut rows = input.clone();
+            let mut order = Vec::new();
+            let mut positions = Vec::new();
+            let mut buffer = Vec::new();
+            let mut counts = Vec::new();
+            let mut row_buffer = Vec::new();
+            order_rows_by_serial(
+                &mut rows,
+                &mut order,
+                &mut positions,
+                &mut buffer,
+                &mut counts,
+                &mut row_buffer,
+            );
+            assert_eq!(row_signature(&rows), expected);
+            assert_eq!(row_signature(&rows), row_signature(&radix_rows));
+            let min = input.iter().map(|row| row.serial).min().unwrap();
+            let max = input.iter().map(|row| row.serial).max().unwrap();
+            assert_eq!(
+                counts.len(),
+                (max - min + 1) as usize,
+                "dense serial range takes the counting fast path"
+            );
+        }
+    }
+
+    #[test]
+    fn counting_sort_fast_path_matches_radix_on_empty_single_and_sparse_rows() {
+        let empty: Vec<SwarmRow> = Vec::new();
+        let single = vec![test_row(42, 0, 1.0, 2.0, None)];
+        for input in [empty, single] {
+            let mut rows = input.clone();
+            let mut order = Vec::new();
+            let mut positions = Vec::new();
+            let mut buffer = Vec::new();
+            let mut counts = Vec::new();
+            let mut row_buffer = Vec::new();
+            order_rows_by_serial(
+                &mut rows,
+                &mut order,
+                &mut positions,
+                &mut buffer,
+                &mut counts,
+                &mut row_buffer,
+            );
+            assert_eq!(row_signature(&rows), row_signature(&input));
+            assert!(counts.is_empty(), "edge sizes keep the radix path");
+        }
+
+        let sparse_inputs = vec![
+            vec![
+                test_row(12_345_678, 0, 3.0, 0.0, None),
+                test_row(0, 0, 1.0, 0.0, None),
+                test_row(1, 0, 2.0, 0.0, None),
+            ],
+            vec![
+                test_row(u64::MAX, 0, 2.0, 0.0, None),
+                test_row(0, 0, 1.0, 0.0, None),
+                test_row(5, 0, 3.0, 0.0, None),
+            ],
+        ];
+        for input in sparse_inputs {
+            let mut rows = input.clone();
+            let mut order = Vec::new();
+            let mut positions = Vec::new();
+            let mut buffer = Vec::new();
+            let mut counts = Vec::new();
+            let mut row_buffer = Vec::new();
+            order_rows_by_serial(
+                &mut rows,
+                &mut order,
+                &mut positions,
+                &mut buffer,
+                &mut counts,
+                &mut row_buffer,
+            );
+            let mut expected_rows = input.clone();
+            expected_rows.sort_by_key(|row| row.serial);
+            assert_eq!(row_signature(&rows), row_signature(&expected_rows));
+            assert!(
+                counts.is_empty(),
+                "sparse serial range falls back to radix sorting"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_flat_grids_match_expected_teams_entries_and_density() {
+        let profile32 = Some(test_profile(100.0, 32.0));
+        let profile20 = Some(test_profile(100.0, 20.0));
+        let profile0 = Some(test_profile(100.0, 0.0));
+        let rows = vec![
+            test_row(1, 0, 1.0, 2.0, profile32),
+            test_row(2, 0, 3.0, 4.0, profile32),
+            test_row(3, 0, 5.0, 6.0, profile32),
+            test_row(4, 1, 7.0, 8.0, None),
+            test_row(5, 1, 9.0, 10.0, profile0),
+            test_row(6, 2, 1.0, 2.0, profile32),
+            test_row(7, 2, 130.0, 2.0, profile32),
+            test_row(8, 0, 65.0, 2.0, profile20),
+        ];
+        let mut scratch = SwarmScratch::default();
+        scratch.begin_tick();
+        let (edge, flat) = build_grids(
+            &rows,
+            &mut scratch.chase,
+            &mut scratch.separation,
+            &mut scratch.chase_coords,
+            &mut scratch.separation_coords,
+            &mut scratch.chase_fallback,
+            &mut scratch.separation_fallback,
+            &mut scratch.teams,
+            &mut scratch.team_boxes,
+        );
+        assert!(flat);
+        assert_eq!(edge.to_bits(), 32.0f32.to_bits());
+
+        let team_table: Vec<(u8, f32, f32, u32)> = scratch
+            .teams
+            .iter()
+            .map(|(team, sum)| (*team, sum.sum_x, sum.sum_y, sum.count))
+            .collect();
+        assert_eq!(
+            team_table,
+            vec![(0, 74.0, 14.0, 4), (1, 16.0, 18.0, 2), (2, 131.0, 4.0, 2)]
+        );
+        assert_eq!(
+            scratch
+                .chase
+                .iter()
+                .map(|(team, _)| *team)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(scratch.chase_fallback.is_empty());
+        assert!(scratch.separation_fallback.is_empty());
+
+        let entries = |grid: &FlatGrid, cx: i64, cy: i64| -> Vec<(f32, f32, u32)> {
+            grid.cell_entries(cx, cy)
+                .iter()
+                .map(|entry| (entry.x, entry.y, entry.row))
+                .collect()
+        };
+
+        let team0 = &scratch.chase[0].1;
+        assert_eq!((team0.x0, team0.y0, team0.w, team0.h), (0, 0, 2, 1));
+        assert_eq!(team0.starts.as_slice(), &[0, 3, 4]);
+        assert_eq!(
+            entries(team0, 0, 0),
+            vec![(1.0, 2.0, 0), (3.0, 4.0, 1), (5.0, 6.0, 2)]
+        );
+        assert_eq!(entries(team0, 1, 0), vec![(65.0, 2.0, 7)]);
+        assert!(entries(team0, 9, 9).is_empty());
+
+        let team1 = &scratch.chase[1].1;
+        assert_eq!((team1.x0, team1.y0, team1.w, team1.h), (0, 0, 1, 1));
+        assert_eq!(team1.starts.as_slice(), &[0, 2]);
+        assert_eq!(entries(team1, 0, 0), vec![(7.0, 8.0, 3), (9.0, 10.0, 4)]);
+
+        let team2 = &scratch.chase[2].1;
+        assert_eq!((team2.x0, team2.y0, team2.w, team2.h), (0, 0, 3, 1));
+        assert_eq!(team2.starts.as_slice(), &[0, 1, 1, 2]);
+        assert_eq!(entries(team2, 0, 0), vec![(1.0, 2.0, 5)]);
+        assert!(entries(team2, 1, 0).is_empty());
+        assert_eq!(entries(team2, 2, 0), vec![(130.0, 2.0, 6)]);
+
+        assert_eq!(
+            scratch.separation_coords,
+            vec![
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (4, 0),
+                (2, 0)
+            ]
+        );
+        let separation = &scratch.separation;
+        assert_eq!(
+            (separation.x0, separation.y0, separation.w, separation.h),
+            (0, 0, 5, 1)
+        );
+        let own = separation.cell(0, 0);
+        assert_eq!(own.count, 4);
+        assert_eq!(own.sum_x.to_bits(), 10.0f32.to_bits());
+        assert_eq!(own.sum_y.to_bits(), 14.0f32.to_bits());
+        let right = separation.cell(4, 0);
+        assert_eq!(right.count, 1);
+        assert_eq!(right.sum_x.to_bits(), 130.0f32.to_bits());
+        assert_eq!(right.sum_y.to_bits(), 2.0f32.to_bits());
+        let middle = separation.cell(2, 0);
+        assert_eq!(middle.count, 1);
+        assert_eq!(middle.sum_x.to_bits(), 65.0f32.to_bits());
+        assert_eq!(middle.sum_y.to_bits(), 2.0f32.to_bits());
+    }
+
+    #[test]
+    fn zero_separation_edge_keeps_chase_grids_and_team_sums_without_density() {
+        let zero_profile = Some(test_profile(100.0, 0.0));
+        let rows = vec![
+            test_row(1, 0, 0.0, 0.0, zero_profile),
+            test_row(2, 0, 0.0, 0.0, None),
+            test_row(3, 2, 128.0, 0.0, zero_profile),
+        ];
+        let mut scratch = SwarmScratch::default();
+        scratch.begin_tick();
+        let (edge, flat) = build_grids(
+            &rows,
+            &mut scratch.chase,
+            &mut scratch.separation,
+            &mut scratch.chase_coords,
+            &mut scratch.separation_coords,
+            &mut scratch.chase_fallback,
+            &mut scratch.separation_fallback,
+            &mut scratch.teams,
+            &mut scratch.team_boxes,
+        );
+        assert!(flat);
+        assert_eq!(edge.to_bits(), 0.0f32.to_bits());
+        assert!(scratch.separation.is_empty());
+        assert!(scratch.separation_coords.is_empty());
+        let team_table: Vec<(u8, f32, f32, u32)> = scratch
+            .teams
+            .iter()
+            .map(|(team, sum)| (*team, sum.sum_x, sum.sum_y, sum.count))
+            .collect();
+        assert_eq!(team_table, vec![(0, 0.0, 0.0, 2), (2, 128.0, 0.0, 1)]);
+        assert_eq!(
+            scratch
+                .chase
+                .iter()
+                .map(|(team, _)| *team)
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        let team0 = &scratch.chase[0].1;
+        assert_eq!((team0.x0, team0.y0, team0.w, team0.h), (0, 0, 1, 1));
+        assert_eq!(team0.starts.as_slice(), &[0, 2]);
+        let team2 = &scratch.chase[1].1;
+        assert_eq!((team2.x0, team2.y0, team2.w, team2.h), (2, 0, 1, 1));
+        assert_eq!(
+            team2
+                .cell_entries(2, 0)
+                .iter()
+                .map(|entry| (entry.x, entry.y, entry.row))
+                .collect::<Vec<_>>(),
+            vec![(128.0, 0.0, 2)]
+        );
+    }
+
+    #[test]
+    fn merged_density_and_team_sums_keep_canonical_accumulation_order() {
+        let sep = Some(test_profile(100.0, 32.0));
+        let small = 0.6e-6f32;
+        let large = 31.0f32;
+        let rows = vec![
+            test_row(1, 0, small, 0.0, sep),
+            test_row(2, 0, small, 0.0, sep),
+            test_row(3, 0, large, 0.0, sep),
+        ];
+        let mut canonical = 0.0f32;
+        for value in [small, small, large] {
+            canonical += value;
+        }
+        let mut reversed = 0.0f32;
+        for value in [large, small, small] {
+            reversed += value;
+        }
+        assert_ne!(
+            canonical.to_bits(),
+            reversed.to_bits(),
+            "the fixture distinguishes accumulation order"
+        );
+
+        let mut scratch = SwarmScratch::default();
+        scratch.begin_tick();
+        let (edge, flat) = build_grids(
+            &rows,
+            &mut scratch.chase,
+            &mut scratch.separation,
+            &mut scratch.chase_coords,
+            &mut scratch.separation_coords,
+            &mut scratch.chase_fallback,
+            &mut scratch.separation_fallback,
+            &mut scratch.teams,
+            &mut scratch.team_boxes,
+        );
+        assert!(flat);
+        assert_eq!(edge.to_bits(), 32.0f32.to_bits());
+        let cell = scratch.separation.cell(0, 0);
+        assert_eq!(cell.count, 3);
+        assert_eq!(cell.sum_x.to_bits(), canonical.to_bits());
+        assert_eq!(cell.sum_y.to_bits(), 0.0f32.to_bits());
+        let (team, sum) = scratch.teams[0];
+        assert_eq!(team, 0);
+        assert_eq!(sum.count, 3);
+        assert_eq!(sum.sum_x.to_bits(), canonical.to_bits());
+        assert_eq!(sum.sum_y.to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn over_budget_team_bbox_falls_back_to_hash_grids_with_expected_contents() {
+        let sep16 = Some(test_profile(100.0, 16.0));
+        let zero = Some(test_profile(100.0, 0.0));
+        let rows = vec![
+            test_row(1, 0, 0.0, 0.0, sep16),
+            test_row(2, 0, 10.0, 0.0, zero),
+            test_row(3, 1, 1_000_000.0, 0.0, None),
+            test_row(4, 1, 0.0, 0.0, None),
+            test_row(5, 2, 0.0, 0.0, sep16),
+            test_row(6, 2, 10.0, 0.0, sep16),
+            test_row(7, 0, 0.0, 10.0, sep16),
+        ];
+        let mut scratch = SwarmScratch::default();
+        scratch.begin_tick();
+        let (edge, flat) = build_grids(
+            &rows,
+            &mut scratch.chase,
+            &mut scratch.separation,
+            &mut scratch.chase_coords,
+            &mut scratch.separation_coords,
+            &mut scratch.chase_fallback,
+            &mut scratch.separation_fallback,
+            &mut scratch.teams,
+            &mut scratch.team_boxes,
+        );
+        assert!(!flat);
+        assert_eq!(edge.to_bits(), 16.0f32.to_bits());
+        assert!(scratch.separation.is_empty());
+        assert_eq!(
+            scratch
+                .chase
+                .iter()
+                .map(|(team, _)| *team)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(scratch.chase_coords[2], (15625, 0));
+        assert_eq!(
+            scratch.separation_coords,
+            vec![(0, 0), (0, 0), (31250, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+        );
+        let team_table: Vec<(u8, f32, f32, u32)> = scratch
+            .teams
+            .iter()
+            .map(|(team, sum)| (*team, sum.sum_x, sum.sum_y, sum.count))
+            .collect();
+        assert_eq!(
+            team_table,
+            vec![
+                (0, 10.0, 10.0, 3),
+                (1, 1_000_000.0, 0.0, 2),
+                (2, 10.0, 0.0, 2)
+            ]
+        );
+        assert_eq!(
+            scratch
+                .chase_fallback
+                .iter()
+                .map(|(team, _)| *team)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let flat_team0 = &scratch.chase[0].1;
+        assert_eq!(
+            (flat_team0.x0, flat_team0.y0, flat_team0.w, flat_team0.h),
+            (0, 0, 1, 1)
+        );
+        assert_eq!(flat_team0.starts.as_slice(), &[0, 3]);
+        assert_eq!(
+            flat_team0
+                .cell_entries(0, 0)
+                .iter()
+                .map(|entry| (entry.x, entry.y, entry.row))
+                .collect::<Vec<_>>(),
+            vec![(0.0, 0.0, 0), (10.0, 0.0, 1), (0.0, 10.0, 6)]
+        );
+        let flat_team1 = &scratch.chase[1].1;
+        assert_eq!((flat_team1.w, flat_team1.h), (0, 0));
+        assert!(flat_team1.starts.is_empty());
+        assert!(flat_team1.entries.is_empty());
+        let flat_team2 = &scratch.chase[2].1;
+        assert_eq!(
+            (flat_team2.x0, flat_team2.y0, flat_team2.w, flat_team2.h),
+            (0, 0, 1, 1)
+        );
+        assert_eq!(flat_team2.starts.as_slice(), &[0, 2]);
+        assert_eq!(
+            flat_team2
+                .cell_entries(0, 0)
+                .iter()
+                .map(|entry| (entry.x, entry.y, entry.row))
+                .collect::<Vec<_>>(),
+            vec![(0.0, 0.0, 4), (10.0, 0.0, 5)]
+        );
+
+        let bucket = |table: &CellMap<BucketEntry>, cell: (i64, i64)| -> Vec<(f32, f32, u32)> {
+            table
+                .get(&cell)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| (entry.x, entry.y, entry.row))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            bucket(&scratch.chase_fallback[0].1, (0, 0)),
+            vec![(0.0, 0.0, 0), (10.0, 0.0, 1), (0.0, 10.0, 6)]
+        );
+        assert_eq!(
+            bucket(&scratch.chase_fallback[1].1, (0, 0)),
+            vec![(0.0, 0.0, 3)]
+        );
+        assert_eq!(
+            bucket(&scratch.chase_fallback[1].1, (15625, 0)),
+            vec![(1_000_000.0, 0.0, 2)]
+        );
+        assert_eq!(
+            bucket(&scratch.chase_fallback[2].1, (0, 0)),
+            vec![(0.0, 0.0, 4), (10.0, 0.0, 5)]
+        );
+        assert_eq!(
+            bucket(&scratch.separation_fallback, (0, 0)),
+            vec![
+                (0.0, 0.0, 0),
+                (10.0, 0.0, 1),
+                (0.0, 0.0, 3),
+                (0.0, 0.0, 4),
+                (10.0, 0.0, 5),
+                (0.0, 10.0, 6)
+            ]
+        );
+        assert_eq!(
+            bucket(&scratch.separation_fallback, (62500, 0)),
+            vec![(1_000_000.0, 0.0, 2)]
+        );
     }
 
     #[test]
