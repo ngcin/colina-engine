@@ -16,10 +16,10 @@ engine_10k seed=0x5eedcafe tick=1 53d3c5728040a74f38948f374d6540bb
 engine_10k seed=0x5eedcafe tick=60 d95d3b39fb63cd45237c6b1393a615bf
 engine_10k seed=0x5eedcafe tick=300 6d1046f3ab5c5bb524c5c14f9344a219
 engine_10k seed=0x5eedcafe tick=600 92f480b9e82b3e63cf13bfb728e35fce
-anim seed=0x5eedcafe tick=1 873184d67ba519453e8d090b35ccd91b
-anim seed=0x5eedcafe tick=45 ce96c7286b94be5341f6792b7c9b396f
-anim seed=0x5eedcafe tick=90 485c2f18693942fbd1ed497be95842ee
-anim seed=0x5eedcafe tick=150 5a2a1745317bef8b566467d43fd071fa
+anim seed=0x5eedcafe tick=1 393f487ee05d27032c2730f4d5498737
+anim seed=0x5eedcafe tick=45 2532c37b79171cfb9260fc89e41325fe
+anim seed=0x5eedcafe tick=90 2b2940012082c2d1c88f98f2c222aef5
+anim seed=0x5eedcafe tick=150 6035ffcb5a17fc3798b5aa2a64f4febc
 swarm seed=0x5eedcafe tick=1 aacb3b15df2cdcb237d2f686ceb4824b beats=0 live=400 unresolved=0 candidate_tests=4096 dropped=0
 swarm seed=0x5eedcafe tick=60 e6625cfbb5a04e21e0091284af609775 beats=10 live=396 unresolved=0 candidate_tests=196103 dropped=0
 swarm seed=0x5eedcafe tick=120 4f8784438c4ace49a82f725e1344d6d9 beats=20 live=366 unresolved=0 candidate_tests=433032 dropped=0
