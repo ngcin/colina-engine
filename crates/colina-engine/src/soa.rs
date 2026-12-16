@@ -347,6 +347,9 @@ impl SpriteSoa {
         }
         removed_rows.sort_unstable();
         removed_rows.dedup();
+        if removed_rows.is_empty() {
+            return false;
+        }
         // The full rebuild drops every hidden node; a hidden node that still
         // owns a row means a visibility change the removal delta cannot see.
         {
@@ -422,55 +425,62 @@ impl SpriteSoa {
                 self.row_of.remove(&entity);
             }
         }
-        let mut write = 0usize;
-        let mut removed = 0usize;
-        for read in 0..old_len {
-            if removed < removed_rows.len() && removed_rows[removed] == read {
-                removed += 1;
+        // Each gap between removed rows is one contiguous segment; bulk-move
+        // the survivors of every column with `copy_within` instead of a
+        // per-row scalar copy.
+        let mut segments: Vec<(usize, usize, usize)> = Vec::with_capacity(removed_rows.len());
+        let mut start = 0usize;
+        let mut removed_before = 0usize;
+        for &row in &removed_rows {
+            if start < row && removed_before > 0 {
+                segments.push((start, row, start - removed_before));
+            }
+            removed_before += 1;
+            start = row + 1;
+        }
+        if start < old_len && removed_before > 0 {
+            segments.push((start, old_len, start - removed_before));
+        }
+        macro_rules! compact_column {
+            ($column:ident) => {{
+                for &(start, end, dest) in &segments {
+                    self.$column.copy_within(start..end, dest);
+                }
+                self.$column.truncate(survivor_count);
+            }};
+        }
+        compact_column!(x);
+        compact_column!(y);
+        compact_column!(linear);
+        compact_column!(width);
+        compact_column!(height);
+        compact_column!(team);
+        compact_column!(texture);
+        compact_column!(uv);
+        compact_column!(anchor);
+        compact_column!(tint);
+        compact_column!(visibility);
+        compact_column!(order);
+        compact_column!(serial);
+        compact_column!(global_y);
+        compact_column!(entity_of);
+        self.flash.truncate(survivor_count);
+        self.flash.fill(0.0);
+        // Surviving rows shift down by the removed rows before them; update
+        // the table in place instead of re-hashing every entity.
+        let first_removed = removed_rows[0];
+        for (_, row) in self.row_of.iter_mut() {
+            let old = *row as usize;
+            if old <= first_removed {
                 continue;
             }
-            if write != read {
-                self.x[write] = self.x[read];
-                self.y[write] = self.y[read];
-                self.linear[write] = self.linear[read];
-                self.width[write] = self.width[read];
-                self.height[write] = self.height[read];
-                self.team[write] = self.team[read];
-                self.texture[write] = self.texture[read];
-                self.uv[write] = self.uv[read];
-                self.anchor[write] = self.anchor[read];
-                self.tint[write] = self.tint[read];
-                self.visibility[write] = self.visibility[read];
-                self.order[write] = self.order[read];
-                self.serial[write] = self.serial[read];
-                self.global_y[write] = self.global_y[read];
-                self.entity_of[write] = self.entity_of[read];
-                self.row_of.insert(self.entity_of[write], write as u32);
-            }
-            self.flash[write] = 0.0;
-            write += 1;
+            let shift = removed_rows.partition_point(|&removed| removed < old);
+            *row = (old - shift) as u32;
         }
-        debug_assert_eq!(write, survivor_count);
-        self.x.truncate(survivor_count);
-        self.y.truncate(survivor_count);
-        self.linear.truncate(survivor_count);
-        self.width.truncate(survivor_count);
-        self.height.truncate(survivor_count);
-        self.team.truncate(survivor_count);
-        self.texture.truncate(survivor_count);
-        self.uv.truncate(survivor_count);
-        self.anchor.truncate(survivor_count);
-        self.tint.truncate(survivor_count);
-        self.flash.truncate(survivor_count);
-        self.visibility.truncate(survivor_count);
-        self.order.truncate(survivor_count);
-        self.serial.truncate(survivor_count);
-        self.global_y.truncate(survivor_count);
-        self.entity_of.truncate(survivor_count);
-        self.prev_x.clear();
-        self.prev_x.extend_from_slice(&self.x);
-        self.prev_y.clear();
-        self.prev_y.extend_from_slice(&self.y);
+        self.prev_x.resize(survivor_count, 0.0);
+        self.prev_x.copy_from_slice(&self.x);
+        self.prev_y.resize(survivor_count, 0.0);
+        self.prev_y.copy_from_slice(&self.y);
         self.sort_render_index(mask);
         true
     }
@@ -1264,5 +1274,36 @@ mod tests {
         let state = snapshot(world.sprites());
         let _ = world.sprites_rebuild();
         assert_eq!(snapshot(world.sprites()), state);
+    }
+
+    #[test]
+    fn removal_fast_path_matches_full_rebuild_on_a_large_mixed_removal_set() {
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..512)
+            .map(|i| world.spawn_monster(i as f32 * 3.0, (i % 17) as f32 * 5.0))
+            .collect();
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        let _ = world.tick(1.0 / 60.0);
+        let order = snapshot(world.sprites()).entity_of;
+        let mut remove_indices = vec![0usize, 1, 2, 100, 255, 256, 511];
+        remove_indices.extend((10..500).step_by(17));
+        remove_indices.sort_unstable();
+        remove_indices.dedup();
+        for &index in &remove_indices {
+            world.world_mut().entity_mut(entities[index]).despawn();
+        }
+        let fast = refresh_and_compare_full(&mut world);
+        assert_eq!(fast.x.len(), 512 - remove_indices.len());
+        assert_eq!(fast.prev_x, fast.x);
+        assert_eq!(fast.prev_y, fast.y);
+        assert!(fast.flash.iter().all(|amount| *amount == 0.0));
+        assert_eq!(fast.row_of.len(), fast.entity_of.len());
+        for (row, &entity) in fast.entity_of.iter().enumerate() {
+            assert_eq!(snapshot_row(&fast, entity), Some(row as u32));
+        }
+        for &index in &remove_indices {
+            assert!(snapshot_row(&fast, entities[index]).is_none());
+            assert!(snapshot_row(&fast, order[index]).is_none());
+        }
     }
 }

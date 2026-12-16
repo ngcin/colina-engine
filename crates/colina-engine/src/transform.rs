@@ -42,8 +42,16 @@ impl LocalTransform {
     }
 
     /// Compose as translation * rotation * scale.
+    ///
+    /// A zero rotation (either sign) skips the libm calls: `sinf(±0.0)` is
+    /// `±0.0` and `cosf(±0.0)` is `1.0`, and keeping the same multiply
+    /// expressions preserves the sign of zero bit for bit.
     pub fn to_affine(self) -> Affine2 {
-        let (sin, cos) = (libm::sinf(self.rotation), libm::cosf(self.rotation));
+        let (sin, cos) = if self.rotation == 0.0 {
+            (self.rotation, 1.0)
+        } else {
+            (libm::sinf(self.rotation), libm::cosf(self.rotation))
+        };
         let x_axis = Vec2::new(cos * self.scale.x, sin * self.scale.x);
         let y_axis = Vec2::new(-sin * self.scale.y, cos * self.scale.y);
         Affine2::from_mat2_translation(Mat2::from_cols(x_axis, y_axis), self.translation)
@@ -658,5 +666,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn libm_reference_affine(local: LocalTransform) -> Affine2 {
+        let (sin, cos) = (libm::sinf(local.rotation), libm::cosf(local.rotation));
+        let x_axis = Vec2::new(cos * local.scale.x, sin * local.scale.x);
+        let y_axis = Vec2::new(-sin * local.scale.y, cos * local.scale.y);
+        Affine2::from_mat2_translation(Mat2::from_cols(x_axis, y_axis), local.translation)
+    }
+
+    #[test]
+    fn zero_rotation_fast_path_matches_the_libm_path_bit_for_bit() {
+        let translations = [Vec2::ZERO, Vec2::new(12.5, -7.25)];
+        let rotations = [0.0f32, -0.0f32, 0.3, -1.7, std::f32::consts::FRAC_PI_2];
+        let scales = [
+            Vec2::ONE,
+            Vec2::new(2.0, 0.5),
+            Vec2::new(-3.0, 1.5),
+            Vec2::new(-0.25, -4.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        for translation in translations {
+            for rotation in rotations {
+                for scale in scales {
+                    let local = LocalTransform {
+                        translation,
+                        rotation,
+                        scale,
+                    };
+                    let got = GlobalTransform(local.to_affine());
+                    let want = GlobalTransform(libm_reference_affine(local));
+                    assert_eq!(
+                        affine_bits(got),
+                        affine_bits(want),
+                        "rotation {rotation} scale {scale:?} diverged from libm"
+                    );
+                }
+            }
+        }
+        let positive = LocalTransform::from_translation(Vec2::ZERO);
+        let negative = LocalTransform {
+            rotation: -0.0,
+            ..positive
+        };
+        assert_eq!(
+            positive.to_affine().matrix2.x_axis.y.to_bits(),
+            0.0f32.to_bits(),
+            "positive zero rotation keeps a positive zero sine"
+        );
+        assert_eq!(
+            negative.to_affine().matrix2.x_axis.y.to_bits(),
+            (-0.0f32).to_bits(),
+            "negative zero rotation keeps a negative zero sine"
+        );
     }
 }
