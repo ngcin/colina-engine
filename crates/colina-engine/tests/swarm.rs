@@ -5,7 +5,9 @@ use bevy_ecs::prelude::*;
 use glam::Vec2;
 use serde_json::{json, Value};
 
-use colina_engine::components::{Health, SpriteRect, SwarmMember, SwarmProfile, Team, Velocity};
+use colina_engine::components::{
+    Health, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, Team, Velocity,
+};
 use colina_engine::identity::OrderSerialAllocator;
 use colina_engine::layers::VisibilityLayer;
 use colina_engine::ordering::RenderOrder;
@@ -14,8 +16,8 @@ use colina_engine::scene::{PrefabLibrary, SceneFile};
 use colina_engine::state_hash::state_hash;
 use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::{
-    export_scene_file, AssetGuid, ComponentRegistry, EngineWorld, EntityHandle, FieldValue,
-    OrderSerial, MAX_SWARM_SPAWN, WORLD_SAVE_VERSION,
+    export_scene_file, Animator, AssetGuid, ComponentRegistry, EngineWorld, EntityHandle,
+    FieldValue, OrderSerial, SpriteTexture, MAX_SWARM_SPAWN, WORLD_SAVE_VERSION,
 };
 
 const PROFILE_SCENE: &str = r#"{
@@ -561,14 +563,223 @@ fn spawn_swarm_builds_the_deterministic_default_formation() {
             "profile serial, profile health and zero cooldown"
         );
         assert!(
+            entity_ref.get::<SpriteTexture>().is_none(),
+            "a profile without a texture produces members without SpriteTexture"
+        );
+        assert!(
             entity_ref.get::<SpriteRect>().is_none(),
-            "members never carry SpriteRect"
+            "a profile without a rectangle produces members without SpriteRect"
+        );
+        assert!(
+            entity_ref.get::<SpriteAnchor>().is_none(),
+            "a profile without an anchor produces members without SpriteAnchor"
+        );
+        assert!(
+            entity_ref.get::<SpriteColor>().is_none(),
+            "a profile without a colour produces members without SpriteColor"
+        );
+        assert!(
+            entity_ref.get::<Animator>().is_none(),
+            "a profile without an animator produces members without Animator"
         );
         assert!(
             entity_ref.get::<Health>().is_none(),
             "members never carry Health"
         );
     }
+}
+
+const PRESENTATION_PROFILE_SCENE: &str = r#"{
+  "format": "colina",
+  "version": 1,
+  "kind": "scene",
+  "next_local_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "parent": null,
+      "order": 0,
+      "name": "Dressed",
+      "visible": false,
+      "components": {
+        "Transform": { "translation": [0, 0] },
+        "SwarmProfile": {
+          "speed": 60, "health": 10, "damage": 1, "reach": 16,
+          "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256
+        },
+        "SpriteTexture": {
+          "guid": "0193c0de-0000-7000-8000-0000000000a0",
+          "region": 68
+        },
+        "SpriteAnchor": [0.5, 1.0],
+        "SpriteColor": { "r": 200, "g": 100, "b": 50, "a": 255 },
+        "Animator": {
+          "clip": "0193c0de-0000-7000-8000-000000000aa1",
+          "set": "0193c0de-0000-7000-8000-000000000aa2",
+          "speed": 250,
+          "playing": false
+        }
+      }
+    }
+  ]
+}"#;
+
+/// A profile node carrying all five presentation components. The rectangle is
+/// attached directly because it is not an authoring component.
+fn spawn_presentation_profile(world: &mut EngineWorld) -> Entity {
+    let report = world
+        .spawn_scene_file(
+            PRESENTATION_PROFILE_SCENE,
+            AssetGuid::nil(),
+            &PrefabLibrary::new(),
+        )
+        .expect("the presentation profile scene loads");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let profile =
+        resolve_handle(world.world(), EntityHandle::Local(1)).expect("the profile node is live");
+    world.world_mut().entity_mut(profile).insert(SpriteRect {
+        width: 16.0,
+        height: 32.0,
+    });
+    profile
+}
+
+type DressedMember = (
+    u64,
+    Option<SpriteTexture>,
+    Option<SpriteRect>,
+    Option<SpriteAnchor>,
+    Option<SpriteColor>,
+    Option<Animator>,
+);
+
+fn dressed_members(world: &EngineWorld) -> Vec<DressedMember> {
+    members(world)
+        .into_iter()
+        .map(|(serial, entity)| {
+            let entity_ref = world
+                .world()
+                .get_entity(entity)
+                .expect("the member is live");
+            (
+                serial,
+                entity_ref.get::<SpriteTexture>().copied(),
+                entity_ref.get::<SpriteRect>().copied(),
+                entity_ref.get::<SpriteAnchor>().copied(),
+                entity_ref.get::<SpriteColor>().copied(),
+                entity_ref.get::<Animator>().copied(),
+            )
+        })
+        .collect()
+}
+
+fn dressed_world(profile_phase: u64, count: u32) -> EngineWorld {
+    let mut world = EngineWorld::new();
+    let profile = spawn_presentation_profile(&mut world);
+    world
+        .world_mut()
+        .get_mut::<Animator>(profile)
+        .expect("the profile animator is live")
+        .phase = profile_phase;
+    world
+        .spawn_swarm(profile, 1, count, 0.0, 0.0, None, None)
+        .expect("the formation spawns");
+    world
+}
+
+#[test]
+fn spawn_swarm_copies_profile_presentation_components_and_staggers_animators() {
+    let mut world = EngineWorld::new();
+    let profile = spawn_presentation_profile(&mut world);
+    let texture = *world
+        .world()
+        .get::<SpriteTexture>(profile)
+        .expect("the profile carries a texture");
+    let rect = *world
+        .world()
+        .get::<SpriteRect>(profile)
+        .expect("the profile carries a rectangle");
+    let anchor = *world
+        .world()
+        .get::<SpriteAnchor>(profile)
+        .expect("the profile carries an anchor");
+    let color = *world
+        .world()
+        .get::<SpriteColor>(profile)
+        .expect("the profile carries a colour");
+    let template = *world
+        .world()
+        .get::<Animator>(profile)
+        .expect("the profile carries an animator");
+    let base_phase = 50u64;
+    world
+        .world_mut()
+        .get_mut::<Animator>(profile)
+        .expect("the profile animator is mutable")
+        .phase = base_phase;
+    world
+        .spawn_swarm(profile, 1, 30, 100.0, 200.0, None, None)
+        .expect("the formation spawns");
+
+    let rows = dressed_members(&world);
+    assert_eq!(rows.len(), 30);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.1, Some(texture), "member {i} copies SpriteTexture");
+        assert_eq!(row.2, Some(rect), "member {i} copies SpriteRect");
+        assert_eq!(row.3, Some(anchor), "member {i} copies SpriteAnchor");
+        assert_eq!(row.4, Some(color), "member {i} copies SpriteColor");
+        let animator = row.5.expect("every member copies the Animator");
+        assert_eq!(animator.set, template.set, "member {i} keeps the set");
+        assert_eq!(animator.clip, template.clip, "member {i} keeps the clip");
+        assert_eq!(animator.speed, template.speed, "member {i} keeps the speed");
+        assert_eq!(
+            animator.playing, template.playing,
+            "member {i} keeps the play state"
+        );
+        assert_eq!(
+            animator.phase,
+            base_phase + (i as u64 % 24) * 100,
+            "member {i} phase is staggered by its formation index"
+        );
+    }
+    let mut phases: Vec<u64> = rows[..24]
+        .iter()
+        .map(|row| row.5.expect("animator").phase)
+        .collect();
+    phases.sort_unstable();
+    phases.dedup();
+    assert_eq!(phases.len(), 24, "neighbouring members animate out of step");
+    assert_eq!(
+        rows[24].5.expect("animator").phase,
+        rows[0].5.expect("animator").phase,
+        "the phase offset wraps every 24 members"
+    );
+
+    // The same inputs produce the same presentation state field by field.
+    let first = dressed_world(base_phase, 30);
+    let second = dressed_world(base_phase, 30);
+    assert_eq!(
+        dressed_members(&first),
+        dressed_members(&second),
+        "dressed formations are reproducible"
+    );
+    assert_eq!(
+        state_hash(first.world()).expect("the first dressed world hashes"),
+        state_hash(second.world()).expect("the second dressed world hashes"),
+        "the whole dressed world is reproducible"
+    );
+
+    // A profile phase near the top saturates instead of wrapping.
+    let saturated = dressed_world(u64::MAX - 150, 3);
+    let phases: Vec<u64> = dressed_members(&saturated)
+        .iter()
+        .map(|row| row.5.expect("animator").phase)
+        .collect();
+    assert_eq!(
+        phases,
+        vec![u64::MAX - 150, u64::MAX - 50, u64::MAX],
+        "phase offsets saturate at u64::MAX"
+    );
 }
 
 #[test]
