@@ -26,7 +26,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 use bevy_ecs::prelude::*;
 use glam::Vec2;
 
-use crate::components::{SwarmMember, SwarmProfile, Team, Velocity};
+use crate::anim::Animator;
+use crate::assets::SpriteTexture;
+use crate::components::{
+    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, Team, Velocity,
+};
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
@@ -789,9 +793,13 @@ impl EngineWorld {
     /// (consecutive, in spawn order), `RenderOrder`, `VisibilityLayer`,
     /// `Team(team)`, `Velocity(0)` and `SwarmMember { profile, hp, cooldown }`
     /// with the profile node's serial, the profile's health and `0` cooldown.
-    /// Members carry no `SpriteRect` and no `Health`: they draw as the 16 x 16
-    /// untextured fallback square in the team colour, and only the swarm
-    /// reaps them.
+    /// Each presentation component the profile node carries (`SpriteTexture`,
+    /// `SpriteRect`, `SpriteAnchor`, `SpriteColor`, `Animator`) is copied onto
+    /// every member; member `i`'s copied `Animator` phase is the profile phase
+    /// plus `(i % 24) * 100` (saturating), so members animate out of step. A
+    /// profile without them produces members without them: they draw as the
+    /// 16 x 16 untextured fallback square in the team colour. Members carry no
+    /// `Health`: only the swarm reaps them.
     ///
     /// A bad argument (missing profile entity, an entity without `SwarmProfile`
     /// or `OrderSerial`, an out-of-range profile, `team > 1`, `count` outside
@@ -827,7 +835,16 @@ impl EngineWorld {
             Some(cols) => return Err(format!("swarm cols must be in 1..={count}, got {cols}")),
             None => ceil_sqrt(count),
         };
-        let (profile_serial, member_hp, radius) = {
+        let (
+            profile_serial,
+            member_hp,
+            radius,
+            sprite_texture,
+            sprite_rect,
+            sprite_anchor,
+            sprite_color,
+            animator,
+        ) = {
             let world = self.world();
             let entity = world.get_entity(profile).map_err(|_| {
                 format!("the swarm profile entity {} is not live", profile.to_bits())
@@ -841,7 +858,16 @@ impl EngineWorld {
             let Some(serial) = entity.get::<OrderSerial>().copied() else {
                 return Err("the profile entity has no OrderSerial".to_owned());
             };
-            (serial.0, swarm_profile.health, swarm_profile.radius)
+            (
+                serial.0,
+                swarm_profile.health,
+                swarm_profile.radius,
+                entity.get::<SpriteTexture>().copied(),
+                entity.get::<SpriteRect>().copied(),
+                entity.get::<SpriteAnchor>().copied(),
+                entity.get::<SpriteColor>().copied(),
+                entity.get::<Animator>().copied(),
+            )
         };
         let gap = match gap {
             Some(gap) if gap.is_finite() && gap >= 0.0 => gap,
@@ -862,7 +888,7 @@ impl EngineWorld {
             let dy = (row as f32 - (rows as f32 - 1.0) / 2.0) * gap;
             let local = LocalTransform::from_translation(Vec2::new(x + dx, y + dy));
             let serial = world.resource_mut::<OrderSerialAllocator>().alloc();
-            world.spawn((
+            let mut spawned = world.spawn((
                 local,
                 GlobalTransform::from_local(local),
                 serial,
@@ -876,6 +902,24 @@ impl EngineWorld {
                     cooldown: 0,
                 },
             ));
+            if let Some(texture) = sprite_texture {
+                spawned.insert(texture);
+            }
+            if let Some(rect) = sprite_rect {
+                spawned.insert(rect);
+            }
+            if let Some(anchor) = sprite_anchor {
+                spawned.insert(anchor);
+            }
+            if let Some(color) = sprite_color {
+                spawned.insert(color);
+            }
+            if let Some(template) = animator {
+                spawned.insert(Animator {
+                    phase: template.phase.saturating_add(u64::from(i % 24) * 100),
+                    ..template
+                });
+            }
         }
         Ok(count as usize)
     }
