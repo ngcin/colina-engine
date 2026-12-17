@@ -24,16 +24,20 @@ use crate::stats::GpuCounts;
 /// count; the limit is soft (the session still starts).
 pub const PLAY_ENTITY_SOFT_LIMIT: usize = 10_000;
 
-/// Warnings for entering a play session with `entities` audited entities.
+/// Warnings for entering a play session with `entities` audited entities, of
+/// which `swarm_members` carry [`SwarmMember`](crate::components::SwarmMember).
 ///
-/// At most one: above [`PLAY_ENTITY_SOFT_LIMIT`] the text asks for batching
+/// Swarm members are exempt from the soft limit: the decision counts
+/// `entities.saturating_sub(swarm_members)`. At most one warning is returned;
+/// above [`PLAY_ENTITY_SOFT_LIMIT`] counted entities the text asks for batching
 /// static content instead of one entity per sprite. The limit itself passes.
-pub fn enter_warnings(entities: usize) -> Vec<String> {
-    if entities <= PLAY_ENTITY_SOFT_LIMIT {
+pub fn enter_warnings(entities: usize, swarm_members: usize) -> Vec<String> {
+    let counted = entities.saturating_sub(swarm_members);
+    if counted <= PLAY_ENTITY_SOFT_LIMIT {
         return Vec::new();
     }
     vec![format!(
-        "{entities} entities exceed the {PLAY_ENTITY_SOFT_LIMIT} soft limit; the play session copies the whole world, so consider batching static content"
+        "{counted} entities exceed the {PLAY_ENTITY_SOFT_LIMIT} soft limit; the play session copies the whole world, so consider batching static content"
     )]
 }
 

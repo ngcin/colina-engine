@@ -15,14 +15,14 @@ use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
 use crate::audio::{AudioBus, AudioCommand, AudioCommands, AudioPlayOptions};
 use crate::camera::ScriptCamera;
-use crate::components::{SpriteColor, Team, UserValue};
+use crate::components::{SpriteColor, SwarmTally, Team, UserValue};
 use crate::fx::{validate_burst, FxBurst, FxBurstOptions, FxCommands, FX_BURST_CAPACITY};
 use crate::identity::AssetGuid;
 use crate::input::InputState;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
 use crate::soa::{BindingsDirty, SpriteSoa};
-use crate::swarm::SwarmMeters;
+use crate::swarm::{SwarmMeters, SwarmTeamLive};
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -146,6 +146,49 @@ impl ScriptEvents {
 
 /// Longest accepted `engine.sprite.flash` duration, in seconds.
 pub const MAX_SPRITE_FLASH_SECONDS: f32 = 2.0;
+
+/// `engine.swarm.stats()`: the beat meters plus the latest tick's live counts
+/// per team. `live` stays the sum of both teams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwarmStats {
+    pub live: u32,
+    pub live_team0: u32,
+    pub live_team1: u32,
+    pub beats: u64,
+    pub unresolved: u32,
+    pub candidate_tests: u64,
+    pub dropped: u64,
+}
+
+/// `engine.swarm.stats(profileId)`: one tracked profile's cumulative counters
+/// split by team. Every field is zero for an unknown, dead or untracked
+/// profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwarmProfileStats {
+    pub kills_team0: u64,
+    pub deaths_team0: u64,
+    pub leaks_team0: u64,
+    pub damage_team0: f64,
+    pub kills_team1: u64,
+    pub deaths_team1: u64,
+    pub leaks_team1: u64,
+    pub damage_team1: f64,
+}
+
+impl From<SwarmTally> for SwarmProfileStats {
+    fn from(tally: SwarmTally) -> Self {
+        Self {
+            kills_team0: tally.kills[0],
+            deaths_team0: tally.deaths[0],
+            leaks_team0: tally.leaks[0],
+            damage_team0: tally.damage[0],
+            kills_team1: tally.kills[1],
+            deaths_team1: tally.deaths[1],
+            leaks_team1: tally.leaks[1],
+            damage_team1: tally.damage[1],
+        }
+    }
+}
 
 /// Requests `engine.sprite.flash` queued for the host's own flash timers.
 ///
@@ -457,10 +500,19 @@ pub trait ScriptApi {
     /// `engine.swarm.recycle(team?) -> number`: despawn matching swarm members
     /// in ascending `OrderSerial` order and return how many were removed.
     fn api_swarm_recycle(&mut self, team: Option<u8>) -> usize;
-    /// `engine.swarm.stats() -> { live, beats, unresolved, candidate_tests, dropped }`:
-    /// copy the swarm beat meters without taking them, so the host's per-frame
-    /// reading is left untouched.
-    fn api_swarm_stats(&mut self) -> SwarmMeters;
+    /// `engine.swarm.track(profileId) -> bool`: start tallying one profile
+    /// node (idempotent). A bad value answers `false` with one
+    /// `engine.swarm.track:` log line and leaves the world untouched.
+    fn api_swarm_track(&mut self, profile: i64) -> bool;
+    /// `engine.swarm.stats() -> { live, live_team0, live_team1, beats,
+    /// unresolved, candidate_tests, dropped }`: copy the swarm beat meters and
+    /// per-team live counts without taking them.
+    fn api_swarm_stats(&mut self) -> SwarmStats;
+    /// `engine.swarm.stats(profileId) -> { kills_team0, deaths_team0,
+    /// leaks_team0, damage_team0, kills_team1, deaths_team1, leaks_team1,
+    /// damage_team1 }`: copy one tracked profile's tally; an unknown, dead or
+    /// untracked profile answers all zeros without a log line.
+    fn api_swarm_profile_stats(&mut self, profile: i64) -> SwarmProfileStats;
 }
 
 /// The entity a script id names: the bits `engine.spawn` returned. Anything
@@ -994,10 +1046,56 @@ impl ScriptApi for EngineWorld {
         self.recycle_swarm(team)
     }
 
-    fn api_swarm_stats(&mut self) -> SwarmMeters {
-        self.world()
+    fn api_swarm_track(&mut self, profile: i64) -> bool {
+        let Some(entity) = script_entity(profile) else {
+            self.api_log(&format!(
+                "engine.swarm.track: the swarm profile entity {profile} is not live"
+            ));
+            return false;
+        };
+        match self.track_swarm_profile(entity) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.track: {reason}"));
+                false
+            }
+        }
+    }
+
+    fn api_swarm_stats(&mut self) -> SwarmStats {
+        let meters = self
+            .world()
             .get_resource::<SwarmMeters>()
             .copied()
+            .unwrap_or_default();
+        let team_live = self
+            .world()
+            .get_resource::<SwarmTeamLive>()
+            .copied()
+            .unwrap_or_default();
+        SwarmStats {
+            live: meters.live,
+            live_team0: team_live.team0,
+            live_team1: team_live.team1,
+            beats: meters.beats,
+            unresolved: meters.unresolved,
+            candidate_tests: meters.candidate_tests,
+            dropped: meters.dropped,
+        }
+    }
+
+    fn api_swarm_profile_stats(&mut self, profile: i64) -> SwarmProfileStats {
+        let Some(entity) = script_entity(profile) else {
+            return SwarmProfileStats::default();
+        };
+        let world = self.world();
+        let Some(entity_ref) = world.get_entity(entity).ok() else {
+            return SwarmProfileStats::default();
+        };
+        entity_ref
+            .get::<SwarmTally>()
+            .copied()
+            .map(SwarmProfileStats::from)
             .unwrap_or_default()
     }
 }

@@ -2366,7 +2366,8 @@ impl EngineHost {
         // metric the entry digests use; an entity the authoring world
         // generated at runtime has no document row and is not in it.
         let entities = entity_hashes(world.world()).map_or(entry.len(), |hashes| hashes.len());
-        let warnings = enter_warnings(entities);
+        let swarm_members = world.swarm_member_count();
+        let warnings = enter_warnings(entities, swarm_members);
         let gpu = self.view.gpu_counts();
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();

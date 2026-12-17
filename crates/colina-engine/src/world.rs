@@ -36,7 +36,7 @@ use crate::soa::{
     bump_structure_on_add, bump_structure_on_remove, BindingsDirty, SpriteSoa, StructureDelta,
     StructureRev,
 };
-use crate::swarm::{swarm, SwarmEvents, SwarmMeters, SwarmScratch};
+use crate::swarm::{swarm, SwarmEvents, SwarmMeters, SwarmScratch, SwarmTeamLive};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
 use crate::ui::{
     UiCommand, UiCommands, UiEvents, UiHover, UiPointerEvent, UiPointerKind, UiScroll,
@@ -212,6 +212,7 @@ impl EngineWorld {
         app.init_resource::<SwarmScratch>();
         app.init_resource::<SwarmEvents>();
         app.init_resource::<SwarmMeters>();
+        app.init_resource::<SwarmTeamLive>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
         app.insert_resource(SimRng { seed });

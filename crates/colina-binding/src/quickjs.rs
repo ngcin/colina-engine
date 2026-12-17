@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use colina_engine::{
     pack_save, script_digest, CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue,
-    SwarmMeters, UiEdit, UserValue, MAX_SWARM_SPAWN,
+    SwarmProfileStats, SwarmStats, UiEdit, UserValue, MAX_SWARM_SPAWN,
 };
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
@@ -793,17 +793,22 @@ const USER_SHIM: &str = r#"{
 "#;
 
 /// `engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?)`,
-/// `engine.swarm.recycle(team?)` and `engine.swarm.stats()`: bulk swarm
-/// commands and meters over the batch primitives. Argument types are English
+/// `engine.swarm.recycle(team?)`, `engine.swarm.track(profileId)` and
+/// `engine.swarm.stats(profileId?)`: bulk swarm commands, explicit profile
+/// tracking and meters over the batch primitives. Argument types are English
 /// throws; a value the engine refuses answers `false` with one
 /// `engine.swarm.<call>:` log line.
 const SWARM_SHIM: &str = r#"{
     const spawnSwarm = engine._swarm_spawn;
     const recycleSwarm = engine._swarm_recycle;
+    const trackSwarm = engine._swarm_track;
     const statsSwarm = engine._swarm_stats;
+    const profileStatsSwarm = engine._swarm_profile_stats;
     delete engine._swarm_spawn;
     delete engine._swarm_recycle;
+    delete engine._swarm_track;
     delete engine._swarm_stats;
+    delete engine._swarm_profile_stats;
     const swarm = {};
     engine.swarm = swarm;
     swarm.spawn = (profileId, team, count, x, y, cols, gap) => {
@@ -820,7 +825,15 @@ const SWARM_SHIM: &str = r#"{
         if (team !== undefined && typeof team !== "number") throw new Error("engine.swarm.recycle: team must be a number");
         return recycleSwarm(team);
     };
-    swarm.stats = () => statsSwarm();
+    swarm.track = (profileId) => {
+        if (typeof profileId !== "number") throw new Error("engine.swarm.track: profileId must be a number");
+        return trackSwarm(profileId);
+    };
+    swarm.stats = (profileId) => {
+        if (profileId === undefined) return statsSwarm();
+        if (typeof profileId !== "number") throw new Error("engine.swarm.stats: profileId must be a number");
+        return profileStatsSwarm(profileId);
+    };
 }
 "#;
 
@@ -1030,16 +1043,37 @@ fn swarm_integer(ctx: &Ctx<'_>, value: f64, call: &str, name: &str) -> Result<i6
 }
 
 /// `engine.swarm.stats()`: the swarm meters as a fresh object.
-struct JsSwarmStats(SwarmMeters);
+struct JsSwarmStats(SwarmStats);
 
 impl<'js> IntoJs<'js> for JsSwarmStats {
     fn into_js(self, ctx: &Ctx<'js>) -> JsResult<Value<'js>> {
         let stats = Object::new(ctx.clone())?;
         stats.set("live", self.0.live)?;
+        stats.set("live_team0", self.0.live_team0)?;
+        stats.set("live_team1", self.0.live_team1)?;
         stats.set("beats", self.0.beats)?;
         stats.set("unresolved", self.0.unresolved)?;
         stats.set("candidate_tests", self.0.candidate_tests)?;
         stats.set("dropped", self.0.dropped)?;
+        Ok(stats.into_value())
+    }
+}
+
+/// `engine.swarm.stats(profileId)`: one tracked profile's tally as a fresh
+/// object.
+struct JsSwarmProfileStats(SwarmProfileStats);
+
+impl<'js> IntoJs<'js> for JsSwarmProfileStats {
+    fn into_js(self, ctx: &Ctx<'js>) -> JsResult<Value<'js>> {
+        let stats = Object::new(ctx.clone())?;
+        stats.set("kills_team0", self.0.kills_team0)?;
+        stats.set("deaths_team0", self.0.deaths_team0)?;
+        stats.set("leaks_team0", self.0.leaks_team0)?;
+        stats.set("damage_team0", self.0.damage_team0)?;
+        stats.set("kills_team1", self.0.kills_team1)?;
+        stats.set("deaths_team1", self.0.deaths_team1)?;
+        stats.set("leaks_team1", self.0.leaks_team1)?;
+        stats.set("damage_team1", self.0.damage_team1)?;
         Ok(stats.into_value())
     }
 }
@@ -2269,11 +2303,43 @@ impl QuickJsVm {
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, profile: f64| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.track";
+                        let profile = swarm_integer(&ctx, profile, call, "profileId")?;
+                        counters.entity_call();
+                        Ok(api.borrow_mut().api_swarm_track(profile))
+                    },
+                )?;
+                table.set("_swarm_track", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(ctx.clone(), move || -> JsSwarmStats {
                     steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                     JsSwarmStats(api.borrow_mut().api_swarm_stats())
                 })?;
                 table.set("_swarm_stats", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, profile: f64| -> Result<JsSwarmProfileStats, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.stats";
+                        let profile = swarm_integer(&ctx, profile, call, "profileId")?;
+                        Ok(JsSwarmProfileStats(
+                            api.borrow_mut().api_swarm_profile_stats(profile),
+                        ))
+                    },
+                )?;
+                table.set("_swarm_profile_stats", f)?;
             }
 
             // `engine.user.*`: six per-entity component natives. The shim

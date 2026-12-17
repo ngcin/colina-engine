@@ -6,7 +6,8 @@ use glam::Vec2;
 use serde_json::{json, Value};
 
 use colina_engine::components::{
-    Health, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, Team, Velocity,
+    Health, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally, Team,
+    Velocity,
 };
 use colina_engine::identity::OrderSerialAllocator;
 use colina_engine::layers::VisibilityLayer;
@@ -1215,4 +1216,293 @@ fn members_hash_save_and_reload_after_the_profile_node_is_deleted() {
         digest,
         "the play copy is just as unbothered"
     );
+}
+
+#[test]
+fn track_is_idempotent_and_rejects_bad_profiles() {
+    let (mut world, profile) = world_with_profile();
+    assert!(
+        world.world().get::<SwarmTally>(profile).is_none(),
+        "a profile starts untracked"
+    );
+    world
+        .track_swarm_profile(profile)
+        .expect("the profile tracks");
+    assert_eq!(
+        world.world().get::<SwarmTally>(profile),
+        Some(&SwarmTally::default()),
+        "tracking inserts a zeroed tally"
+    );
+
+    let tally = SwarmTally {
+        kills: [7, 11],
+        deaths: [3, 5],
+        leaks: [2, 4],
+        damage: [12.5, 6.25],
+    };
+    world.world_mut().entity_mut(profile).insert(tally);
+    world
+        .track_swarm_profile(profile)
+        .expect("a second track is accepted");
+    assert_eq!(
+        world.world().get::<SwarmTally>(profile),
+        Some(&tally),
+        "tracking an already tracked profile keeps its counts"
+    );
+
+    let dead = world.world_mut().spawn(SwarmProfile::default()).id();
+    world.world_mut().entity_mut(dead).despawn();
+    let error = world
+        .track_swarm_profile(dead)
+        .expect_err("a dead entity is refused");
+    assert!(error.contains("not live"), "{error}");
+    assert!(error.is_ascii(), "{error}");
+
+    let player = world.spawn_player(0.0, 0.0);
+    let error = world
+        .track_swarm_profile(player)
+        .expect_err("an entity without a profile is refused");
+    assert!(error.contains("no SwarmProfile"), "{error}");
+    assert!(error.is_ascii(), "{error}");
+    assert!(
+        world.world().get::<SwarmTally>(player).is_none(),
+        "a refused track inserts nothing"
+    );
+}
+
+#[test]
+fn record_swarm_leak_counts_tracked_profiles_and_rejects_bad_members() {
+    let (mut world, profile) = world_with_profile();
+    let serial = world
+        .world()
+        .get::<OrderSerial>(profile)
+        .expect("the profile node is keyed")
+        .0;
+    world
+        .spawn_swarm(profile, 0, 1, 0.0, 0.0, None, None)
+        .expect("team 0 spawns");
+    world
+        .spawn_swarm(profile, 1, 1, 10.0, 0.0, None, None)
+        .expect("team 1 spawns");
+    let rows = members(&world);
+    let team0 = rows[0].1;
+    let team1 = rows[1].1;
+
+    assert_eq!(
+        world.record_swarm_leak(team0),
+        Ok(false),
+        "an untracked profile is not counted"
+    );
+    assert!(world.world().get::<SwarmTally>(profile).is_none());
+
+    world
+        .track_swarm_profile(profile)
+        .expect("the profile tracks");
+    assert_eq!(world.record_swarm_leak(team0), Ok(true));
+    assert_eq!(world.record_swarm_leak(team1), Ok(true));
+    assert_eq!(world.record_swarm_leak(team1), Ok(true));
+    assert_eq!(
+        world.world().get::<SwarmTally>(profile).copied(),
+        Some(SwarmTally {
+            leaks: [1, 2],
+            ..SwarmTally::default()
+        }),
+        "leaks land in the member's team slot"
+    );
+    assert!(world.world().get_entity(team0).is_ok());
+    assert!(world.world().get_entity(team1).is_ok());
+
+    let dead = world
+        .world_mut()
+        .spawn(SwarmMember {
+            profile: serial,
+            hp: 1.0,
+            cooldown: 0,
+        })
+        .id();
+    world.world_mut().entity_mut(dead).despawn();
+    let error = world
+        .record_swarm_leak(dead)
+        .expect_err("a dead member is refused");
+    assert!(error.contains("not live"), "{error}");
+    assert!(error.is_ascii(), "{error}");
+
+    let player = world.spawn_player(0.0, 0.0);
+    let error = world
+        .record_swarm_leak(player)
+        .expect_err("an entity without SwarmMember is refused");
+    assert!(error.contains("no SwarmMember"), "{error}");
+    assert!(error.is_ascii(), "{error}");
+
+    let no_team = world
+        .world_mut()
+        .spawn(SwarmMember {
+            profile: serial,
+            hp: 1.0,
+            cooldown: 0,
+        })
+        .id();
+    let error = world
+        .record_swarm_leak(no_team)
+        .expect_err("a member without Team is refused");
+    assert!(error.contains("no Team"), "{error}");
+    assert!(error.is_ascii(), "{error}");
+
+    let bad_team = world
+        .world_mut()
+        .spawn((
+            SwarmMember {
+                profile: serial,
+                hp: 1.0,
+                cooldown: 0,
+            },
+            Team(2),
+        ))
+        .id();
+    let error = world
+        .record_swarm_leak(bad_team)
+        .expect_err("a team above 1 is refused");
+    assert!(error.contains("team must be 0 or 1"), "{error}");
+    assert!(error.is_ascii(), "{error}");
+
+    let orphan = world
+        .world_mut()
+        .spawn((
+            SwarmMember {
+                profile: serial + 999,
+                hp: 1.0,
+                cooldown: 0,
+            },
+            Team(0),
+        ))
+        .id();
+    assert_eq!(
+        world.record_swarm_leak(orphan),
+        Ok(false),
+        "an unresolved profile serial answers false"
+    );
+
+    let (mut untracked_world, untracked_profile) = world_with_profile();
+    untracked_world
+        .spawn_swarm(untracked_profile, 0, 1, 0.0, 0.0, None, None)
+        .expect("the untracked team spawns");
+    let untracked_member = members(&untracked_world)[0].1;
+    assert_eq!(
+        untracked_world.record_swarm_leak(untracked_member),
+        Ok(false),
+        "a profile without a tally is not counted"
+    );
+
+    world.world_mut().entity_mut(profile).despawn();
+    assert_eq!(
+        world.record_swarm_leak(team0),
+        Ok(false),
+        "a deleted profile node answers false"
+    );
+    assert!(world.world().get_entity(team0).is_ok());
+}
+
+#[test]
+fn swarm_tally_hashes_snapshots_and_saves() {
+    let (mut world, profile) = world_with_profile();
+    let baseline = state_hash(world.world()).expect("the baseline hashes");
+    world
+        .track_swarm_profile(profile)
+        .expect("the profile tracks");
+    let zeroed = state_hash(world.world()).expect("the tracked world hashes");
+    assert_ne!(
+        zeroed, baseline,
+        "inserting a zeroed tally changes the digest"
+    );
+
+    let tally = SwarmTally {
+        kills: [3, 4],
+        deaths: [5, 6],
+        leaks: [7, 8],
+        damage: [1.5, 2.25],
+    };
+    world.world_mut().entity_mut(profile).insert(tally);
+    let digest = state_hash(world.world()).expect("the tallied world hashes");
+    assert_ne!(digest, zeroed, "every tally field is part of the block");
+
+    world.world_mut().entity_mut(profile).insert(SwarmTally {
+        damage: [0.0, 2.25],
+        ..tally
+    });
+    let positive = state_hash(world.world()).expect("the +0 world hashes");
+    world.world_mut().entity_mut(profile).insert(SwarmTally {
+        damage: [-0.0, 2.25],
+        ..tally
+    });
+    assert_eq!(
+        state_hash(world.world()).expect("the -0 world hashes"),
+        positive,
+        "-0 damage hashes as +0"
+    );
+    world.world_mut().entity_mut(profile).insert(tally);
+
+    let copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(
+        state_hash(copy.world()).expect("the copy hashes"),
+        digest,
+        "the play copy carries the tally and hashes like the source"
+    );
+    let copied = copy
+        .world()
+        .iter_entities()
+        .find_map(|entity| entity.get::<SwarmTally>().copied());
+    assert_eq!(copied, Some(tally), "the snapshot copies the tally");
+
+    let body = world.save_body().expect("the world saves");
+    let restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    assert_eq!(
+        state_hash(restored.world()).expect("the restored world hashes"),
+        digest,
+        "the save round trip preserves the digest"
+    );
+    let restored_tally = restored
+        .world()
+        .iter_entities()
+        .find_map(|entity| entity.get::<SwarmTally>().copied());
+    assert_eq!(restored_tally, Some(tally), "the tally record travels");
+    assert_eq!(
+        restored.save_body().expect("the restored world saves"),
+        body,
+        "save -> load -> save is byte-identical"
+    );
+
+    world.world_mut().entity_mut(profile).remove::<SwarmTally>();
+    assert_eq!(
+        state_hash(world.world()).expect("the untracked world hashes"),
+        baseline,
+        "removing the tally restores the digest"
+    );
+}
+
+#[test]
+fn swarm_member_count_counts_members_only() {
+    let (mut world, profile) = world_with_profile();
+    assert_eq!(world.swarm_member_count(), 0);
+    world.spawn_player(0.0, 0.0);
+    world.spawn_monster(5.0, 0.0);
+    assert_eq!(
+        world.swarm_member_count(),
+        0,
+        "other audited entities do not count"
+    );
+    world
+        .spawn_swarm(profile, 0, 3, 0.0, 0.0, None, None)
+        .expect("team 0 spawns");
+    world
+        .spawn_swarm(profile, 1, 2, 20.0, 0.0, None, None)
+        .expect("team 1 spawns");
+    assert_eq!(world.swarm_member_count(), 5);
+    world.recycle_swarm(Some(0));
+    assert_eq!(
+        world.swarm_member_count(),
+        2,
+        "recycled members stop counting"
+    );
+    world.recycle_swarm(None);
+    assert_eq!(world.swarm_member_count(), 0);
 }

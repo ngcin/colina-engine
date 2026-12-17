@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use bevy_ecs::prelude::*;
 use glam::Vec2;
 
-use colina_engine::components::{SwarmMember, SwarmProfile, Team, Velocity};
+use colina_engine::components::{SwarmMember, SwarmProfile, SwarmTally, Team, Velocity};
 use colina_engine::identity::OrderSerialAllocator;
 use colina_engine::state_hash::state_hash;
 use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::{
-    EngineWorld, OrderSerial, SwarmEvent, SwarmEventKind, SwarmEvents, SwarmMeters, SwarmScratch,
-    SWARM_CELL, SWARM_EVENT_CAPACITY, WORLD_SAVE_VERSION,
+    EngineWorld, OrderSerial, ScriptApi, SwarmEvent, SwarmEventKind, SwarmEvents, SwarmMeters,
+    SwarmProfileStats, SwarmScratch, SwarmTeamLive, SWARM_CELL, SWARM_EVENT_CAPACITY,
+    WORLD_SAVE_VERSION,
 };
 
 const STEP: f32 = 1.0 / 60.0;
@@ -1323,4 +1324,225 @@ fn a_save_from_any_phase_continues_to_the_same_hash() {
             "a save from tick {save_tick} continues identically"
         );
     }
+}
+
+#[test]
+fn tracked_profiles_tally_damage_kills_and_deaths_by_team() {
+    let mut world = EngineWorld::new();
+    let profile_a = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 5.0, 32.0, 2, 0.0, 64.0),
+    );
+    let profile_b = spawn_profile(
+        &mut world,
+        2,
+        swarm_profile(0.0, 10.0, 7.0, 32.0, 2, 0.0, 64.0),
+    );
+    world
+        .track_swarm_profile(profile_a)
+        .expect("profile A tracks");
+    world
+        .track_swarm_profile(profile_b)
+        .expect("profile B tracks");
+
+    // Pair 1 around x=0: team 0 (profile A) kills a team 1 (profile B) member
+    // at serial 10's phase (4). Pair 2 around x=1000: team 1 (profile B)
+    // kills a team 0 (profile A) member at serial 13's phase (1). The two
+    // victims' own phases are later in the tick order, so neither acts.
+    let _a_attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let b_victim = spawn_member(&mut world, 11, 1, 2, 10.0, 0.0, 1.0);
+    let a_victim = spawn_member(&mut world, 12, 0, 1, 1010.0, 0.0, 1.0);
+    let _b_attacker = spawn_member(&mut world, 13, 1, 2, 1000.0, 0.0, 10.0);
+
+    tick(&mut world, 4);
+    assert_eq!(
+        member(&world, b_victim).hp,
+        -4.0,
+        "the 5 damage hit lands raw on a 1 hp member"
+    );
+    assert_eq!(
+        member(&world, a_victim).hp,
+        -6.0,
+        "the 7 damage hit lands raw on a 1 hp member"
+    );
+    assert_eq!(
+        world.world().get::<SwarmTally>(profile_a).copied(),
+        Some(SwarmTally {
+            kills: [1, 0],
+            deaths: [1, 0],
+            leaks: [0, 0],
+            damage: [5.0, 0.0],
+        }),
+        "profile A records its team 0 hit, kill and victim death only"
+    );
+    assert_eq!(
+        world.world().get::<SwarmTally>(profile_b).copied(),
+        Some(SwarmTally {
+            kills: [0, 1],
+            deaths: [0, 1],
+            leaks: [0, 0],
+            damage: [0.0, 7.0],
+        }),
+        "profile B records its team 1 hit, kill and victim death only"
+    );
+}
+
+#[test]
+fn untracked_profiles_record_nothing_and_recycle_is_not_a_death() {
+    let mut world = EngineWorld::new();
+    let tracked = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 5.0, 32.0, 2, 0.0, 64.0),
+    );
+    let untracked = spawn_profile(
+        &mut world,
+        2,
+        swarm_profile(0.0, 10.0, 7.0, 32.0, 2, 0.0, 64.0),
+    );
+    world
+        .track_swarm_profile(tracked)
+        .expect("the attacker profile tracks");
+    let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let victim = spawn_member(&mut world, 11, 1, 2, 10.0, 0.0, 1.0);
+    tick(&mut world, 4);
+    assert_eq!(member(&world, victim).hp, -4.0);
+    assert!(
+        world.world().get::<SwarmTally>(untracked).is_none(),
+        "an untracked profile keeps no tally component"
+    );
+    assert_eq!(
+        world.world().get::<SwarmTally>(tracked).copied(),
+        Some(SwarmTally {
+            kills: [1, 0],
+            damage: [5.0, 0.0],
+            ..SwarmTally::default()
+        }),
+        "the untracked victim records no death and never affects the attacker's deaths"
+    );
+
+    let mut recycled = EngineWorld::new();
+    let profile = spawn_profile(
+        &mut recycled,
+        1,
+        swarm_profile(60.0, 10.0, 5.0, 32.0, 2, 0.0, 64.0),
+    );
+    recycled
+        .track_swarm_profile(profile)
+        .expect("the profile tracks");
+    recycled
+        .spawn_swarm(profile, 0, 3, 0.0, 0.0, None, None)
+        .expect("team 0 spawns");
+    recycled
+        .spawn_swarm(profile, 1, 2, 100.0, 0.0, None, None)
+        .expect("team 1 spawns");
+    assert_eq!(recycled.recycle_swarm(None), 5);
+    assert_eq!(
+        recycled.world().get::<SwarmTally>(profile).copied(),
+        Some(SwarmTally::default()),
+        "recycling members is not a death"
+    );
+}
+
+#[test]
+fn swarm_stats_split_live_counts_and_profile_stats_read_tracked_tallies() {
+    let mut world = EngineWorld::new();
+    let tracked = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 1.0, 32.0, 10, 0.0, 256.0),
+    );
+    let untracked = spawn_profile(
+        &mut world,
+        2,
+        swarm_profile(0.0, 10.0, 1.0, 32.0, 10, 0.0, 256.0),
+    );
+    world
+        .track_swarm_profile(tracked)
+        .expect("the profile tracks");
+    spawn_member(&mut world, 10, 0, 1, -10.0, 0.0, 10.0);
+    spawn_member(&mut world, 11, 0, 1, -20.0, 0.0, 10.0);
+    spawn_member(&mut world, 12, 1, 2, 10.0, 0.0, 10.0);
+    tick(&mut world, 6);
+
+    let digest = state_hash(world.world()).expect("the world hashes");
+    let stats = world.api_swarm_stats();
+    assert_eq!(
+        (
+            stats.live,
+            stats.live_team0,
+            stats.live_team1,
+            stats.beats,
+            stats.unresolved,
+            stats.dropped,
+        ),
+        (3, 2, 1, 1, 0, 0),
+        "stats reports both team live counts and the beat meters"
+    );
+    let meters = *world.world().resource::<SwarmMeters>();
+    assert_eq!(
+        stats.candidate_tests, meters.candidate_tests,
+        "stats copies the meters without taking them"
+    );
+    assert_eq!(
+        *world.world().resource::<SwarmTeamLive>(),
+        SwarmTeamLive { team0: 2, team1: 1 }
+    );
+
+    let profile_stats = world.api_swarm_profile_stats(tracked.to_bits() as i64);
+    assert_eq!(
+        profile_stats,
+        SwarmProfileStats {
+            kills_team0: 0,
+            deaths_team0: 0,
+            leaks_team0: 0,
+            damage_team0: 2.0,
+            kills_team1: 0,
+            deaths_team1: 0,
+            leaks_team1: 0,
+            damage_team1: 0.0,
+        },
+        "profile stats reads the tracked tally fields in order"
+    );
+    assert_eq!(
+        state_hash(world.world()).expect("the world still hashes"),
+        digest,
+        "stats reads leave the state digest unchanged"
+    );
+
+    let copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(state_hash(copy.world()).expect("the copy hashes"), digest);
+    assert_eq!(
+        *copy.world().resource::<SwarmTeamLive>(),
+        SwarmTeamLive::default(),
+        "the per-team live display resource stays out of the snapshot"
+    );
+    let body = world.save_body().expect("the world saves");
+    let loaded = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    assert_eq!(state_hash(loaded.world()).expect("the load hashes"), digest);
+    assert_eq!(
+        *loaded.world().resource::<SwarmTeamLive>(),
+        SwarmTeamLive::default(),
+        "the per-team live display resource stays out of the save"
+    );
+
+    assert_eq!(
+        world.api_swarm_profile_stats(0),
+        SwarmProfileStats::default(),
+        "the zero id answers all zeros"
+    );
+    assert_eq!(
+        world.api_swarm_profile_stats(untracked.to_bits() as i64),
+        SwarmProfileStats::default(),
+        "an untracked profile answers all zeros"
+    );
+    let dead = spawn_member(&mut world, 20, 0, 1, 500.0, 0.0, 10.0);
+    let dead_id = dead.to_bits() as i64;
+    world.world_mut().entity_mut(dead).despawn();
+    assert_eq!(
+        world.api_swarm_profile_stats(dead_id),
+        SwarmProfileStats::default(),
+        "a dead entity answers all zeros"
+    );
 }
