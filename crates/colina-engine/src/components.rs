@@ -255,6 +255,20 @@ pub struct SwarmMember {
     pub cooldown: u16,
 }
 
+/// Marks one hidden runtime profile variant node and records the base profile
+/// node it was derived from.
+///
+/// A runtime-only component: never authored in a scene and never shown by the
+/// Inspector. It travels through the digest, the play snapshot and the save.
+/// `base` is the `OrderSerial` of the base profile node, never a raw entity
+/// id; the variant node itself carries the resolved [`SwarmProfile`], so the
+/// swarm simulation uses it like any other profile node.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SwarmVariant {
+    /// `OrderSerial` of the base profile node this variant was derived from.
+    pub base: u64,
+}
+
 /// Cumulative swarm measurements for one tracked profile node.
 ///
 /// A runtime-only component: added explicitly by

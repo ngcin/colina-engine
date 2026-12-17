@@ -26,7 +26,8 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SwarmMember, SwarmProfile, SwarmTally, Team, UserFields, UserValue, Velocity, WorldWrap,
+    SwarmMember, SwarmProfile, SwarmTally, SwarmVariant, Team, UserFields, UserValue, Velocity,
+    WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -676,6 +677,8 @@ enum SavedExtension {
     SwarmMember(SavedSwarmMember),
     /// The tracked profile's cumulative swarm counters, per team.
     SwarmTally(SavedSwarmTally),
+    /// The runtime swarm variant marker: the base profile node's serial.
+    SwarmVariant(SavedSwarmVariant),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -905,6 +908,25 @@ impl SavedSwarmTally {
             return Err(SaveError::BadSwarmTally { row });
         }
         Ok(())
+    }
+}
+
+/// The swarm variant marker in wire form: the base profile node's serial.
+/// Any value is a usable reference (a deleted base leaves the marker intact).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedSwarmVariant {
+    base: u64,
+}
+
+impl From<SwarmVariant> for SavedSwarmVariant {
+    fn from(variant: SwarmVariant) -> Self {
+        Self { base: variant.base }
+    }
+}
+
+impl From<SavedSwarmVariant> for SwarmVariant {
+    fn from(saved: SavedSwarmVariant) -> Self {
+        Self { base: saved.base }
     }
 }
 
@@ -1632,6 +1654,11 @@ impl SavedEntity {
                     .get::<SwarmTally>(entity)
                     .map(|tally| SavedExtension::SwarmTally(SavedSwarmTally::from(*tally))),
             )
+            .chain(
+                world
+                    .get::<SwarmVariant>(entity)
+                    .map(|variant| SavedExtension::SwarmVariant(SavedSwarmVariant::from(*variant))),
+            )
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1714,6 +1741,9 @@ impl SavedEntity {
                     }
                 }
                 SavedExtension::SwarmTally(saved) => saved.validate(row)?,
+                // The base serial has no invalid wire value; the duplicate
+                // check below still keeps a row to one variant record.
+                SavedExtension::SwarmVariant(_) => {}
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1760,6 +1790,9 @@ impl SavedEntity {
                 }
                 SavedExtension::SwarmTally(saved) => {
                     entity.insert(SwarmTally::from(*saved));
+                }
+                SavedExtension::SwarmVariant(saved) => {
+                    entity.insert(SwarmVariant::from(*saved));
                 }
             }
         }
@@ -2245,8 +2278,8 @@ mod tests {
         // A variant index this build does not know is a decode error, never a
         // skipped record. The animator is 0, the anchor 1, the set 2, the
         // collider 3, the user component 4, the color 5, the world wrap 6, the
-        // swarm profile 7, the swarm member 8 and the swarm tally 9, so 10 is
-        // unknown.
+        // swarm profile 7, the swarm member 8, the swarm tally 9 and the swarm
+        // variant 10, so 11 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -2311,7 +2344,14 @@ mod tests {
         }))
         .expect("a swarm tally record serializes");
         assert_eq!(tally[0], 9, "the swarm tally is the appended variant 9");
-        assert!(postcard::from_bytes::<SavedExtension>(&[10, 0]).is_err());
+        let variant =
+            postcard::to_stdvec(&SavedExtension::SwarmVariant(SavedSwarmVariant { base: 7 }))
+                .expect("a swarm variant record serializes");
+        assert_eq!(
+            variant[0], 10,
+            "the swarm variant is the appended variant 10"
+        );
+        assert!(postcard::from_bytes::<SavedExtension>(&[11, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -2516,11 +2556,15 @@ mod tests {
             hp: 22.5,
             cooldown: 3,
         };
+        let variant = SwarmVariant { base: 7 };
         let mut source = saved_world();
         let profiled = source.spawn_monster(70.0, 80.0);
         source.world_mut().entity_mut(profiled).insert(profile);
         let spawned = source.spawn_monster(90.0, 80.0);
-        source.world_mut().entity_mut(spawned).insert(member);
+        source
+            .world_mut()
+            .entity_mut(spawned)
+            .insert((member, variant));
 
         let body = source.save_body().expect("the world saves");
         let mut restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("v2 loads");
@@ -2532,17 +2576,22 @@ mod tests {
             let mut query = restored.world_mut().query::<&SwarmMember>();
             query.iter(restored.world()).copied().collect()
         };
+        let variants: Vec<SwarmVariant> = {
+            let mut query = restored.world_mut().query::<&SwarmVariant>();
+            query.iter(restored.world()).copied().collect()
+        };
         assert_eq!(profiles, vec![profile], "all eight fields travel");
         assert_eq!(members, vec![member], "the member record travels");
+        assert_eq!(variants, vec![variant], "the variant record travels");
         assert_eq!(
             state_hash(restored.world()).expect("the restored world hashes"),
             state_hash(source.world()).expect("the source hashes"),
-            "both swarm blocks hash on both sides"
+            "all three swarm blocks hash on both sides"
         );
         assert_eq!(
             restored.save_body().expect("the restored world saves"),
             body,
-            "save -> load -> save keeps both swarm records"
+            "save -> load -> save keeps all three swarm records"
         );
     }
 

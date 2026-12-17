@@ -65,7 +65,7 @@ pub use component::{
 };
 pub use components::{
     Collider, ColliderShape, EntityKind, OverlayQuad, SpriteColor, SwarmMember, SwarmProfile,
-    SwarmTally, UserFields, UserValue, WorldWrap,
+    SwarmTally, SwarmVariant, UserFields, UserValue, WorldWrap,
 };
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
@@ -125,8 +125,8 @@ pub use state_hash::{
 };
 pub use stats::{GpuCounts, StatsPayload};
 pub use swarm::{
-    SwarmEvent, SwarmEventKind, SwarmEvents, SwarmMeters, SwarmScratch, SwarmTeamLive,
-    MAX_SWARM_SPAWN, SWARM_CELL, SWARM_EVENT_CAPACITY,
+    SwarmEvent, SwarmEventKind, SwarmEvents, SwarmMeters, SwarmProfileOverrides, SwarmScratch,
+    SwarmTeamLive, MAX_SWARM_SPAWN, MAX_SWARM_VARIANTS, SWARM_CELL, SWARM_EVENT_CAPACITY,
 };
 pub use text::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
 pub use transform::{
