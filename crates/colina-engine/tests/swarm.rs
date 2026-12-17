@@ -6,8 +6,8 @@ use glam::Vec2;
 use serde_json::{json, Value};
 
 use colina_engine::components::{
-    Health, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally, Team,
-    Velocity,
+    Collider, Health, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally,
+    SwarmVariant, Team, UserFields, Velocity, WorldWrap,
 };
 use colina_engine::identity::OrderSerialAllocator;
 use colina_engine::layers::VisibilityLayer;
@@ -18,7 +18,8 @@ use colina_engine::state_hash::state_hash;
 use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::{
     export_scene_file, Animator, AssetGuid, ComponentRegistry, EngineWorld, EntityHandle,
-    FieldValue, OrderSerial, SpriteTexture, MAX_SWARM_SPAWN, WORLD_SAVE_VERSION,
+    FieldValue, OrderSerial, SceneNodeMeta, SpriteTexture, SwarmProfileOverrides, MAX_SWARM_SPAWN,
+    MAX_SWARM_VARIANTS, WORLD_SAVE_VERSION,
 };
 
 const PROFILE_SCENE: &str = r#"{
@@ -1587,4 +1588,733 @@ fn swarm_member_count_counts_members_only() {
     );
     world.recycle_swarm(None);
     assert_eq!(world.swarm_member_count(), 0);
+}
+
+type DressedVariant = (
+    Option<SpriteTexture>,
+    Option<SpriteRect>,
+    Option<SpriteAnchor>,
+    Option<SpriteColor>,
+    Option<Animator>,
+);
+
+fn variants_in_serial_order(world: &EngineWorld) -> Vec<(u64, Entity)> {
+    let mut rows: Vec<(u64, Entity)> = world
+        .world()
+        .iter_entities()
+        .filter(|entity| entity.contains::<SwarmVariant>())
+        .map(|entity| {
+            (
+                entity.get::<OrderSerial>().expect("a variant is keyed").0,
+                entity.id(),
+            )
+        })
+        .collect();
+    rows.sort_unstable_by_key(|(serial, _)| *serial);
+    rows
+}
+
+#[test]
+fn spawn_swarm_variant_copies_profile_presentation_scale_and_is_idempotent() {
+    let mut world = EngineWorld::new();
+    let base = spawn_presentation_profile(&mut world);
+    world
+        .world_mut()
+        .get_mut::<Animator>(base)
+        .expect("the profile animator is live")
+        .phase = 50;
+    let base_profile = SwarmProfile {
+        speed: 60.0,
+        health: 10.0,
+        damage: 1.0,
+        reach: 16.0,
+        attack_ticks: 10,
+        radius: 8.0,
+        separation: 16.0,
+        sight: 256.0,
+    };
+    let base_serial = world
+        .world()
+        .get::<OrderSerial>(base)
+        .expect("the base node is keyed")
+        .0;
+    world.world_mut().entity_mut(base).insert((LocalTransform {
+        translation: Vec2::new(7.0, 9.0),
+        rotation: 0.5,
+        scale: Vec2::new(2.0, 3.0),
+    },));
+    // Components the variant must never copy.
+    world.world_mut().entity_mut(base).insert((
+        Team(1),
+        Health(5.0, 5.0),
+        Velocity(Vec2::new(4.0, 5.0)),
+        Collider::DEFAULT,
+        WorldWrap::DEFAULT,
+        UserFields::default(),
+        SwarmTally::default(),
+        SwarmMember {
+            profile: 1,
+            hp: 5.0,
+            cooldown: 0,
+        },
+    ));
+    let texture = *world
+        .world()
+        .get::<SpriteTexture>(base)
+        .expect("the base carries a texture");
+    let rect = *world
+        .world()
+        .get::<SpriteRect>(base)
+        .expect("the base carries a rectangle");
+    let anchor = *world
+        .world()
+        .get::<SpriteAnchor>(base)
+        .expect("the base carries an anchor");
+    let color = *world
+        .world()
+        .get::<SpriteColor>(base)
+        .expect("the base carries a colour");
+    let animator = *world
+        .world()
+        .get::<Animator>(base)
+        .expect("the base carries an animator");
+    let overrides = SwarmProfileOverrides {
+        speed: Some(150.0),
+        attack_ticks: Some(4),
+        ..SwarmProfileOverrides::default()
+    };
+    let before = world.entity_count();
+    let variant = world
+        .spawn_swarm_variant(base, &overrides)
+        .expect("the variant spawns");
+    assert_ne!(variant, base);
+    assert_eq!(world.entity_count(), before + 1);
+    assert_eq!(variants_in_serial_order(&world).len(), 1);
+
+    let entity = world
+        .world()
+        .get_entity(variant)
+        .expect("the variant is live");
+    let expected_profile = SwarmProfile {
+        speed: 150.0,
+        attack_ticks: 4,
+        ..base_profile
+    };
+    assert_eq!(entity.get::<SwarmProfile>(), Some(&expected_profile));
+    assert_eq!(
+        entity.get::<SwarmVariant>(),
+        Some(&SwarmVariant { base: base_serial })
+    );
+    let local = *entity
+        .get::<LocalTransform>()
+        .expect("the variant carries LocalTransform");
+    assert_eq!(local.translation, Vec2::ZERO);
+    assert_eq!(local.rotation, 0.0);
+    assert_eq!(local.scale, Vec2::new(2.0, 3.0));
+    assert_eq!(
+        entity.get::<GlobalTransform>(),
+        Some(&GlobalTransform::from_local(local))
+    );
+    let serial = entity.get::<OrderSerial>().expect("the variant is keyed").0;
+    assert!(serial > base_serial, "the variant gets a fresh serial");
+    assert_eq!(entity.get::<RenderOrder>(), Some(&RenderOrder::default()));
+    assert_eq!(
+        entity.get::<VisibilityLayer>(),
+        Some(&VisibilityLayer::default())
+    );
+    assert_eq!(
+        entity.get::<SceneNodeMeta>(),
+        Some(&SceneNodeMeta {
+            source_id: 0,
+            source_asset: AssetGuid::nil(),
+            local_id: 0,
+            name: "SwarmVariant".to_owned(),
+            order: 0,
+            visible: false,
+            locked: true,
+            hidden: true,
+        })
+    );
+    let dressed: DressedVariant = (
+        entity.get::<SpriteTexture>().copied(),
+        entity.get::<SpriteRect>().copied(),
+        entity.get::<SpriteAnchor>().copied(),
+        entity.get::<SpriteColor>().copied(),
+        entity.get::<Animator>().copied(),
+    );
+    assert_eq!(
+        dressed,
+        (
+            Some(texture),
+            Some(rect),
+            Some(anchor),
+            Some(color),
+            Some(animator)
+        ),
+        "the variant copies presentation components verbatim"
+    );
+    assert!(entity.get::<Team>().is_none(), "a variant has no Team");
+    assert!(entity.get::<Health>().is_none());
+    assert!(entity.get::<Velocity>().is_none());
+    assert!(entity.get::<Collider>().is_none());
+    assert!(entity.get::<WorldWrap>().is_none());
+    assert!(entity.get::<UserFields>().is_none());
+    assert!(entity.get::<SwarmTally>().is_none());
+    assert!(entity.get::<SwarmMember>().is_none());
+
+    world.refresh_sprites();
+    assert!(
+        world.sprites().row_of(variant).is_none(),
+        "a variant without Team stays out of the sprite columns"
+    );
+
+    let count = world.entity_count();
+    let digest = state_hash(world.world()).expect("the variant world hashes");
+    assert_eq!(
+        world.spawn_swarm_variant(base, &overrides),
+        Ok(variant),
+        "the same resolved variant answers the existing node"
+    );
+    assert_eq!(
+        world.entity_count(),
+        count,
+        "an idempotent call adds nothing"
+    );
+    assert_eq!(
+        state_hash(world.world()).expect("the world still hashes"),
+        digest,
+        "an idempotent call leaves the digest alone"
+    );
+
+    // Changing copied presentation or scale makes a new variant.
+    world
+        .world_mut()
+        .get_mut::<Animator>(base)
+        .expect("the base animator is live")
+        .phase = 51;
+    let moved = world
+        .spawn_swarm_variant(base, &overrides)
+        .expect("the changed presentation variant spawns");
+    assert_ne!(moved, variant);
+    assert_eq!(world.entity_count(), count + 1);
+
+    world.world_mut().entity_mut(base).insert(LocalTransform {
+        translation: Vec2::new(7.0, 9.0),
+        rotation: 0.5,
+        scale: Vec2::new(2.0, 4.0),
+    });
+    let rescaled = world
+        .spawn_swarm_variant(base, &overrides)
+        .expect("the rescaled variant spawns");
+    assert_ne!(rescaled, variant);
+    assert_ne!(rescaled, moved);
+    assert_eq!(world.entity_count(), count + 2);
+}
+
+#[test]
+fn spawn_swarm_variant_rejects_bad_inputs_and_the_cap_without_touching_the_world() {
+    let (mut world, base) = world_with_profile();
+    let hero = world.spawn_player(0.0, 0.0);
+    let dead = world.spawn_monster(5.0, 5.0);
+    world.world_mut().entity_mut(dead).despawn();
+    let before_count = world.entity_count();
+    let before_hash = state_hash(world.world()).expect("the world hashes");
+    let none = SwarmProfileOverrides::default();
+    for (label, target, overrides, needle) in [
+        ("dead base", dead, none, "not live"),
+        ("non-profile entity", hero, none, "no SwarmProfile"),
+        (
+            "speed below zero",
+            base,
+            SwarmProfileOverrides {
+                speed: Some(-1.0),
+                ..none
+            },
+            "SwarmProfile.speed",
+        ),
+        (
+            "speed not finite",
+            base,
+            SwarmProfileOverrides {
+                speed: Some(f32::NAN),
+                ..none
+            },
+            "SwarmProfile.speed",
+        ),
+        (
+            "attack ticks zero",
+            base,
+            SwarmProfileOverrides {
+                attack_ticks: Some(0),
+                ..none
+            },
+            "SwarmProfile.attack_ticks",
+        ),
+        (
+            "radius zero",
+            base,
+            SwarmProfileOverrides {
+                radius: Some(0.0),
+                ..none
+            },
+            "SwarmProfile.radius",
+        ),
+    ] {
+        let error = world
+            .spawn_swarm_variant(target, &overrides)
+            .expect_err(label);
+        assert!(error.contains(needle), "{label}: {error}");
+        assert_eq!(world.entity_count(), before_count, "{label}");
+        assert_eq!(
+            state_hash(world.world()).expect("the world still hashes"),
+            before_hash,
+            "{label}"
+        );
+    }
+
+    let mut unkeyed = EngineWorld::new();
+    let base = spawn_profile(&mut unkeyed);
+    unkeyed.world_mut().entity_mut(base).remove::<OrderSerial>();
+    let count = unkeyed.entity_count();
+    let error = unkeyed
+        .spawn_swarm_variant(base, &none)
+        .expect_err("a base without a serial is refused");
+    assert!(error.contains("no OrderSerial"), "{error}");
+    assert_eq!(unkeyed.entity_count(), count);
+}
+
+#[test]
+fn swarm_variant_cap_refuses_new_variants_but_keeps_idempotent_hits() {
+    let (mut world, base) = world_with_profile();
+    let overrides = SwarmProfileOverrides::default();
+    let existing = world
+        .spawn_swarm_variant(base, &overrides)
+        .expect("the first variant spawns");
+    for _ in 1..MAX_SWARM_VARIANTS {
+        let serial = world
+            .world_mut()
+            .resource_mut::<OrderSerialAllocator>()
+            .alloc();
+        world.world_mut().spawn((
+            serial,
+            SwarmVariant { base: u64::MAX },
+            SwarmProfile::default(),
+            LocalTransform::default(),
+        ));
+    }
+    assert_eq!(variants_in_serial_order(&world).len(), MAX_SWARM_VARIANTS);
+    let count = world.entity_count();
+    let digest = state_hash(world.world()).expect("the full variant world hashes");
+
+    let other = SwarmProfileOverrides {
+        speed: Some(121.0),
+        ..overrides
+    };
+    let error = world
+        .spawn_swarm_variant(base, &other)
+        .expect_err("the cap refuses a new variant");
+    assert!(
+        error.contains("limit") && error.contains("4096"),
+        "the cap reason names the limit: {error}"
+    );
+    assert_eq!(world.entity_count(), count);
+    assert_eq!(
+        state_hash(world.world()).expect("the world still hashes"),
+        digest
+    );
+
+    assert_eq!(
+        world.spawn_swarm_variant(base, &overrides),
+        Ok(existing),
+        "an idempotent hit still answers the existing variant when full"
+    );
+    assert_eq!(world.entity_count(), count);
+    assert_eq!(
+        state_hash(world.world()).expect("the world still hashes"),
+        digest
+    );
+}
+
+#[test]
+fn spawn_swarm_variant_scale_falls_back_to_one() {
+    for scale in [
+        None,
+        Some(Vec2::new(0.0, 2.0)),
+        Some(Vec2::new(2.0, 0.0)),
+        Some(Vec2::new(f32::NAN, 2.0)),
+        Some(Vec2::new(f32::INFINITY, 2.0)),
+    ] {
+        let (mut world, base) = world_with_profile();
+        match scale {
+            Some(scale) => {
+                world
+                    .world_mut()
+                    .get_mut::<LocalTransform>(base)
+                    .expect("the profile carries LocalTransform")
+                    .scale = scale;
+            }
+            None => {
+                world
+                    .world_mut()
+                    .entity_mut(base)
+                    .remove::<LocalTransform>();
+            }
+        }
+        let overrides = SwarmProfileOverrides::default();
+        let variant = world
+            .spawn_swarm_variant(base, &overrides)
+            .expect("the variant spawns");
+        assert_eq!(
+            world
+                .world()
+                .get::<LocalTransform>(variant)
+                .expect("the variant carries LocalTransform")
+                .scale,
+            Vec2::ONE,
+            "scale {scale:?} falls back to ONE"
+        );
+        assert_eq!(
+            world.spawn_swarm_variant(base, &overrides),
+            Ok(variant),
+            "the fallback scale still matches on the second call"
+        );
+    }
+}
+
+#[test]
+fn swarm_profile_overrides_parse_strict_json_fail_soft() {
+    let parsed = SwarmProfileOverrides::from_json(r#"{"speed":120,"attack_ticks":6}"#)
+        .expect("a valid override object parses");
+    assert_eq!(parsed.speed, Some(120.0));
+    assert_eq!(parsed.attack_ticks, Some(6));
+    assert_eq!(parsed.health, None);
+    let resolved = parsed.apply(SwarmProfile::DEFAULT);
+    assert_eq!(resolved.speed, 120.0);
+    assert_eq!(resolved.attack_ticks, 6);
+    assert_eq!(
+        resolved.health,
+        SwarmProfile::DEFAULT.health,
+        "unset fields inherit the base"
+    );
+
+    assert_eq!(
+        SwarmProfileOverrides::from_json("{}").expect("an empty object parses"),
+        SwarmProfileOverrides::default()
+    );
+
+    for (json, needle) in [
+        ("{oops", "not valid JSON"),
+        ("null", "JSON object"),
+        ("[1]", "JSON object"),
+        ("7", "JSON object"),
+        (r#"{"caster":1}"#, "unknown override field"),
+        (r#"{"speed":"x"}"#, "must be a number"),
+        (r#"{"speed":null}"#, "must be a number"),
+        (r#"{"attack_ticks":1.5}"#, "must be an integer"),
+        (r#"{"attack_ticks":"6"}"#, "must be a number"),
+        (r#"{"attack_ticks":4294967296}"#, "[1, 65535]"),
+    ] {
+        let error = SwarmProfileOverrides::from_json(json).expect_err(json);
+        assert!(error.contains(needle), "{json}: {error}");
+    }
+}
+
+#[test]
+fn variants_from_different_bases_keep_separate_nodes_and_can_base_variants() {
+    const TWO_PROFILES: &str = r#"{
+      "format": "colina", "version": 1, "kind": "scene", "next_local_id": 3,
+      "nodes": [
+        {"id": 1, "parent": null, "order": 0, "name": "GruntA",
+         "components": {"Transform": {"translation": [0, 0]},
+           "SwarmProfile": {
+             "speed": 60, "health": 10, "damage": 1, "reach": 16,
+             "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256
+           }}},
+        {"id": 2, "parent": null, "order": 1, "name": "GruntB",
+         "components": {"Transform": {"translation": [5, 0]},
+           "SwarmProfile": {
+             "speed": 60, "health": 10, "damage": 1, "reach": 16,
+             "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256
+           }}}
+      ]
+    }"#;
+    let mut world = EngineWorld::new();
+    let report = world
+        .spawn_scene_file(TWO_PROFILES, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the two-profile scene loads");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let a = resolve_handle(world.world(), EntityHandle::Local(1)).expect("GruntA is live");
+    let b = resolve_handle(world.world(), EntityHandle::Local(2)).expect("GruntB is live");
+    let serial_a = world.world().get::<OrderSerial>(a).expect("A is keyed").0;
+    let serial_b = world.world().get::<OrderSerial>(b).expect("B is keyed").0;
+    assert_ne!(serial_a, serial_b);
+    let overrides = SwarmProfileOverrides {
+        speed: Some(120.0),
+        ..SwarmProfileOverrides::default()
+    };
+    let va = world
+        .spawn_swarm_variant(a, &overrides)
+        .expect("variant from A");
+    let vb = world
+        .spawn_swarm_variant(b, &overrides)
+        .expect("variant from B");
+    assert_ne!(va, vb, "same profile on different bases stays separate");
+    assert_eq!(
+        world.world().get::<SwarmVariant>(va),
+        Some(&SwarmVariant { base: serial_a })
+    );
+    assert_eq!(
+        world.world().get::<SwarmVariant>(vb),
+        Some(&SwarmVariant { base: serial_b })
+    );
+
+    let overrides_child = SwarmProfileOverrides {
+        damage: Some(5.0),
+        ..SwarmProfileOverrides::default()
+    };
+    let va_serial = world.world().get::<OrderSerial>(va).expect("va is keyed").0;
+    let vc = world
+        .spawn_swarm_variant(va, &overrides_child)
+        .expect("variant from a variant");
+    assert_ne!(vc, va);
+    assert_eq!(
+        world.world().get::<SwarmVariant>(vc),
+        Some(&SwarmVariant { base: va_serial }),
+        "the child records the variant node's own serial as its base"
+    );
+    assert_eq!(
+        world.world().get::<SwarmProfile>(vc).copied(),
+        Some(SwarmProfile {
+            speed: 120.0,
+            damage: 5.0,
+            ..SwarmProfile::DEFAULT
+        }),
+        "the child inherits the variant's resolved fields"
+    );
+    assert_eq!(world.spawn_swarm_variant(va, &overrides_child), Ok(vc));
+
+    // A second matching variant on B with a higher serial never wins over vb.
+    let resolved = SwarmProfile {
+        speed: 120.0,
+        ..SwarmProfile::DEFAULT
+    };
+    let duplicate_serial = world
+        .world_mut()
+        .resource_mut::<OrderSerialAllocator>()
+        .alloc();
+    world.world_mut().spawn((
+        duplicate_serial,
+        SwarmVariant { base: serial_b },
+        resolved,
+        LocalTransform::default(),
+    ));
+    assert!(
+        duplicate_serial.0 > world.world().get::<OrderSerial>(vb).expect("vb is keyed").0,
+        "the duplicate sorts after vb"
+    );
+    let count = world.entity_count();
+    assert_eq!(
+        world.spawn_swarm_variant(b, &overrides),
+        Ok(vb),
+        "the lowest OrderSerial matching variant wins deterministically"
+    );
+    assert_eq!(world.entity_count(), count);
+    assert_eq!(world.spawn_swarm_variant(b, &overrides), Ok(vb));
+}
+
+#[test]
+fn a_swarm_variant_block_stays_an_unknown_component_in_scenes() {
+    const SCENE: &str = r#"{
+      "format": "colina",
+      "version": 1,
+      "kind": "scene",
+      "next_local_id": 2,
+      "nodes": [
+        {
+          "id": 1,
+          "parent": null,
+          "order": 0,
+          "name": "Handwritten variant",
+          "components": {
+            "Transform": { "translation": [10, 20] },
+            "SwarmVariant": { "base": 1 }
+          }
+        }
+      ]
+    }"#;
+    let registry = ComponentRegistry::with_builtins();
+    assert!(
+        registry.get("SwarmVariant").is_none(),
+        "SwarmVariant is a runtime component, never an authoring one"
+    );
+    let info: Value = serde_json::from_str(&colina_engine::inspect::component_info_json(&registry))
+        .expect("the registry export is JSON");
+    assert!(
+        info.as_array()
+            .expect("an array of components")
+            .iter()
+            .all(|component| component["id"] != "SwarmVariant"),
+        "the Inspector metadata table omits SwarmVariant"
+    );
+
+    let source = SceneFile::from_json_str(SCENE).expect("the scene parses");
+    let mut world = EngineWorld::new();
+    let report = world
+        .spawn_scene_file(SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the scene loads");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown component \"SwarmVariant\"")),
+        "the handwritten block is reported as unknown: {:?}",
+        report.warnings
+    );
+    let entity = resolve_handle(world.world(), EntityHandle::Local(1)).expect("the node is live");
+    assert!(
+        world.world().get::<SwarmVariant>(entity).is_none(),
+        "the block is never instantiated"
+    );
+    assert!(world.world().get::<SwarmProfile>(entity).is_none());
+    let exported = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+        .expect("the export");
+    assert_eq!(
+        exported, source,
+        "the unknown block stays verbatim in the document"
+    );
+    assert!(
+        state_hash(world.world()).is_ok(),
+        "the node itself still hashes cleanly"
+    );
+}
+
+#[test]
+fn swarm_variant_hashes_snapshots_and_saves() {
+    let (mut world, base) = world_with_profile();
+    let baseline = state_hash(world.world()).expect("the baseline hashes");
+    let base_serial = world
+        .world()
+        .get::<OrderSerial>(base)
+        .expect("base is keyed")
+        .0;
+    let overrides = SwarmProfileOverrides {
+        speed: Some(120.0),
+        health: Some(20.0),
+        ..SwarmProfileOverrides::default()
+    };
+    let variant = world
+        .spawn_swarm_variant(base, &overrides)
+        .expect("the variant spawns");
+    let resolved = *world
+        .world()
+        .get::<SwarmProfile>(variant)
+        .expect("the variant carries a profile");
+    let variant_serial = world
+        .world()
+        .get::<OrderSerial>(variant)
+        .expect("the variant is keyed")
+        .0;
+    let digest = state_hash(world.world()).expect("the variant world hashes");
+    assert_ne!(digest, baseline, "a variant node is simulation state");
+    assert_eq!(
+        world.world().get::<SwarmVariant>(variant),
+        Some(&SwarmVariant { base: base_serial })
+    );
+
+    let copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(
+        state_hash(copy.world()).expect("the copy hashes"),
+        digest,
+        "the snapshot carries the variant and hashes like the source"
+    );
+    let copied = copy.world().iter_entities().find_map(|entity| {
+        entity
+            .get::<SwarmVariant>()
+            .copied()
+            .map(|v| (v, entity.id()))
+    });
+    assert_eq!(
+        copied.map(|(v, _)| v),
+        Some(SwarmVariant { base: base_serial })
+    );
+    let copied_entity = copied.expect("the copy carries the variant").1;
+    assert_eq!(
+        copy.world().get::<SwarmProfile>(copied_entity),
+        Some(&resolved)
+    );
+    assert_eq!(
+        copy.world()
+            .get::<SceneNodeMeta>(copied_entity)
+            .map(|meta| meta.hidden),
+        Some(true)
+    );
+
+    let body = world.save_body().expect("the world saves");
+    let restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    assert_eq!(
+        state_hash(restored.world()).expect("the restored world hashes"),
+        digest,
+        "the save round trip preserves the digest"
+    );
+    let restored_variant = restored.world().iter_entities().find_map(|entity| {
+        entity
+            .get::<SwarmVariant>()
+            .copied()
+            .map(|v| (v, entity.id()))
+    });
+    assert_eq!(
+        restored_variant.map(|(v, _)| v),
+        Some(SwarmVariant { base: base_serial }),
+        "the variant extension record travels"
+    );
+    let restored_entity = restored_variant
+        .expect("the restored world carries the variant")
+        .1;
+    assert_eq!(
+        restored.world().get::<SwarmProfile>(restored_entity),
+        Some(&resolved)
+    );
+    assert_eq!(
+        restored.save_body().expect("the restored world saves"),
+        body,
+        "save -> load -> save is byte-identical"
+    );
+
+    let created = world
+        .spawn_swarm(variant, 0, 2, 10.0, 10.0, None, None)
+        .expect("the variant serves as a spawn profile");
+    assert_eq!(created, 2);
+    let spawned = members(&world);
+    assert_eq!(spawned.len(), 2);
+    assert!(
+        spawned.iter().all(|(_, entity)| {
+            world
+                .world()
+                .get::<SwarmMember>(*entity)
+                .is_some_and(|member| member.profile == variant_serial && member.hp == 20.0)
+        }),
+        "members spawned from the variant reference its serial and resolved profile"
+    );
+
+    let mut plain = EngineWorld::new();
+    let player = plain.spawn_player(0.0, 0.0);
+    let plain_baseline = state_hash(plain.world()).expect("the plain world hashes");
+    plain
+        .world_mut()
+        .entity_mut(player)
+        .insert(SwarmVariant { base: 5 });
+    assert_ne!(
+        state_hash(plain.world()).expect("the marked world hashes"),
+        plain_baseline,
+        "adding SwarmVariant moves the digest"
+    );
+    plain
+        .world_mut()
+        .entity_mut(player)
+        .remove::<SwarmVariant>();
+    assert_eq!(
+        state_hash(plain.world()).expect("the restored world hashes"),
+        plain_baseline,
+        "removing SwarmVariant restores the digest"
+    );
 }

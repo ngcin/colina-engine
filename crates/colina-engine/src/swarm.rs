@@ -29,17 +29,21 @@ use glam::Vec2;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally, Team, Velocity,
+    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally, SwarmVariant,
+    Team, Velocity,
 };
-use crate::identity::{OrderSerial, OrderSerialAllocator};
+use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
 use crate::rng::SimTick;
+use crate::scene_runtime::SceneNodeMeta;
 use crate::transform::{GlobalTransform, LocalTransform};
 use crate::world::EngineWorld;
 
 /// Most members one [`EngineWorld::spawn_swarm`] call may create.
 pub const MAX_SWARM_SPAWN: u32 = 65_536;
+/// Most live runtime profile variant nodes the world keeps.
+pub const MAX_SWARM_VARIANTS: usize = 4096;
 /// Edge of one spatial-hash cell, in world units.
 pub const SWARM_CELL: f32 = 64.0;
 /// Most combat events the queue keeps between two host frames.
@@ -168,6 +172,174 @@ pub struct SwarmTeamLive {
 
 /// Sentinel profile slot for rows whose profile serial did not resolve.
 const UNRESOLVED_PROFILE: u32 = u32::MAX;
+
+/// Overrides applied on top of a base [`SwarmProfile`] when a runtime profile
+/// variant is created with [`EngineWorld::spawn_swarm_variant`].
+///
+/// Every field is optional: an unset field inherits the base value.
+/// `attack_ticks` is a whole 10 Hz beat count, never fractional.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwarmProfileOverrides {
+    pub speed: Option<f32>,
+    pub health: Option<f32>,
+    pub damage: Option<f32>,
+    pub reach: Option<f32>,
+    pub attack_ticks: Option<i32>,
+    pub radius: Option<f32>,
+    pub separation: Option<f32>,
+    pub sight: Option<f32>,
+}
+
+impl SwarmProfileOverrides {
+    /// Resolve the eight-field profile `base` becomes once these overrides are
+    /// applied.
+    pub fn apply(&self, base: SwarmProfile) -> SwarmProfile {
+        SwarmProfile {
+            speed: self.speed.unwrap_or(base.speed),
+            health: self.health.unwrap_or(base.health),
+            damage: self.damage.unwrap_or(base.damage),
+            reach: self.reach.unwrap_or(base.reach),
+            attack_ticks: self.attack_ticks.unwrap_or(base.attack_ticks),
+            radius: self.radius.unwrap_or(base.radius),
+            separation: self.separation.unwrap_or(base.separation),
+            sight: self.sight.unwrap_or(base.sight),
+        }
+    }
+
+    /// Parse the flat JSON object the script binding sends. The shape is
+    /// strict external data: malformed JSON, a non-object, an unknown key, a
+    /// non-number value or a fractional `attack_ticks` answers an English
+    /// error instead of panicking.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(json)
+            .map_err(|error| format!("overrides is not valid JSON: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "overrides must be a JSON object".to_owned())?;
+        let mut overrides = Self::default();
+        for (key, value) in object {
+            match key.as_str() {
+                "speed" => overrides.speed = Some(json_f32(value, key)?),
+                "health" => overrides.health = Some(json_f32(value, key)?),
+                "damage" => overrides.damage = Some(json_f32(value, key)?),
+                "reach" => overrides.reach = Some(json_f32(value, key)?),
+                "radius" => overrides.radius = Some(json_f32(value, key)?),
+                "separation" => overrides.separation = Some(json_f32(value, key)?),
+                "sight" => overrides.sight = Some(json_f32(value, key)?),
+                "attack_ticks" => {
+                    let number = value
+                        .as_number()
+                        .ok_or_else(|| "override \"attack_ticks\" must be a number".to_owned())?;
+                    overrides.attack_ticks = Some(parse_attack_ticks(number)?);
+                }
+                other => return Err(format!("unknown override field \"{other}\"")),
+            }
+        }
+        Ok(overrides)
+    }
+}
+
+/// One JSON override field as an `f32`; a non-number is refused as such.
+fn json_f32(value: &serde_json::Value, key: &str) -> Result<f32, String> {
+    let number = value
+        .as_number()
+        .and_then(|number| number.as_f64())
+        .ok_or_else(|| format!("override \"{key}\" must be a number"))?;
+    Ok(number as f32)
+}
+
+/// One JSON number as a whole `i32` beat count: integers keep their exact
+/// value, a float is accepted only when whole and inside `i32` range.
+fn parse_attack_ticks(number: &serde_json::Number) -> Result<i32, String> {
+    if let Some(ticks) = number.as_i64() {
+        return i32::try_from(ticks)
+            .map_err(|_| format!("SwarmProfile.attack_ticks must be in [1, 65535], got {ticks}"));
+    }
+    if let Some(ticks) = number.as_u64() {
+        return i32::try_from(ticks)
+            .map_err(|_| format!("SwarmProfile.attack_ticks must be in [1, 65535], got {ticks}"));
+    }
+    let float = number
+        .as_f64()
+        .ok_or_else(|| "SwarmProfile.attack_ticks must be an integer".to_owned())?;
+    if !float.is_finite() || float.fract() != 0.0 {
+        return Err("SwarmProfile.attack_ticks must be an integer".to_owned());
+    }
+    if float < f64::from(i32::MIN) || float > f64::from(i32::MAX) {
+        return Err(format!(
+            "SwarmProfile.attack_ticks must be in [1, 65535], got {float}"
+        ));
+    }
+    Ok(float as i32)
+}
+
+/// The presentation components one variant copies from its base profile node.
+#[derive(Clone, Copy, Debug)]
+struct VariantPresentation {
+    sprite_texture: Option<SpriteTexture>,
+    sprite_rect: Option<SpriteRect>,
+    sprite_anchor: Option<SpriteAnchor>,
+    sprite_color: Option<SpriteColor>,
+    animator: Option<Animator>,
+}
+
+impl VariantPresentation {
+    fn matches(
+        &self,
+        sprite_texture: Option<SpriteTexture>,
+        sprite_rect: Option<SpriteRect>,
+        sprite_anchor: Option<SpriteAnchor>,
+        sprite_color: Option<SpriteColor>,
+        animator: Option<Animator>,
+    ) -> bool {
+        self.sprite_texture == sprite_texture
+            && match (self.sprite_rect, sprite_rect) {
+                (Some(a), Some(b)) => {
+                    a.width.to_bits() == b.width.to_bits()
+                        && a.height.to_bits() == b.height.to_bits()
+                }
+                (None, None) => true,
+                _ => false,
+            }
+            && match (self.sprite_anchor, sprite_anchor) {
+                (Some(a), Some(b)) => {
+                    a.0.x.to_bits() == b.0.x.to_bits() && a.0.y.to_bits() == b.0.y.to_bits()
+                }
+                (None, None) => true,
+                _ => false,
+            }
+            && self.sprite_color == sprite_color
+            && self.animator == animator
+    }
+}
+
+/// The variant's scale: the base's scale when both components are finite and
+/// non-zero, otherwise `Vec2::ONE`.
+fn variant_scale(local: Option<&LocalTransform>) -> Vec2 {
+    match local {
+        Some(local)
+            if local.scale.x.is_finite()
+                && local.scale.y.is_finite()
+                && local.scale.x != 0.0
+                && local.scale.y != 0.0 =>
+        {
+            local.scale
+        }
+        _ => Vec2::ONE,
+    }
+}
+
+/// Whether two resolved profiles agree bit for bit on all eight fields.
+fn profile_bits_eq(a: &SwarmProfile, b: &SwarmProfile) -> bool {
+    a.speed.to_bits() == b.speed.to_bits()
+        && a.health.to_bits() == b.health.to_bits()
+        && a.damage.to_bits() == b.damage.to_bits()
+        && a.reach.to_bits() == b.reach.to_bits()
+        && a.attack_ticks == b.attack_ticks
+        && a.radius.to_bits() == b.radius.to_bits()
+        && a.separation.to_bits() == b.separation.to_bits()
+        && a.sight.to_bits() == b.sight.to_bits()
+}
 
 /// One live usable member of the current tick, in canonical row order.
 #[derive(Clone, Copy, Debug)]
@@ -1049,6 +1221,155 @@ impl EngineWorld {
             }
         }
         Ok(count as usize)
+    }
+
+    /// Create or reuse a hidden runtime profile variant derived from `base`.
+    ///
+    /// `base` must be a live entity carrying [`SwarmProfile`] and
+    /// [`OrderSerial`]; applying `overrides` to its profile must pass
+    /// [`SwarmProfile::validate`]. A previously created live variant carrying
+    /// the same base serial, the same resolved profile bit for bit, the same
+    /// copied presentation components and the same `LocalTransform.scale`
+    /// answers its entity instead of spawning another. Matching variants are
+    /// scanned in ascending `OrderSerial` order, so the pick is deterministic
+    /// and a script can recover the variant id after a save load without
+    /// growing the world.
+    ///
+    /// A new variant carries `LocalTransform { translation: 0, rotation: 0,
+    /// scale }` (the base scale when both components are finite and non-zero,
+    /// `ONE` otherwise), `GlobalTransform`, a fresh `OrderSerial`,
+    /// `RenderOrder`, `VisibilityLayer`, a hidden locked `SceneNodeMeta` named
+    /// `"SwarmVariant"`, the resolved `SwarmProfile`, `SwarmVariant { base }`
+    /// and whichever presentation components the base carries
+    /// (`SpriteTexture`, `SpriteRect`, `SpriteAnchor`, `SpriteColor`,
+    /// `Animator`). No other component is copied: a variant has no `Team`, so
+    /// it never reaches the sprite columns, and stays out of picking.
+    ///
+    /// A bad base, an out-of-range resolved profile or the
+    /// [`MAX_SWARM_VARIANTS`] cap answers an English reason and leaves the
+    /// world untouched.
+    pub fn spawn_swarm_variant(
+        &mut self,
+        base: Entity,
+        overrides: &SwarmProfileOverrides,
+    ) -> Result<Entity, String> {
+        let (base_serial, resolved, scale, presentation) = {
+            let world = self.world();
+            let entity = world
+                .get_entity(base)
+                .map_err(|_| format!("the swarm profile entity {} is not live", base.to_bits()))?;
+            let Some(profile) = entity.get::<SwarmProfile>().copied() else {
+                return Err("the profile entity has no SwarmProfile component".to_owned());
+            };
+            let Some(serial) = entity.get::<OrderSerial>().copied() else {
+                return Err("the profile entity has no OrderSerial".to_owned());
+            };
+            let resolved = overrides.apply(profile);
+            resolved
+                .validate()
+                .map_err(|reason| format!("the swarm profile is invalid: {reason}"))?;
+            let scale = variant_scale(entity.get::<LocalTransform>());
+            let presentation = VariantPresentation {
+                sprite_texture: entity.get::<SpriteTexture>().copied(),
+                sprite_rect: entity.get::<SpriteRect>().copied(),
+                sprite_anchor: entity.get::<SpriteAnchor>().copied(),
+                sprite_color: entity.get::<SpriteColor>().copied(),
+                animator: entity.get::<Animator>().copied(),
+            };
+            (serial.0, resolved, scale, presentation)
+        };
+
+        let existing = {
+            let world = self.world();
+            let mut matches: Vec<(u64, Entity)> = Vec::new();
+            if let Some(query) =
+                QueryState::<(Entity, &OrderSerial, &SwarmVariant, &SwarmProfile)>::try_new(world)
+            {
+                for (candidate, serial, variant, profile) in query.iter_manual(world) {
+                    if variant.base != base_serial || !profile_bits_eq(profile, &resolved) {
+                        continue;
+                    }
+                    let Some(local) = world.get::<LocalTransform>(candidate) else {
+                        continue;
+                    };
+                    if local.scale.x.to_bits() != scale.x.to_bits()
+                        || local.scale.y.to_bits() != scale.y.to_bits()
+                    {
+                        continue;
+                    }
+                    if !presentation.matches(
+                        world.get::<SpriteTexture>(candidate).copied(),
+                        world.get::<SpriteRect>(candidate).copied(),
+                        world.get::<SpriteAnchor>(candidate).copied(),
+                        world.get::<SpriteColor>(candidate).copied(),
+                        world.get::<Animator>(candidate).copied(),
+                    ) {
+                        continue;
+                    }
+                    matches.push((serial.0, candidate));
+                }
+            }
+            matches.sort_unstable_by_key(|&(serial, candidate)| (serial, candidate.to_bits()));
+            matches.first().map(|&(_, candidate)| candidate)
+        };
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+
+        let world = self.world();
+        let variant_count = match QueryState::<&SwarmVariant>::try_new(world) {
+            Some(query) => query.iter_manual(world).count(),
+            None => 0,
+        };
+        if variant_count >= MAX_SWARM_VARIANTS {
+            return Err(format!(
+                "the swarm variant limit {MAX_SWARM_VARIANTS} is reached"
+            ));
+        }
+
+        let world = self.world_mut();
+        let serial = world.resource_mut::<OrderSerialAllocator>().alloc();
+        let local = LocalTransform {
+            translation: Vec2::ZERO,
+            rotation: 0.0,
+            scale,
+        };
+        let mut spawned = world.spawn((
+            local,
+            GlobalTransform::from_local(local),
+            serial,
+            RenderOrder::default(),
+            VisibilityLayer::default(),
+            SceneNodeMeta {
+                source_id: 0,
+                source_asset: AssetGuid::nil(),
+                local_id: 0,
+                name: "SwarmVariant".to_owned(),
+                order: 0,
+                visible: false,
+                locked: true,
+                hidden: true,
+            },
+            resolved,
+            SwarmVariant { base: base_serial },
+        ));
+        let entity = spawned.id();
+        if let Some(texture) = presentation.sprite_texture {
+            spawned.insert(texture);
+        }
+        if let Some(rect) = presentation.sprite_rect {
+            spawned.insert(rect);
+        }
+        if let Some(anchor) = presentation.sprite_anchor {
+            spawned.insert(anchor);
+        }
+        if let Some(color) = presentation.sprite_color {
+            spawned.insert(color);
+        }
+        if let Some(animator) = presentation.animator {
+            spawned.insert(animator);
+        }
+        Ok(entity)
     }
 
     /// Despawn every matching swarm member in ascending `OrderSerial` order and

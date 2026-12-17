@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use colina_engine::{
     pack_save, script_digest, CollisionMeters, EngineWorld, ScriptApi, ScriptEvents, StateValue,
-    SwarmProfileStats, SwarmStats, UiEdit, UserValue, MAX_SWARM_SPAWN,
+    SwarmProfileOverrides, SwarmProfileStats, SwarmStats, UiEdit, UserValue, MAX_SWARM_SPAWN,
 };
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
@@ -793,20 +793,23 @@ const USER_SHIM: &str = r#"{
 "#;
 
 /// `engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?)`,
-/// `engine.swarm.recycle(team?)`, `engine.swarm.track(profileId)` and
+/// `engine.swarm.recycle(team?)`, `engine.swarm.track(profileId)`,
+/// `engine.swarm.variant(baseId, overrides?)` and
 /// `engine.swarm.stats(profileId?)`: bulk swarm commands, explicit profile
-/// tracking and meters over the batch primitives. Argument types are English
-/// throws; a value the engine refuses answers `false` with one
-/// `engine.swarm.<call>:` log line.
+/// tracking, runtime profile variants and meters over the batch primitives.
+/// Argument types are English throws; a value the engine refuses answers
+/// `false` (or `0` for `variant`) with one `engine.swarm.<call>:` log line.
 const SWARM_SHIM: &str = r#"{
     const spawnSwarm = engine._swarm_spawn;
     const recycleSwarm = engine._swarm_recycle;
     const trackSwarm = engine._swarm_track;
+    const variantSwarm = engine._swarm_variant;
     const statsSwarm = engine._swarm_stats;
     const profileStatsSwarm = engine._swarm_profile_stats;
     delete engine._swarm_spawn;
     delete engine._swarm_recycle;
     delete engine._swarm_track;
+    delete engine._swarm_variant;
     delete engine._swarm_stats;
     delete engine._swarm_profile_stats;
     const swarm = {};
@@ -828,6 +831,21 @@ const SWARM_SHIM: &str = r#"{
     swarm.track = (profileId) => {
         if (typeof profileId !== "number") throw new Error("engine.swarm.track: profileId must be a number");
         return trackSwarm(profileId);
+    };
+    swarm.variant = (baseId, overrides) => {
+        if (typeof baseId !== "number") throw new Error("engine.swarm.variant: baseId must be a number");
+        if (overrides === undefined) return variantSwarm(baseId, "{}");
+        if (overrides === null || typeof overrides !== "object" || Array.isArray(overrides))
+            throw new Error("engine.swarm.variant: overrides must be an object");
+        const fields = ["speed", "health", "damage", "reach", "attack_ticks", "radius", "separation", "sight"];
+        for (const key of Object.keys(overrides)) {
+            if (fields.indexOf(key) < 0) throw new Error("engine.swarm.variant: unknown override field '" + key + "'");
+            const value = overrides[key];
+            if (typeof value !== "number") throw new Error("engine.swarm.variant: " + key + " must be a number");
+            if (key === "attack_ticks" && !Number.isInteger(value))
+                throw new Error("engine.swarm.variant: attack_ticks must be an integer");
+        }
+        return variantSwarm(baseId, JSON.stringify(overrides));
     };
     swarm.stats = (profileId) => {
         if (profileId === undefined) return statsSwarm();
@@ -2315,6 +2333,34 @@ impl QuickJsVm {
                     },
                 )?;
                 table.set("_swarm_track", f)?;
+            }
+            {
+                // `engine.swarm.variant(baseId, overridesJson) -> id`: the shim
+                // below checks every argument shape and sends overrides as
+                // JSON; the native parses it fail-soft (bad JSON answers 0 with
+                // one log line) and charges one structural step and one entity
+                // call once the types pass.
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, base: f64, overrides: String| -> Result<i64, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.variant";
+                        let base = swarm_integer(&ctx, base, call, "baseId")?;
+                        counters.entity_call();
+                        let overrides = match SwarmProfileOverrides::from_json(&overrides) {
+                            Ok(overrides) => overrides,
+                            Err(reason) => {
+                                api.borrow_mut().api_log(&format!("{call}: {reason}"));
+                                return Ok(0);
+                            }
+                        };
+                        Ok(api.borrow_mut().api_swarm_variant(base, &overrides))
+                    },
+                )?;
+                table.set("_swarm_variant", f)?;
             }
             {
                 let api = Rc::clone(&api);

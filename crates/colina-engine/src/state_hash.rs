@@ -31,8 +31,8 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SpriteRect, SwarmMember, SwarmProfile, SwarmTally, Team, UserFields, UserValue, Velocity,
-    WorldWrap,
+    SpriteRect, SwarmMember, SwarmProfile, SwarmTally, SwarmVariant, Team, UserFields, UserValue,
+    Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -238,7 +238,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 8] = [
+const TAGGED_BLOCKS: [TaggedEntry; 9] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -279,6 +279,11 @@ const TAGGED_BLOCKS: [TaggedEntry; 8] = [
         type_id: TypeId::of::<SwarmTally>(),
         hash: hash_swarm_tally,
     },
+    TaggedEntry {
+        name: "SwarmVariant",
+        type_id: TypeId::of::<SwarmVariant>(),
+        hash: hash_swarm_variant,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -311,6 +316,10 @@ const SWARM_MEMBER_TAG: u8 = 0xC5;
 /// Opens the swarm tally block; distinct from the existence flags and every
 /// tag above.
 const SWARM_TALLY_TAG: u8 = 0xC6;
+
+/// Opens the swarm variant block; distinct from the existence flags and every
+/// tag above.
+const SWARM_VARIANT_TAG: u8 = 0xC7;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -472,6 +481,18 @@ fn hash_swarm_tally(entity: &EntityRef, hasher: &mut StateHasher) {
     for damage in tally.damage {
         hasher.write_f64(if damage == 0.0 { 0.0 } else { damage });
     }
+}
+
+/// `[SWARM_VARIANT_TAG, base serial]`: the runtime variant marker and the
+/// serial of the base profile node it was derived from. A world without the
+/// component writes nothing, so every digest taken before it existed is
+/// unchanged.
+fn hash_swarm_variant(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(variant) = entity.get::<SwarmVariant>() else {
+        return;
+    };
+    hasher.write_u8(SWARM_VARIANT_TAG);
+    hasher.write_u64(variant.base);
 }
 
 /// Presence-only component: the marker carries no simulation state.
@@ -1156,13 +1177,15 @@ mod tests {
                 "SwarmProfile",
                 "SwarmMember",
                 "SwarmTally",
+                "SwarmVariant",
             ],
             "tagged blocks are append-only: the digest order is the table order"
         );
-        assert_eq!(TAGGED_BLOCKS.len(), 8);
+        assert_eq!(TAGGED_BLOCKS.len(), 9);
         assert_eq!(SWARM_PROFILE_TAG, 0xC4);
         assert_eq!(SWARM_MEMBER_TAG, 0xC5);
         assert_eq!(SWARM_TALLY_TAG, 0xC6);
+        assert_eq!(SWARM_VARIANT_TAG, 0xC7);
         let tags: BTreeSet<u8> = [
             ANIM_TAG,
             COLLIDER_TAG,
@@ -1172,11 +1195,12 @@ mod tests {
             SWARM_PROFILE_TAG,
             SWARM_MEMBER_TAG,
             SWARM_TALLY_TAG,
+            SWARM_VARIANT_TAG,
             SET_TAG,
         ]
         .into_iter()
         .collect();
-        assert_eq!(tags.len(), 9, "every block tag is distinct");
+        assert_eq!(tags.len(), 10, "every block tag is distinct");
     }
 
     #[test]
@@ -1260,6 +1284,34 @@ mod tests {
             digest(&world),
             baseline,
             "removing the member block restores the digest exactly"
+        );
+
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(SwarmVariant { base: 7 });
+        let with_variant = digest(&world);
+        assert_ne!(
+            with_variant, baseline,
+            "a swarm variant marker is simulation state"
+        );
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .insert(SwarmVariant { base: 8 });
+        assert_ne!(
+            digest(&world),
+            with_variant,
+            "the base serial is part of the variant block"
+        );
+        world
+            .world_mut()
+            .entity_mut(players[0])
+            .remove::<SwarmVariant>();
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "removing the variant block restores the digest exactly"
         );
     }
 

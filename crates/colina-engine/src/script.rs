@@ -22,7 +22,7 @@ use crate::input::InputState;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
 use crate::soa::{BindingsDirty, SpriteSoa};
-use crate::swarm::{SwarmMeters, SwarmTeamLive};
+use crate::swarm::{SwarmMeters, SwarmProfileOverrides, SwarmTeamLive};
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -504,6 +504,11 @@ pub trait ScriptApi {
     /// node (idempotent). A bad value answers `false` with one
     /// `engine.swarm.track:` log line and leaves the world untouched.
     fn api_swarm_track(&mut self, profile: i64) -> bool;
+    /// `engine.swarm.variant(baseId, overrides) -> number`: create or reuse a
+    /// hidden runtime profile variant derived from `baseId` and answer its
+    /// entity id. A refused base or profile answers `0` with one
+    /// `engine.swarm.variant:` log line and leaves the world untouched.
+    fn api_swarm_variant(&mut self, base: i64, overrides: &SwarmProfileOverrides) -> i64;
     /// `engine.swarm.stats() -> { live, live_team0, live_team1, beats,
     /// unresolved, candidate_tests, dropped }`: copy the swarm beat meters and
     /// per-team live counts without taking them.
@@ -1058,6 +1063,22 @@ impl ScriptApi for EngineWorld {
             Err(reason) => {
                 self.api_log(&format!("engine.swarm.track: {reason}"));
                 false
+            }
+        }
+    }
+
+    fn api_swarm_variant(&mut self, base: i64, overrides: &SwarmProfileOverrides) -> i64 {
+        let Some(entity) = script_entity(base) else {
+            self.api_log(&format!(
+                "engine.swarm.variant: the swarm profile entity {base} is not live"
+            ));
+            return 0;
+        };
+        match self.spawn_swarm_variant(entity, overrides) {
+            Ok(variant) => variant.to_bits() as i64,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.variant: {reason}"));
+                0
             }
         }
     }

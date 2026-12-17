@@ -5,8 +5,12 @@
 //! growing the JS heap or the entity-call count.
 
 use colina_binding::{AppSim, STEP};
+use colina_engine::components::{SwarmMember, SwarmProfile, SwarmTally, SwarmVariant, Team};
 use colina_engine::pick::resolve_handle;
-use colina_engine::{state_hash, AssetGuid, EngineWorld, EntityHandle, OrderSerial, PrefabLibrary};
+use colina_engine::{
+    state_hash, AssetGuid, EngineWorld, EntityHandle, OrderSerial, PrefabLibrary, SceneNodeMeta,
+    WORLD_SAVE_VERSION,
+};
 
 const SCENE: &str = r#"{
   "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
@@ -862,4 +866,520 @@ fn a_single_max_spawn_fits_the_default_budget_and_two_in_one_callback_are_cut() 
     );
     let line = two.last_script_error().expect("the cut is reported in red");
     assert!(line.contains("step budget"), "{line}");
+}
+
+#[test]
+fn variant_round_trips_through_spawn_track_and_stats() {
+    let mut sim = sim();
+    let grunt = resolve_handle(sim.engine.borrow().world(), EntityHandle::Local(1))
+        .expect("the profile node is live");
+    let grunt_serial = sim
+        .engine
+        .borrow()
+        .world()
+        .get::<OrderSerial>(grunt)
+        .expect("the profile node is keyed")
+        .0;
+    let before = sim.engine.borrow().entity_count();
+    sim.eval_script("globalThis.v = engine.swarm.variant(grunt, { speed: 180, health: 30 });")
+        .expect("variant answers an id");
+    let id = sim.eval_script_f64("v").expect("the id reads back");
+    assert!(id > 0.0);
+    assert_eq!(sim.engine.borrow().entity_count(), before + 1);
+    let variant_serial = {
+        let engine = sim.engine.borrow();
+        let world = engine.world();
+        let variant = world
+            .iter_entities()
+            .find(|entity| entity.get::<SwarmVariant>().is_some())
+            .expect("the variant exists");
+        assert_eq!(
+            variant.get::<SwarmVariant>().map(|value| value.base),
+            Some(grunt_serial)
+        );
+        assert_eq!(
+            variant.get::<SwarmProfile>().map(|profile| profile.speed),
+            Some(180.0)
+        );
+        assert_eq!(
+            variant.get::<SwarmProfile>().map(|profile| profile.health),
+            Some(30.0)
+        );
+        assert_eq!(
+            variant
+                .get::<SwarmProfile>()
+                .map(|profile| profile.attack_ticks),
+            Some(6),
+            "unset fields inherit the base profile"
+        );
+        let meta = variant
+            .get::<SceneNodeMeta>()
+            .expect("the variant carries meta");
+        assert_eq!(meta.name, "SwarmVariant");
+        assert!(meta.hidden && meta.locked && !meta.visible);
+        assert!(variant.get::<Team>().is_none(), "a variant has no Team");
+        variant
+            .get::<OrderSerial>()
+            .expect("the variant is keyed")
+            .0
+    };
+    assert!(
+        sim.drain_script_log().is_empty(),
+        "a successful variant logs nothing"
+    );
+
+    let digest = world_hash(&sim);
+    let count = sim.engine.borrow().entity_count();
+    sim.eval_script("globalThis.same = engine.swarm.variant(grunt, { speed: 180, health: 30 });")
+        .expect("the repeated call answers");
+    assert_eq!(
+        sim.eval_script_f64("same === v ? 1 : 0")
+            .expect("ids compare"),
+        1.0,
+        "the same resolved variant answers the same entity id"
+    );
+    assert_eq!(
+        sim.engine.borrow().entity_count(),
+        count,
+        "the idempotent call adds no entity"
+    );
+    assert_eq!(
+        world_hash(&sim),
+        digest,
+        "the idempotent call leaves the digest alone"
+    );
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.variant(grunt) > 0 ? 1 : 0")
+            .expect("an override-free variant answers"),
+        1.0
+    );
+    assert_eq!(
+        sim.engine.borrow().entity_count(),
+        count + 1,
+        "different resolved fields create a second variant"
+    );
+
+    let _ = sim.take_script_metrics();
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(v, 0, 3, 10, 10) ? 1 : 0")
+            .expect("spawn accepts the variant id"),
+        1.0
+    );
+    assert_eq!(sim.take_script_metrics().entity_calls, 1);
+    {
+        let engine = sim.engine.borrow();
+        let spawned: Vec<f32> = engine
+            .world()
+            .iter_entities()
+            .filter_map(|entity| {
+                let member = entity.get::<SwarmMember>()?;
+                (member.profile == variant_serial).then_some(member.hp)
+            })
+            .collect();
+        assert_eq!(
+            spawned,
+            vec![30.0, 30.0, 30.0],
+            "members spawned from the variant carry its serial and health"
+        );
+    }
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(v) ? 1 : 0")
+            .expect("track accepts the variant id"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.stats(v).kills_team0")
+            .expect("stats accepts the variant id"),
+        0.0
+    );
+
+    sim.eval_script("globalThis.child = engine.swarm.variant(v, { damage: 9 });")
+        .expect("a variant can base another variant");
+    assert_eq!(
+        sim.eval_script_f64("child > 0 && child !== v ? 1 : 0")
+            .expect("the child is a separate node"),
+        1.0
+    );
+    {
+        let engine = sim.engine.borrow();
+        let child = engine
+            .world()
+            .iter_entities()
+            .find(|entity| {
+                entity
+                    .get::<SwarmProfile>()
+                    .is_some_and(|profile| profile.speed == 180.0 && profile.damage == 9.0)
+            })
+            .expect("the child variant exists");
+        assert_eq!(
+            child.get::<SwarmVariant>().map(|value| value.base),
+            Some(variant_serial),
+            "the child records the variant's own serial as its base"
+        );
+    }
+    assert!(sim.drain_script_log().is_empty());
+}
+
+#[test]
+fn variant_is_recovered_after_a_save_load_without_growing_the_world() {
+    let mut sim = AppSim::resume(
+        world(),
+        "globalThis.grunt = engine.find('Grunt');\n\
+         globalThis.v = engine.swarm.variant(grunt, { speed: 150 });\n\
+         engine.swarm.track(v);\n\
+         function update(dt) {}",
+    );
+    let id = sim.eval_script_f64("v").expect("the variant id reads back");
+    assert!(id > 0.0);
+    let variant = sim
+        .engine
+        .borrow()
+        .world()
+        .iter_entities()
+        .find(|entity| entity.get::<SwarmVariant>().is_some())
+        .expect("the variant exists")
+        .id();
+    {
+        let mut engine = sim.engine.borrow_mut();
+        let mut tally = engine
+            .world_mut()
+            .get_mut::<SwarmTally>(variant)
+            .expect("the variant is tracked");
+        tally.kills = [4, 1];
+        tally.damage = [12.5, 3.0];
+    }
+    let body = sim.engine.borrow().save_body().expect("the world saves");
+    let count = sim.engine.borrow().entity_count();
+    let digest = world_hash(&sim);
+    let restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    assert_eq!(
+        state_hash(restored.world())
+            .expect("the restored world hashes")
+            .to_hex(),
+        digest
+    );
+
+    let mut resumed = AppSim::resume(
+        restored,
+        "globalThis.grunt = engine.find('Grunt');\n\
+         globalThis.v2 = engine.swarm.variant(grunt, { speed: 150 });\n\
+         function update(dt) {}",
+    );
+    let v2 = resumed
+        .eval_script_f64("v2")
+        .expect("the recovered variant id reads back");
+    assert!(v2 > 0.0);
+    assert_eq!(
+        resumed.engine.borrow().entity_count(),
+        count,
+        "recovering the variant does not grow the world"
+    );
+    assert_eq!(
+        world_hash(&resumed),
+        digest,
+        "recovering the variant leaves the digest alone"
+    );
+    assert!(resumed.drain_script_log().is_empty());
+    assert_eq!(
+        resumed
+            .eval_script_f64("engine.swarm.stats(v2).kills_team0")
+            .expect("stats accepts the recovered id"),
+        4.0,
+        "the saved tally is still reachable through the recovered variant"
+    );
+    assert_eq!(
+        resumed
+            .eval_script_f64("engine.swarm.stats(v2).kills_team1")
+            .expect("stats accepts the recovered id"),
+        1.0
+    );
+    assert_eq!(
+        resumed
+            .eval_script_f64("engine.swarm.stats(v2).damage_team0")
+            .expect("stats accepts the recovered id"),
+        12.5
+    );
+    {
+        let engine = resumed.engine.borrow();
+        let world = engine.world();
+        let grunt = resolve_handle(world, EntityHandle::Local(1)).expect("Grunt is live");
+        let grunt_serial = world
+            .get::<OrderSerial>(grunt)
+            .expect("Grunt keeps its serial")
+            .0;
+        let base = world
+            .iter_entities()
+            .find_map(|entity| {
+                entity
+                    .get::<SwarmVariant>()
+                    .map(|variant| variant.base)
+                    .filter(|_| entity.get::<SwarmProfile>().is_some())
+            })
+            .expect("the restored variant exists");
+        assert_eq!(
+            base, grunt_serial,
+            "the variant's base serial survives the load"
+        );
+    }
+}
+
+#[test]
+fn variant_argument_types_throw_english_errors() {
+    let mut sim = sim();
+    let count = sim.engine.borrow().entity_count();
+    let digest = world_hash(&sim);
+    for (snippet, needle) in [
+        (
+            "engine.swarm.variant('1')",
+            "engine.swarm.variant: baseId must be a number",
+        ),
+        (
+            "engine.swarm.variant(null)",
+            "engine.swarm.variant: baseId must be a number",
+        ),
+        (
+            "engine.swarm.variant(grunt + 0.5)",
+            "engine.swarm.variant: baseId must be an integer",
+        ),
+        (
+            "engine.swarm.variant(0 / 0)",
+            "engine.swarm.variant: baseId must be an integer",
+        ),
+        (
+            "engine.swarm.variant(1 / 0)",
+            "engine.swarm.variant: baseId must be an integer",
+        ),
+        (
+            "engine.swarm.variant(9007199254740992)",
+            "engine.swarm.variant: baseId must be an integer",
+        ),
+        (
+            "engine.swarm.variant(grunt, null)",
+            "engine.swarm.variant: overrides must be an object",
+        ),
+        (
+            "engine.swarm.variant(grunt, [])",
+            "engine.swarm.variant: overrides must be an object",
+        ),
+        (
+            "engine.swarm.variant(grunt, 'speed')",
+            "engine.swarm.variant: overrides must be an object",
+        ),
+        (
+            "engine.swarm.variant(grunt, 4)",
+            "engine.swarm.variant: overrides must be an object",
+        ),
+        (
+            "engine.swarm.variant(grunt, { caster: 1 })",
+            "engine.swarm.variant: unknown override field 'caster'",
+        ),
+        (
+            "engine.swarm.variant(grunt, { speed: 'x' })",
+            "engine.swarm.variant: speed must be a number",
+        ),
+        (
+            "engine.swarm.variant(grunt, { speed: null })",
+            "engine.swarm.variant: speed must be a number",
+        ),
+        (
+            "engine.swarm.variant(grunt, { health: true })",
+            "engine.swarm.variant: health must be a number",
+        ),
+        (
+            "engine.swarm.variant(grunt, { attack_ticks: 1.5 })",
+            "engine.swarm.variant: attack_ticks must be an integer",
+        ),
+        (
+            "engine.swarm.variant(grunt, { attack_ticks: '6' })",
+            "engine.swarm.variant: attack_ticks must be a number",
+        ),
+        (
+            "engine.swarm.variant(grunt, { attack_ticks: 0 / 0 })",
+            "engine.swarm.variant: attack_ticks must be an integer",
+        ),
+    ] {
+        let error = sim.eval_script(snippet).expect_err(snippet);
+        assert!(error.contains(needle), "{snippet}: {error}");
+    }
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "REPL type errors must not count toward the fuse"
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "a type throw never reaches the engine call counter"
+    );
+    assert_eq!(sim.engine.borrow().entity_count(), count);
+    assert_eq!(
+        world_hash(&sim),
+        digest,
+        "type throws leave the world digest untouched"
+    );
+}
+
+#[test]
+fn refused_variant_values_answer_zero_with_one_log_line_and_leave_the_world_alone() {
+    let mut sim = sim();
+    sim.eval_script("globalThis.hero = engine.spawn('player', 0, 0);")
+        .expect("the non-profile entity spawns");
+    let _ = sim.drain_script_log();
+    let before_count = sim.engine.borrow().entity_count();
+    let before_hash = world_hash(&sim);
+    for (snippet, needle) in [
+        ("engine.swarm.variant(0)", "not live"),
+        ("engine.swarm.variant(hero)", "no SwarmProfile"),
+        (
+            "engine.swarm.variant(grunt, { speed: -1 })",
+            "SwarmProfile.speed",
+        ),
+        (
+            "engine.swarm.variant(grunt, { speed: 2001 })",
+            "SwarmProfile.speed",
+        ),
+        (
+            "engine.swarm.variant(grunt, { attack_ticks: 0 })",
+            "SwarmProfile.attack_ticks",
+        ),
+        (
+            "engine.swarm.variant(grunt, { attack_ticks: 65536 })",
+            "SwarmProfile.attack_ticks",
+        ),
+        (
+            "engine.swarm.variant(grunt, { radius: 0 })",
+            "SwarmProfile.radius",
+        ),
+        (
+            "engine.swarm.variant(grunt, { sight: 1025 })",
+            "SwarmProfile.sight",
+        ),
+        (
+            "engine.swarm.variant(grunt, { speed: 0 / 0 })",
+            "must be a number",
+        ),
+    ] {
+        let answer = sim
+            .eval_script_f64(snippet)
+            .unwrap_or_else(|error| panic!("{snippet}: {error}"));
+        assert_eq!(answer, 0.0, "{snippet} must answer 0");
+        let lines = sim.drain_script_log();
+        assert_eq!(lines.len(), 1, "{snippet}: one log line, got {lines:?}");
+        assert!(
+            lines[0].starts_with("engine.swarm.variant: ") && lines[0].contains(needle),
+            "{snippet}: {lines:?}"
+        );
+        assert_eq!(
+            sim.engine.borrow().entity_count(),
+            before_count,
+            "{snippet}: a refused call must not spawn or despawn"
+        );
+        assert_eq!(world_hash(&sim), before_hash, "{snippet}: digest changed");
+    }
+}
+
+#[test]
+fn a_variant_base_without_a_serial_is_refused_with_one_log_line() {
+    let mut world = world();
+    let profile =
+        resolve_handle(world.world(), EntityHandle::Local(1)).expect("the profile node is live");
+    world
+        .world_mut()
+        .entity_mut(profile)
+        .remove::<OrderSerial>();
+    let mut sim = AppSim::resume(
+        world,
+        "globalThis.grunt = engine.find('Grunt');\nfunction update(dt) {}",
+    );
+    let before = sim.engine.borrow().entity_count();
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.variant(grunt)")
+            .expect("the refusal is an answer, not a throw"),
+        0.0
+    );
+    assert_eq!(sim.engine.borrow().entity_count(), before);
+    let lines = sim.drain_script_log();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("engine.swarm.variant: ") && lines[0].contains("no OrderSerial"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn variant_counts_one_entity_call_and_charges_its_structural_step() {
+    let mut sim = sim();
+    let _ = sim.take_script_metrics();
+    assert!(
+        sim.eval_script_f64("engine.swarm.variant(grunt, { speed: 120 })")
+            .expect("the variant answers an id")
+            > 0.0
+    );
+    assert_eq!(sim.take_script_metrics().entity_calls, 1);
+    assert!(
+        sim.eval_script_f64("engine.swarm.variant(grunt, { speed: 120 })")
+            .expect("the repeated call answers an id")
+            > 0.0
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        1,
+        "an idempotent call is still one entity call"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.variant(0)")
+            .expect("a refused variant answers 0"),
+        0.0
+    );
+    let _ = sim.drain_script_log();
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        1,
+        "a refused variant still counts as one call"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.variant(grunt, { speed: 0 / 0 })")
+            .expect("a malformed override refusal answers 0"),
+        0.0
+    );
+    let _ = sim.drain_script_log();
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        1,
+        "an override JSON refusal still counts as one call"
+    );
+    let error = sim
+        .eval_script("engine.swarm.variant(grunt + 0.5)")
+        .expect_err("a fractional baseId throws");
+    assert!(error.contains("baseId must be an integer"), "{error}");
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "a native type throw happens before the entity call"
+    );
+}
+
+#[test]
+fn variant_calls_charge_the_base_structural_step() {
+    const BUDGET: u64 = 160_000;
+    const CEILING: f64 = 13_500.0;
+    let source = "globalThis.grunt = engine.find('Grunt');\n\
+         function update(dt) { for (let i = 1; ; i++) { engine.swarm.variant(grunt); globalThis.calls = i; } }";
+    let calls = runaway_calls(source, BUDGET);
+    assert!(calls > 0.0, "the loop must have run");
+    assert!(
+        calls < CEILING,
+        "{calls} native calls before the cut, the base charge is missing"
+    );
+
+    const THROW_CEILING: f64 = 20_000.0;
+    let throw_source = "globalThis.grunt = engine.find('Grunt');\n\
+         function update(dt) { for (let i = 1; ; i++) { try { engine.swarm.variant(grunt + 0.5); } catch (e) {} globalThis.calls = i; } }";
+    let calls = runaway_calls(throw_source, BUDGET);
+    assert!(calls > 0.0, "the throw loop must have run");
+    assert!(
+        calls < THROW_CEILING,
+        "{calls} native calls before the cut, a native type throw must still charge the base step"
+    );
 }
