@@ -1075,6 +1075,9 @@ impl EngineWorld {
     /// (consecutive, in spawn order), `RenderOrder`, `VisibilityLayer`,
     /// `Team(team)`, `Velocity(0)` and `SwarmMember { profile, hp, cooldown }`
     /// with the profile node's serial, the profile's health and `0` cooldown.
+    /// The member's `LocalTransform.scale` copies the profile node's scale
+    /// (rotation stays `0`); a missing, non-finite or zero-component scale
+    /// falls back to `Vec2::ONE`.
     /// Each presentation component the profile node carries (`SpriteTexture`,
     /// `SpriteRect`, `SpriteAnchor`, `SpriteColor`, `Animator`) is copied onto
     /// every member; member `i`'s copied `Animator` phase is the profile phase
@@ -1121,6 +1124,7 @@ impl EngineWorld {
             profile_serial,
             member_hp,
             radius,
+            member_scale,
             sprite_texture,
             sprite_rect,
             sprite_anchor,
@@ -1140,10 +1144,20 @@ impl EngineWorld {
             let Some(serial) = entity.get::<OrderSerial>().copied() else {
                 return Err("the profile entity has no OrderSerial".to_owned());
             };
+            let scale = entity
+                .get::<LocalTransform>()
+                .map_or(Vec2::ONE, |local| local.scale);
+            let scale =
+                if scale.x.is_finite() && scale.y.is_finite() && scale.x != 0.0 && scale.y != 0.0 {
+                    scale
+                } else {
+                    Vec2::ONE
+                };
             (
                 serial.0,
                 swarm_profile.health,
                 swarm_profile.radius,
+                scale,
                 entity.get::<SpriteTexture>().copied(),
                 entity.get::<SpriteRect>().copied(),
                 entity.get::<SpriteAnchor>().copied(),
@@ -1168,7 +1182,10 @@ impl EngineWorld {
             let row = i / cols;
             let dx = (col as f32 - (cols as f32 - 1.0) / 2.0) * gap;
             let dy = (row as f32 - (rows as f32 - 1.0) / 2.0) * gap;
-            let local = LocalTransform::from_translation(Vec2::new(x + dx, y + dy));
+            let local = LocalTransform {
+                scale: member_scale,
+                ..LocalTransform::from_translation(Vec2::new(x + dx, y + dy))
+            };
             let serial = world.resource_mut::<OrderSerialAllocator>().alloc();
             let mut spawned = world.spawn((
                 local,
