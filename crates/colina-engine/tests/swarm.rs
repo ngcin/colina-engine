@@ -689,6 +689,88 @@ fn dressed_world(profile_phase: u64, count: u32) -> EngineWorld {
 }
 
 #[test]
+fn spawn_swarm_copies_profile_scale_and_ignores_rotation() {
+    let (mut world, profile) = world_with_profile();
+    let scale = Vec2::new(0.25, 0.5);
+    world
+        .world_mut()
+        .entity_mut(profile)
+        .insert(LocalTransform {
+            translation: Vec2::new(7.0, 8.0),
+            rotation: 0.75,
+            scale,
+        });
+    world
+        .spawn_swarm(profile, 1, 3, 100.0, 200.0, None, None)
+        .expect("the formation spawns");
+    let rows = members(&world);
+    assert_eq!(rows.len(), 3);
+    for (serial, entity) in rows {
+        let entity_ref = world
+            .world()
+            .get_entity(entity)
+            .expect("the member is live");
+        let local = *entity_ref.get::<LocalTransform>().expect("LocalTransform");
+        assert_eq!(
+            local.scale, scale,
+            "member {serial} copies the profile scale"
+        );
+        assert_eq!(local.rotation, 0.0, "member {serial} keeps rotation zero");
+        let global = *entity_ref
+            .get::<GlobalTransform>()
+            .expect("GlobalTransform");
+        assert_eq!(global.scale(), scale, "member {serial} draws author-scale");
+        assert_eq!(global.translation(), local.translation);
+    }
+}
+
+#[test]
+fn spawn_swarm_keeps_unit_scale_without_a_usable_profile_scale() {
+    let cases: [Option<Vec2>; 4] = [
+        None,
+        Some(Vec2::new(0.0, 2.0)),
+        Some(Vec2::new(f32::NAN, 2.0)),
+        Some(Vec2::new(2.0, f32::INFINITY)),
+    ];
+    for case in cases {
+        let (mut world, profile) = world_with_profile();
+        match case {
+            Some(scale) => {
+                world
+                    .world_mut()
+                    .entity_mut(profile)
+                    .insert(LocalTransform {
+                        translation: Vec2::new(3.0, 4.0),
+                        rotation: 0.5,
+                        scale,
+                    });
+            }
+            None => {
+                world
+                    .world_mut()
+                    .entity_mut(profile)
+                    .remove::<LocalTransform>();
+            }
+        }
+        world
+            .spawn_swarm(profile, 0, 2, 0.0, 0.0, None, None)
+            .expect("the formation spawns");
+        for (serial, entity) in members(&world) {
+            let local = *world
+                .world()
+                .get::<LocalTransform>(entity)
+                .expect("LocalTransform");
+            assert_eq!(
+                local.scale,
+                Vec2::ONE,
+                "member {serial} falls back to unit scale for {case:?}"
+            );
+            assert_eq!(local.rotation, 0.0);
+        }
+    }
+}
+
+#[test]
 fn spawn_swarm_copies_profile_presentation_components_and_staggers_animators() {
     let mut world = EngineWorld::new();
     let profile = spawn_presentation_profile(&mut world);
