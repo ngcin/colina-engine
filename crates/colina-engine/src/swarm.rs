@@ -29,7 +29,7 @@ use glam::Vec2;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, Team, Velocity,
+    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally, Team, Velocity,
 };
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -151,6 +151,19 @@ pub struct SwarmMeters {
     pub candidate_tests: u64,
     /// Events refused by `SwarmEvents` since the last take.
     pub dropped: u64,
+}
+
+/// Per-team live member counts of the latest tick.
+///
+/// Display data for the script `engine.swarm.stats()` reading: updated beside
+/// [`SwarmMeters::live`] in `update_meters` and never part of the digest, a
+/// save or a play snapshot.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwarmTeamLive {
+    /// Live usable members (`hp > 0`) of team 0 after the latest tick.
+    pub team0: u32,
+    /// Live usable members (`hp > 0`) of team 1 after the latest tick.
+    pub team1: u32,
 }
 
 /// Sentinel profile slot for rows whose profile serial did not resolve.
@@ -367,8 +380,9 @@ pub struct SwarmScratch {
     separation_neighbors: Vec<(u32, f32, f32)>,
     /// Live usable members in canonical (`OrderSerial`) order for this tick.
     rows: Vec<SwarmRow>,
-    /// `serial -> SwarmProfile` table, sorted by serial for binary search.
-    profiles: Vec<(u64, SwarmProfile)>,
+    /// `serial -> (SwarmProfile, profile node entity)` table, sorted by serial
+    /// for binary search.
+    profiles: Vec<(u64, SwarmProfile, Entity)>,
     /// Cached chase cell coordinates per canonical row.
     chase_coords: Vec<(i64, i64)>,
     /// Cached coarse separation cell coordinates per canonical row.
@@ -615,6 +629,7 @@ fn run_phase(
             continue;
         }
         let profile = profiles[row.profile_slot as usize].1;
+        let attacker_profile = profiles[row.profile_slot as usize].2;
         let (best_target, chase_tests) = if use_flat {
             chase_target(
                 ChaseGrids::Flat(chase),
@@ -704,6 +719,16 @@ fn run_phase(
             if let Some(mut member) = world.get_mut::<SwarmMember>(victim.entity) {
                 member.hp = victim.hp;
             }
+            let victim_profile = (victim.profile_slot != UNRESOLVED_PROFILE)
+                .then(|| profiles[victim.profile_slot as usize].2);
+            record_hit_tally(
+                world,
+                attacker_profile,
+                row.team,
+                profile.damage,
+                &victim,
+                victim_profile,
+            );
             queue_swarm_event(
                 world,
                 SwarmEvent {
@@ -739,6 +764,52 @@ fn run_phase(
     candidate_tests
 }
 
+/// Team index into a [`SwarmTally`] array for the two game teams; other team
+/// values have no slot and are ignored (the renderer and the spawn command
+/// only accept `0` and `1`).
+fn team_slot(team: u8) -> Option<usize> {
+    (team < 2).then_some(team as usize)
+}
+
+/// Add one raw hit to a damage total, saturating any non-finite overflow at
+/// `f64::MAX` so the tally stays finite.
+fn add_damage(total: &mut f64, raw_damage: f32) {
+    let next = *total + f64::from(raw_damage);
+    *total = if next.is_finite() { next } else { f64::MAX };
+}
+
+/// Fold one landed hit into the tracked attacker and victim profile tallies in
+/// the canonical hit order: raw damage first, then a killing blow credits the
+/// attacker's kill and the victim's death. Untracked profiles carry no
+/// [`SwarmTally`] and are skipped; a victim whose profile did not resolve
+/// records no death.
+fn record_hit_tally(
+    world: &mut World,
+    attacker_profile: Entity,
+    attacker_team: u8,
+    raw_damage: f32,
+    victim: &SwarmRow,
+    victim_profile: Option<Entity>,
+) {
+    if let Some(slot) = team_slot(attacker_team) {
+        if let Some(mut tally) = world.get_mut::<SwarmTally>(attacker_profile) {
+            add_damage(&mut tally.damage[slot], raw_damage);
+        }
+    }
+    if victim.hp <= 0.0 {
+        if let Some(slot) = team_slot(attacker_team) {
+            if let Some(mut tally) = world.get_mut::<SwarmTally>(attacker_profile) {
+                tally.kills[slot] = tally.kills[slot].saturating_add(1);
+            }
+        }
+        if let (Some(victim_entity), Some(slot)) = (victim_profile, team_slot(victim.team)) {
+            if let Some(mut tally) = world.get_mut::<SwarmTally>(victim_entity) {
+                tally.deaths[slot] = tally.deaths[slot].saturating_add(1);
+            }
+        }
+    }
+}
+
 /// Queue one combat event immediately; a missing or full queue counts the event
 /// as dropped in the meters.
 fn queue_swarm_event(world: &mut World, event: SwarmEvent) {
@@ -761,10 +832,17 @@ fn update_meters(
     candidate_tests: u64,
 ) {
     let mut live = 0u32;
+    let mut team0 = 0u32;
+    let mut team1 = 0u32;
     let mut unresolved = snapshot.unusable_unresolved;
     for row in scratch.rows.iter() {
         if row.hp > 0.0 {
             live = live.saturating_add(1);
+            match row.team {
+                0 => team0 = team0.saturating_add(1),
+                1 => team1 = team1.saturating_add(1),
+                _ => {}
+            }
             if row.profile_slot == UNRESOLVED_PROFILE {
                 unresolved = unresolved.saturating_add(1);
             }
@@ -774,6 +852,10 @@ fn update_meters(
         meters.live = live;
         meters.unresolved = unresolved;
         meters.candidate_tests = meters.candidate_tests.saturating_add(candidate_tests);
+    }
+    if let Some(mut team_live) = world.get_resource_mut::<SwarmTeamLive>() {
+        team_live.team0 = team0;
+        team_live.team1 = team1;
     }
 }
 
@@ -971,6 +1053,79 @@ impl EngineWorld {
         count
     }
 
+    /// Start tallying one profile node's combat and leak counts by inserting a
+    /// zeroed [`SwarmTally`] on it; an existing tally is kept as it is, so the
+    /// call is idempotent.
+    ///
+    /// A dead entity or one without [`SwarmProfile`] answers an English reason
+    /// and leaves the world untouched. Profiles that never call this keep no
+    /// tally and record nothing, so worlds from older saves and scenes hash
+    /// exactly as before.
+    pub fn track_swarm_profile(&mut self, profile: Entity) -> Result<(), String> {
+        let has_tally = {
+            let world = self.world();
+            let entity = world.get_entity(profile).map_err(|_| {
+                format!("the swarm profile entity {} is not live", profile.to_bits())
+            })?;
+            if entity.get::<SwarmProfile>().is_none() {
+                return Err("the profile entity has no SwarmProfile component".to_owned());
+            }
+            entity.get::<SwarmTally>().is_some()
+        };
+        if !has_tally {
+            self.world_mut()
+                .entity_mut(profile)
+                .insert(SwarmTally::default());
+        }
+        Ok(())
+    }
+
+    /// Record one leaked member against its profile's tally: reads the
+    /// member's [`SwarmMember`] and `Team`, resolves the profile node by its
+    /// `OrderSerial` and increments `leaks[team]`.
+    ///
+    /// Returns `Ok(false)` when the profile node cannot be resolved or is not
+    /// tracked (no [`SwarmTally`]), `Ok(true)` when the count was updated, and
+    /// an English reason when `member` is not a usable member (dead entity, no
+    /// `SwarmMember`, no `Team` or a team outside `0` / `1`). The member entity
+    /// itself is never despawned or changed.
+    pub fn record_swarm_leak(&mut self, member: Entity) -> Result<bool, String> {
+        let (profile_serial, team) = {
+            let world = self.world();
+            let entity = world
+                .get_entity(member)
+                .map_err(|_| format!("the swarm member entity {} is not live", member.to_bits()))?;
+            let Some(swarm_member) = entity.get::<SwarmMember>().copied() else {
+                return Err("the entity has no SwarmMember component".to_owned());
+            };
+            let Some(team) = entity.get::<Team>().map(|team| team.0) else {
+                return Err("the swarm member has no Team component".to_owned());
+            };
+            if team > 1 {
+                return Err(format!("swarm team must be 0 or 1, got {team}"));
+            }
+            (swarm_member.profile, team)
+        };
+        let Some(profile) = profile_entity_by_serial(self.world(), profile_serial) else {
+            return Ok(false);
+        };
+        let Some(mut tally) = self.world_mut().get_mut::<SwarmTally>(profile) else {
+            return Ok(false);
+        };
+        tally.leaks[team as usize] = tally.leaks[team as usize].saturating_add(1);
+        Ok(true)
+    }
+
+    /// Number of audited entities carrying [`SwarmMember`], for the play
+    /// session's audit soft-limit exemption.
+    pub fn swarm_member_count(&self) -> usize {
+        let world = self.world();
+        match QueryState::<&SwarmMember>::try_new(world) {
+            Some(query) => query.iter_manual(world).count(),
+            None => 0,
+        }
+    }
+
     /// Take every swarm event queued since the last take, oldest first, plus
     /// the count dropped since then. Presentation data: never part of the
     /// digest, a save or a snapshot.
@@ -999,23 +1154,41 @@ impl EngineWorld {
 
 /// Fill `profiles` with every validated `OrderSerial -> SwarmProfile` entry,
 /// sorted by serial for binary search. Invalid profiles never enter the table.
-fn collect_profiles(world: &World, profiles: &mut Vec<(u64, SwarmProfile)>) {
-    if let Some(query) = QueryState::<(&OrderSerial, &SwarmProfile)>::try_new(world) {
-        for (serial, profile) in query.iter_manual(world) {
+fn collect_profiles(world: &World, profiles: &mut Vec<(u64, SwarmProfile, Entity)>) {
+    if let Some(query) = QueryState::<(Entity, &OrderSerial, &SwarmProfile)>::try_new(world) {
+        for (entity, serial, profile) in query.iter_manual(world) {
             if profile.validate().is_ok() {
-                profiles.push((serial.0, *profile));
+                profiles.push((serial.0, *profile, entity));
             }
         }
     }
-    profiles.sort_unstable_by_key(|(serial, _)| *serial);
+    profiles.sort_unstable_by_key(|(serial, _, _)| *serial);
 }
 
 /// Resolve one profile serial to its slot in the sorted per-tick table.
-fn profile_of(profiles: &[(u64, SwarmProfile)], serial: u64) -> Option<u32> {
+fn profile_of(profiles: &[(u64, SwarmProfile, Entity)], serial: u64) -> Option<u32> {
     profiles
-        .binary_search_by_key(&serial, |(key, _)| *key)
+        .binary_search_by_key(&serial, |(key, _, _)| *key)
         .ok()
         .map(|index| index as u32)
+}
+
+/// Find the live profile node carrying `serial` and a [`SwarmProfile`].
+/// Duplicate serials are a broken world, but the lowest raw entity bits still
+/// give a stable pick instead of depending on query iteration order.
+fn profile_entity_by_serial(world: &World, serial: u64) -> Option<Entity> {
+    let query = QueryState::<(Entity, &OrderSerial, &SwarmProfile)>::try_new(world)?;
+    let mut found: Option<Entity> = None;
+    for (entity, entity_serial, _) in query.iter_manual(world) {
+        if entity_serial.0 != serial {
+            continue;
+        }
+        found = Some(match found {
+            Some(current) if current.to_bits() <= entity.to_bits() => current,
+            _ => entity,
+        });
+    }
+    found
 }
 
 /// Keyed member row used by both recycle paths.

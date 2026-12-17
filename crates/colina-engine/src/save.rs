@@ -26,7 +26,7 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SwarmMember, SwarmProfile, Team, UserFields, UserValue, Velocity, WorldWrap,
+    SwarmMember, SwarmProfile, SwarmTally, Team, UserFields, UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -163,6 +163,10 @@ pub enum SaveError {
     BadSwarmProfile {
         row: u32,
     },
+    /// A swarm tally record carries a negative damage value.
+    BadSwarmTally {
+        row: u32,
+    },
     /// A row carries more user schemas than an entity may hold.
     TooManyUserSchemas {
         row: u32,
@@ -287,6 +291,9 @@ impl std::fmt::Display for SaveError {
                 f,
                 "save row {row} has a swarm profile field outside its documented range"
             ),
+            Self::BadSwarmTally { row } => {
+                write!(f, "save row {row} has a swarm tally with negative damage")
+            }
             Self::TooManyUserSchemas { row, count, limit } => write!(
                 f,
                 "save row {row} has {count} user schemas (limit {limit})"
@@ -667,6 +674,8 @@ enum SavedExtension {
     SwarmProfile(SavedSwarmProfile),
     /// The runtime swarm member: its profile serial, life and attack cooldown.
     SwarmMember(SavedSwarmMember),
+    /// The tracked profile's cumulative swarm counters, per team.
+    SwarmTally(SavedSwarmTally),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -847,6 +856,55 @@ impl From<SavedSwarmMember> for SwarmMember {
             hp: saved.hp,
             cooldown: saved.cooldown,
         }
+    }
+}
+
+/// The swarm tally in wire form: three u64 pairs for kills, deaths and leaks,
+/// then the two damage totals. Validated finite and non-negative before it
+/// reaches the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedSwarmTally {
+    kills: [u64; 2],
+    deaths: [u64; 2],
+    leaks: [u64; 2],
+    damage: [f64; 2],
+}
+
+impl From<SwarmTally> for SavedSwarmTally {
+    fn from(tally: SwarmTally) -> Self {
+        Self {
+            kills: tally.kills,
+            deaths: tally.deaths,
+            leaks: tally.leaks,
+            damage: tally.damage,
+        }
+    }
+}
+
+impl From<SavedSwarmTally> for SwarmTally {
+    fn from(saved: SavedSwarmTally) -> Self {
+        Self {
+            kills: saved.kills,
+            deaths: saved.deaths,
+            leaks: saved.leaks,
+            damage: saved.damage,
+        }
+    }
+}
+
+impl SavedSwarmTally {
+    /// The external-data bounds of one tally record: every damage total must
+    /// be finite and non-negative.
+    fn validate(&self, row: u32) -> Result<(), SaveError> {
+        if self.damage.iter().any(|value| !value.is_finite()) {
+            return Err(SaveError::NonFinite {
+                field: "SwarmTally",
+            });
+        }
+        if self.damage.iter().any(|value| *value < 0.0) {
+            return Err(SaveError::BadSwarmTally { row });
+        }
+        Ok(())
     }
 }
 
@@ -1569,6 +1627,11 @@ impl SavedEntity {
                     .get::<SwarmMember>(entity)
                     .map(|member| SavedExtension::SwarmMember(SavedSwarmMember::from(*member))),
             )
+            .chain(
+                world
+                    .get::<SwarmTally>(entity)
+                    .map(|tally| SavedExtension::SwarmTally(SavedSwarmTally::from(*tally))),
+            )
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1650,6 +1713,7 @@ impl SavedEntity {
                         });
                     }
                 }
+                SavedExtension::SwarmTally(saved) => saved.validate(row)?,
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1693,6 +1757,9 @@ impl SavedEntity {
                 }
                 SavedExtension::SwarmMember(saved) => {
                     entity.insert(SwarmMember::from(*saved));
+                }
+                SavedExtension::SwarmTally(saved) => {
+                    entity.insert(SwarmTally::from(*saved));
                 }
             }
         }
@@ -2178,7 +2245,8 @@ mod tests {
         // A variant index this build does not know is a decode error, never a
         // skipped record. The animator is 0, the anchor 1, the set 2, the
         // collider 3, the user component 4, the color 5, the world wrap 6, the
-        // swarm profile 7 and the swarm member 8, so 9 is unknown.
+        // swarm profile 7, the swarm member 8 and the swarm tally 9, so 10 is
+        // unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -2235,7 +2303,15 @@ mod tests {
         }))
         .expect("a swarm member record serializes");
         assert_eq!(member[0], 8, "the swarm member is the appended variant 8");
-        assert!(postcard::from_bytes::<SavedExtension>(&[9, 0]).is_err());
+        let tally = postcard::to_stdvec(&SavedExtension::SwarmTally(SavedSwarmTally {
+            kills: [1, 2],
+            deaths: [3, 4],
+            leaks: [5, 6],
+            damage: [7.0, 8.0],
+        }))
+        .expect("a swarm tally record serializes");
+        assert_eq!(tally[0], 9, "the swarm tally is the appended variant 9");
+        assert!(postcard::from_bytes::<SavedExtension>(&[10, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -2554,6 +2630,48 @@ mod tests {
                 })
             );
         }
+
+        let tally = |kills: [u64; 2], deaths: [u64; 2], leaks: [u64; 2], damage: [f64; 2]| {
+            SavedExtension::SwarmTally(SavedSwarmTally {
+                kills,
+                deaths,
+                leaks,
+                damage,
+            })
+        };
+        save.entities[0].extensions = vec![tally([1, 2], [3, 4], [5, 6], [7.0, 8.0])];
+        assert!(save.validate().is_ok(), "a valid tally is accepted");
+        save.entities[0].extensions = vec![tally([9, 10], [11, 12], [13, 14], [0.0, -0.0])];
+        assert!(
+            save.validate().is_ok(),
+            "negative zero damage is not a negative value"
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for slot in 0..2 {
+                let mut damage = [1.0, 2.0];
+                damage[slot] = bad;
+                save.entities[0].extensions = vec![tally([0, 0], [0, 0], [0, 0], damage)];
+                assert_eq!(
+                    save.validate(),
+                    Err(SaveError::NonFinite {
+                        field: "SwarmTally"
+                    })
+                );
+            }
+        }
+        for bad in [-1.0, -0.001, -10_000.0] {
+            for slot in 0..2 {
+                let mut damage = [1.0, 2.0];
+                damage[slot] = bad;
+                save.entities[0].extensions = vec![tally([0, 0], [0, 0], [0, 0], damage)];
+                assert_eq!(save.validate(), Err(SaveError::BadSwarmTally { row: 0 }));
+            }
+        }
+        let message = SaveError::BadSwarmTally { row: 4 }.to_string();
+        assert!(
+            message.contains("row 4") && message.contains("negative"),
+            "{message}"
+        );
     }
 
     #[test]

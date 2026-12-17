@@ -255,6 +255,26 @@ pub struct SwarmMember {
     pub cooldown: u16,
 }
 
+/// Cumulative swarm measurements for one tracked profile node.
+///
+/// A runtime-only component: added explicitly by
+/// [`EngineWorld::track_swarm_profile`](crate::EngineWorld::track_swarm_profile)
+/// and never authored in a scene or shown by the Inspector. Arrays are indexed
+/// by team (`0` or `1`), defaulting to all zeros. It travels through the
+/// digest, the play snapshot and the save once present; an untracked profile
+/// carries no tally, so older worlds keep their bytes.
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq)]
+pub struct SwarmTally {
+    /// Kills credited to the profile, per team.
+    pub kills: [u64; 2],
+    /// Members of the profile that died, per team.
+    pub deaths: [u64; 2],
+    /// Members of the profile recorded as leaked, per team.
+    pub leaks: [u64; 2],
+    /// Raw damage dealt by the profile, per team; finite and non-negative.
+    pub damage: [f64; 2],
+}
+
 /// The two narrow-phase shapes. `Aabb` is deliberately named after the
 /// axis-aligned box it is; the authoring word is `"box"`.
 #[derive(Clone, Copy, Debug, PartialEq)]

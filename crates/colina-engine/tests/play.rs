@@ -193,14 +193,41 @@ fn exit_failure_names_at_most_eight_handles() {
 fn enter_warnings_start_above_the_soft_limit() {
     for entities in [0, PLAY_ENTITY_SOFT_LIMIT - 1, PLAY_ENTITY_SOFT_LIMIT] {
         assert!(
-            enter_warnings(entities).is_empty(),
+            enter_warnings(entities, 0).is_empty(),
             "{entities} entities are within the limit"
         );
     }
-    let warnings = enter_warnings(PLAY_ENTITY_SOFT_LIMIT + 1);
+    let warnings = enter_warnings(PLAY_ENTITY_SOFT_LIMIT + 1, 0);
     assert_eq!(warnings.len(), 1, "exactly one warning above the limit");
     assert!(warnings[0].contains("10001"), "{}", warnings[0]);
     assert!(warnings[0].contains("soft limit"), "{}", warnings[0]);
+}
+
+#[test]
+fn enter_warnings_exempt_swarm_members_from_the_soft_limit() {
+    assert!(
+        enter_warnings(16_000, 6_000).is_empty(),
+        "16000 entities with 6000 swarm members count 10000 and pass"
+    );
+    assert!(
+        enter_warnings(200_000, 190_000).is_empty(),
+        "a large swarm keeps the counted total at the limit"
+    );
+    assert!(
+        enter_warnings(PLAY_ENTITY_SOFT_LIMIT + 1, 200_000).is_empty(),
+        "swarm members beyond the total never underflow the count"
+    );
+    let warnings = enter_warnings(16_001, 6_000);
+    assert_eq!(warnings.len(), 1, "exactly one warning above the limit");
+    assert!(
+        warnings[0].starts_with("10001 entities exceed"),
+        "the text names the non-swarm count: {}",
+        warnings[0]
+    );
+    assert!(warnings[0].contains("soft limit"), "{}", warnings[0]);
+    let warnings = enter_warnings(20_000, 5_000);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("15000"), "{}", warnings[0]);
 }
 
 #[test]

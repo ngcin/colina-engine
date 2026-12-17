@@ -31,7 +31,8 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SpriteRect, SwarmMember, SwarmProfile, Team, UserFields, UserValue, Velocity, WorldWrap,
+    SpriteRect, SwarmMember, SwarmProfile, SwarmTally, Team, UserFields, UserValue, Velocity,
+    WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -237,7 +238,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 7] = [
+const TAGGED_BLOCKS: [TaggedEntry; 8] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -273,6 +274,11 @@ const TAGGED_BLOCKS: [TaggedEntry; 7] = [
         type_id: TypeId::of::<SwarmMember>(),
         hash: hash_swarm_member,
     },
+    TaggedEntry {
+        name: "SwarmTally",
+        type_id: TypeId::of::<SwarmTally>(),
+        hash: hash_swarm_tally,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -301,6 +307,10 @@ const SWARM_PROFILE_TAG: u8 = 0xC4;
 /// Opens the swarm member block; distinct from the existence flags and every
 /// tag above.
 const SWARM_MEMBER_TAG: u8 = 0xC5;
+
+/// Opens the swarm tally block; distinct from the existence flags and every
+/// tag above.
+const SWARM_TALLY_TAG: u8 = 0xC6;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -438,6 +448,30 @@ fn hash_swarm_member(entity: &EntityRef, hasher: &mut StateHasher) {
     hasher.write_u64(member.profile);
     hasher.write_f32(member.hp);
     hasher.write_u32(u32::from(member.cooldown));
+}
+
+/// `[SWARM_TALLY_TAG, kills0, kills1, deaths0, deaths1, leaks0, leaks1,
+/// damage0 bits, damage1 bits]`: the tracked profile's cumulative counters.
+/// Damage follows the script-state normalization (`-0` becomes `+0`). A world
+/// without the component writes nothing, so every digest taken before it
+/// existed is unchanged.
+fn hash_swarm_tally(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(tally) = entity.get::<SwarmTally>() else {
+        return;
+    };
+    hasher.write_u8(SWARM_TALLY_TAG);
+    for kills in tally.kills {
+        hasher.write_u64(kills);
+    }
+    for deaths in tally.deaths {
+        hasher.write_u64(deaths);
+    }
+    for leaks in tally.leaks {
+        hasher.write_u64(leaks);
+    }
+    for damage in tally.damage {
+        hasher.write_f64(if damage == 0.0 { 0.0 } else { damage });
+    }
 }
 
 /// Presence-only component: the marker carries no simulation state.
@@ -1121,12 +1155,14 @@ mod tests {
                 "WorldWrap",
                 "SwarmProfile",
                 "SwarmMember",
+                "SwarmTally",
             ],
             "tagged blocks are append-only: the digest order is the table order"
         );
-        assert_eq!(TAGGED_BLOCKS.len(), 7);
+        assert_eq!(TAGGED_BLOCKS.len(), 8);
         assert_eq!(SWARM_PROFILE_TAG, 0xC4);
         assert_eq!(SWARM_MEMBER_TAG, 0xC5);
+        assert_eq!(SWARM_TALLY_TAG, 0xC6);
         let tags: BTreeSet<u8> = [
             ANIM_TAG,
             COLLIDER_TAG,
@@ -1135,11 +1171,12 @@ mod tests {
             WORLD_WRAP_TAG,
             SWARM_PROFILE_TAG,
             SWARM_MEMBER_TAG,
+            SWARM_TALLY_TAG,
             SET_TAG,
         ]
         .into_iter()
         .collect();
-        assert_eq!(tags.len(), 8, "every block tag is distinct");
+        assert_eq!(tags.len(), 9, "every block tag is distinct");
     }
 
     #[test]

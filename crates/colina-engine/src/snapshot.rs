@@ -24,7 +24,7 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember,
-    SwarmProfile, Team, UserFields, Velocity, WorldWrap,
+    SwarmProfile, SwarmTally, Team, UserFields, Velocity, WorldWrap,
 };
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer};
@@ -67,7 +67,7 @@ const fn copy_entry<T: Component + Clone>() -> CopyEntry {
 /// Components copied value by value. It is the digest's component table plus
 /// the authoring metadata, minus `ChildOf`: links are rebuilt from `Children`
 /// so their order survives, and `Children` itself is derived by bevy.
-const COPY_TABLE: [CopyEntry; 22] = [
+const COPY_TABLE: [CopyEntry; 23] = [
     copy_entry::<LocalTransform>(),
     copy_entry::<GlobalTransform>(),
     copy_entry::<SpriteRect>(),
@@ -90,6 +90,7 @@ const COPY_TABLE: [CopyEntry; 22] = [
     copy_entry::<WorldWrap>(),
     copy_entry::<SwarmProfile>(),
     copy_entry::<SwarmMember>(),
+    copy_entry::<SwarmTally>(),
 ];
 
 impl EngineWorld {
@@ -243,7 +244,7 @@ mod tests {
     fn the_copy_table_carries_every_hashed_component() {
         assert_eq!(
             COPY_TABLE.len(),
-            22,
+            23,
             "the copy table tracks the digest's component table and tagged blocks"
         );
         let mut world = EngineWorld::new();
@@ -255,6 +256,7 @@ mod tests {
                 hp: 4.0,
                 cooldown: 5,
             },
+            SwarmTally::default(),
         ));
         let copy_ids = copy_component_ids(world.world());
         assert_eq!(

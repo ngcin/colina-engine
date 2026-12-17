@@ -28,10 +28,43 @@ fn world() -> EngineWorld {
     world
 }
 
+const TWO_PROFILES_SCENE: &str = r#"{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 3,
+  "nodes": [
+    {"id": 1, "parent": null, "order": 0, "name": "Grunt",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 0, "health": 5, "damage": 3, "reach": 40,
+         "attack_ticks": 2, "radius": 8, "separation": 0, "sight": 100
+       }}},
+    {"id": 2, "parent": null, "order": 1, "name": "Brute",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 0, "health": 5, "damage": 4, "reach": 40,
+         "attack_ticks": 2, "radius": 8, "separation": 0, "sight": 100
+       }}}
+  ]
+}"#;
+
+fn two_profile_world() -> EngineWorld {
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(TWO_PROFILES_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the two-profile scene loads");
+    world
+}
+
 fn sim() -> AppSim {
     AppSim::resume(
         world(),
         "globalThis.grunt = engine.find('Grunt');\nfunction update(dt) {}",
+    )
+}
+
+fn two_profile_sim() -> AppSim {
+    AppSim::resume(
+        two_profile_world(),
+        "globalThis.grunt = engine.find('Grunt');\nglobalThis.brute = engine.find('Brute');\nfunction update(dt) {}",
     )
 }
 
@@ -195,6 +228,50 @@ fn wrong_argument_types_throw_english_errors() {
             "engine.swarm.recycle(1 / 0)",
             "engine.swarm.recycle: team must be an integer",
         ),
+        (
+            "engine.swarm.track('1')",
+            "engine.swarm.track: profileId must be a number",
+        ),
+        (
+            "engine.swarm.track(null)",
+            "engine.swarm.track: profileId must be a number",
+        ),
+        (
+            "engine.swarm.track(grunt + 0.5)",
+            "engine.swarm.track: profileId must be an integer",
+        ),
+        (
+            "engine.swarm.track(1 / 0)",
+            "engine.swarm.track: profileId must be an integer",
+        ),
+        (
+            "engine.swarm.track(0 / 0)",
+            "engine.swarm.track: profileId must be an integer",
+        ),
+        (
+            "engine.swarm.track(9007199254740992)",
+            "engine.swarm.track: profileId must be an integer",
+        ),
+        (
+            "engine.swarm.stats('1')",
+            "engine.swarm.stats: profileId must be a number",
+        ),
+        (
+            "engine.swarm.stats(null)",
+            "engine.swarm.stats: profileId must be a number",
+        ),
+        (
+            "engine.swarm.stats(grunt + 0.5)",
+            "engine.swarm.stats: profileId must be an integer",
+        ),
+        (
+            "engine.swarm.stats(1 / 0)",
+            "engine.swarm.stats: profileId must be an integer",
+        ),
+        (
+            "engine.swarm.stats(9007199254740992)",
+            "engine.swarm.stats: profileId must be an integer",
+        ),
     ] {
         let error = sim.eval_script(snippet).expect_err(snippet);
         assert!(error.contains(needle), "{snippet}: {error}");
@@ -301,6 +378,12 @@ fn refused_values_answer_false_with_one_log_line_and_leave_the_world_alone() {
             "engine.swarm.recycle: ",
             "swarm team must be 0 or 1, got -1",
         ),
+        ("engine.swarm.track(0)", "engine.swarm.track: ", "not live"),
+        (
+            "engine.swarm.track(hero)",
+            "engine.swarm.track: ",
+            "no SwarmProfile",
+        ),
     ] {
         let accepted = sim
             .eval_script_f64(&format!("({snippet}) ? 1 : 0"))
@@ -387,18 +470,19 @@ fn spawn_and_recycle_each_count_as_one_entity_call() {
 }
 
 #[test]
-fn swarm_stats_reports_five_numbers_is_read_only_and_sees_the_first_beat() {
+fn swarm_stats_reports_seven_numbers_is_read_only_and_sees_the_first_beat() {
     let mut sim = sim();
     assert_eq!(
         sim.eval_script_f64(
             "(() => { const s = engine.swarm.stats(); \
-             const keys = ['live', 'beats', 'unresolved', 'candidate_tests', 'dropped']; \
+             const keys = ['live', 'live_team0', 'live_team1', 'beats', 'unresolved', \
+               'candidate_tests', 'dropped']; \
              return Object.keys(s).length === keys.length && \
                keys.every((key) => typeof s[key] === 'number') ? 1 : 0; })()"
         )
         .expect("stats answers an object"),
         1.0,
-        "stats returns five number fields"
+        "stats returns seven number fields"
     );
     assert_eq!(
         sim.take_script_metrics().entity_calls,
@@ -422,6 +506,15 @@ fn swarm_stats_reports_five_numbers_is_read_only_and_sees_the_first_beat() {
         "the first beat sees the twelve spawned members"
     );
     assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const s = engine.swarm.stats(); \
+             return s.live_team0 === 12 && s.live_team1 === 0 ? 1 : 0; })()"
+        )
+        .expect("stats answers per-team live"),
+        1.0,
+        "team 0 holds all twelve members and team 1 none"
+    );
+    assert_eq!(
         sim.eval_script_f64("engine.swarm.stats().beats")
             .expect("stats answers beats"),
         1.0,
@@ -430,7 +523,9 @@ fn swarm_stats_reports_five_numbers_is_read_only_and_sees_the_first_beat() {
     assert_eq!(
         sim.eval_script_f64(
             "(() => { const a = engine.swarm.stats(); const b = engine.swarm.stats(); \
-             return a.live === b.live && a.beats === b.beats && a.unresolved === b.unresolved && \
+             return a.live === b.live && a.live_team0 === b.live_team0 && \
+               a.live_team1 === b.live_team1 && a.beats === b.beats && \
+               a.unresolved === b.unresolved && \
                a.candidate_tests === b.candidate_tests && a.dropped === b.dropped && \
                a.beats === 1 ? 1 : 0; })()"
         )
@@ -442,6 +537,165 @@ fn swarm_stats_reports_five_numbers_is_read_only_and_sees_the_first_beat() {
         sim.take_script_metrics().entity_calls,
         0,
         "repeated stats reads never count as entity calls"
+    );
+}
+
+#[test]
+fn track_and_profile_stats_round_trip_without_disturbing_the_digest() {
+    let mut sim = two_profile_sim();
+    let untracked_hash = world_hash(&sim);
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const s = engine.swarm.stats(grunt); \
+             const keys = ['kills_team0', 'deaths_team0', 'leaks_team0', 'damage_team0', \
+               'kills_team1', 'deaths_team1', 'leaks_team1', 'damage_team1']; \
+             return Object.keys(s).length === keys.length && \
+               keys.every((key) => typeof s[key] === 'number' && s[key] === 0) ? 1 : 0; })()"
+        )
+        .expect("profile stats answers an object"),
+        1.0,
+        "an untracked profile answers eight zeros"
+    );
+    assert!(
+        sim.drain_script_log().is_empty(),
+        "reading an untracked profile logs nothing"
+    );
+    assert_eq!(
+        world_hash(&sim),
+        untracked_hash,
+        "stats(profileId) never moves the world digest"
+    );
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(grunt) ? 1 : 0")
+            .expect("track answers a boolean"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(brute) ? 1 : 0")
+            .expect("track answers a boolean"),
+        1.0
+    );
+    let tracked_hash = world_hash(&sim);
+    assert_ne!(
+        tracked_hash, untracked_hash,
+        "tracking inserts the tally into the digest"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(grunt) ? 1 : 0")
+            .expect("a second track answers a boolean"),
+        1.0
+    );
+    assert_eq!(
+        world_hash(&sim),
+        tracked_hash,
+        "tracking again is idempotent and leaves the digest alone"
+    );
+    assert!(sim.drain_script_log().is_empty(), "track logs nothing");
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(grunt, 0, 1, 0, 0) ? 1 : 0")
+            .expect("team 0 spawns"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.spawn(brute, 1, 1, 10, 0) ? 1 : 0")
+            .expect("team 1 spawns"),
+        1.0
+    );
+    for _ in 0..30 {
+        sim.tick(STEP);
+    }
+    let read_stats = |sim: &mut AppSim| -> f64 {
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+             if (g.kills_team0 !== b.deaths_team1 || g.deaths_team0 !== b.kills_team1) return 0; \
+             if (g.kills_team0 + g.kills_team1 + b.kills_team0 + b.kills_team1 !== 1) return 0; \
+             if (!(g.damage_team0 > 0 && b.damage_team1 > 0)) return 0; \
+             if (g.damage_team1 !== 0 || b.damage_team0 !== 0) return 0; \
+             if (g.leaks_team0 !== 0 || g.leaks_team1 !== 0) return 0; \
+             const s = engine.swarm.stats(); \
+             return s.live === 1 && s.live_team0 + s.live_team1 === 1 ? 1 : 0; })()",
+        )
+        .expect("the stats expressions evaluate")
+    };
+    assert_eq!(
+        read_stats(&mut sim),
+        1.0,
+        "kill/death tallies agree across teams and per-team live matches the survivor"
+    );
+    let before_counts = sim
+        .eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+             return g.kills_team0 * 1000 + b.deaths_team1 * 100 + g.damage_team0 + b.damage_team1; })()",
+        )
+        .expect("the tallies add up");
+    let digest_before_reads = world_hash(&sim);
+    assert_eq!(read_stats(&mut sim), 1.0);
+    assert_eq!(
+        world_hash(&sim),
+        digest_before_reads,
+        "stats(profileId) leaves the world digest unchanged"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(grunt) ? 1 : 0")
+            .expect("track answers a boolean after combat"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+             return g.kills_team0 * 1000 + b.deaths_team1 * 100 + g.damage_team0 + b.damage_team1; })()"
+        )
+        .expect("the tallies add up"),
+        before_counts,
+        "re-tracking a profile keeps its counts"
+    );
+    assert_eq!(
+        world_hash(&sim),
+        digest_before_reads,
+        "only stats reads and an idempotent track ran"
+    );
+}
+
+#[test]
+fn track_counts_one_entity_call_and_profile_stats_count_none() {
+    let mut sim = sim();
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(grunt) ? 1 : 0")
+            .expect("track answers a boolean"),
+        1.0
+    );
+    assert_eq!(sim.take_script_metrics().entity_calls, 1);
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(grunt) ? 1 : 0")
+            .expect("repeated track answers a boolean"),
+        1.0
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        1,
+        "a repeated track is still one entity call"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(0) ? 1 : 0")
+            .expect("a refused track answers a boolean"),
+        0.0
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        1,
+        "a refused track still counts as one call"
+    );
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.stats(grunt).kills_team0")
+            .expect("profile stats answers a number"),
+        0.0
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "stats(profileId) is a read, not an entity call"
     );
 }
 
@@ -540,6 +794,30 @@ fn refused_spawns_still_charge_the_base_step() {
         ("negative count", "engine.swarm.spawn(grunt, 0, -4, 0, 0)"),
     ];
     for (name, call) in rows {
+        let source = format!(
+            "globalThis.grunt = engine.find('Grunt');\n\
+             function update(dt) {{ for (let i = 1; ; i++) {{ {call}; globalThis.calls = i; }} }}"
+        );
+        let calls = runaway_calls(&source, BUDGET);
+        assert!(calls > 0.0, "{name}: the loop must have run");
+        assert!(
+            calls < CEILING,
+            "{name}: {calls} native calls before the cut, the base charge is missing"
+        );
+    }
+}
+
+#[test]
+fn track_and_profile_stats_charge_their_structural_step() {
+    // Sixteen polls of 10k steps. Each native call charges one base structural
+    // step on top of the interpreter's loop work, so the cut lands well below
+    // an unbounded no-charge loop.
+    const BUDGET: u64 = 160_000;
+    const CEILING: f64 = 13_500.0;
+    for (name, call) in [
+        ("profile stats", "engine.swarm.stats(grunt)"),
+        ("track", "engine.swarm.track(grunt)"),
+    ] {
         let source = format!(
             "globalThis.grunt = engine.find('Grunt');\n\
              function update(dt) {{ for (let i = 1; ; i++) {{ {call}; globalThis.calls = i; }} }}"
