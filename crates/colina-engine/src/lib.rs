@@ -125,9 +125,11 @@ pub use state_hash::{
 };
 pub use stats::{GpuCounts, StatsPayload};
 pub use swarm::{
-    SwarmEvent, SwarmEventKind, SwarmEvents, SwarmFilter, SwarmMeters, SwarmProfileOverrides,
-    SwarmScratch, SwarmStatusDefs, SwarmStatusValues, SwarmTeamLive, MAX_SWARM_CIRCLES,
-    MAX_SWARM_SPAWN, MAX_SWARM_VARIANTS, SWARM_CELL, SWARM_EVENT_CAPACITY,
+    SwarmDensest, SwarmEvent, SwarmEventKind, SwarmEventLog, SwarmEventPage, SwarmEventRecord,
+    SwarmEvents, SwarmFilter, SwarmHeal, SwarmHit, SwarmMeters, SwarmProfileOverrides,
+    SwarmProfileValues, SwarmQuery, SwarmScratch, SwarmStatusDefs, SwarmStatusValues,
+    SwarmTeamLive, MAX_SWARM_CIRCLES, MAX_SWARM_SPAWN, MAX_SWARM_VARIANTS, SWARM_CELL,
+    SWARM_EVENT_CAPACITY,
 };
 pub use text::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
 pub use transform::{

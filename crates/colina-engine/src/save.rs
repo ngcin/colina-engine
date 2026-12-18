@@ -1045,9 +1045,15 @@ impl From<SwarmStatus> for SavedSwarmStatus {
 impl From<SavedSwarmStatus> for SwarmStatus {
     fn from(saved: SavedSwarmStatus) -> Self {
         Self {
-            slots: saved.slots.map(|slot| SwarmStatusSlot {
-                state: slot.state,
-                expires: slot.expires,
+            slots: saved.slots.map(|slot| {
+                if slot.state == 0 {
+                    SwarmStatusSlot::EMPTY
+                } else {
+                    SwarmStatusSlot {
+                        state: slot.state,
+                        expires: slot.expires,
+                    }
+                }
             }),
         }
     }
@@ -2892,6 +2898,56 @@ mod tests {
         assert!(
             message.contains("row 4") && message.contains("swarm status"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn empty_status_slots_discard_stale_expires_on_load() {
+        let member = SavedExtension::SwarmMember(SavedSwarmMember {
+            profile: 1,
+            hp: 10.0,
+            cooldown: 0,
+        });
+        let status = SavedExtension::SwarmStatus(SavedSwarmStatus {
+            slots: [
+                SavedSwarmStatusSlot {
+                    state: 1,
+                    expires: 5,
+                },
+                SavedSwarmStatusSlot {
+                    state: 0,
+                    expires: 77,
+                },
+                SavedSwarmStatusSlot {
+                    state: 0,
+                    expires: 99,
+                },
+            ],
+        });
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        save.entities[0].extensions = vec![member, status];
+        assert!(
+            save.validate().is_ok(),
+            "trailing empty slots may carry stale wire expires"
+        );
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        save.entities[0].insert_components(&mut world, entity);
+        assert_eq!(
+            world.get::<SwarmStatus>(entity),
+            Some(&SwarmStatus {
+                slots: [
+                    SwarmStatusSlot {
+                        state: 1,
+                        expires: 5,
+                    },
+                    SwarmStatusSlot::EMPTY,
+                    SwarmStatusSlot::EMPTY,
+                ],
+            }),
+            "empty slots normalize to EMPTY and drop their stale expires"
         );
     }
 

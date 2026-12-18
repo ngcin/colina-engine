@@ -2943,10 +2943,7 @@ fn undeclared_status_slot_is_ignored_and_logged_once() {
     );
     let log = world.drain_script_log();
     assert_eq!(log.len(), 1, "{log:?}");
-    assert!(
-        log[0].contains('9') && log[0].contains("not declared"),
-        "{log:?}"
-    );
+    assert!(log[0].contains("undeclared status slot 9"), "{log:?}");
     tick(&mut world, 12);
     assert!(
         world.drain_script_log().is_empty(),

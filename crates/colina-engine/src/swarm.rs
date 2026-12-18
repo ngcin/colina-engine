@@ -50,8 +50,10 @@ pub const MAX_SWARM_SPAWN: u32 = 65_536;
 pub const MAX_SWARM_VARIANTS: usize = 4096;
 /// Edge of one spatial-hash cell, in world units.
 pub const SWARM_CELL: f32 = 64.0;
-/// Most combat events the queue keeps between two host frames.
+/// Most combat events the host queue keeps between two frames.
 pub const SWARM_EVENT_CAPACITY: usize = 8_192;
+/// Most events one script event page returns.
+const SWARM_EVENT_PAGE_SIZE: usize = 1_024;
 /// Fixed ticks between two swarm beats (10 Hz on the 60 Hz fixed step).
 const BEAT_TICKS: u32 = 6;
 /// Cell coordinates clamp here so a finite position far from the origin can be
@@ -150,6 +152,79 @@ impl SwarmStatusValues {
         }
         Ok(())
     }
+
+    /// Parse the strict JSON object the script binding sends: `speed`,
+    /// `damage`, `attackRate` and `reach` default to `1`, `armor` defaults to
+    /// `-1`. Malformed JSON, non-objects, unknown keys, wrong types, non-finite
+    /// numbers and invalid values answer an English reason.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(json)
+            .map_err(|error| format!("swarm status values are not valid JSON: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "swarm status values must be a JSON object".to_owned())?;
+        let mut values = Self::default();
+        for (key, value) in object {
+            match key.as_str() {
+                "speed" => values.speed = json_status_multiplier(value, key)?,
+                "damage" => values.damage = json_status_multiplier(value, key)?,
+                "attackRate" => values.attack_rate = json_status_multiplier(value, key)?,
+                "reach" => values.reach = json_status_multiplier(value, key)?,
+                "armor" => {
+                    let number = value
+                        .as_number()
+                        .ok_or_else(|| "swarm status armor must be a number".to_owned())?;
+                    let code = json_integer_i64(number, "armor")?;
+                    values.armor = i8::try_from(code).map_err(|_| {
+                        format!("swarm status armor must be -1 or in 0..=3, got {code}")
+                    })?;
+                }
+                other => return Err(format!("unknown swarm status value field \"{other}\"")),
+            }
+        }
+        values.validate()?;
+        Ok(values)
+    }
+}
+
+/// One status multiplier as a finite `f32`; non-numbers and non-finite values
+/// are refused.
+fn json_status_multiplier(value: &serde_json::Value, key: &str) -> Result<f32, String> {
+    let number = value
+        .as_number()
+        .and_then(|number| number.as_f64())
+        .ok_or_else(|| format!("swarm status {key} must be a number"))?;
+    let converted = number as f32;
+    if !number.is_finite() || !converted.is_finite() {
+        return Err(format!(
+            "swarm status {key} must be finite and positive, got {number}"
+        ));
+    }
+    Ok(converted)
+}
+
+/// One JSON number as a whole `i64`; fractional, out-of-range and non-number
+/// values are refused.
+fn json_integer_i64(number: &serde_json::Number, name: &str) -> Result<i64, String> {
+    if let Some(value) = number.as_i64() {
+        return Ok(value);
+    }
+    if let Some(value) = number.as_u64() {
+        return i64::try_from(value)
+            .map_err(|_| format!("swarm value {name} must fit i64, got {value}"));
+    }
+    let float = number
+        .as_f64()
+        .ok_or_else(|| format!("swarm value {name} must be a number"))?;
+    if !float.is_finite() || float.fract() != 0.0 {
+        return Err(format!(
+            "swarm value {name} must be an integer, got {float}"
+        ));
+    }
+    if !(-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&float) {
+        return Err(format!("swarm value {name} is out of range, got {float}"));
+    }
+    Ok(float as i64)
 }
 
 /// Status definition table resource: slot numbers `1..=255` map to their
@@ -281,12 +356,227 @@ impl SwarmFilter {
         }
         Ok(())
     }
+
+    /// Parse the strict JSON object the script binding sends: `team` is
+    /// required; optional `profile` is an entity id whose live entity must
+    /// carry `SwarmProfile` and `OrderSerial` and is stored as that serial;
+    /// `lineage` defaults to `true`; optional `circles` is an array of
+    /// `[x, y, radius]` triples; optional `cap` is a positive integer.
+    /// Malformed JSON, unknown keys, wrong types and non-finite numbers answer
+    /// an English reason.
+    pub fn from_json(world: &World, json: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(json)
+            .map_err(|error| format!("swarm filter is not valid JSON: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "swarm filter must be a JSON object".to_owned())?;
+        let mut team = None;
+        let mut profile = None;
+        let mut lineage = true;
+        let mut circles = Vec::new();
+        let mut cap = None;
+        for (key, value) in object {
+            match key.as_str() {
+                "team" => {
+                    let number = value
+                        .as_number()
+                        .ok_or_else(|| "swarm filter team must be a number".to_owned())?;
+                    let raw = json_integer_i64(number, "team")?;
+                    team = Some(
+                        u8::try_from(raw)
+                            .map_err(|_| format!("swarm filter team must be 0 or 1, got {raw}"))?,
+                    );
+                }
+                "profile" => {
+                    let number = value
+                        .as_number()
+                        .ok_or_else(|| "swarm filter profile must be an entity id".to_owned())?;
+                    let id = json_integer_i64(number, "profile")?;
+                    profile = Some(profile_serial_of_id(world, id)?);
+                }
+                "lineage" => {
+                    lineage = value
+                        .as_bool()
+                        .ok_or_else(|| "swarm filter lineage must be a boolean".to_owned())?;
+                }
+                "circles" => {
+                    let entries = value.as_array().ok_or_else(|| {
+                        "swarm filter circles must be an array of circles".to_owned()
+                    })?;
+                    if entries.len() > MAX_SWARM_CIRCLES {
+                        return Err(format!(
+                            "swarm filter takes at most {MAX_SWARM_CIRCLES} circles, got {}",
+                            entries.len()
+                        ));
+                    }
+                    let mut parsed = Vec::with_capacity(entries.len());
+                    for (index, entry) in entries.iter().enumerate() {
+                        let triple = entry.as_array().ok_or_else(|| {
+                            format!("swarm filter circle {index} must be three numbers")
+                        })?;
+                        if triple.len() != 3 {
+                            return Err(format!(
+                                "swarm filter circle {index} must be three numbers, got {}",
+                                triple.len()
+                            ));
+                        }
+                        parsed.push((
+                            json_filter_f32(&triple[0], "circle center x")?,
+                            json_filter_f32(&triple[1], "circle center y")?,
+                            json_filter_f32(&triple[2], "circle radius")?,
+                        ));
+                    }
+                    circles = parsed;
+                }
+                "cap" => {
+                    let number = value
+                        .as_number()
+                        .ok_or_else(|| "swarm filter cap must be a positive integer".to_owned())?;
+                    let raw = json_integer_i64(number, "cap")?;
+                    let raw = u32::try_from(raw).map_err(|_| {
+                        format!("swarm filter cap must be a positive integer, got {raw}")
+                    })?;
+                    cap = Some(raw);
+                }
+                other => return Err(format!("unknown swarm filter field \"{other}\"")),
+            }
+        }
+        let team = team.ok_or_else(|| "swarm filter is missing \"team\"".to_owned())?;
+        let filter = Self {
+            team,
+            profile,
+            lineage,
+            circles,
+            cap,
+        };
+        filter.validate()?;
+        Ok(filter)
+    }
+}
+
+/// One JSON filter coordinate or radius as a finite `f32`; non-numbers and
+/// numbers that overflow `f32` are refused.
+fn json_filter_f32(value: &serde_json::Value, field: &str) -> Result<f32, String> {
+    let number = value
+        .as_number()
+        .and_then(|number| number.as_f64())
+        .ok_or_else(|| format!("swarm filter {field} must be a number"))?;
+    let converted = number as f32;
+    if !number.is_finite() || !converted.is_finite() {
+        return Err(format!("swarm filter {field} must be finite, got {number}"));
+    }
+    Ok(converted)
+}
+
+/// Resolve one script entity id to the `OrderSerial` of a live entity
+/// carrying `SwarmProfile` and `OrderSerial`.
+pub(crate) fn profile_serial_of_id(world: &World, id: i64) -> Result<u64, String> {
+    let entity = crate::script::script_entity(id)
+        .ok_or_else(|| format!("swarm profile entity {id} is not an entity id"))?;
+    let entity_ref = world
+        .get_entity(entity)
+        .map_err(|_| format!("the swarm profile entity {id} is not live"))?;
+    if entity_ref.get::<SwarmProfile>().is_none() {
+        return Err(format!(
+            "the swarm profile entity {id} has no SwarmProfile component"
+        ));
+    }
+    let Some(serial) = entity_ref.get::<OrderSerial>() else {
+        return Err(format!("the swarm profile entity {id} has no OrderSerial"));
+    };
+    Ok(serial.0)
+}
+
+/// One batch hit request applied to every member matching a [`SwarmFilter`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwarmHit {
+    /// Flat damage component.
+    pub damage: f32,
+    /// Fraction of the victim profile's health added to `damage`.
+    pub pct: f32,
+    /// Damage type code (`0..=3`).
+    pub damage_type: u8,
+    /// Caster profile node's `OrderSerial`; `None` records no attacker tally.
+    pub by: Option<u64>,
+    /// Caster team (`0` or `1`), required when `by` is given.
+    pub by_team: Option<u8>,
+}
+
+/// One batch heal request applied to every member matching a [`SwarmFilter`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwarmHeal {
+    /// Flat healing component.
+    pub damage: f32,
+    /// Fraction of the member profile's health added to `damage`.
+    pub pct: f32,
+}
+
+/// Result of one [`EngineWorld::swarm_query`] call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwarmQuery {
+    /// Number of selected members.
+    pub count: u32,
+    /// Sum of remaining health, accumulated in canonical row order.
+    pub hp: f64,
+    /// X centroid of the selected members, `0` when none.
+    pub x: f64,
+    /// Y centroid of the selected members, `0` when none.
+    pub y: f64,
+}
+
+/// Result of one [`EngineWorld::swarm_densest`] call: the centre of the
+/// densest 3 x 3 cell neighborhood and how many members it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwarmDensest {
+    /// Center x of the chosen grid cell.
+    pub x: f32,
+    /// Center y of the chosen grid cell.
+    pub y: f32,
+    /// Member count across the chosen cell's 3 x 3 neighborhood.
+    pub count: u32,
+}
+
+/// The thirteen fields of one [`SwarmProfile`], in profile order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwarmProfileValues {
+    pub speed: f32,
+    pub health: f32,
+    pub damage: f32,
+    pub reach: f32,
+    pub attack_ticks: i32,
+    pub radius: f32,
+    pub separation: f32,
+    pub sight: f32,
+    pub splash: f32,
+    pub damage_type: u8,
+    pub armor: u8,
+    pub leak_damage: f32,
+    pub leak_x: f32,
+}
+
+impl From<SwarmProfile> for SwarmProfileValues {
+    fn from(profile: SwarmProfile) -> Self {
+        Self {
+            speed: profile.speed,
+            health: profile.health,
+            damage: profile.damage,
+            reach: profile.reach,
+            attack_ticks: profile.attack_ticks,
+            radius: profile.radius,
+            separation: profile.separation,
+            sight: profile.sight,
+            splash: profile.splash,
+            damage_type: profile.damage_type,
+            armor: profile.armor,
+            leak_damage: profile.leak_damage,
+            leak_x: profile.leak_x,
+        }
+    }
 }
 
 /// One filter candidate: its entity, serial and the component values the
 /// bulk entry points read.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct SwarmCandidate {
     pub entity: Entity,
     pub serial: u64,
@@ -322,6 +612,138 @@ pub struct SwarmEvent {
     pub amount: f32,
     pub team: u8,
     pub profile: u64,
+}
+
+/// One script-facing combat event record: the event fields plus its profile
+/// node resolved to an entity id (`0` when the node is no longer live).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwarmEventRecord {
+    pub kind: SwarmEventKind,
+    pub x: f32,
+    pub y: f32,
+    pub amount: f32,
+    pub team: u8,
+    pub profile: i64,
+}
+
+/// One page of the script event ring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwarmEventPage {
+    /// At most 1,024 events with sequence number `>= cursor`, oldest first.
+    pub events: Vec<SwarmEventRecord>,
+    /// Cursor for the next page: last returned sequence plus one, or the
+    /// request cursor when no new event exists.
+    pub next: u64,
+    /// Events overwritten between the request cursor and the oldest retained
+    /// sequence.
+    pub dropped: u64,
+}
+
+/// Script-facing ring of the latest [`SWARM_EVENT_CAPACITY`] swarm events.
+///
+/// Sequence numbers start at 1 and increase per event; a full ring overwrites
+/// its oldest event. Unlike [`SwarmEvents`], reads never consume and a full
+/// ring never counts drops. Never hashed, saved or snapshotted.
+#[derive(Resource, Debug)]
+pub struct SwarmEventLog {
+    entries: VecDeque<(u64, SwarmEvent)>,
+    next_sequence: u64,
+}
+
+impl Default for SwarmEventLog {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            next_sequence: 1,
+        }
+    }
+}
+
+impl SwarmEventLog {
+    /// Record one event with the next sequence number, overwriting the oldest
+    /// entry when the ring is full.
+    fn push(&mut self, event: SwarmEvent) {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        if self.entries.len() == SWARM_EVENT_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((sequence, event));
+    }
+
+    /// One page of retained events and its cursor metadata; reads never
+    /// consume. Profile serials in the page resolve through one traversal of
+    /// the world's live profile nodes.
+    fn page(&self, world: &World, cursor: Option<u64>) -> SwarmEventPage {
+        if self.entries.is_empty() {
+            return SwarmEventPage {
+                events: Vec::new(),
+                next: cursor.unwrap_or(self.next_sequence),
+                dropped: 0,
+            };
+        }
+        let oldest = self.entries.front().map_or(1, |(sequence, _)| *sequence);
+        let start = cursor.unwrap_or(oldest);
+        let dropped = if start < oldest {
+            oldest.saturating_sub(start.max(1))
+        } else {
+            0
+        };
+        let mut selected: Vec<(u64, SwarmEvent)> = Vec::new();
+        let mut last_sequence = None;
+        for &(sequence, event) in &self.entries {
+            if sequence < start {
+                continue;
+            }
+            selected.push((sequence, event));
+            last_sequence = Some(sequence);
+            if selected.len() == SWARM_EVENT_PAGE_SIZE {
+                break;
+            }
+        }
+        let next = last_sequence.map_or(start, |sequence| sequence.saturating_add(1));
+        let serials: BTreeSet<u64> = selected.iter().map(|(_, event)| event.profile).collect();
+        let entities = resolve_profile_entities(world, &serials);
+        let events = selected
+            .into_iter()
+            .map(|(_, event)| SwarmEventRecord {
+                kind: event.kind,
+                x: event.x,
+                y: event.y,
+                amount: event.amount,
+                team: event.team,
+                profile: entities
+                    .get(&event.profile)
+                    .map_or(0, |entity| entity.to_bits() as i64),
+            })
+            .collect();
+        SwarmEventPage {
+            events,
+            next,
+            dropped,
+        }
+    }
+}
+
+/// Resolve every profile serial in `serials` to the live profile node carrying
+/// it in one world traversal; duplicate serials pick the lowest entity bits.
+fn resolve_profile_entities(world: &World, serials: &BTreeSet<u64>) -> BTreeMap<u64, Entity> {
+    let mut found = BTreeMap::new();
+    if serials.is_empty() {
+        return found;
+    }
+    if let Some(query) = QueryState::<(Entity, &OrderSerial, &SwarmProfile)>::try_new(world) {
+        for (entity, serial, _profile) in query.iter_manual(world) {
+            if !serials.contains(&serial.0) {
+                continue;
+            }
+            let entry = found.entry(serial.0).or_insert(entity);
+            if entity.to_bits() < entry.to_bits() {
+                *entry = entity;
+            }
+        }
+    }
+    found
 }
 
 /// Bounded queue of swarm combat events.
@@ -1189,8 +1611,9 @@ fn status_def(world: &mut World, slot: u8) -> Option<SwarmStatusValues> {
     }
     if let Some(mut defs) = world.get_resource_mut::<SwarmStatusDefs>() {
         if defs.report_missing(slot) {
-            defs.pending
-                .push(format!("engine.swarm.status: slot {slot} is not declared"));
+            defs.pending.push(format!(
+                "engine.swarm: member carries undeclared status slot {slot}"
+            ));
         }
     }
     None
@@ -1660,7 +2083,7 @@ fn run_phase(
                 profile.damage_type,
                 row_armor(world, rows, profiles, target_index),
             );
-            settle_hit(
+            settle_row_hit(
                 world,
                 rows,
                 profiles,
@@ -1704,7 +2127,7 @@ fn run_phase(
                     if damage <= 0.0 {
                         continue;
                     }
-                    settle_hit(
+                    settle_row_hit(
                         world,
                         rows,
                         profiles,
@@ -1952,32 +2375,43 @@ fn collect_splash_targets(
     buffer
 }
 
-/// Settle one hit on `victim_index`: subtract the damage from the row and the
-/// component, fold the actual damage and any kill or death into the tallies,
-/// and queue the `Damage` event plus a `Death` event on a lethal hit.
+/// One victim snapshot shared by the row-table attack path and the batch
+/// entry point: where it stands, how much health it had, and the resolved
+/// profile node whose death tally records a lethal hit.
+#[derive(Clone, Copy, Debug)]
+struct HitVictim {
+    entity: Entity,
+    x: f32,
+    y: f32,
+    team: u8,
+    profile_serial: u64,
+    hp: f32,
+    profile_entity: Option<Entity>,
+}
+
+/// Settle one hit on `victim`: subtract the damage from its `SwarmMember`,
+/// fold the actual damage and any kill or death into the tallies, and queue
+/// the `Damage` event plus a `Death` event on a lethal hit. Returns the new
+/// hp so the row-table path can write it back to its row.
 fn settle_hit(
     world: &mut World,
-    rows: &mut [SwarmRow],
-    profiles: &[(u64, SwarmProfile, Entity, bool)],
-    attacker_profile: Entity,
-    attacker_team: u8,
-    victim_index: usize,
+    victim: HitVictim,
+    attacker_profile: Option<Entity>,
+    attacker_team: Option<u8>,
     damage: f32,
-) {
-    rows[victim_index].hp -= damage;
-    let victim = rows[victim_index];
+) -> f32 {
+    let hp = victim.hp - damage;
     if let Some(mut member) = world.get_mut::<SwarmMember>(victim.entity) {
-        member.hp = victim.hp;
+        member.hp = hp;
     }
-    let victim_profile = (victim.profile_slot != UNRESOLVED_PROFILE)
-        .then(|| profiles[victim.profile_slot as usize].2);
     record_hit_tally(
         world,
         attacker_profile,
         attacker_team,
         damage,
-        &victim,
-        victim_profile,
+        hp,
+        victim.team,
+        victim.profile_entity,
     );
     queue_swarm_event(
         world,
@@ -1990,7 +2424,7 @@ fn settle_hit(
             profile: victim.profile_serial,
         },
     );
-    if victim.hp <= 0.0 {
+    if hp <= 0.0 {
         queue_swarm_event(
             world,
             SwarmEvent {
@@ -2003,6 +2437,41 @@ fn settle_hit(
             },
         );
     }
+    hp
+}
+
+/// Adapt one row-table victim to [`HitVictim`], settle the hit and write the
+/// returned hp back into the row.
+#[allow(clippy::too_many_arguments)]
+fn settle_row_hit(
+    world: &mut World,
+    rows: &mut [SwarmRow],
+    profiles: &[(u64, SwarmProfile, Entity, bool)],
+    attacker_profile: Entity,
+    attacker_team: u8,
+    victim_index: usize,
+    damage: f32,
+) {
+    let row = rows[victim_index];
+    let profile_entity =
+        (row.profile_slot != UNRESOLVED_PROFILE).then(|| profiles[row.profile_slot as usize].2);
+    let victim = HitVictim {
+        entity: row.entity,
+        x: row.x,
+        y: row.y,
+        team: row.team,
+        profile_serial: row.profile_serial,
+        hp: row.hp,
+        profile_entity,
+    };
+    let hp = settle_hit(
+        world,
+        victim,
+        Some(attacker_profile),
+        Some(attacker_team),
+        damage,
+    );
+    rows[victim_index].hp = hp;
 }
 
 /// Team index into a [`SwarmTally`] array for the two game teams; other team
@@ -2023,27 +2492,34 @@ fn add_damage(total: &mut f64, raw_damage: f32) {
 /// the canonical hit order: raw damage first, then a killing blow credits the
 /// attacker's kill and the victim's death. Untracked profiles carry no
 /// [`SwarmTally`] and are skipped; a victim whose profile did not resolve
-/// records no death.
+/// records no death. Both the row-table path and the batch entry point call
+/// this same writeback.
+#[allow(clippy::too_many_arguments)]
 fn record_hit_tally(
     world: &mut World,
-    attacker_profile: Entity,
-    attacker_team: u8,
+    attacker_profile: Option<Entity>,
+    attacker_team: Option<u8>,
     raw_damage: f32,
-    victim: &SwarmRow,
+    victim_hp: f32,
+    victim_team: u8,
     victim_profile: Option<Entity>,
 ) {
-    if let Some(slot) = team_slot(attacker_team) {
-        if let Some(mut tally) = world.get_mut::<SwarmTally>(attacker_profile) {
-            add_damage(&mut tally.damage[slot], raw_damage);
-        }
-    }
-    if victim.hp <= 0.0 {
-        if let Some(slot) = team_slot(attacker_team) {
-            if let Some(mut tally) = world.get_mut::<SwarmTally>(attacker_profile) {
-                tally.kills[slot] = tally.kills[slot].saturating_add(1);
+    if let (Some(profile), Some(team)) = (attacker_profile, attacker_team) {
+        if let Some(slot) = team_slot(team) {
+            if let Some(mut tally) = world.get_mut::<SwarmTally>(profile) {
+                add_damage(&mut tally.damage[slot], raw_damage);
             }
         }
-        if let (Some(victim_entity), Some(slot)) = (victim_profile, team_slot(victim.team)) {
+        if victim_hp <= 0.0 {
+            if let Some(slot) = team_slot(team) {
+                if let Some(mut tally) = world.get_mut::<SwarmTally>(profile) {
+                    tally.kills[slot] = tally.kills[slot].saturating_add(1);
+                }
+            }
+        }
+    }
+    if victim_hp <= 0.0 {
+        if let (Some(victim_entity), Some(slot)) = (victim_profile, team_slot(victim_team)) {
             if let Some(mut tally) = world.get_mut::<SwarmTally>(victim_entity) {
                 tally.deaths[slot] = tally.deaths[slot].saturating_add(1);
             }
@@ -2051,8 +2527,9 @@ fn record_hit_tally(
     }
 }
 
-/// Queue one combat event immediately; a missing or full queue counts the event
-/// as dropped in the meters.
+/// Queue one combat event: every event enters both the host queue and the
+/// script event ring. A missing or full host queue counts the event as
+/// dropped in the meters; the script ring overwrites its oldest entry instead.
 fn queue_swarm_event(world: &mut World, event: SwarmEvent) {
     let queued = match world.get_resource_mut::<SwarmEvents>() {
         Some(mut events) => events.push(event),
@@ -2062,6 +2539,9 @@ fn queue_swarm_event(world: &mut World, event: SwarmEvent) {
         if let Some(mut meters) = world.get_resource_mut::<SwarmMeters>() {
             meters.dropped = meters.dropped.saturating_add(1);
         }
+    }
+    if let Some(mut log) = world.get_resource_mut::<SwarmEventLog>() {
+        log.push(event);
     }
 }
 
@@ -2158,6 +2638,54 @@ fn reap_dead(world: &mut World, scratch: &mut SwarmScratch) {
         let entity = dead_entities[index as usize];
         if let Ok(entity_mut) = world.get_entity_mut(entity) {
             entity_mut.despawn();
+        }
+    }
+}
+
+/// Validate one batch damage/heal pair: both values finite and non-negative,
+/// at least one strictly positive.
+fn validate_swarm_amount(kind: &str, damage: f32, pct: f32) -> Result<(), String> {
+    if !damage.is_finite() || damage < 0.0 {
+        return Err(format!(
+            "swarm {kind} damage must be finite and non-negative, got {damage}"
+        ));
+    }
+    if !pct.is_finite() || pct < 0.0 {
+        return Err(format!(
+            "swarm {kind} pct must be finite and non-negative, got {pct}"
+        ));
+    }
+    if damage <= 0.0 && pct <= 0.0 {
+        return Err(format!(
+            "swarm {kind} requires damage or pct greater than zero"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one batch hit and resolve its optional caster profile node.
+fn validate_swarm_hit(world: &World, hit: &SwarmHit) -> Result<Option<Entity>, String> {
+    validate_swarm_amount("hit", hit.damage, hit.pct)?;
+    if hit.damage_type > 3 {
+        return Err(format!(
+            "swarm hit damage_type must be in 0..=3, got {}",
+            hit.damage_type
+        ));
+    }
+    match (hit.by, hit.by_team) {
+        (None, None) => Ok(None),
+        (None, Some(team)) => Err(format!(
+            "swarm hit by_team requires a caster profile, got {team}"
+        )),
+        (Some(_), None) => Err("swarm hit by requires by_team 0 or 1".to_owned()),
+        (Some(serial), Some(team)) => {
+            if team > 1 {
+                return Err(format!("swarm hit team must be 0 or 1, got {team}"));
+            }
+            let entity = profile_entity_by_serial(world, serial).ok_or_else(|| {
+                format!("swarm hit caster profile serial {serial} is not a live profile node")
+            })?;
+            Ok(Some(entity))
         }
     }
 }
@@ -2625,6 +3153,252 @@ impl EngineWorld {
             }
         }
         Ok(affected)
+    }
+
+    /// Apply one batch hit to every member matching `filter` in ascending
+    /// `OrderSerial` order and return how many members were hit.
+    ///
+    /// Single-member damage is `(damage + pct * profile.health)` scaled by the
+    /// damage-type modifier against the victim's effective armor (read from
+    /// its stored status slots). The settlement shares the row attack path's
+    /// writeback: health is subtracted, a `Damage` event is queued, a lethal
+    /// hit records the victim's death tally and queues a `Death` event, and a
+    /// given `by` profile records the damage and kill under `by_team`. Lethal
+    /// members are reaped at the beat end, never here. A bad filter or hit
+    /// answers an English reason and leaves the world untouched.
+    pub fn swarm_hit(&mut self, filter: &SwarmFilter, hit: &SwarmHit) -> Result<usize, String> {
+        filter.validate()?;
+        let by_entity = validate_swarm_hit(self.world(), hit)?;
+        let candidates = select_swarm_members(self.world(), filter)?;
+        let mut profiles = Vec::new();
+        collect_profiles(self.world(), &mut profiles);
+        let count = candidates.len();
+        let world = self.world_mut();
+        for candidate in &candidates {
+            let slot = profile_of(&profiles, candidate.profile);
+            let base_health = slot.map_or(0.0, |slot| profiles[slot as usize].1.health);
+            let base_armor = slot.map_or(0, |slot| profiles[slot as usize].1.armor);
+            let victim_profile = slot.map(|slot| profiles[slot as usize].2);
+            let status = world.get::<SwarmStatus>(candidate.entity).copied();
+            let armor = effective_armor(base_armor, status.as_ref(), world);
+            let modifier = damage_modifier(hit.damage_type, armor);
+            let damage = (hit.damage + hit.pct * base_health) * modifier;
+            let victim = HitVictim {
+                entity: candidate.entity,
+                x: candidate.x,
+                y: candidate.y,
+                team: candidate.team,
+                profile_serial: candidate.profile,
+                hp: candidate.hp,
+                profile_entity: victim_profile,
+            };
+            settle_hit(world, victim, by_entity, hit.by_team, damage);
+        }
+        Ok(count)
+    }
+
+    /// Heal every member matching `filter` in ascending `OrderSerial` order and
+    /// return how many live members were treated.
+    ///
+    /// A member with a resolved profile regains `damage + pct * profile.health`
+    /// capped at `profile.health`, and its health never exceeds that cap.
+    /// Members with `hp <= 0` are untouched; healing queues no event and
+    /// records no tally. A bad filter or heal answers an English reason and
+    /// leaves the world untouched.
+    pub fn swarm_heal(&mut self, filter: &SwarmFilter, heal: &SwarmHeal) -> Result<usize, String> {
+        filter.validate()?;
+        validate_swarm_amount("heal", heal.damage, heal.pct)?;
+        let candidates = select_swarm_members(self.world(), filter)?;
+        let mut profiles = Vec::new();
+        collect_profiles(self.world(), &mut profiles);
+        let world = self.world_mut();
+        let mut treated = 0usize;
+        for candidate in &candidates {
+            let Some(slot) = profile_of(&profiles, candidate.profile) else {
+                continue;
+            };
+            let health = profiles[slot as usize].1.health;
+            let Some(mut member) = world.get_mut::<SwarmMember>(candidate.entity) else {
+                continue;
+            };
+            if !member.hp.is_finite() || member.hp <= 0.0 {
+                continue;
+            }
+            let amount = (heal.damage + heal.pct * health).min(health);
+            if member.hp < health {
+                member.hp = (member.hp + amount).min(health);
+            }
+            treated += 1;
+        }
+        Ok(treated)
+    }
+
+    /// Count, remaining-health sum and centroid of the members matching
+    /// `filter`, accumulated in ascending `OrderSerial` order. No matches
+    /// answer zeros; a bad filter answers an English reason.
+    pub fn swarm_query(&self, filter: &SwarmFilter) -> Result<SwarmQuery, String> {
+        let candidates = select_swarm_members(self.world(), filter)?;
+        let mut hp = 0.0f64;
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        for candidate in &candidates {
+            hp += f64::from(candidate.hp);
+            sum_x += f64::from(candidate.x);
+            sum_y += f64::from(candidate.y);
+        }
+        let count = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+        let (x, y) = if count == 0 {
+            (0.0, 0.0)
+        } else {
+            (sum_x / f64::from(count), sum_y / f64::from(count))
+        };
+        Ok(SwarmQuery { count, hp, x, y })
+    }
+
+    /// The densest 64-unit cell neighborhood for `team`: every live member
+    /// with `hp > 0` is bucketed by the 64-unit grid, each non-empty cell
+    /// counts the members in its 3 x 3 neighborhood, and the maximum wins
+    /// with ties to the smaller cell x then smaller cell y. The answer is the
+    /// chosen cell's center and that neighborhood's count; an empty team
+    /// answers `{0, 0, 0}`. `radius` is validated only, and a bad team or
+    /// radius answers an English reason.
+    pub fn swarm_densest(&self, team: u8, radius: f32) -> Result<SwarmDensest, String> {
+        if team > 1 {
+            return Err(format!("swarm densest team must be 0 or 1, got {team}"));
+        }
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(format!(
+                "swarm densest radius must be finite and positive, got {radius}"
+            ));
+        }
+        let world = self.world();
+        let mut counts: BTreeMap<(i64, i64), u32> = BTreeMap::new();
+        if let Some(query) = QueryState::<(
+            Entity,
+            &SwarmMember,
+            Option<&Team>,
+            Option<&GlobalTransform>,
+        )>::try_new(world)
+        {
+            for (_entity, member, member_team, global) in query.iter_manual(world) {
+                if member.hp.is_nan() || member.hp <= 0.0 {
+                    continue;
+                }
+                if member_team.map(|member_team| member_team.0) != Some(team) {
+                    continue;
+                }
+                let Some(global) = global else {
+                    continue;
+                };
+                let center = global.translation();
+                if !center.x.is_finite() || !center.y.is_finite() {
+                    continue;
+                }
+                let key = (cell_coord(center.x), cell_coord(center.y));
+                let cell = counts.entry(key).or_insert(0);
+                *cell = cell.saturating_add(1);
+            }
+        }
+        let mut best: Option<((i64, i64), u32)> = None;
+        for &(cx, cy) in counts.keys() {
+            let mut total = 0u32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(&count) = counts.get(&(cx + dx, cy + dy)) {
+                        total = total.saturating_add(count);
+                    }
+                }
+            }
+            let replace = match best {
+                None => true,
+                Some((best_key, best_count)) => {
+                    total > best_count || (total == best_count && (cx, cy) < best_key)
+                }
+            };
+            if replace {
+                best = Some(((cx, cy), total));
+            }
+        }
+        match best {
+            None => Ok(SwarmDensest {
+                x: 0.0,
+                y: 0.0,
+                count: 0,
+            }),
+            Some(((cx, cy), count)) => Ok(SwarmDensest {
+                x: ((cx as f64 + 0.5) * f64::from(SWARM_CELL)) as f32,
+                y: ((cy as f64 + 0.5) * f64::from(SWARM_CELL)) as f32,
+                count,
+            }),
+        }
+    }
+
+    /// One page of the script event ring from `cursor` (omitted = the oldest
+    /// retained event) with at most 1,024 records. Reading never consumes and
+    /// the page resolves every profile serial with one world traversal.
+    pub fn swarm_event_page(&self, cursor: Option<u64>) -> SwarmEventPage {
+        let world = self.world();
+        match world.get_resource::<SwarmEventLog>() {
+            Some(log) => log.page(world, cursor),
+            None => SwarmEventPage {
+                events: Vec::new(),
+                next: cursor.unwrap_or(1),
+                dropped: 0,
+            },
+        }
+    }
+
+    /// The thirteen fields of a live entity carrying [`SwarmProfile`], or
+    /// `None` when the script id names no live profiled entity.
+    pub fn swarm_profile_values(&self, id: i64) -> Option<SwarmProfileValues> {
+        let entity = crate::script::script_entity(id)?;
+        let entity_ref = self.world().get_entity(entity).ok()?;
+        let profile = entity_ref.get::<SwarmProfile>().copied()?;
+        Some(SwarmProfileValues::from(profile))
+    }
+
+    /// Entity ids of the live `SwarmVariant` nodes whose base chain reaches
+    /// `id`'s `OrderSerial` (the root itself excluded), sorted by `OrderSerial`
+    /// ascending. A missing or unkeyed root answers an empty list.
+    pub fn swarm_lineage(&self, id: i64) -> Vec<i64> {
+        let Some(entity) = crate::script::script_entity(id) else {
+            return Vec::new();
+        };
+        let world = self.world();
+        let Ok(entity_ref) = world.get_entity(entity) else {
+            return Vec::new();
+        };
+        let Some(root) = entity_ref.get::<OrderSerial>().copied() else {
+            return Vec::new();
+        };
+        let mut children: BTreeMap<u64, Vec<(u64, Entity)>> = BTreeMap::new();
+        if let Some(query) = QueryState::<(Entity, &OrderSerial, &SwarmVariant)>::try_new(world) {
+            for (variant_entity, serial, variant) in query.iter_manual(world) {
+                children
+                    .entry(variant.base)
+                    .or_default()
+                    .push((serial.0, variant_entity));
+            }
+        }
+        let mut visited = BTreeSet::new();
+        visited.insert(root.0);
+        let mut pending = vec![root.0];
+        let mut found: Vec<(u64, Entity)> = Vec::new();
+        while let Some(parent) = pending.pop() {
+            if let Some(next) = children.get(&parent) {
+                for &(serial, variant_entity) in next {
+                    if visited.insert(serial) {
+                        found.push((serial, variant_entity));
+                        pending.push(serial);
+                    }
+                }
+            }
+        }
+        found.sort_unstable_by_key(|&(serial, variant_entity)| (serial, variant_entity.to_bits()));
+        found
+            .into_iter()
+            .map(|(_, variant_entity)| variant_entity.to_bits() as i64)
+            .collect()
     }
 
     /// Record one leaked member against its profile's tally: reads the

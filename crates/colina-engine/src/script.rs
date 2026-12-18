@@ -22,7 +22,10 @@ use crate::input::InputState;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
 use crate::soa::{BindingsDirty, SpriteSoa};
-use crate::swarm::{SwarmMeters, SwarmProfileLives, SwarmProfileOverrides, SwarmTeamLive};
+use crate::swarm::{
+    profile_serial_of_id, SwarmEventKind, SwarmFilter, SwarmHeal, SwarmHit, SwarmMeters,
+    SwarmProfileLives, SwarmProfileOverrides, SwarmStatusValues, SwarmTeamLive,
+};
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -527,6 +530,49 @@ pub trait ScriptApi {
     /// one tracked profile's tally and latest live readings; an unknown, dead
     /// or untracked profile answers all zeros without a log line.
     fn api_swarm_profile_stats(&mut self, profile: i64) -> SwarmProfileStats;
+    /// `engine.swarm.state(slot, values) -> bool`: define or replace one
+    /// status slot from the JSON status values object. Bad JSON, values or
+    /// slot answers `false` with one `engine.swarm.status:` log line.
+    fn api_swarm_status(&mut self, slot: i64, values_json: &str) -> bool;
+    /// `engine.swarm.apply(filter, slot, ticks) -> number`: apply one status
+    /// slot to the filtered members. Refusals answer `0` with one
+    /// `engine.swarm.apply:` log line.
+    fn api_swarm_apply(&mut self, filter_json: &str, slot: i64, ticks: i64) -> usize;
+    /// `engine.swarm.clear(filter, slot?) -> number`: clear one status slot
+    /// (or every slot) from the filtered members. Refusals answer `0` with one
+    /// `engine.swarm.clear:` log line.
+    fn api_swarm_clear(&mut self, filter_json: &str, slot: Option<i64>) -> usize;
+    /// `engine.swarm.hit(filter, damage, pct, damageType, by, byTeam) -> number`:
+    /// apply one batch hit. `by` and `by_team` use `-1` for absent; refusals
+    /// answer `0` with one `engine.swarm.hit:` log line.
+    #[allow(clippy::too_many_arguments)]
+    fn api_swarm_hit(
+        &mut self,
+        filter_json: &str,
+        damage: f64,
+        pct: f64,
+        damage_type: i64,
+        by: i64,
+        by_team: i64,
+    ) -> usize;
+    /// `engine.swarm.heal(filter, damage, pct) -> number`: apply one batch
+    /// heal. Refusals answer `0` with one `engine.swarm.heal:` log line.
+    fn api_swarm_heal(&mut self, filter_json: &str, damage: f64, pct: f64) -> usize;
+    /// `engine.swarm.query(filter) -> { count, hp, x, y }`: JSON query result
+    /// or `"null"` with one `engine.swarm.query:` log line on refusal.
+    fn api_swarm_query(&mut self, filter_json: &str) -> String;
+    /// `engine.swarm.densest(team, radius) -> { x, y, count }`: JSON result
+    /// or `"null"` with one `engine.swarm.densest:` log line on refusal.
+    fn api_swarm_densest(&mut self, team: i64, radius: f64) -> String;
+    /// `engine.swarm.events(cursor) -> { events, next, dropped }`: JSON page
+    /// and its record count. A negative cursor means omitted.
+    fn api_swarm_events(&mut self, cursor: i64) -> (String, usize);
+    /// `engine.swarm.profile(id) -> object | null`: the thirteen profile
+    /// fields as JSON, or `"null"` when the id is not a live profile node.
+    fn api_swarm_profile(&mut self, id: i64) -> String;
+    /// `engine.swarm.lineage(id) -> number[]`: derived variant entity ids in
+    /// ascending `OrderSerial` order.
+    fn api_swarm_lineage(&mut self, id: i64) -> Vec<i64>;
 }
 
 /// The entity a script id names: the bits `engine.spawn` returned. Anything
@@ -1140,6 +1186,291 @@ impl ScriptApi for EngineWorld {
             hp_team1: live.hp_team1,
             ..SwarmProfileStats::from(tally)
         }
+    }
+
+    fn api_swarm_status(&mut self, slot: i64, values_json: &str) -> bool {
+        let values = match SwarmStatusValues::from_json(values_json) {
+            Ok(values) => values,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.status: {reason}"));
+                return false;
+            }
+        };
+        let slot = match u8::try_from(slot) {
+            Ok(slot) if slot != 0 => slot,
+            _ => {
+                self.api_log(&format!(
+                    "engine.swarm.status: swarm status slot must be in 1..=255, got {slot}"
+                ));
+                return false;
+            }
+        };
+        match self.define_swarm_status(slot, values) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.status: {reason}"));
+                false
+            }
+        }
+    }
+
+    fn api_swarm_apply(&mut self, filter_json: &str, slot: i64, ticks: i64) -> usize {
+        let filter = match SwarmFilter::from_json(self.world(), filter_json) {
+            Ok(filter) => filter,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.apply: {reason}"));
+                return 0;
+            }
+        };
+        let slot = match u8::try_from(slot) {
+            Ok(slot) if slot != 0 => slot,
+            _ => {
+                self.api_log(&format!(
+                    "engine.swarm.apply: swarm status slot must be in 1..=255, got {slot}"
+                ));
+                return 0;
+            }
+        };
+        let ticks = match u32::try_from(ticks) {
+            Ok(ticks) if ticks > 0 => ticks,
+            _ => {
+                self.api_log(&format!(
+                    "engine.swarm.apply: swarm status ticks must be a positive integer, got {ticks}"
+                ));
+                return 0;
+            }
+        };
+        match self.apply_swarm_status(&filter, slot, ticks) {
+            Ok(count) => count,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.apply: {reason}"));
+                0
+            }
+        }
+    }
+
+    fn api_swarm_clear(&mut self, filter_json: &str, slot: Option<i64>) -> usize {
+        let filter = match SwarmFilter::from_json(self.world(), filter_json) {
+            Ok(filter) => filter,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.clear: {reason}"));
+                return 0;
+            }
+        };
+        let slot = match slot {
+            None => None,
+            Some(slot) => match u8::try_from(slot) {
+                Ok(slot) if slot != 0 => Some(slot),
+                _ => {
+                    self.api_log(&format!(
+                        "engine.swarm.clear: swarm status slot must be in 1..=255, got {slot}"
+                    ));
+                    return 0;
+                }
+            },
+        };
+        match self.clear_swarm_status(&filter, slot) {
+            Ok(count) => count,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.clear: {reason}"));
+                0
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn api_swarm_hit(
+        &mut self,
+        filter_json: &str,
+        damage: f64,
+        pct: f64,
+        damage_type: i64,
+        by: i64,
+        by_team: i64,
+    ) -> usize {
+        let filter = match SwarmFilter::from_json(self.world(), filter_json) {
+            Ok(filter) => filter,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.hit: {reason}"));
+                return 0;
+            }
+        };
+        let damage_type = match u8::try_from(damage_type) {
+            Ok(code) if code <= 3 => code,
+            _ => {
+                self.api_log(&format!(
+                    "engine.swarm.hit: swarm hit damage_type must be an integer in 0..=3, got {damage_type}"
+                ));
+                return 0;
+            }
+        };
+        let by = match by {
+            -1 => None,
+            id if id >= 0 => match profile_serial_of_id(self.world(), id) {
+                Ok(serial) => Some(serial),
+                Err(reason) => {
+                    self.api_log(&format!("engine.swarm.hit: {reason}"));
+                    return 0;
+                }
+            },
+            other => {
+                self.api_log(&format!(
+                    "engine.swarm.hit: by must be -1 or an entity id, got {other}"
+                ));
+                return 0;
+            }
+        };
+        let by_team = match by_team {
+            -1 => None,
+            0 => Some(0u8),
+            1 => Some(1u8),
+            other => {
+                self.api_log(&format!(
+                    "engine.swarm.hit: by_team must be -1, 0 or 1, got {other}"
+                ));
+                return 0;
+            }
+        };
+        let hit = SwarmHit {
+            damage: damage as f32,
+            pct: pct as f32,
+            damage_type,
+            by,
+            by_team,
+        };
+        match self.swarm_hit(&filter, &hit) {
+            Ok(count) => count,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.hit: {reason}"));
+                0
+            }
+        }
+    }
+
+    fn api_swarm_heal(&mut self, filter_json: &str, damage: f64, pct: f64) -> usize {
+        let filter = match SwarmFilter::from_json(self.world(), filter_json) {
+            Ok(filter) => filter,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.heal: {reason}"));
+                return 0;
+            }
+        };
+        let heal = SwarmHeal {
+            damage: damage as f32,
+            pct: pct as f32,
+        };
+        match self.swarm_heal(&filter, &heal) {
+            Ok(count) => count,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.heal: {reason}"));
+                0
+            }
+        }
+    }
+
+    fn api_swarm_query(&mut self, filter_json: &str) -> String {
+        let filter = match SwarmFilter::from_json(self.world(), filter_json) {
+            Ok(filter) => filter,
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.query: {reason}"));
+                return "null".to_owned();
+            }
+        };
+        match self.swarm_query(&filter) {
+            Ok(query) => serde_json::json!({
+                "count": query.count,
+                "hp": query.hp,
+                "x": query.x,
+                "y": query.y,
+            })
+            .to_string(),
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.query: {reason}"));
+                "null".to_owned()
+            }
+        }
+    }
+
+    fn api_swarm_densest(&mut self, team: i64, radius: f64) -> String {
+        let team = match u8::try_from(team) {
+            Ok(team) => team,
+            Err(_) => {
+                self.api_log(&format!(
+                    "engine.swarm.densest: swarm densest team must be 0 or 1, got {team}"
+                ));
+                return "null".to_owned();
+            }
+        };
+        match self.swarm_densest(team, radius as f32) {
+            Ok(densest) => serde_json::json!({
+                "x": densest.x,
+                "y": densest.y,
+                "count": densest.count,
+            })
+            .to_string(),
+            Err(reason) => {
+                self.api_log(&format!("engine.swarm.densest: {reason}"));
+                "null".to_owned()
+            }
+        }
+    }
+
+    fn api_swarm_events(&mut self, cursor: i64) -> (String, usize) {
+        let cursor = u64::try_from(cursor).ok();
+        let page = self.swarm_event_page(cursor);
+        let events: Vec<serde_json::Value> = page
+            .events
+            .iter()
+            .map(|event| {
+                let kind = match event.kind {
+                    SwarmEventKind::Damage => "damage",
+                    SwarmEventKind::Death => "death",
+                    SwarmEventKind::Leak => "leak",
+                };
+                serde_json::json!({
+                    "kind": kind,
+                    "x": event.x,
+                    "y": event.y,
+                    "amount": event.amount,
+                    "team": event.team,
+                    "profile": event.profile,
+                })
+            })
+            .collect();
+        let count = events.len();
+        let text = serde_json::json!({
+            "events": events,
+            "next": page.next,
+            "dropped": page.dropped,
+        })
+        .to_string();
+        (text, count)
+    }
+
+    fn api_swarm_profile(&mut self, id: i64) -> String {
+        match self.swarm_profile_values(id) {
+            Some(values) => serde_json::json!({
+                "speed": values.speed,
+                "health": values.health,
+                "damage": values.damage,
+                "reach": values.reach,
+                "attack_ticks": values.attack_ticks,
+                "radius": values.radius,
+                "separation": values.separation,
+                "sight": values.sight,
+                "splash": values.splash,
+                "damage_type": values.damage_type,
+                "armor": values.armor,
+                "leak_damage": values.leak_damage,
+                "leak_x": values.leak_x,
+            })
+            .to_string(),
+            None => "null".to_owned(),
+        }
+    }
+
+    fn api_swarm_lineage(&mut self, id: i64) -> Vec<i64> {
+        self.swarm_lineage(id)
     }
 }
 

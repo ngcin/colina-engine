@@ -37,8 +37,8 @@ use crate::soa::{
     StructureRev,
 };
 use crate::swarm::{
-    swarm, SwarmEvents, SwarmMeters, SwarmProfileLives, SwarmScratch, SwarmStatusDefs,
-    SwarmTeamLive,
+    swarm, SwarmEventLog, SwarmEvents, SwarmMeters, SwarmProfileLives, SwarmScratch,
+    SwarmStatusDefs, SwarmTeamLive,
 };
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
 use crate::ui::{
@@ -214,6 +214,7 @@ impl EngineWorld {
         app.init_resource::<crate::collision::CollisionMeters>();
         app.init_resource::<SwarmScratch>();
         app.init_resource::<SwarmEvents>();
+        app.init_resource::<SwarmEventLog>();
         app.init_resource::<SwarmMeters>();
         app.init_resource::<SwarmTeamLive>();
         app.init_resource::<SwarmProfileLives>();
