@@ -164,6 +164,11 @@ pub enum SaveError {
     BadSwarmProfile {
         row: u32,
     },
+    /// A swarm combat record has no swarm profile in the same row or carries
+    /// a combat field outside its documented range.
+    BadSwarmCombat {
+        row: u32,
+    },
     /// A swarm tally record carries a negative damage value.
     BadSwarmTally {
         row: u32,
@@ -291,6 +296,10 @@ impl std::fmt::Display for SaveError {
             Self::BadSwarmProfile { row } => write!(
                 f,
                 "save row {row} has a swarm profile field outside its documented range"
+            ),
+            Self::BadSwarmCombat { row } => write!(
+                f,
+                "save row {row} has a swarm combat record without a swarm profile or with a combat field outside its documented range"
             ),
             Self::BadSwarmTally { row } => {
                 write!(f, "save row {row} has a swarm tally with negative damage")
@@ -679,6 +688,10 @@ enum SavedExtension {
     SwarmTally(SavedSwarmTally),
     /// The runtime swarm variant marker: the base profile node's serial.
     SwarmVariant(SavedSwarmVariant),
+    /// The optional combat fields of a swarm profile; written only when one of
+    /// them is non-default and only beside a [`SavedExtension::SwarmProfile`]
+    /// record of the same row.
+    SwarmCombat(SavedSwarmCombat),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -802,7 +815,69 @@ impl From<SavedSwarmProfile> for SwarmProfile {
             radius: saved.radius,
             separation: saved.separation,
             sight: saved.sight,
+            splash: 0.0,
+            damage_type: 0,
+            armor: 0,
+            leak_damage: 0.0,
+            leak_x: 0.0,
         }
+    }
+}
+
+/// The optional combat fields of one swarm profile in wire form. Validated
+/// finite and inside the profile range before it reaches the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedSwarmCombat {
+    splash: f32,
+    damage_type: u8,
+    armor: u8,
+    leak_damage: f32,
+    leak_x: f32,
+}
+
+impl From<SwarmProfile> for SavedSwarmCombat {
+    fn from(profile: SwarmProfile) -> Self {
+        Self {
+            splash: profile.splash,
+            damage_type: profile.damage_type,
+            armor: profile.armor,
+            leak_damage: profile.leak_damage,
+            leak_x: profile.leak_x,
+        }
+    }
+}
+
+impl SavedSwarmCombat {
+    /// Merge the combat fields onto the row's profile.
+    fn apply_to(&self, profile: &mut SwarmProfile) {
+        profile.splash = self.splash;
+        profile.damage_type = self.damage_type;
+        profile.armor = self.armor;
+        profile.leak_damage = self.leak_damage;
+        profile.leak_x = self.leak_x;
+    }
+
+    /// The external-data bounds of one combat record: non-finite floats are
+    /// refused as such and out-of-range values follow the profile validator.
+    fn validate(&self, row: u32) -> Result<(), SaveError> {
+        let floats = [self.splash, self.leak_damage, self.leak_x];
+        if floats.iter().any(|value| !value.is_finite()) {
+            return Err(SaveError::NonFinite {
+                field: "SwarmCombat",
+            });
+        }
+        let profile = SwarmProfile {
+            splash: self.splash,
+            damage_type: self.damage_type,
+            armor: self.armor,
+            leak_damage: self.leak_damage,
+            leak_x: self.leak_x,
+            ..SwarmProfile::DEFAULT
+        };
+        if profile.validate().is_err() {
+            return Err(SaveError::BadSwarmCombat { row });
+        }
+        Ok(())
     }
 }
 
@@ -1644,6 +1719,11 @@ impl SavedEntity {
                     .get::<SwarmProfile>(entity)
                     .map(|profile| SavedExtension::SwarmProfile(SavedSwarmProfile::from(*profile))),
             )
+            .chain(world.get::<SwarmProfile>(entity).and_then(|profile| {
+                profile
+                    .has_non_default_combat()
+                    .then(|| SavedExtension::SwarmCombat(SavedSwarmCombat::from(*profile)))
+            }))
             .chain(
                 world
                     .get::<SwarmMember>(entity)
@@ -1733,6 +1813,16 @@ impl SavedEntity {
                     }
                 }
                 SavedExtension::SwarmProfile(saved) => saved.validate(row)?,
+                SavedExtension::SwarmCombat(saved) => {
+                    let paired = self
+                        .extensions
+                        .iter()
+                        .any(|other| matches!(other, SavedExtension::SwarmProfile(_)));
+                    if !paired {
+                        return Err(SaveError::BadSwarmCombat { row });
+                    }
+                    saved.validate(row)?;
+                }
                 SavedExtension::SwarmMember(saved) => {
                     if !saved.hp.is_finite() {
                         return Err(SaveError::NonFinite {
@@ -1785,6 +1875,7 @@ impl SavedEntity {
                 SavedExtension::SwarmProfile(saved) => {
                     entity.insert(SwarmProfile::from(*saved));
                 }
+                SavedExtension::SwarmCombat(_) => {}
                 SavedExtension::SwarmMember(saved) => {
                     entity.insert(SwarmMember::from(*saved));
                 }
@@ -1805,6 +1896,17 @@ impl SavedEntity {
         {
             if let Some(mut animator) = entity.get_mut::<Animator>() {
                 animator.set = saved.set;
+            }
+        }
+        // The combat tail lands on the row's profile whatever order the two
+        // records came in; `validate` has seen to it that the row carries one.
+        if let Some(SavedExtension::SwarmCombat(saved)) = self
+            .extensions
+            .iter()
+            .find(|extension| matches!(extension, SavedExtension::SwarmCombat(_)))
+        {
+            if let Some(mut profile) = entity.get_mut::<SwarmProfile>() {
+                saved.apply_to(&mut profile);
             }
         }
     }
@@ -2278,8 +2380,8 @@ mod tests {
         // A variant index this build does not know is a decode error, never a
         // skipped record. The animator is 0, the anchor 1, the set 2, the
         // collider 3, the user component 4, the color 5, the world wrap 6, the
-        // swarm profile 7, the swarm member 8, the swarm tally 9 and the swarm
-        // variant 10, so 11 is unknown.
+        // swarm profile 7, the swarm member 8, the swarm tally 9, the swarm
+        // variant 10 and the swarm combat 11, so 12 is unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -2351,7 +2453,16 @@ mod tests {
             variant[0], 10,
             "the swarm variant is the appended variant 10"
         );
-        assert!(postcard::from_bytes::<SavedExtension>(&[11, 0]).is_err());
+        let combat = postcard::to_stdvec(&SavedExtension::SwarmCombat(SavedSwarmCombat {
+            splash: 60.0,
+            damage_type: 2,
+            armor: 1,
+            leak_damage: 1.0,
+            leak_x: 340.0,
+        }))
+        .expect("a swarm combat record serializes");
+        assert_eq!(combat[0], 11, "the swarm combat is the appended variant 11");
+        assert!(postcard::from_bytes::<SavedExtension>(&[12, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -2550,6 +2661,11 @@ mod tests {
             radius: 4.0,
             separation: 8.0,
             sight: 512.0,
+            splash: 60.0,
+            damage_type: 2,
+            armor: 1,
+            leak_damage: 1.5,
+            leak_x: 340.0,
         };
         let member = SwarmMember {
             profile: 41,
@@ -2580,7 +2696,7 @@ mod tests {
             let mut query = restored.world_mut().query::<&SwarmVariant>();
             query.iter(restored.world()).copied().collect()
         };
-        assert_eq!(profiles, vec![profile], "all eight fields travel");
+        assert_eq!(profiles, vec![profile], "all thirteen fields travel");
         assert_eq!(members, vec![member], "the member record travels");
         assert_eq!(variants, vec![variant], "the variant record travels");
         assert_eq!(
@@ -2721,6 +2837,103 @@ mod tests {
             message.contains("row 4") && message.contains("negative"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_hostile_swarm_combat_record_is_refused() {
+        let profile = |profile: SavedSwarmProfile| SavedExtension::SwarmProfile(profile);
+        let combat = |combat: SavedSwarmCombat| SavedExtension::SwarmCombat(combat);
+        let valid_profile = SavedSwarmProfile {
+            speed: 60.0,
+            health: 10.0,
+            damage: 1.0,
+            reach: 16.0,
+            attack_ticks: 10,
+            radius: 8.0,
+            separation: 16.0,
+            sight: 256.0,
+        };
+        let valid_combat = SavedSwarmCombat {
+            splash: 60.0,
+            damage_type: 2,
+            armor: 1,
+            leak_damage: 1.0,
+            leak_x: 340.0,
+        };
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        save.entities[0].extensions = vec![profile(valid_profile), combat(valid_combat)];
+        assert!(
+            save.validate().is_ok(),
+            "a paired combat record is accepted"
+        );
+        save.entities[0].extensions = vec![combat(valid_combat), profile(valid_profile)];
+        assert!(
+            save.validate().is_ok(),
+            "the combat record may precede its profile"
+        );
+
+        for mutate in [
+            |c: &mut SavedSwarmCombat| c.splash = f32::NAN,
+            |c: &mut SavedSwarmCombat| c.leak_damage = f32::INFINITY,
+            |c: &mut SavedSwarmCombat| c.leak_x = f32::NEG_INFINITY,
+        ] {
+            let mut bad = valid_combat;
+            mutate(&mut bad);
+            save.entities[0].extensions = vec![profile(valid_profile), combat(bad)];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::NonFinite {
+                    field: "SwarmCombat"
+                })
+            );
+        }
+
+        for mutate in [
+            |c: &mut SavedSwarmCombat| c.splash = -1.0,
+            |c: &mut SavedSwarmCombat| c.splash = 129.0,
+            |c: &mut SavedSwarmCombat| c.damage_type = 4,
+            |c: &mut SavedSwarmCombat| c.armor = 4,
+            |c: &mut SavedSwarmCombat| c.leak_damage = -1.0,
+            |c: &mut SavedSwarmCombat| c.leak_damage = 1_000_001.0,
+            |c: &mut SavedSwarmCombat| c.leak_x = -1_000_001.0,
+            |c: &mut SavedSwarmCombat| c.leak_x = 1_000_001.0,
+        ] {
+            let mut bad = valid_combat;
+            mutate(&mut bad);
+            save.entities[0].extensions = vec![profile(valid_profile), combat(bad)];
+            assert_eq!(save.validate(), Err(SaveError::BadSwarmCombat { row: 0 }));
+        }
+
+        save.entities[0].extensions = vec![combat(valid_combat)];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadSwarmCombat { row: 0 }),
+            "a combat record without a profile in the same row is refused"
+        );
+
+        // Order never loses the merge: the combat fields land on the profile
+        // whichever record comes first.
+        for extensions in [
+            vec![profile(valid_profile), combat(valid_combat)],
+            vec![combat(valid_combat), profile(valid_profile)],
+        ] {
+            let mut save_row = row(Some(0), vec![]);
+            save_row.extensions = extensions;
+            let mut world = World::new();
+            let entity = world.spawn_empty().id();
+            save_row.insert_components(&mut world, entity);
+            let restored = *world
+                .get::<SwarmProfile>(entity)
+                .expect("the row carries the merged profile");
+            assert_eq!(restored.speed, 60.0);
+            assert_eq!(restored.splash, valid_combat.splash);
+            assert_eq!(restored.damage_type, valid_combat.damage_type);
+            assert_eq!(restored.armor, valid_combat.armor);
+            assert_eq!(restored.leak_damage, valid_combat.leak_damage);
+            assert_eq!(restored.leak_x, valid_combat.leak_x);
+        }
     }
 
     #[test]

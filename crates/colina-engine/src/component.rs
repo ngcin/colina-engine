@@ -737,9 +737,10 @@ fn world_wrap_descriptor() -> ComponentDescriptor {
     }
 }
 
-/// Swarm profile: the eight authoring parameters of one swarm unit kind.
-/// Every field is required in the first version; a future field may be omitted
-/// and take its default (field evolution), so only these eight require a value.
+/// Swarm profile: the authoring parameters of one swarm unit kind. The first
+/// eight fields are required and the five combat leaves are optional: an old
+/// block without them reads the defaults and an export only writes them when
+/// non-default.
 fn swarm_profile_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         id: "SwarmProfile",
@@ -804,6 +805,36 @@ fn swarm_profile_descriptor() -> ComponentDescriptor {
                     name: "sight",
                     kind: FieldKind::F32,
                     required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "splash",
+                    kind: FieldKind::F32,
+                    required: false,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "damage_type",
+                    kind: FieldKind::U8,
+                    required: false,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "armor",
+                    kind: FieldKind::U8,
+                    required: false,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "leak_damage",
+                    kind: FieldKind::F32,
+                    required: false,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "leak_x",
+                    kind: FieldKind::F32,
+                    required: false,
                     read_only: false,
                 },
             ];
@@ -1093,6 +1124,11 @@ fn read_swarm_profile(
             ("radius", FieldValue::F32(profile.radius)),
             ("separation", FieldValue::F32(profile.separation)),
             ("sight", FieldValue::F32(profile.sight)),
+            ("splash", FieldValue::F32(profile.splash)),
+            ("damage_type", FieldValue::U8(profile.damage_type)),
+            ("armor", FieldValue::U8(profile.armor)),
+            ("leak_damage", FieldValue::F32(profile.leak_damage)),
+            ("leak_x", FieldValue::F32(profile.leak_x)),
         ]
     })
 }
@@ -1475,6 +1511,11 @@ fn write_swarm_profile(
         "radius" => profile.radius = expect_f32("SwarmProfile", field, value)?,
         "separation" => profile.separation = expect_f32("SwarmProfile", field, value)?,
         "sight" => profile.sight = expect_f32("SwarmProfile", field, value)?,
+        "splash" => profile.splash = expect_f32("SwarmProfile", field, value)?,
+        "damage_type" => profile.damage_type = expect_u8("SwarmProfile", field, value)?,
+        "armor" => profile.armor = expect_u8("SwarmProfile", field, value)?,
+        "leak_damage" => profile.leak_damage = expect_f32("SwarmProfile", field, value)?,
+        "leak_x" => profile.leak_x = expect_f32("SwarmProfile", field, value)?,
         other => return Err(unknown_leaf("SwarmProfile", other)),
     }
     profile.validate()?;

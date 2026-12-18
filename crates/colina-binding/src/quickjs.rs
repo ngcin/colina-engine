@@ -837,13 +837,13 @@ const SWARM_SHIM: &str = r#"{
         if (overrides === undefined) return variantSwarm(baseId, "{}");
         if (overrides === null || typeof overrides !== "object" || Array.isArray(overrides))
             throw new Error("engine.swarm.variant: overrides must be an object");
-        const fields = ["speed", "health", "damage", "reach", "attack_ticks", "radius", "separation", "sight"];
+        const fields = ["speed", "health", "damage", "reach", "attack_ticks", "radius", "separation", "sight", "splash", "damage_type", "armor", "leak_damage", "leak_x"];
         for (const key of Object.keys(overrides)) {
             if (fields.indexOf(key) < 0) throw new Error("engine.swarm.variant: unknown override field '" + key + "'");
             const value = overrides[key];
             if (typeof value !== "number") throw new Error("engine.swarm.variant: " + key + " must be a number");
-            if (key === "attack_ticks" && !Number.isInteger(value))
-                throw new Error("engine.swarm.variant: attack_ticks must be an integer");
+            if ((key === "attack_ticks" || key === "damage_type" || key === "armor") && !Number.isInteger(value))
+                throw new Error("engine.swarm.variant: " + key + " must be an integer");
         }
         return variantSwarm(baseId, JSON.stringify(overrides));
     };
@@ -1077,8 +1077,8 @@ impl<'js> IntoJs<'js> for JsSwarmStats {
     }
 }
 
-/// `engine.swarm.stats(profileId)`: one tracked profile's tally as a fresh
-/// object.
+/// `engine.swarm.stats(profileId)`: one tracked profile's tally and latest
+/// live readings as a fresh object.
 struct JsSwarmProfileStats(SwarmProfileStats);
 
 impl<'js> IntoJs<'js> for JsSwarmProfileStats {
@@ -1088,10 +1088,14 @@ impl<'js> IntoJs<'js> for JsSwarmProfileStats {
         stats.set("deaths_team0", self.0.deaths_team0)?;
         stats.set("leaks_team0", self.0.leaks_team0)?;
         stats.set("damage_team0", self.0.damage_team0)?;
+        stats.set("live_team0", self.0.live_team0)?;
+        stats.set("hp_team0", self.0.hp_team0)?;
         stats.set("kills_team1", self.0.kills_team1)?;
         stats.set("deaths_team1", self.0.deaths_team1)?;
         stats.set("leaks_team1", self.0.leaks_team1)?;
         stats.set("damage_team1", self.0.damage_team1)?;
+        stats.set("live_team1", self.0.live_team1)?;
+        stats.set("hp_team1", self.0.hp_team1)?;
         Ok(stats.into_value())
     }
 }

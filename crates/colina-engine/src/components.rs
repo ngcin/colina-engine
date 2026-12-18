@@ -156,9 +156,9 @@ impl Default for WorldWrap {
 ///
 /// One hidden scene node carries one profile (no `Team` / `SpriteTexture`, so
 /// it is never drawn or picked); every member spawned from it reads these
-/// eight values. The first version requires all eight fields in a scene block
-/// and each must stay inside its documented range; a future field may be
-/// omitted and take its default (field evolution).
+/// thirteen values. The first eight fields are required in a scene block; the
+/// five combat values may be omitted and take their defaults (field evolution).
+/// Every field must stay inside its documented range.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct SwarmProfile {
     /// Chase / travel speed in world units per second: finite, `[0, 2000]`.
@@ -179,6 +179,16 @@ pub struct SwarmProfile {
     pub separation: f32,
     /// Target search radius: finite, `(0, 1024]`.
     pub sight: f32,
+    /// Splash radius around the main target: finite, `[0, 128]`; `0` is off.
+    pub splash: f32,
+    /// Damage type code: integer `[0, 3]`.
+    pub damage_type: u8,
+    /// Armor code: integer `[0, 3]`.
+    pub armor: u8,
+    /// Damage dealt to the leak line: finite, `[0, 1e6]`; `0` turns it off.
+    pub leak_damage: f32,
+    /// Leak line x coordinate: finite, `[-1e6, 1e6]`.
+    pub leak_x: f32,
 }
 
 impl SwarmProfile {
@@ -193,7 +203,21 @@ impl SwarmProfile {
         radius: 8.0,
         separation: 16.0,
         sight: 256.0,
+        splash: 0.0,
+        damage_type: 0,
+        armor: 0,
+        leak_damage: 0.0,
+        leak_x: 0.0,
     };
+
+    /// Whether any of the five optional combat fields differs from its default.
+    pub(crate) fn has_non_default_combat(&self) -> bool {
+        self.splash != 0.0
+            || self.damage_type != 0
+            || self.armor != 0
+            || self.leak_damage != 0.0
+            || self.leak_x != 0.0
+    }
 
     /// English reason `self` is not a usable profile: the first field outside
     /// its documented range, naming the field and value. `Ok(())` when every
@@ -223,6 +247,21 @@ impl SwarmProfile {
         check("radius", self.radius, 0.0, 64.0, true)?;
         check("separation", self.separation, 0.0, 256.0, false)?;
         check("sight", self.sight, 0.0, 1024.0, true)?;
+        check("splash", self.splash, 0.0, 128.0, false)?;
+        if self.damage_type > 3 {
+            return Err(format!(
+                "SwarmProfile.damage_type must be an integer in [0, 3], got {}",
+                self.damage_type
+            ));
+        }
+        if self.armor > 3 {
+            return Err(format!(
+                "SwarmProfile.armor must be an integer in [0, 3], got {}",
+                self.armor
+            ));
+        }
+        check("leak_damage", self.leak_damage, 0.0, 1_000_000.0, false)?;
+        check("leak_x", self.leak_x, -1_000_000.0, 1_000_000.0, false)?;
         Ok(())
     }
 
@@ -456,7 +495,13 @@ mod tests {
         assert_eq!(profile.radius, 8.0);
         assert_eq!(profile.separation, 16.0);
         assert_eq!(profile.sight, 256.0);
+        assert_eq!(profile.splash, 0.0);
+        assert_eq!(profile.damage_type, 0);
+        assert_eq!(profile.armor, 0);
+        assert_eq!(profile.leak_damage, 0.0);
+        assert_eq!(profile.leak_x, 0.0);
         assert!(profile.is_valid(), "the defaults must be usable");
+        assert!(!profile.has_non_default_combat());
 
         for (field, bad) in [
             (
@@ -596,6 +641,83 @@ mod tests {
                 "sight",
                 SwarmProfile {
                     sight: f32::NAN,
+                    ..profile
+                },
+            ),
+            (
+                "splash",
+                SwarmProfile {
+                    splash: -1.0,
+                    ..profile
+                },
+            ),
+            (
+                "splash",
+                SwarmProfile {
+                    splash: 128.5,
+                    ..profile
+                },
+            ),
+            (
+                "splash",
+                SwarmProfile {
+                    splash: f32::NAN,
+                    ..profile
+                },
+            ),
+            (
+                "damage_type",
+                SwarmProfile {
+                    damage_type: 4,
+                    ..profile
+                },
+            ),
+            (
+                "armor",
+                SwarmProfile {
+                    armor: 4,
+                    ..profile
+                },
+            ),
+            (
+                "leak_damage",
+                SwarmProfile {
+                    leak_damage: -1.0,
+                    ..profile
+                },
+            ),
+            (
+                "leak_damage",
+                SwarmProfile {
+                    leak_damage: 1_000_001.0,
+                    ..profile
+                },
+            ),
+            (
+                "leak_damage",
+                SwarmProfile {
+                    leak_damage: f32::INFINITY,
+                    ..profile
+                },
+            ),
+            (
+                "leak_x",
+                SwarmProfile {
+                    leak_x: -1_000_001.0,
+                    ..profile
+                },
+            ),
+            (
+                "leak_x",
+                SwarmProfile {
+                    leak_x: 1_000_001.0,
+                    ..profile
+                },
+            ),
+            (
+                "leak_x",
+                SwarmProfile {
+                    leak_x: f32::NEG_INFINITY,
                     ..profile
                 },
             ),

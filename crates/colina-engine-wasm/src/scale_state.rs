@@ -54,6 +54,10 @@ impl ScaleState {
                 SwarmEventKind::Death => {
                     self.ghosts.push(event.x, event.y, event.team);
                 }
+                SwarmEventKind::Leak => {
+                    // A leaked member leaves no float and no corpse; its zero
+                    // hp also keeps it out of the health-bar buffer.
+                }
             }
         }
         if let Some(dt) = dt {
@@ -327,6 +331,37 @@ mod tests {
         let cols = world.sprites().cols();
         scale.pack(&cols);
         assert_eq!(scale.counts().0, 1);
+    }
+
+    #[test]
+    fn leak_events_produce_no_float_corpse_or_bar() {
+        let mut world = damaged_member_world();
+        let entity = world
+            .world()
+            .iter_entities()
+            .find(|entity| entity.contains::<SwarmMember>())
+            .map(|entity| entity.id())
+            .expect("the damaged member is live");
+        world
+            .world_mut()
+            .get_mut::<SwarmMember>(entity)
+            .expect("the member carries SwarmMember")
+            .hp = 0.0;
+        world.refresh_sprites();
+        let mut scale = ScaleState::new(world.seed());
+        assert!(push_event(&mut world, event(SwarmEventKind::Leak)));
+        scale.frame(&mut world, Some(0.01));
+        assert_eq!(
+            scale.counts(),
+            (0, 0, 0, 0),
+            "a leak event draws no float and no corpse"
+        );
+        assert!(
+            scale.bars_buf.is_empty(),
+            "a zero-hp leaked member draws no health bar"
+        );
+        assert_eq!(scale.floats.pending_layout().count(), 0);
+        assert!(world.take_swarm_events().0.is_empty(), "the queue drained");
     }
 
     #[test]

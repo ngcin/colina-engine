@@ -321,6 +321,11 @@ const SWARM_TALLY_TAG: u8 = 0xC6;
 /// tag above.
 const SWARM_VARIANT_TAG: u8 = 0xC7;
 
+/// Marks the optional combat tail inside a swarm profile block; not a
+/// component tag in [`TAGGED_BLOCKS`], only written when a combat field is
+/// non-default so default profiles keep their exact bytes.
+const SWARM_COMBAT_TAG: u8 = 0xC8;
+
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
 /// table, so it also has to differ from `ANIM_TAG`.
@@ -428,9 +433,10 @@ fn hash_world_wrap(entity: &EntityRef, hasher: &mut StateHasher) {
 }
 
 /// `[SWARM_PROFILE_TAG, speed, health, damage, reach, attack_ticks as i32 bits,
-/// radius, separation, sight]`: the authoring profile, all eight fields. A
-/// world without the component writes nothing, so every digest taken before it
-/// existed is unchanged.
+/// radius, separation, sight]`, followed by `[0xC8, splash, damage_type, armor,
+/// leak_damage, leak_x]` only when a combat field is non-default. A world
+/// without the component writes nothing, and a default profile writes exactly
+/// the bytes it wrote before the combat tail existed.
 fn hash_swarm_profile(entity: &EntityRef, hasher: &mut StateHasher) {
     let Some(profile) = entity.get::<SwarmProfile>() else {
         return;
@@ -444,6 +450,15 @@ fn hash_swarm_profile(entity: &EntityRef, hasher: &mut StateHasher) {
     hasher.write_f32(profile.radius);
     hasher.write_f32(profile.separation);
     hasher.write_f32(profile.sight);
+    if !profile.has_non_default_combat() {
+        return;
+    }
+    hasher.write_u8(SWARM_COMBAT_TAG);
+    hasher.write_f32(profile.splash);
+    hasher.write_u8(profile.damage_type);
+    hasher.write_u8(profile.armor);
+    hasher.write_f32(profile.leak_damage);
+    hasher.write_f32(profile.leak_x);
 }
 
 /// `[SWARM_MEMBER_TAG, profile serial, hp, cooldown as u32]`: the runtime
@@ -1201,6 +1216,11 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(tags.len(), 10, "every block tag is distinct");
+        assert_eq!(SWARM_COMBAT_TAG, 0xC8);
+        assert!(
+            !tags.contains(&SWARM_COMBAT_TAG),
+            "the combat tail marker is not a block tag"
+        );
     }
 
     #[test]
@@ -1234,6 +1254,59 @@ mod tests {
             with_profile,
             "every profile field is part of the block"
         );
+        for (label, profile) in [
+            (
+                "splash",
+                SwarmProfile {
+                    splash: 60.0,
+                    ..SwarmProfile::DEFAULT
+                },
+            ),
+            (
+                "damage_type",
+                SwarmProfile {
+                    damage_type: 2,
+                    ..SwarmProfile::DEFAULT
+                },
+            ),
+            (
+                "armor",
+                SwarmProfile {
+                    armor: 1,
+                    ..SwarmProfile::DEFAULT
+                },
+            ),
+            (
+                "leak_damage",
+                SwarmProfile {
+                    leak_damage: 1.0,
+                    ..SwarmProfile::DEFAULT
+                },
+            ),
+            (
+                "leak_x",
+                SwarmProfile {
+                    leak_x: 340.0,
+                    ..SwarmProfile::DEFAULT
+                },
+            ),
+        ] {
+            world.world_mut().entity_mut(players[0]).insert(profile);
+            let with_combat = digest(&world);
+            assert_ne!(
+                with_combat, with_profile,
+                "a non-default {label} changes the digest"
+            );
+            world
+                .world_mut()
+                .entity_mut(players[0])
+                .insert(SwarmProfile::DEFAULT);
+            assert_eq!(
+                digest(&world),
+                with_profile,
+                "returning {label} to its default restores the old digest"
+            );
+        }
         world
             .world_mut()
             .entity_mut(players[0])

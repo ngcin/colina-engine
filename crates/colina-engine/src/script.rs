@@ -17,12 +17,12 @@ use crate::audio::{AudioBus, AudioCommand, AudioCommands, AudioPlayOptions};
 use crate::camera::ScriptCamera;
 use crate::components::{SpriteColor, SwarmTally, Team, UserValue};
 use crate::fx::{validate_burst, FxBurst, FxBurstOptions, FxCommands, FX_BURST_CAPACITY};
-use crate::identity::AssetGuid;
+use crate::identity::{AssetGuid, OrderSerial};
 use crate::input::InputState;
 use crate::rng::RngDomain;
 use crate::script_state::{ScriptState, StateValue};
 use crate::soa::{BindingsDirty, SpriteSoa};
-use crate::swarm::{SwarmMeters, SwarmProfileOverrides, SwarmTeamLive};
+use crate::swarm::{SwarmMeters, SwarmProfileLives, SwarmProfileOverrides, SwarmTeamLive};
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -161,18 +161,22 @@ pub struct SwarmStats {
 }
 
 /// `engine.swarm.stats(profileId)`: one tracked profile's cumulative counters
-/// split by team. Every field is zero for an unknown, dead or untracked
-/// profile.
+/// and latest live readings split by team. Every field is zero for an unknown,
+/// dead or untracked profile.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SwarmProfileStats {
     pub kills_team0: u64,
     pub deaths_team0: u64,
     pub leaks_team0: u64,
     pub damage_team0: f64,
+    pub live_team0: u32,
+    pub hp_team0: f64,
     pub kills_team1: u64,
     pub deaths_team1: u64,
     pub leaks_team1: u64,
     pub damage_team1: f64,
+    pub live_team1: u32,
+    pub hp_team1: f64,
 }
 
 impl From<SwarmTally> for SwarmProfileStats {
@@ -182,10 +186,14 @@ impl From<SwarmTally> for SwarmProfileStats {
             deaths_team0: tally.deaths[0],
             leaks_team0: tally.leaks[0],
             damage_team0: tally.damage[0],
+            live_team0: 0,
+            hp_team0: 0.0,
             kills_team1: tally.kills[1],
             deaths_team1: tally.deaths[1],
             leaks_team1: tally.leaks[1],
             damage_team1: tally.damage[1],
+            live_team1: 0,
+            hp_team1: 0.0,
         }
     }
 }
@@ -514,9 +522,10 @@ pub trait ScriptApi {
     /// per-team live counts without taking them.
     fn api_swarm_stats(&mut self) -> SwarmStats;
     /// `engine.swarm.stats(profileId) -> { kills_team0, deaths_team0,
-    /// leaks_team0, damage_team0, kills_team1, deaths_team1, leaks_team1,
-    /// damage_team1 }`: copy one tracked profile's tally; an unknown, dead or
-    /// untracked profile answers all zeros without a log line.
+    /// leaks_team0, damage_team0, live_team0, hp_team0, kills_team1,
+    /// deaths_team1, leaks_team1, damage_team1, live_team1, hp_team1 }`: copy
+    /// one tracked profile's tally and latest live readings; an unknown, dead
+    /// or untracked profile answers all zeros without a log line.
     fn api_swarm_profile_stats(&mut self, profile: i64) -> SwarmProfileStats;
 }
 
@@ -1113,11 +1122,24 @@ impl ScriptApi for EngineWorld {
         let Some(entity_ref) = world.get_entity(entity).ok() else {
             return SwarmProfileStats::default();
         };
-        entity_ref
-            .get::<SwarmTally>()
-            .copied()
-            .map(SwarmProfileStats::from)
-            .unwrap_or_default()
+        let Some(tally) = entity_ref.get::<SwarmTally>().copied() else {
+            return SwarmProfileStats::default();
+        };
+        let live = entity_ref
+            .get::<OrderSerial>()
+            .and_then(|serial| {
+                world
+                    .get_resource::<SwarmProfileLives>()
+                    .map(|lives| lives.get(serial.0))
+            })
+            .unwrap_or_default();
+        SwarmProfileStats {
+            live_team0: live.live_team0,
+            live_team1: live.live_team1,
+            hp_team0: live.hp_team0,
+            hp_team1: live.hp_team1,
+            ..SwarmProfileStats::from(tally)
+        }
     }
 }
 
