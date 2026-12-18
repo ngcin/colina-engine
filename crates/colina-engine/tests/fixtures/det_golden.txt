@@ -21,6 +21,6 @@ anim seed=0x5eedcafe tick=45 2532c37b79171cfb9260fc89e41325fe
 anim seed=0x5eedcafe tick=90 2b2940012082c2d1c88f98f2c222aef5
 anim seed=0x5eedcafe tick=150 6035ffcb5a17fc3798b5aa2a64f4febc
 swarm seed=0x5eedcafe tick=1 a913cf7491f2e4ca9f1bc1ed72bac630 beats=0 live=400 unresolved=0 candidate_tests=4096 dropped=0
-swarm seed=0x5eedcafe tick=60 ef747cb07425009ced33426079681541 beats=10 live=395 unresolved=0 candidate_tests=233657 dropped=0
-swarm seed=0x5eedcafe tick=120 9e9f6b61d6b0ddcddea38f0db82c5bf4 beats=20 live=347 unresolved=0 candidate_tests=580267 dropped=0
-swarm seed=0x5eedcafe tick=180 db612a5640dce8c30f772049cf214fc9 beats=30 live=294 unresolved=0 candidate_tests=907042 dropped=0
+swarm seed=0x5eedcafe tick=60 11bc7cb6a3ed142f6cfbbc150c5ea18f beats=10 live=397 unresolved=0 candidate_tests=233041 dropped=0
+swarm seed=0x5eedcafe tick=120 57b130cc5c2ea064d325a551891a39ca beats=20 live=348 unresolved=0 candidate_tests=581062 dropped=0
+swarm seed=0x5eedcafe tick=180 4c963490799dd7177fd3627b2dde43aa beats=30 live=288 unresolved=0 candidate_tests=920650 dropped=0

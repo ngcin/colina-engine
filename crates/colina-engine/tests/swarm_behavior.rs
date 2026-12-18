@@ -42,6 +42,7 @@ fn swarm_profile(
         radius: 8.0,
         separation,
         sight,
+        ..SwarmProfile::DEFAULT
     }
 }
 
@@ -106,6 +107,28 @@ fn member(world: &EngineWorld, entity: Entity) -> SwarmMember {
         .world()
         .get::<SwarmMember>(entity)
         .expect("the member is live")
+}
+
+fn entity_with_serial(world: &EngineWorld, serial: u64) -> Entity {
+    world
+        .world()
+        .iter_entities()
+        .find(|entity| {
+            entity
+                .get::<OrderSerial>()
+                .is_some_and(|order| order.0 == serial)
+        })
+        .map(|entity| entity.id())
+        .expect("the serial is keyed")
+}
+
+fn live_readings(stats: SwarmProfileStats) -> (u32, u32, f64, f64) {
+    (
+        stats.live_team0,
+        stats.live_team1,
+        stats.hp_team0,
+        stats.hp_team1,
+    )
 }
 
 fn velocity(world: &EngineWorld, entity: Entity) -> Vec2 {
@@ -1534,12 +1557,16 @@ fn swarm_stats_split_live_counts_and_profile_stats_read_tracked_tallies() {
             deaths_team0: 0,
             leaks_team0: 0,
             damage_team0: 2.0,
+            live_team0: 2,
+            hp_team0: 19.0,
             kills_team1: 0,
             deaths_team1: 0,
             leaks_team1: 0,
             damage_team1: 0.0,
+            live_team1: 0,
+            hp_team1: 0.0,
         },
-        "profile stats reads the tracked tally fields in order"
+        "profile stats reads the tracked tally and live fields in order"
     );
     assert_eq!(
         state_hash(world.world()).expect("the world still hashes"),
@@ -1580,6 +1607,165 @@ fn swarm_stats_split_live_counts_and_profile_stats_read_tracked_tallies() {
         world.api_swarm_profile_stats(dead_id),
         SwarmProfileStats::default(),
         "a dead entity answers all zeros"
+    );
+}
+
+#[test]
+fn profile_live_readings_follow_hits_reaping_tracking_and_reload() {
+    let mut world = EngineWorld::new();
+    let attacker = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 4.0, 40.0, 1, 0.0, 100.0),
+    );
+    let victim = spawn_profile(
+        &mut world,
+        2,
+        swarm_profile(0.0, 10.0, 0.0, 0.0, 1, 0.0, 100.0),
+    );
+    let untracked = spawn_profile(
+        &mut world,
+        3,
+        swarm_profile(0.0, 10.0, 0.0, 0.0, 1, 0.0, 100.0),
+    );
+    let later = spawn_profile(
+        &mut world,
+        4,
+        swarm_profile(0.0, 10.0, 0.0, 0.0, 1, 0.0, 100.0),
+    );
+    world
+        .track_swarm_profile(attacker)
+        .expect("attacker tracks");
+    world.track_swarm_profile(victim).expect("victim tracks");
+    world
+        .spawn_swarm(attacker, 0, 1, 0.0, 0.0, None, None)
+        .expect("attacker spawns");
+    world
+        .spawn_swarm(victim, 1, 2, 10.0, 0.0, None, None)
+        .expect("victim team 1 spawns");
+    world
+        .spawn_swarm(victim, 0, 2, 500.0, 0.0, None, None)
+        .expect("victim team 0 spawns");
+    world
+        .spawn_swarm(untracked, 0, 3, 1000.0, 0.0, None, None)
+        .expect("untracked spawns");
+    world
+        .spawn_swarm(later, 1, 2, 2000.0, 0.0, None, None)
+        .expect("later profile spawns");
+    let attacker_id = attacker.to_bits() as i64;
+    let victim_id = victim.to_bits() as i64;
+    let untracked_id = untracked.to_bits() as i64;
+    let later_id = later.to_bits() as i64;
+    assert_eq!(
+        live_readings(world.api_swarm_profile_stats(attacker_id)),
+        (0, 0, 0.0, 0.0),
+        "no tick ran yet"
+    );
+
+    tick(&mut world, 1);
+    assert_eq!(
+        live_readings(world.api_swarm_profile_stats(attacker_id)),
+        (1, 0, 10.0, 0.0),
+        "attacker reports its own team 0 member"
+    );
+    assert_eq!(
+        live_readings(world.api_swarm_profile_stats(victim_id)),
+        (2, 2, 20.0, 20.0),
+        "victim splits both teams at full health"
+    );
+    assert_eq!(
+        world.api_swarm_profile_stats(untracked_id),
+        SwarmProfileStats::default(),
+        "an untracked profile with members answers all zeros"
+    );
+    assert_eq!(
+        world.api_swarm_profile_stats(later_id),
+        SwarmProfileStats::default(),
+        "a profile tracked later answers all zeros before its track"
+    );
+
+    tick(&mut world, 4);
+    let attacker_stats = world.api_swarm_profile_stats(attacker_id);
+    assert_eq!(attacker_stats.damage_team0, 4.0);
+    assert_eq!(
+        live_readings(world.api_swarm_profile_stats(victim_id)),
+        (2, 2, 20.0, 16.0),
+        "one hit lowers team 1 health without dropping the live count"
+    );
+    tick(&mut world, 1);
+
+    let digest = state_hash(world.world()).expect("the world hashes");
+    let mut copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(
+        state_hash(copy.world()).expect("the copy hashes").to_hex(),
+        digest.to_hex()
+    );
+    let copy_attacker = entity_with_serial(&copy, 1);
+    let copy_stats = copy.api_swarm_profile_stats(copy_attacker.to_bits() as i64);
+    assert_eq!(copy_stats.damage_team0, 4.0);
+    assert_eq!(
+        live_readings(copy_stats),
+        (0, 0, 0.0, 0.0),
+        "the live readings stay out of the play snapshot"
+    );
+
+    let body = world.save_body().expect("the world saves");
+    let mut loaded = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    let loaded_attacker = entity_with_serial(&loaded, 1).to_bits() as i64;
+    let loaded_victim = entity_with_serial(&loaded, 2).to_bits() as i64;
+    let loaded_before = loaded.api_swarm_profile_stats(loaded_attacker);
+    assert_eq!(loaded_before.damage_team0, 4.0);
+    assert_eq!(
+        live_readings(loaded_before),
+        (0, 0, 0.0, 0.0),
+        "the live readings stay out of the save"
+    );
+    tick(&mut loaded, 1);
+    assert_eq!(
+        live_readings(loaded.api_swarm_profile_stats(loaded_attacker)),
+        (1, 0, 10.0, 0.0)
+    );
+    assert_eq!(
+        live_readings(loaded.api_swarm_profile_stats(loaded_victim)),
+        (2, 2, 20.0, 16.0),
+        "one tick rebuilds the readings after a load"
+    );
+
+    tick(&mut world, 11);
+    let victim_stats = world.api_swarm_profile_stats(victim_id);
+    assert_eq!(victim_stats.deaths_team1, 1);
+    assert_eq!(
+        live_readings(victim_stats),
+        (2, 1, 20.0, 10.0),
+        "the reaped member leaves both the live count and the health sum"
+    );
+    let attacker_stats = world.api_swarm_profile_stats(attacker_id);
+    assert_eq!(
+        (attacker_stats.kills_team0, attacker_stats.damage_team0),
+        (1, 12.0)
+    );
+
+    world.track_swarm_profile(later).expect("later tracks");
+    assert_eq!(
+        world.api_swarm_profile_stats(later_id),
+        SwarmProfileStats::default(),
+        "tracking alone waits for the next tick"
+    );
+    tick(&mut world, 1);
+    let later_stats = world.api_swarm_profile_stats(later_id);
+    assert_eq!(
+        live_readings(later_stats),
+        (0, 2, 0.0, 20.0),
+        "the next tick after track fills the readings"
+    );
+    assert_eq!(
+        (
+            later_stats.kills_team0,
+            later_stats.kills_team1,
+            later_stats.damage_team0,
+            later_stats.damage_team1
+        ),
+        (0, 0, 0.0, 0.0)
     );
 }
 
@@ -1803,5 +1989,648 @@ fn same_tick_death_skips_chase_but_stays_in_direct_separation() {
             candidate_tests: 9,
             dropped: 0,
         }
+    );
+}
+
+#[test]
+fn damage_types_and_victim_armor_scale_main_hits_tally_and_events() {
+    const MODIFIERS: [[f32; 4]; 4] = [
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.25, 0.75],
+        [1.0, 1.25, 0.75, 1.0],
+        [1.0, 1.0, 1.0, 1.25],
+    ];
+    for damage_type in 0..4u8 {
+        for armor in 0..4u8 {
+            let mut world = EngineWorld::new();
+            let attacker_profile = spawn_profile(
+                &mut world,
+                1,
+                SwarmProfile {
+                    damage_type,
+                    ..swarm_profile(0.0, 20.0, 4.0, 32.0, 2, 0.0, 256.0)
+                },
+            );
+            world
+                .track_swarm_profile(attacker_profile)
+                .expect("the attacker profile tracks");
+            let _victim_profile = spawn_profile(
+                &mut world,
+                2,
+                SwarmProfile {
+                    armor,
+                    ..swarm_profile(0.0, 20.0, 0.0, 16.0, 10, 0.0, 256.0)
+                },
+            );
+            let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 20.0);
+            let victim = spawn_member(&mut world, 11, 1, 2, 10.0, 0.0, 20.0);
+            tick(&mut world, 4);
+            let expected = 4.0f32 * MODIFIERS[damage_type as usize][armor as usize];
+            assert_eq!(
+                member(&world, victim).hp.to_bits(),
+                (20.0f32 - expected).to_bits(),
+                "damage type {damage_type} against armor {armor}"
+            );
+            let tally = world
+                .world()
+                .get::<SwarmTally>(attacker_profile)
+                .copied()
+                .expect("the attacker tally");
+            assert_eq!(
+                tally.damage[0],
+                f64::from(expected),
+                "tally records the settled damage for type {damage_type} armor {armor}"
+            );
+            let (events, dropped) = world.take_swarm_events();
+            assert_eq!(dropped, 0);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, SwarmEventKind::Damage);
+            assert_eq!(events[0].amount.to_bits(), expected.to_bits());
+            assert_eq!(events[0].team, 1);
+            assert_eq!(events[0].profile, 2);
+        }
+    }
+
+    let mut world = EngineWorld::new();
+    let attacker_profile = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            damage: 8.0,
+            damage_type: 1,
+            ..swarm_profile(0.0, 20.0, 8.0, 32.0, 2, 0.0, 256.0)
+        },
+    );
+    world
+        .track_swarm_profile(attacker_profile)
+        .expect("the attacker profile tracks");
+    let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 20.0);
+    let victim = spawn_member(&mut world, 11, 1, 999, 10.0, 0.0, 20.0);
+    tick(&mut world, 4);
+    assert_eq!(
+        member(&world, victim).hp,
+        12.0,
+        "an unresolved victim counts as unarmored"
+    );
+    let (events, _) = world.take_swarm_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].amount, 8.0);
+    assert_eq!(events[0].profile, 999);
+}
+
+#[test]
+fn splash_damage_follows_falloff_kills_and_records_tally() {
+    let mut world = EngineWorld::new();
+    let attacker_profile = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            splash: 64.0,
+            damage_type: 2,
+            ..swarm_profile(0.0, 100.0, 10.0, 64.0, 2, 0.0, 512.0)
+        },
+    );
+    let victim_profile = spawn_profile(
+        &mut world,
+        2,
+        SwarmProfile {
+            armor: 2,
+            ..swarm_profile(0.0, 100.0, 0.0, 16.0, 10, 0.0, 256.0)
+        },
+    );
+    let light_profile = spawn_profile(
+        &mut world,
+        3,
+        SwarmProfile {
+            armor: 1,
+            ..swarm_profile(0.0, 100.0, 0.0, 16.0, 10, 0.0, 256.0)
+        },
+    );
+    world
+        .track_swarm_profile(attacker_profile)
+        .expect("the attacker profile tracks");
+    world
+        .track_swarm_profile(victim_profile)
+        .expect("the heavy profile tracks");
+    world
+        .track_swarm_profile(light_profile)
+        .expect("the light profile tracks");
+    let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 100.0);
+    let main = spawn_member(&mut world, 11, 1, 2, 10.0, 0.0, 100.0);
+    let near = spawn_member(&mut world, 17, 1, 2, 20.0, 0.0, 0.5);
+    let mid = spawn_member(&mut world, 23, 1, 3, 30.0, 0.0, 100.0);
+    let far = spawn_member(&mut world, 29, 1, 2, 73.0, 0.0, 100.0);
+    let edge = spawn_member(&mut world, 35, 1, 2, 74.0, 0.0, 100.0);
+    let ally = spawn_member(&mut world, 41, 0, 2, 20.0, 10.0, 100.0);
+    let dead = spawn_member(&mut world, 47, 1, 2, 15.0, 0.0, 0.0);
+    tick(&mut world, 4);
+
+    let acid_heavy = 0.75f32;
+    let acid_light = 1.25f32;
+    let main_damage = 10.0f32 * acid_heavy;
+    let near_dist = libm::sqrtf(10.0f32 * 10.0);
+    let near_damage = 10.0f32 * (1.0 - 0.5 * near_dist / 64.0) * acid_heavy;
+    let mid_dist = libm::sqrtf(20.0f32 * 20.0);
+    let mid_damage = 10.0f32 * (1.0 - 0.5 * mid_dist / 64.0) * acid_light;
+    let far_dist = libm::sqrtf(63.0f32 * 63.0);
+    let far_damage = 10.0f32 * (1.0 - 0.5 * far_dist / 64.0) * acid_heavy;
+    assert_eq!(
+        member(&world, main).hp.to_bits(),
+        (100.0f32 - main_damage).to_bits()
+    );
+    assert_eq!(
+        member(&world, near).hp.to_bits(),
+        (0.5f32 - near_damage).to_bits()
+    );
+    assert_eq!(
+        member(&world, mid).hp.to_bits(),
+        (100.0f32 - mid_damage).to_bits()
+    );
+    assert_eq!(
+        member(&world, far).hp.to_bits(),
+        (100.0f32 - far_damage).to_bits()
+    );
+    assert_eq!(
+        member(&world, edge).hp,
+        100.0,
+        "a target on the splash edge is excluded"
+    );
+    assert_eq!(
+        member(&world, ally).hp,
+        100.0,
+        "a same-team row is excluded from splash"
+    );
+    assert_eq!(member(&world, dead).hp, 0.0, "a dead row takes no splash");
+
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    let kinds: Vec<SwarmEventKind> = events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            SwarmEventKind::Damage,
+            SwarmEventKind::Damage,
+            SwarmEventKind::Death,
+            SwarmEventKind::Damage,
+            SwarmEventKind::Damage,
+        ]
+    );
+    let amounts: Vec<f32> = events.iter().map(|event| event.amount).collect();
+    assert_eq!(amounts[0].to_bits(), main_damage.to_bits());
+    assert_eq!(amounts[1].to_bits(), near_damage.to_bits());
+    assert_eq!(amounts[2], 0.0);
+    assert_eq!(amounts[3].to_bits(), mid_damage.to_bits());
+    assert_eq!(amounts[4].to_bits(), far_damage.to_bits());
+    let xs: Vec<f32> = events.iter().map(|event| event.x).collect();
+    assert_eq!(
+        xs,
+        vec![10.0, 20.0, 20.0, 30.0, 73.0],
+        "secondaries settle near to far"
+    );
+    let profiles: Vec<u64> = events.iter().map(|event| event.profile).collect();
+    assert_eq!(profiles, vec![2, 2, 2, 3, 2]);
+    assert!(events.iter().all(|event| event.team == 1));
+
+    let tally = world
+        .world()
+        .get::<SwarmTally>(attacker_profile)
+        .copied()
+        .expect("the attacker tally");
+    let expected_total = f64::from(main_damage)
+        + f64::from(near_damage)
+        + f64::from(mid_damage)
+        + f64::from(far_damage);
+    assert_eq!(tally.damage[0], expected_total);
+    assert_eq!(tally.damage[1], 0.0);
+    assert_eq!(tally.kills, [1, 0]);
+    assert_eq!(tally.deaths, [0, 0]);
+    let victim_tally = world
+        .world()
+        .get::<SwarmTally>(victim_profile)
+        .copied()
+        .expect("the victim tally");
+    assert_eq!(
+        victim_tally.deaths,
+        [0, 1],
+        "a lethal splash secondary dies on its team"
+    );
+    let light_tally = world
+        .world()
+        .get::<SwarmTally>(light_profile)
+        .copied()
+        .expect("the light tally");
+    assert_eq!(light_tally.deaths, [0, 0]);
+    assert_eq!(member(&world, attacker).cooldown, 1);
+}
+
+#[test]
+fn splash_zero_leaves_other_enemies_untouched() {
+    let mut world = EngineWorld::new();
+    let attacker_profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 20.0, 4.0, 64.0, 2, 0.0, 256.0),
+    );
+    world
+        .track_swarm_profile(attacker_profile)
+        .expect("the attacker profile tracks");
+    let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 20.0);
+    let main = spawn_member(&mut world, 11, 1, 999, 10.0, 0.0, 20.0);
+    let other = spawn_member(&mut world, 17, 1, 999, 20.0, 0.0, 20.0);
+    tick(&mut world, 4);
+    assert_eq!(member(&world, main).hp, 16.0);
+    assert_eq!(
+        member(&world, other).hp,
+        20.0,
+        "splash = 0 hits only the main target"
+    );
+    let (events, _) = world.take_swarm_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, SwarmEventKind::Damage);
+    assert_eq!(events[0].amount, 4.0);
+    let tally = world
+        .world()
+        .get::<SwarmTally>(attacker_profile)
+        .copied()
+        .expect("the attacker tally");
+    assert_eq!(tally.damage[0], 4.0);
+    assert_eq!(tally.kills, [0, 0]);
+}
+
+#[test]
+fn splash_settles_at_most_thirty_two_secondaries() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            splash: 128.0,
+            ..swarm_profile(0.0, 20.0, 1.0, 64.0, 2, 0.0, 512.0)
+        },
+    );
+    let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 20.0);
+    let main = spawn_member(&mut world, 11, 1, 999, 10.0, 0.0, 100.0);
+    let mut secondaries = Vec::new();
+    for i in 0..40u64 {
+        let entity = spawn_member(&mut world, 12 + i, 1, 999, 15.0 + i as f32, 0.0, 100.0);
+        secondaries.push(entity);
+    }
+    tick(&mut world, 4);
+    assert_eq!(member(&world, main).hp, 99.0);
+    for (index, &entity) in secondaries.iter().enumerate() {
+        let hp = member(&world, entity).hp;
+        if index < 32 {
+            assert!(
+                hp < 100.0 && hp > 99.0,
+                "secondary {index} lies among the nearest 32: hp {hp}"
+            );
+        } else {
+            assert_eq!(hp, 100.0, "secondary {index} is outside the 32 cap");
+        }
+    }
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    assert_eq!(events.len(), 33, "the main hit plus 32 secondaries");
+    assert!(events
+        .iter()
+        .all(|event| event.kind == SwarmEventKind::Damage));
+    let meters = world.take_swarm_meters();
+    assert_eq!(
+        meters.candidate_tests, 41,
+        "the splash queries add no candidate tests"
+    );
+}
+
+#[test]
+fn leak_line_zeros_velocity_queues_event_reaps_without_death_and_blocks_attack() {
+    let mut world = EngineWorld::new();
+    let profile = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            leak_damage: 2.5,
+            leak_x: 100.0,
+            ..swarm_profile(60.0, 10.0, 5.0, 32.0, 2, 0.0, 256.0)
+        },
+    );
+    world
+        .track_swarm_profile(profile)
+        .expect("the profile tracks");
+    let leaker = spawn_member(&mut world, 10, 1, 1, 90.0, 0.0, 10.0);
+    let enemy = spawn_member(&mut world, 11, 0, 999, 110.0, 0.0, 100.0);
+    tick(&mut world, 3);
+    world.world_mut().get_mut::<Velocity>(leaker).unwrap().0 = Vec2::new(60.0, 0.0);
+    world.tick(STEP);
+    let expected_x = position(&world, leaker).x;
+    assert!(expected_x > 90.0, "the row moved before its phase");
+    assert_eq!(
+        velocity(&world, leaker),
+        Vec2::ZERO,
+        "leaking stops the row"
+    );
+    assert_eq!(member(&world, leaker).hp, 0.0, "the leaked row hp is zero");
+    assert_eq!(
+        member(&world, enemy).hp,
+        100.0,
+        "a leaked row never attacks"
+    );
+    assert_eq!(member(&world, enemy).cooldown, 0);
+    assert!(
+        world.world().get_entity(leaker).is_ok(),
+        "the leaked row stays live until phase five"
+    );
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0],
+        SwarmEvent {
+            kind: SwarmEventKind::Leak,
+            x: expected_x,
+            y: 0.0,
+            amount: 2.5,
+            team: 1,
+            profile: 1,
+        }
+    );
+    let tally = world
+        .world()
+        .get::<SwarmTally>(profile)
+        .copied()
+        .expect("the profile tally");
+    assert_eq!(tally.leaks, [0, 1]);
+    assert_eq!(tally.kills, [0, 0]);
+    assert_eq!(tally.deaths, [0, 0]);
+    assert_eq!(tally.damage, [0.0, 0.0]);
+    let meters = world.take_swarm_meters();
+    assert_eq!(meters.candidate_tests, 0, "a leaking row runs no queries");
+
+    world.tick(STEP);
+    assert!(
+        world.world().get_entity(leaker).is_err(),
+        "the leaked row is reaped at the beat end"
+    );
+    assert!(world.world().get_entity(enemy).is_ok());
+    assert!(
+        world.take_swarm_events().0.is_empty(),
+        "no death event on reap"
+    );
+    let tally = world
+        .world()
+        .get::<SwarmTally>(profile)
+        .copied()
+        .expect("the profile tally");
+    assert_eq!(tally.leaks, [0, 1]);
+    assert_eq!(tally.deaths, [0, 0], "a leak is not a death");
+}
+
+#[test]
+fn leak_line_direction_and_enable_follow_team_and_damage() {
+    let mut world = EngineWorld::new();
+    let profile = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            leak_damage: 1.5,
+            leak_x: 10.0,
+            ..swarm_profile(0.0, 10.0, 0.0, 16.0, 10, 0.0, 256.0)
+        },
+    );
+    world
+        .track_swarm_profile(profile)
+        .expect("the profile tracks");
+    let team1_on = spawn_member(&mut world, 10, 1, 1, 10.0, 1000.0, 10.0);
+    let team1_off = spawn_member(&mut world, 16, 1, 1, 10.1, 1000.0, 10.0);
+    let team0_on = spawn_member(&mut world, 22, 0, 1, 10.0, 2000.0, 10.0);
+    let team0_off = spawn_member(&mut world, 28, 0, 1, 9.9, 2000.0, 10.0);
+    tick(&mut world, 4);
+    assert_eq!(
+        member(&world, team1_on).hp,
+        0.0,
+        "team 1 leaks at x <= leak_x"
+    );
+    assert_eq!(
+        member(&world, team0_on).hp,
+        0.0,
+        "team 0 leaks at x >= leak_x"
+    );
+    assert_eq!(member(&world, team1_off).hp, 10.0);
+    assert_eq!(member(&world, team0_off).hp, 10.0);
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    assert_eq!(events.len(), 2, "only the two crossed rows leak");
+    assert_eq!(events[0].kind, SwarmEventKind::Leak);
+    assert_eq!(events[0].team, 1);
+    assert_eq!(events[0].amount, 1.5);
+    assert_eq!(events[0].profile, 1);
+    assert_eq!(events[1].kind, SwarmEventKind::Leak);
+    assert_eq!(events[1].team, 0);
+    assert_eq!(events[1].amount, 1.5);
+    let tally = world
+        .world()
+        .get::<SwarmTally>(profile)
+        .copied()
+        .expect("the profile tally");
+    assert_eq!(tally.leaks, [1, 1]);
+
+    let mut disabled = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut disabled,
+        1,
+        swarm_profile(0.0, 10.0, 0.0, 16.0, 10, 0.0, 256.0),
+    );
+    let team1 = spawn_member(&mut disabled, 10, 1, 1, -1000.0, 0.0, 10.0);
+    let team0 = spawn_member(&mut disabled, 16, 0, 1, 1000.0, 0.0, 10.0);
+    tick(&mut disabled, 4);
+    assert_eq!(member(&disabled, team1).hp, 10.0);
+    assert_eq!(member(&disabled, team0).hp, 10.0);
+    assert_eq!(disabled.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+}
+
+#[test]
+fn a_row_killed_earlier_in_the_phase_does_not_leak() {
+    let mut world = EngineWorld::new();
+    let profile = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            leak_damage: 1.0,
+            leak_x: 50.0,
+            ..swarm_profile(0.0, 10.0, 5.0, 32.0, 5, 0.0, 256.0)
+        },
+    );
+    world
+        .track_swarm_profile(profile)
+        .expect("the profile tracks");
+    let killer = spawn_member(&mut world, 4, 0, 1, 0.0, 0.0, 10.0);
+    let victim = spawn_member(&mut world, 10, 1, 1, 10.0, 0.0, 3.0);
+    tick(&mut world, 4);
+    assert_eq!(member(&world, killer).hp, 10.0);
+    assert_eq!(member(&world, victim).hp, -2.0);
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    let kinds: Vec<SwarmEventKind> = events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![SwarmEventKind::Damage, SwarmEventKind::Death],
+        "a row killed earlier in the phase does not leak"
+    );
+    let tally = world
+        .world()
+        .get::<SwarmTally>(profile)
+        .copied()
+        .expect("the profile tally");
+    assert_eq!(tally.leaks, [0, 0]);
+    assert_eq!(tally.kills, [1, 0]);
+    assert_eq!(tally.deaths, [0, 1]);
+    assert_eq!(tally.damage[0], 5.0);
+}
+
+#[test]
+fn effective_reach_holds_and_attacks_at_pair_separation_on_all_three_paths() {
+    for (label, fillers, filler_x) in [
+        ("direct", 0u32, 0.0f32),
+        ("flat", 255, 0.0),
+        ("hash", 255, 10_000_000.0),
+    ] {
+        let mut world = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut world,
+            1,
+            swarm_profile(60.0, 100.0, 1.0, 8.0, 10, 40.0, 512.0),
+        );
+        let attacker = spawn_member(&mut world, 4, 0, 1, 0.0, 0.0, 100.0);
+        let target = spawn_member(&mut world, 5, 1, 1, 30.0, 0.0, 100.0);
+        for i in 0..fillers {
+            let col = i % 16;
+            let row = i / 16;
+            let x = filler_x + col as f32 * 2.0;
+            let y = if filler_x == 0.0 {
+                1000.0 + row as f32 * 2.0
+            } else {
+                row as f32 * 2.0
+            };
+            spawn_member(&mut world, 100 + u64::from(i), 0, 999, x, y, 100.0);
+        }
+        tick(&mut world, 4);
+        let speed = velocity(&world, attacker);
+        assert!(
+            speed.x < 0.0 && speed.y == 0.0,
+            "{label}: the holder is pushed away without chasing: {speed:?}"
+        );
+        assert_eq!(
+            member(&world, target).hp,
+            99.0,
+            "{label}: pair separation counts as reach so the hit lands"
+        );
+    }
+
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(60.0, 100.0, 1.0, 32.0, 10, 16.0, 512.0),
+    );
+    let attacker = spawn_member(&mut world, 4, 0, 1, 0.0, 0.0, 100.0);
+    let target = spawn_member(&mut world, 5, 1, 1, 20.0, 0.0, 100.0);
+    tick(&mut world, 4);
+    assert_eq!(
+        velocity(&world, attacker),
+        Vec2::ZERO,
+        "reach >= separation keeps the old hold inside reach"
+    );
+    assert_eq!(member(&world, target).hp, 99.0);
+}
+
+fn build_combat_layout_world(varied: bool) -> Built {
+    let mut world = EngineWorld::new();
+    let profile_a = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            splash: 40.0,
+            damage_type: 1,
+            ..swarm_profile(60.0, 5.0, 2.0, 16.0, 2, 20.0, 256.0)
+        },
+    );
+    let profile_b = spawn_profile(
+        &mut world,
+        2,
+        SwarmProfile {
+            armor: 2,
+            leak_damage: 1.0,
+            leak_x: 35.0,
+            ..swarm_profile(60.0, 5.0, 2.0, 16.0, 2, 12.0, 256.0)
+        },
+    );
+    world
+        .track_swarm_profile(profile_a)
+        .expect("profile A tracks");
+    world
+        .track_swarm_profile(profile_b)
+        .expect("profile B tracks");
+    let specs: [(u64, u8, u64, f32, f32, f32); 7] = [
+        (10, 0, 1, 0.0, 0.0, 5.0),
+        (11, 0, 1, 4.0, 0.0, 5.0),
+        (12, 1, 2, 34.0, 0.0, 5.0),
+        (13, 1, 2, 36.0, 0.0, 5.0),
+        (14, 0, 1, 8.0, 2.0, 5.0),
+        (15, 1, 2, 44.0, 2.0, 5.0),
+        (16, 1, 2, 50.0, -2.0, 5.0),
+    ];
+    let order: [usize; 7] = if varied {
+        [6, 2, 0, 5, 1, 4, 3]
+    } else {
+        [0, 1, 2, 3, 4, 5, 6]
+    };
+    let mut serials = HashMap::new();
+    for index in order {
+        let (serial, team, profile_serial, x, y, hp) = specs[index];
+        let entity = spawn_member(&mut world, serial, team, profile_serial, x, y, hp);
+        if varied {
+            match serial {
+                10 => {
+                    world.world_mut().entity_mut(entity).insert(LayoutTagA);
+                }
+                12 => {
+                    world.world_mut().entity_mut(entity).insert(LayoutTagB);
+                }
+                14 => {
+                    world
+                        .world_mut()
+                        .entity_mut(entity)
+                        .insert((LayoutTagA, LayoutTagB));
+                }
+                _ => {}
+            }
+        }
+        serials.insert(entity, serial);
+    }
+    world.world_mut().insert_resource(RemovalLog::default());
+    world.world_mut().add_observer(log_removal);
+    Built { world, serials }
+}
+
+#[test]
+fn combat_outcomes_are_reproducible_and_ignore_layout_and_spawn_order() {
+    let mut first = build_combat_layout_world(false);
+    let mut second = build_combat_layout_world(false);
+    let mut varied = build_combat_layout_world(true);
+    tick(&mut first.world, 120);
+    tick(&mut second.world, 120);
+    tick(&mut varied.world, 120);
+    assert_eq!(
+        state_hash(first.world.world()).expect("the first world hashes"),
+        state_hash(second.world.world()).expect("the second world hashes"),
+        "the same seed and parameters hash identically"
+    );
+    let expected = observe(&mut first);
+    let repeated = observe(&mut second);
+    let actual = observe(&mut varied);
+    assert!(!expected.events.is_empty(), "the combat layout fought");
+    assert_eq!(expected, repeated, "the combat layout replays identically");
+    assert_eq!(
+        expected, actual,
+        "layout and spawn order do not change the combat result"
     );
 }

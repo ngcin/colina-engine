@@ -552,13 +552,14 @@ fn track_and_profile_stats_round_trip_without_disturbing_the_digest() {
         sim.eval_script_f64(
             "(() => { const s = engine.swarm.stats(grunt); \
              const keys = ['kills_team0', 'deaths_team0', 'leaks_team0', 'damage_team0', \
-               'kills_team1', 'deaths_team1', 'leaks_team1', 'damage_team1']; \
+               'live_team0', 'hp_team0', 'kills_team1', 'deaths_team1', 'leaks_team1', \
+               'damage_team1', 'live_team1', 'hp_team1']; \
              return Object.keys(s).length === keys.length && \
                keys.every((key) => typeof s[key] === 'number' && s[key] === 0) ? 1 : 0; })()"
         )
         .expect("profile stats answers an object"),
         1.0,
-        "an untracked profile answers eight zeros"
+        "an untracked profile answers twelve zeros"
     );
     assert!(
         sim.drain_script_log().is_empty(),
@@ -1381,5 +1382,368 @@ fn variant_calls_charge_the_base_structural_step() {
     assert!(
         calls < THROW_CEILING,
         "{calls} native calls before the cut, a native type throw must still charge the base step"
+    );
+}
+
+#[test]
+fn variant_accepts_combat_overrides_and_rejects_bad_types() {
+    let mut sim = sim();
+    let count = sim.engine.borrow().entity_count();
+    sim.eval_script(
+        "globalThis.v = engine.swarm.variant(grunt, { splash: 60, damage_type: 2, armor: 1, leak_damage: 1.5, leak_x: 340 });",
+    )
+    .expect("the combat variant answers an id");
+    let id = sim.eval_script_f64("v").expect("the id reads back");
+    assert!(id > 0.0);
+    assert_eq!(sim.engine.borrow().entity_count(), count + 1);
+    {
+        let engine = sim.engine.borrow();
+        let variant = engine
+            .world()
+            .iter_entities()
+            .find(|entity| entity.get::<SwarmVariant>().is_some())
+            .expect("the variant exists");
+        let profile = variant
+            .get::<SwarmProfile>()
+            .expect("the variant carries a profile");
+        assert_eq!(profile.splash, 60.0);
+        assert_eq!(profile.damage_type, 2);
+        assert_eq!(profile.armor, 1);
+        assert_eq!(profile.leak_damage, 1.5);
+        assert_eq!(profile.leak_x, 340.0);
+        assert_eq!(profile.speed, 120.0, "unset base fields inherit");
+        assert_eq!(profile.attack_ticks, 6);
+    }
+    assert!(
+        sim.drain_script_log().is_empty(),
+        "a successful combat variant logs nothing"
+    );
+    let digest = world_hash(&sim);
+    assert_eq!(
+        sim.eval_script_f64(
+            "engine.swarm.variant(grunt, { splash: 60, damage_type: 2, armor: 1, leak_damage: 1.5, leak_x: 340 }) === v ? 1 : 0"
+        )
+        .expect("ids compare"),
+        1.0,
+        "the same resolved combat fields answer the same entity id"
+    );
+    assert_eq!(world_hash(&sim), digest);
+
+    for (snippet, needle) in [
+        (
+            "engine.swarm.variant(grunt, { damage_type: 1.5 })",
+            "engine.swarm.variant: damage_type must be an integer",
+        ),
+        (
+            "engine.swarm.variant(grunt, { armor: 2.5 })",
+            "engine.swarm.variant: armor must be an integer",
+        ),
+        (
+            "engine.swarm.variant(grunt, { armor: 1 / 0 })",
+            "engine.swarm.variant: armor must be an integer",
+        ),
+        (
+            "engine.swarm.variant(grunt, { damage_type: '2' })",
+            "engine.swarm.variant: damage_type must be a number",
+        ),
+        (
+            "engine.swarm.variant(grunt, { splash: 60, caster: 1 })",
+            "engine.swarm.variant: unknown override field 'caster'",
+        ),
+        (
+            "engine.swarm.variant(grunt, { leak_x: null })",
+            "engine.swarm.variant: leak_x must be a number",
+        ),
+    ] {
+        let error = sim.eval_script(snippet).expect_err(snippet);
+        assert!(error.contains(needle), "{snippet}: {error}");
+    }
+    assert_eq!(
+        sim.engine.borrow().entity_count(),
+        count + 1,
+        "type throws spawn nothing"
+    );
+    assert_eq!(
+        world_hash(&sim),
+        digest,
+        "type throws leave the world digest untouched"
+    );
+
+    for (snippet, needle) in [
+        (
+            "engine.swarm.variant(grunt, { splash: 129 })",
+            "SwarmProfile.splash",
+        ),
+        (
+            "engine.swarm.variant(grunt, { damage_type: 4 })",
+            "SwarmProfile.damage_type",
+        ),
+        (
+            "engine.swarm.variant(grunt, { armor: 4 })",
+            "SwarmProfile.armor",
+        ),
+        (
+            "engine.swarm.variant(grunt, { leak_damage: -1 })",
+            "SwarmProfile.leak_damage",
+        ),
+        (
+            "engine.swarm.variant(grunt, { leak_x: 1000001 })",
+            "SwarmProfile.leak_x",
+        ),
+    ] {
+        let answer = sim
+            .eval_script_f64(snippet)
+            .unwrap_or_else(|error| panic!("{snippet}: {error}"));
+        assert_eq!(answer, 0.0, "{snippet} must answer 0");
+        let lines = sim.drain_script_log();
+        assert_eq!(lines.len(), 1, "{snippet}: one log line, got {lines:?}");
+        assert!(
+            lines[0].starts_with("engine.swarm.variant: ") && lines[0].contains(needle),
+            "{snippet}: {lines:?}"
+        );
+        assert_eq!(sim.engine.borrow().entity_count(), count + 1, "{snippet}");
+        assert_eq!(world_hash(&sim), digest, "{snippet}: digest changed");
+    }
+}
+
+#[test]
+fn profile_stats_live_readings_split_teams_profiles_and_track_next_tick() {
+    let mut sim = two_profile_sim();
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { \
+               if (!engine.swarm.track(grunt)) return 0; \
+               if (!engine.swarm.spawn(grunt, 0, 3, 0, 0)) return 0; \
+               if (!engine.swarm.spawn(grunt, 1, 1, 1000, 0)) return 0; \
+               if (!engine.swarm.spawn(brute, 1, 2, 2000, 0)) return 0; \
+               return 1; })()"
+        )
+        .expect("the setup calls answer true"),
+        1.0
+    );
+    let _ = sim.drain_script_log();
+    sim.tick(STEP);
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); \
+               return g.live_team0 === 3 && g.hp_team0 === 15 && \
+                 g.live_team1 === 1 && g.hp_team1 === 5 ? 1 : 0; })()"
+        )
+        .expect("grunt stats read"),
+        1.0,
+        "grunt splits both teams at full health"
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const b = engine.swarm.stats(brute); \
+               const keys = Object.keys(b); \
+               return keys.length === 12 && \
+                 keys.every((key) => typeof b[key] === 'number' && b[key] === 0) ? 1 : 0; })()"
+        )
+        .expect("brute stats read"),
+        1.0,
+        "an untracked profile with live members answers all zeros"
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const s = engine.swarm.stats(0); \
+               return Object.keys(s).every((key) => s[key] === 0) ? 1 : 0; })()"
+        )
+        .expect("unknown profile stats read"),
+        1.0,
+        "an unknown profile answers all zeros"
+    );
+
+    assert_eq!(
+        sim.eval_script_f64("engine.swarm.track(brute) ? 1 : 0")
+            .expect("brute tracks"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const b = engine.swarm.stats(brute); \
+               return b.live_team0 === 0 && b.hp_team0 === 0 && \
+                 b.live_team1 === 0 && b.hp_team1 === 0 ? 1 : 0; })()"
+        )
+        .expect("brute stats read after track"),
+        1.0,
+        "tracking alone waits for the next tick"
+    );
+    sim.tick(STEP);
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+               return g.live_team0 === 3 && g.hp_team0 === 15 && \
+                 g.live_team1 === 1 && g.hp_team1 === 5 && \
+                 b.live_team0 === 0 && b.hp_team0 === 0 && \
+                 b.live_team1 === 2 && b.hp_team1 === 10 ? 1 : 0; })()"
+        )
+        .expect("both profiles read"),
+        1.0,
+        "the next tick after track fills brute readings and profiles stay apart"
+    );
+    assert!(
+        sim.drain_script_log().is_empty(),
+        "the stats reads log nothing"
+    );
+}
+
+#[test]
+fn profile_stats_live_readings_follow_hits_and_reaping() {
+    let mut sim = two_profile_sim();
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { \
+               if (!engine.swarm.track(grunt) || !engine.swarm.track(brute)) return 0; \
+               if (!engine.swarm.spawn(grunt, 0, 1, 0, 0)) return 0; \
+               if (!engine.swarm.spawn(brute, 1, 1, 10, 0)) return 0; \
+               return 1; })()"
+        )
+        .expect("the setup calls answer true"),
+        1.0
+    );
+    let _ = sim.drain_script_log();
+    sim.tick(STEP);
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+               return g.live_team0 === 1 && g.hp_team0 === 5 && \
+                 b.live_team1 === 1 && b.hp_team1 === 5 ? 1 : 0; })()"
+        )
+        .expect("full health read"),
+        1.0,
+        "both profiles start at full health"
+    );
+    sim.tick(STEP);
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+               return g.live_team0 === 1 && g.hp_team0 === 5 && \
+                 b.live_team1 === 1 && b.hp_team1 === 2 ? 1 : 0; })()"
+        )
+        .expect("hit read"),
+        1.0,
+        "the first hit lowers the victim health sum without dropping live"
+    );
+    sim.tick(STEP);
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+               return g.live_team0 === 1 && g.hp_team0 === 1 && \
+                 b.live_team1 === 1 && b.hp_team1 === 2 ? 1 : 0; })()"
+        )
+        .expect("counter-hit read"),
+        1.0,
+        "the counter-hit lowers the attacker health sum"
+    );
+    for _ in 0..14 {
+        sim.tick(STEP);
+    }
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const g = engine.swarm.stats(grunt); const b = engine.swarm.stats(brute); \
+               return g.live_team0 === 1 && g.hp_team0 === 1 && g.kills_team0 === 1 && \
+                 b.live_team1 === 0 && b.hp_team1 === 0 && b.deaths_team1 === 1 ? 1 : 0; })()"
+        )
+        .expect("reap read"),
+        1.0,
+        "the reaped victim drops out of live and health"
+    );
+}
+
+#[test]
+fn profile_stats_reads_are_stable_within_a_frame_and_never_scan_members() {
+    let mut sim = two_profile_sim();
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { \
+               if (!engine.swarm.track(grunt) || !engine.swarm.track(brute)) return 0; \
+               if (!engine.swarm.spawn(grunt, 0, 3, 0, 0)) return 0; \
+               if (!engine.swarm.spawn(brute, 1, 2, 60, 0)) return 0; \
+               return 1; })()"
+        )
+        .expect("the setup calls answer true"),
+        1.0
+    );
+    let _ = sim.drain_script_log();
+    for _ in 0..6 {
+        sim.tick(STEP);
+    }
+    let digest = world_hash(&sim);
+    let _ = sim.take_script_metrics();
+    let read = "(() => { \
+        const before = engine.swarm.stats().candidate_tests; \
+        const a = engine.swarm.stats(grunt); \
+        const b = engine.swarm.stats(grunt); \
+        const c = engine.swarm.stats(grunt); \
+        const d = engine.swarm.stats(brute); \
+        const after = engine.swarm.stats().candidate_tests; \
+        const same = (x, y) => x.kills_team0 === y.kills_team0 && \
+          x.deaths_team0 === y.deaths_team0 && x.leaks_team0 === y.leaks_team0 && \
+          x.damage_team0 === y.damage_team0 && x.live_team0 === y.live_team0 && \
+          x.hp_team0 === y.hp_team0 && x.kills_team1 === y.kills_team1 && \
+          x.deaths_team1 === y.deaths_team1 && x.leaks_team1 === y.leaks_team1 && \
+          x.damage_team1 === y.damage_team1 && x.live_team1 === y.live_team1 && \
+          x.hp_team1 === y.hp_team1; \
+        if (!(before > 0) || before !== after) return 0; \
+        if (!same(a, b) || !same(a, c)) return 0; \
+        if (a.live_team0 !== 3 || a.hp_team0 !== 15 || \
+            a.live_team1 !== 0 || a.hp_team1 !== 0) return 0; \
+        if (d.live_team0 !== 0 || d.hp_team0 !== 0 || \
+            d.live_team1 !== 2 || d.hp_team1 !== 10) return 0; \
+        return 1; })()";
+    assert_eq!(
+        sim.eval_script_f64(read)
+            .expect("the stats expression reads"),
+        1.0,
+        "repeated same-frame reads match and leave candidate_tests alone"
+    );
+    assert_eq!(
+        world_hash(&sim),
+        digest,
+        "stats(profileId) leaves the world digest unchanged"
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        0,
+        "profile stats reads are not entity calls regardless of member count"
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { engine.swarm.track(grunt); engine.swarm.track(grunt); return 1; })()"
+        )
+        .expect("two track calls run"),
+        1.0
+    );
+    assert_eq!(
+        sim.take_script_metrics().entity_calls,
+        2,
+        "two track calls count two entity calls, not the three members"
+    );
+}
+
+fn profile_stats_allocs(count: u32) -> u64 {
+    let mut sim = sim();
+    sim.eval_script(&format!("globalThis.n = {count};"))
+        .expect("sets n");
+    sim.eval_script("engine.swarm.track(grunt);")
+        .expect("the profile tracks");
+    sim.eval_script("engine.swarm.spawn(grunt, 0, globalThis.n, 0, 0);")
+        .expect("the spawn call runs");
+    sim.tick(STEP);
+    let _ = sim.take_script_metrics();
+    sim.eval_script("engine.swarm.stats(grunt);")
+        .expect("the stats call runs");
+    let metrics = sim.take_script_metrics();
+    assert_eq!(metrics.entity_calls, 0, "one stats read for {count}");
+    metrics.allocs
+}
+
+#[test]
+fn profile_stats_allocs_do_not_grow_with_the_member_count() {
+    assert_eq!(
+        profile_stats_allocs(1),
+        profile_stats_allocs(10_000),
+        "the stats read copies a fixed table, so the JS heap work is the same"
     );
 }

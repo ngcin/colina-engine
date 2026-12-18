@@ -16,6 +16,8 @@ use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile};
 use colina_engine::state_hash::state_hash;
 use colina_engine::transform::{GlobalTransform, LocalTransform};
+#[cfg(not(target_arch = "wasm32"))]
+use colina_engine::DET_SEED;
 use colina_engine::{
     export_scene_file, Animator, AssetGuid, ComponentRegistry, EngineWorld, EntityHandle,
     FieldValue, OrderSerial, SceneNodeMeta, SpriteTexture, SwarmProfileOverrides, MAX_SWARM_SPAWN,
@@ -91,6 +93,7 @@ fn a_scene_swarm_profile_round_trips_and_edits_through_the_registry() {
             radius: 8.0,
             separation: 16.0,
             sight: 512.0,
+            ..SwarmProfile::DEFAULT
         })
     );
     let untouched = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
@@ -191,6 +194,21 @@ fn malformed_swarm_profile_blocks_degrade_warn_and_stay_repairable() {
         ("separation", json!(257)),
         ("sight", json!(0)),
         ("sight", json!(1025)),
+        ("splash", json!(-1)),
+        ("splash", json!(129)),
+        ("splash", json!("wide")),
+        ("damage_type", json!(4)),
+        ("damage_type", json!(1.5)),
+        ("damage_type", json!("acid")),
+        ("armor", json!(4)),
+        ("armor", json!(-1)),
+        ("armor", json!(true)),
+        ("leak_damage", json!(-1)),
+        ("leak_damage", json!(1_000_001)),
+        ("leak_damage", json!("big")),
+        ("leak_x", json!(-1_000_001)),
+        ("leak_x", json!(1_000_001)),
+        ("leak_x", json!(null)),
     ] {
         let mut out_of_range = base.clone();
         out_of_range
@@ -469,6 +487,7 @@ fn the_play_snapshot_carries_the_swarm_profile_and_members() {
             radius: 8.0,
             separation: 16.0,
             sight: 512.0,
+            ..SwarmProfile::DEFAULT
         })
     );
 
@@ -1238,6 +1257,7 @@ fn recycle_swarm_reaps_in_serial_order_filters_teams_and_keeps_profiles() {
             radius: 8.0,
             separation: 16.0,
             sight: 512.0,
+            ..SwarmProfile::DEFAULT
         }),
         "the profile node is never reaped"
     );
@@ -1632,6 +1652,7 @@ fn spawn_swarm_variant_copies_profile_presentation_scale_and_is_idempotent() {
         radius: 8.0,
         separation: 16.0,
         sight: 256.0,
+        ..SwarmProfile::DEFAULT
     };
     let base_serial = world
         .world()
@@ -1997,6 +2018,56 @@ fn swarm_profile_overrides_parse_strict_json_fail_soft() {
         "unset fields inherit the base"
     );
 
+    let combat = SwarmProfileOverrides::from_json(
+        r#"{"splash":60,"damage_type":2,"armor":1,"leak_damage":1.5,"leak_x":340}"#,
+    )
+    .expect("the five combat overrides parse");
+    assert_eq!(combat.splash, Some(60.0));
+    assert_eq!(combat.damage_type, Some(2));
+    assert_eq!(combat.armor, Some(1));
+    assert_eq!(combat.leak_damage, Some(1.5));
+    assert_eq!(combat.leak_x, Some(340.0));
+    assert_eq!(
+        combat.apply(SwarmProfile::DEFAULT),
+        SwarmProfile {
+            splash: 60.0,
+            damage_type: 2,
+            armor: 1,
+            leak_damage: 1.5,
+            leak_x: 340.0,
+            ..SwarmProfile::DEFAULT
+        }
+    );
+    assert_eq!(
+        SwarmProfileOverrides {
+            speed: None,
+            health: None,
+            damage: Some(5.0),
+            reach: None,
+            attack_ticks: None,
+            radius: None,
+            separation: Some(0.0),
+            sight: None,
+            splash: Some(10.0),
+            damage_type: Some(3),
+            armor: Some(2),
+            leak_damage: Some(2.0),
+            leak_x: Some(-40.0),
+        }
+        .apply(SwarmProfile::DEFAULT),
+        SwarmProfile {
+            damage: 5.0,
+            separation: 0.0,
+            splash: 10.0,
+            damage_type: 3,
+            armor: 2,
+            leak_damage: 2.0,
+            leak_x: -40.0,
+            ..SwarmProfile::DEFAULT
+        },
+        "apply resolves all thirteen fields"
+    );
+
     assert_eq!(
         SwarmProfileOverrides::from_json("{}").expect("an empty object parses"),
         SwarmProfileOverrides::default()
@@ -2013,10 +2084,26 @@ fn swarm_profile_overrides_parse_strict_json_fail_soft() {
         (r#"{"attack_ticks":1.5}"#, "must be an integer"),
         (r#"{"attack_ticks":"6"}"#, "must be a number"),
         (r#"{"attack_ticks":4294967296}"#, "[1, 65535]"),
+        (r#"{"splash":"wide"}"#, "must be a number"),
+        (r#"{"leak_damage":null}"#, "must be a number"),
+        (r#"{"leak_x":"far"}"#, "must be a number"),
+        (r#"{"damage_type":1.5}"#, "must be an integer"),
+        (r#"{"damage_type":"2"}"#, "must be a number"),
+        (r#"{"damage_type":1.0}"#, "must be an integer"),
+        (r#"{"damage_type":256}"#, "[0, 3]"),
+        (r#"{"armor":-1}"#, "[0, 3]"),
+        (r#"{"armor":0.5}"#, "must be an integer"),
     ] {
         let error = SwarmProfileOverrides::from_json(json).expect_err(json);
         assert!(error.contains(needle), "{json}: {error}");
     }
+    let too_high = SwarmProfileOverrides::from_json(r#"{"damage_type":4}"#)
+        .expect("4 fits a byte and is refused by validate");
+    assert!(too_high
+        .apply(SwarmProfile::DEFAULT)
+        .validate()
+        .expect_err("4 is outside the damage type range")
+        .contains("damage_type"));
 }
 
 #[test]
@@ -2317,4 +2404,461 @@ fn swarm_variant_hashes_snapshots_and_saves() {
         plain_baseline,
         "removing SwarmVariant restores the digest"
     );
+}
+
+const COMBAT_PROFILE_SCENE: &str = r#"{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+  "nodes": [
+    {"id": 1, "parent": null, "order": 0, "name": "Spitter",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 120, "health": 25, "damage": 3, "reach": 20,
+         "attack_ticks": 6, "radius": 8, "separation": 16, "sight": 512,
+         "splash": 60, "damage_type": 2, "armor": 1, "leak_damage": 1.5, "leak_x": 340
+       }}}
+  ]
+}"#;
+
+#[test]
+fn combat_profile_fields_parse_default_degrade_and_export_only_non_default() {
+    let registry = ComponentRegistry::with_builtins();
+    let source = SceneFile::from_json_str(COMBAT_PROFILE_SCENE).expect("the scene parses");
+    let mut world = EngineWorld::new();
+    let report = world
+        .spawn_scene_file(
+            COMBAT_PROFILE_SCENE,
+            AssetGuid::nil(),
+            &PrefabLibrary::new(),
+        )
+        .expect("the combat profile scene loads");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let entity = resolve_handle(world.world(), EntityHandle::Local(1)).expect("the node is live");
+    let profile = *world
+        .world()
+        .get::<SwarmProfile>(entity)
+        .expect("the node carries the profile");
+    assert_eq!(profile.speed, 120.0);
+    assert_eq!(profile.splash, 60.0);
+    assert_eq!(profile.damage_type, 2);
+    assert_eq!(profile.armor, 1);
+    assert_eq!(profile.leak_damage, 1.5);
+    assert_eq!(profile.leak_x, 340.0);
+
+    let untouched = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+        .expect("the export");
+    assert_eq!(
+        untouched, source,
+        "an untouched combat block exports verbatim"
+    );
+
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SwarmProfile",
+            "splash",
+            FieldValue::F32(80.0),
+        )
+        .expect("splash writes");
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SwarmProfile",
+            "damage_type",
+            FieldValue::U8(3),
+        )
+        .expect("damage_type writes");
+    let edited = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+        .expect("the export");
+    let block = &edited.node(1).expect("the node stays").components["SwarmProfile"];
+    assert_eq!(block["splash"], json!(80.0));
+    assert_eq!(block["damage_type"], json!(3));
+    assert_eq!(
+        block["armor"],
+        json!(1),
+        "untouched combat keys keep the source"
+    );
+    assert_eq!(block["leak_damage"], json!(1.5));
+
+    for (field, value) in [
+        ("splash", FieldValue::F32(0.0)),
+        ("damage_type", FieldValue::U8(0)),
+        ("armor", FieldValue::U8(0)),
+        ("leak_damage", FieldValue::F32(0.0)),
+        ("leak_x", FieldValue::F32(0.0)),
+    ] {
+        world
+            .set_field(
+                &registry,
+                EntityHandle::Local(1),
+                "SwarmProfile",
+                field,
+                value,
+            )
+            .unwrap_or_else(|err| panic!("{field} resets: {err}"));
+        let exported = export_scene_file(world.world(), &registry, Some(&source), AssetGuid::nil())
+            .expect("the export");
+        let block = &exported.node(1).expect("the node stays").components["SwarmProfile"];
+        assert!(
+            block.get(field).is_none(),
+            "a default {field} is left out of the export: {block}"
+        );
+    }
+    let live = *world
+        .world()
+        .get::<SwarmProfile>(entity)
+        .expect("the live profile");
+    assert_eq!(
+        (
+            live.splash,
+            live.damage_type,
+            live.armor,
+            live.leak_damage,
+            live.leak_x
+        ),
+        (0.0, 0, 0, 0.0, 0.0),
+        "the live profile is back to all combat defaults"
+    );
+
+    // A newly added profile writes only the eight required fields; the
+    // optional combat keys appear only when they hold a non-default value.
+    const BARE: &str = r#"{
+      "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+      "nodes": [
+        {"id": 1, "parent": null, "order": 0, "name": "Bare",
+         "components": {"Transform": {"translation": [0, 0]}}}
+      ]
+    }"#;
+    let bare_source = SceneFile::from_json_str(BARE).expect("the bare scene parses");
+    let mut bare_world = EngineWorld::new();
+    bare_world
+        .spawn_scene_file(BARE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the bare scene loads");
+    bare_world
+        .add_component(&registry, EntityHandle::Local(1), "SwarmProfile")
+        .expect("the profile adds");
+    let exported = export_scene_file(
+        bare_world.world(),
+        &registry,
+        Some(&bare_source),
+        AssetGuid::nil(),
+    )
+    .expect("the export");
+    assert_eq!(
+        exported.node(1).expect("the node stays").components["SwarmProfile"],
+        json!({
+            "speed": 60.0, "health": 10.0, "damage": 1.0, "reach": 16.0,
+            "attack_ticks": 10, "radius": 8.0, "separation": 16.0, "sight": 256.0
+        }),
+        "a new profile writes only the eight required fields"
+    );
+    bare_world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SwarmProfile",
+            "splash",
+            FieldValue::F32(60.0),
+        )
+        .expect("splash writes");
+    bare_world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SwarmProfile",
+            "leak_x",
+            FieldValue::F32(340.0),
+        )
+        .expect("leak_x writes");
+    let exported = export_scene_file(
+        bare_world.world(),
+        &registry,
+        Some(&bare_source),
+        AssetGuid::nil(),
+    )
+    .expect("the export");
+    let block = &exported.node(1).expect("the node stays").components["SwarmProfile"];
+    assert_eq!(block["splash"], json!(60.0));
+    assert_eq!(block["leak_x"], json!(340.0));
+    for field in ["damage_type", "armor", "leak_damage"] {
+        assert!(block.get(field).is_none(), "default {field} stays out");
+    }
+}
+
+#[test]
+fn swarm_combat_profile_hashes_snapshots_and_saves() {
+    let (mut world, profile) = world_with_profile();
+    let default_digest = state_hash(world.world()).expect("the world hashes");
+    let combat = SwarmProfile {
+        splash: 60.0,
+        damage_type: 2,
+        armor: 1,
+        leak_damage: 1.5,
+        leak_x: 340.0,
+        ..SwarmProfile::DEFAULT
+    };
+    world.world_mut().entity_mut(profile).insert(combat);
+    let digest = state_hash(world.world()).expect("the combat world hashes");
+    assert_ne!(
+        digest, default_digest,
+        "non-default combat fields change the digest"
+    );
+
+    let copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(
+        state_hash(copy.world()).expect("the copy hashes"),
+        digest,
+        "the snapshot carries the combat fields"
+    );
+    let copied_profile = copy
+        .world()
+        .iter_entities()
+        .find_map(|entity| entity.get::<SwarmProfile>().copied())
+        .expect("the copy carries the profile");
+    assert_eq!(copied_profile, combat);
+
+    let body = world.save_body().expect("the world saves");
+    let restored = EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the body loads");
+    assert_eq!(
+        state_hash(restored.world()).expect("the restored world hashes"),
+        digest,
+        "the save round trip preserves the digest"
+    );
+    let restored_profile = restored
+        .world()
+        .iter_entities()
+        .find_map(|entity| entity.get::<SwarmProfile>().copied())
+        .expect("the restored world carries the profile");
+    assert_eq!(restored_profile, combat, "all thirteen fields travel");
+    assert_eq!(
+        restored.save_body().expect("the restored world saves"),
+        body,
+        "save -> load -> save is byte-identical"
+    );
+}
+
+#[test]
+fn swarm_variant_overrides_cover_combat_fields_and_stay_distinct() {
+    let (mut world, base) = world_with_profile();
+    let combat = SwarmProfileOverrides {
+        splash: Some(60.0),
+        damage_type: Some(2),
+        armor: Some(1),
+        leak_damage: Some(1.5),
+        leak_x: Some(340.0),
+        ..SwarmProfileOverrides::default()
+    };
+    let base_profile = *world
+        .world()
+        .get::<SwarmProfile>(base)
+        .expect("the base profile is live");
+    let variant = world
+        .spawn_swarm_variant(base, &combat)
+        .expect("the combat variant spawns");
+    let resolved = *world
+        .world()
+        .get::<SwarmProfile>(variant)
+        .expect("the variant carries a profile");
+    assert_eq!(resolved, combat.apply(base_profile));
+    assert_eq!(resolved.splash, 60.0);
+    assert_eq!(resolved.damage_type, 2);
+    assert_eq!(resolved.armor, 1);
+    assert_eq!(resolved.leak_damage, 1.5);
+    assert_eq!(resolved.leak_x, 340.0);
+    assert_eq!(
+        world.spawn_swarm_variant(base, &combat),
+        Ok(variant),
+        "the same resolved combat fields answer the same variant"
+    );
+
+    let mut count = world.entity_count();
+    for (label, changed) in [
+        (
+            "splash",
+            SwarmProfileOverrides {
+                splash: Some(61.0),
+                ..combat
+            },
+        ),
+        (
+            "damage_type",
+            SwarmProfileOverrides {
+                damage_type: Some(3),
+                ..combat
+            },
+        ),
+        (
+            "armor",
+            SwarmProfileOverrides {
+                armor: Some(2),
+                ..combat
+            },
+        ),
+        (
+            "leak_damage",
+            SwarmProfileOverrides {
+                leak_damage: Some(1.6),
+                ..combat
+            },
+        ),
+        (
+            "leak_x",
+            SwarmProfileOverrides {
+                leak_x: Some(341.0),
+                ..combat
+            },
+        ),
+    ] {
+        let other = world
+            .spawn_swarm_variant(base, &changed)
+            .expect("a changed combat field spawns a new variant");
+        assert_ne!(other, variant, "{label} takes part in variant identity");
+        count += 1;
+        assert_eq!(world.entity_count(), count, "{label}");
+    }
+
+    let before_count = world.entity_count();
+    let before_hash = state_hash(world.world()).expect("the world hashes");
+    for (label, overrides, needle) in [
+        (
+            "splash above the cap",
+            SwarmProfileOverrides {
+                splash: Some(129.0),
+                ..SwarmProfileOverrides::default()
+            },
+            "SwarmProfile.splash",
+        ),
+        (
+            "damage type above three",
+            SwarmProfileOverrides {
+                damage_type: Some(4),
+                ..SwarmProfileOverrides::default()
+            },
+            "SwarmProfile.damage_type",
+        ),
+        (
+            "armor above three",
+            SwarmProfileOverrides {
+                armor: Some(4),
+                ..SwarmProfileOverrides::default()
+            },
+            "SwarmProfile.armor",
+        ),
+        (
+            "non-finite leak damage",
+            SwarmProfileOverrides {
+                leak_damage: Some(f32::NAN),
+                ..SwarmProfileOverrides::default()
+            },
+            "SwarmProfile.leak_damage",
+        ),
+        (
+            "leak line out of range",
+            SwarmProfileOverrides {
+                leak_x: Some(-1_000_001.0),
+                ..SwarmProfileOverrides::default()
+            },
+            "SwarmProfile.leak_x",
+        ),
+    ] {
+        let error = world
+            .spawn_swarm_variant(base, &overrides)
+            .expect_err(label);
+        assert!(error.contains(needle), "{label}: {error}");
+        assert_eq!(world.entity_count(), before_count, "{label}");
+        assert_eq!(
+            state_hash(world.world()).expect("the world still hashes"),
+            before_hash,
+            "{label}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn default_profiles_keep_the_pre_combat_digest_and_save_bytes() {
+    // One node with the eight first-version fields at their default values.
+    const SCENE: &str = r#"{
+      "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+      "nodes": [
+        {"id": 1, "parent": null, "order": 0, "name": "Unit",
+         "components": {"Transform": {"translation": [0, 0]},
+           "SwarmProfile": {"speed": 60, "health": 10, "damage": 1, "reach": 16,
+             "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256}}}
+      ]
+    }"#;
+    let rows = [
+        (
+            "direct untracked",
+            12u32,
+            false,
+            "45d46aa90dbf98a8a4394d4934de3342",
+            2112usize,
+            "41ceecf8c2fe5987",
+        ),
+        (
+            "direct tracked",
+            12,
+            true,
+            "d88dfd5272bd1fd1b71d6ccaaa614ce9",
+            2135,
+            "3ccc71fc6219aa59",
+        ),
+        (
+            "coarse untracked",
+            150,
+            false,
+            "91883621be5e97a41bb13347780af7dc",
+            24643,
+            "29288c21cf56a00d",
+        ),
+        (
+            "coarse tracked",
+            150,
+            true,
+            "5d967358b1990d328259c0cce2898ac6",
+            24666,
+            "fe63ceba523e0dd6",
+        ),
+    ];
+    for (label, n, tracked, digest_hex, length, fnv_hex) in rows {
+        let mut world = EngineWorld::with_seed(DET_SEED);
+        world
+            .spawn_scene_file(SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("the probe scene loads");
+        let unit = resolve_handle(world.world(), EntityHandle::Local(1))
+            .expect("the profile node is live");
+        if tracked {
+            world.track_swarm_profile(unit).expect("the profile tracks");
+        }
+        world
+            .spawn_swarm(unit, 0, n, 400.0, 360.0, None, None)
+            .expect("team 0 spawns");
+        world
+            .spawn_swarm(unit, 1, n, 760.0, 360.0, None, None)
+            .expect("team 1 spawns");
+        for _ in 0..60 {
+            world.tick(1.0 / 60.0);
+        }
+        let digest = state_hash(world.world()).expect("the probe world hashes");
+        let body = world.save_body().expect("the probe world saves");
+        assert_eq!(digest.to_hex(), digest_hex, "{label}: digest");
+        assert_eq!(body.len(), length, "{label}: save length");
+        assert_eq!(
+            format!("{:016x}", fnv1a64(&body)),
+            fnv_hex,
+            "{label}: save FNV-1a"
+        );
+    }
 }

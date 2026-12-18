@@ -830,6 +830,11 @@ fn swarm_profile_leaves(bundle: &NodeBundle) -> ComponentLeaves {
             ("radius", FieldValue::F32(profile.radius)),
             ("separation", FieldValue::F32(profile.separation)),
             ("sight", FieldValue::F32(profile.sight)),
+            ("splash", FieldValue::F32(profile.splash)),
+            ("damage_type", FieldValue::U8(profile.damage_type)),
+            ("armor", FieldValue::U8(profile.armor)),
+            ("leak_damage", FieldValue::F32(profile.leak_damage)),
+            ("leak_x", FieldValue::F32(profile.leak_x)),
         ],
         None => Vec::new(),
     }
@@ -1088,13 +1093,29 @@ fn write_world_wrap_leaf(
 }
 
 /// SwarmProfile: one writable leaf per field, written in place into the
-/// authoring object; unknown fields stay with the file.
+/// authoring object; unknown fields stay with the file. The five optional
+/// combat leaves are removed when they hold their default value, so an export
+/// never writes them back into an older block.
 fn write_swarm_profile_leaf(
     target: &mut Value,
     path: &str,
     value: &FieldValue,
     _leaves: &LeafMap,
 ) -> bool {
+    let optional_default = match path {
+        "splash" | "leak_damage" | "leak_x" => {
+            matches!(value, FieldValue::F32(number) if *number == 0.0)
+        }
+        "damage_type" | "armor" => matches!(value, FieldValue::U8(0)),
+        _ => false,
+    };
+    if optional_default {
+        if let Value::Object(map) = target {
+            map.remove(path);
+            return true;
+        }
+        return false;
+    }
     if !matches!(
         path,
         "speed"
@@ -1105,6 +1126,11 @@ fn write_swarm_profile_leaf(
             | "radius"
             | "separation"
             | "sight"
+            | "splash"
+            | "damage_type"
+            | "armor"
+            | "leak_damage"
+            | "leak_x"
     ) {
         return false;
     }
@@ -1494,11 +1520,13 @@ pub(crate) fn parse_world_wrap(value: &Value) -> Result<WorldWrap, String> {
 }
 
 /// `{ "speed": 60, "health": 10, "damage": 1, "reach": 16, "attack_ticks": 10,
-/// "radius": 8, "separation": 16, "sight": 256 }`. All eight fields are
-/// required in the first version: a missing field, a wrong type, a non-finite
-/// number, an `f32` overflow or a value outside its documented range is
-/// malformed and degrades the whole block. Unknown fields stay with the file,
-/// and a future field may be omitted and take its default (field evolution).
+/// "radius": 8, "separation": 16, "sight": 256 }` plus the five optional
+/// combat fields `splash`, `damage_type`, `armor`, `leak_damage`, `leak_x`.
+/// The first eight are required and a missing field, a wrong type, a
+/// non-finite number, an `f32` overflow or a value outside its documented
+/// range is malformed and degrades the whole block; the optional five take
+/// their defaults when omitted, and when present must be valid or degrade the
+/// whole block too. Unknown fields stay with the file.
 pub(crate) fn parse_swarm_profile(value: &Value) -> Result<SwarmProfile, String> {
     let map = value
         .as_object()
@@ -1508,6 +1536,24 @@ pub(crate) fn parse_swarm_profile(value: &Value) -> Result<SwarmProfile, String>
             .get(name)
             .ok_or_else(|| format!("SwarmProfile is missing \"{name}\""))?;
         parse_f32(raw).map_err(|err| format!("SwarmProfile.{name}: {err}"))
+    };
+    let optional_number = |name: &str| -> Result<f32, String> {
+        match map.get(name) {
+            None => Ok(0.0),
+            Some(raw) => parse_f32(raw).map_err(|err| format!("SwarmProfile.{name}: {err}")),
+        }
+    };
+    let optional_code = |name: &str| -> Result<u8, String> {
+        match map.get(name) {
+            None => Ok(0),
+            Some(raw) => {
+                let code = raw
+                    .as_i64()
+                    .ok_or_else(|| format!("SwarmProfile.{name} expects an integer, got {raw}"))?;
+                u8::try_from(code)
+                    .map_err(|_| format!("SwarmProfile.{name} {code} is outside the u8 range"))
+            }
+        }
     };
     let speed = number("speed")?;
     let health = number("health")?;
@@ -1532,6 +1578,11 @@ pub(crate) fn parse_swarm_profile(value: &Value) -> Result<SwarmProfile, String>
         radius: number("radius")?,
         separation: number("separation")?,
         sight: number("sight")?,
+        splash: optional_number("splash")?,
+        damage_type: optional_code("damage_type")?,
+        armor: optional_code("armor")?,
+        leak_damage: optional_number("leak_damage")?,
+        leak_x: optional_number("leak_x")?,
     };
     profile.validate()?;
     Ok(profile)
@@ -1886,6 +1937,7 @@ mod tests {
                 radius: 4.0,
                 separation: 0.0,
                 sight: 512.0,
+                ..SwarmProfile::DEFAULT
             }),
             "unknown fields stay with the file and never degrade the block"
         );
@@ -1931,6 +1983,54 @@ mod tests {
             "a fractional attack count is not an integer"
         );
 
+        let mut combat = base.clone();
+        combat.as_object_mut().expect("object").extend([
+            ("splash".to_owned(), json!(60)),
+            ("damage_type".to_owned(), json!(2)),
+            ("armor".to_owned(), json!(1)),
+            ("leak_damage".to_owned(), json!(1)),
+            ("leak_x".to_owned(), json!(340)),
+        ]);
+        assert_eq!(
+            parse_swarm_profile(&combat),
+            Ok(SwarmProfile {
+                splash: 60.0,
+                damage_type: 2,
+                armor: 1,
+                leak_damage: 1.0,
+                leak_x: 340.0,
+                ..SwarmProfile::DEFAULT
+            }),
+            "the five optional combat keys parse"
+        );
+
+        for field in ["damage_type", "armor"] {
+            for bad in [json!("2"), json!(1.5), json!(1.0), json!(true)] {
+                let mut block = base.clone();
+                block
+                    .as_object_mut()
+                    .expect("object")
+                    .insert(field.to_owned(), bad.clone());
+                assert!(
+                    parse_swarm_profile(&block).is_err(),
+                    "{field} = {bad} must be an integer"
+                );
+            }
+        }
+        for field in ["splash", "leak_damage", "leak_x"] {
+            for bad in [json!("1"), json!(true), json!(1e40)] {
+                let mut block = base.clone();
+                block
+                    .as_object_mut()
+                    .expect("object")
+                    .insert(field.to_owned(), bad.clone());
+                assert!(
+                    parse_swarm_profile(&block).is_err(),
+                    "{field} = {bad} must be a finite number"
+                );
+            }
+        }
+
         for (field, value) in [
             ("speed", json!(-1)),
             ("speed", json!(2001)),
@@ -1948,6 +2048,15 @@ mod tests {
             ("separation", json!(257)),
             ("sight", json!(0)),
             ("sight", json!(1025)),
+            ("splash", json!(-1)),
+            ("splash", json!(129)),
+            ("damage_type", json!(4)),
+            ("damage_type", json!(-1)),
+            ("armor", json!(4)),
+            ("leak_damage", json!(-1)),
+            ("leak_damage", json!(1_000_001)),
+            ("leak_x", json!(-1_000_001)),
+            ("leak_x", json!(1_000_001)),
         ] {
             let mut bad = base.clone();
             bad.as_object_mut()

@@ -279,6 +279,7 @@ mod tests {
             radius: 4.0,
             separation: 8.0,
             sight: 512.0,
+            ..SwarmProfile::DEFAULT
         };
         let member = SwarmMember {
             profile: 41,

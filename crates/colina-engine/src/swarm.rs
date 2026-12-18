@@ -72,6 +72,16 @@ const SWARM_DIRECT_LIMIT: usize = 256;
 const SEPARATION_STEER_CAP: f32 = 0.5;
 /// Score multiplier for candidate targets behind the current heading.
 const BEHIND_TARGET_PENALTY: f32 = 1.5;
+/// Most secondary targets one splash hit settles.
+const MAX_SPLASH_TARGETS: usize = 32;
+/// Damage modifier indexed by `[damage_type][armor]`: bite, pierce, acid and
+/// crush against unarmored, light, heavy and shield.
+const DAMAGE_MODIFIER: [[f32; 4]; 4] = [
+    [1.0, 1.0, 1.0, 1.0],
+    [1.0, 1.0, 1.25, 0.75],
+    [1.0, 1.25, 0.75, 1.0],
+    [1.0, 1.0, 1.0, 1.25],
+];
 
 /// Kind of one [`SwarmEvent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +90,9 @@ pub enum SwarmEventKind {
     Damage,
     /// The killing blow; `amount` is `0`.
     Death,
+    /// One member crossed the leak line; `amount` is the profile's
+    /// `leak_damage`.
+    Leak,
 }
 
 /// One combat event a swarm phase produced for the host's presentation pool.
@@ -179,6 +192,49 @@ pub struct SwarmTeamLive {
     pub team1: u32,
 }
 
+/// Live member counts and remaining health of one tracked profile after the
+/// latest tick.
+///
+/// Display data for the script `engine.swarm.stats(profileId)` reading: never
+/// part of the digest, a save or a play snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwarmProfileLive {
+    /// Live usable members (`hp > 0`) of team 0 after the latest tick.
+    pub live_team0: u32,
+    /// Live usable members (`hp > 0`) of team 1 after the latest tick.
+    pub live_team1: u32,
+    /// Remaining life of team 0 members, summed in canonical row order.
+    pub hp_team0: f64,
+    /// Remaining life of team 1 members, summed in canonical row order.
+    pub hp_team1: f64,
+}
+
+/// Per-profile live readings of the latest tick, keyed by profile serial and
+/// kept in ascending serial order.
+///
+/// Display data for the script `engine.swarm.stats(profileId)` reading: rebuilt
+/// beside [`SwarmTeamLive`] in `update_meters` and never part of the digest, a
+/// save or a play snapshot. A script read binary-searches this table; it never
+/// scans the world or walks members.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct SwarmProfileLives {
+    /// `(profile serial, live reading)` entries in the tick's sorted profile
+    /// table order.
+    entries: Vec<(u64, SwarmProfileLive)>,
+}
+
+impl SwarmProfileLives {
+    /// Reading for one profile serial; all zeros when the profile is absent
+    /// from the latest tick's table.
+    pub fn get(&self, serial: u64) -> SwarmProfileLive {
+        self.entries
+            .binary_search_by_key(&serial, |(key, _)| *key)
+            .ok()
+            .map(|index| self.entries[index].1)
+            .unwrap_or_default()
+    }
+}
+
 /// Sentinel profile slot for rows whose profile serial did not resolve.
 const UNRESOLVED_PROFILE: u32 = u32::MAX;
 
@@ -197,11 +253,16 @@ pub struct SwarmProfileOverrides {
     pub radius: Option<f32>,
     pub separation: Option<f32>,
     pub sight: Option<f32>,
+    pub splash: Option<f32>,
+    pub damage_type: Option<u8>,
+    pub armor: Option<u8>,
+    pub leak_damage: Option<f32>,
+    pub leak_x: Option<f32>,
 }
 
 impl SwarmProfileOverrides {
-    /// Resolve the eight-field profile `base` becomes once these overrides are
-    /// applied.
+    /// Resolve the thirteen-field profile `base` becomes once these overrides
+    /// are applied.
     pub fn apply(&self, base: SwarmProfile) -> SwarmProfile {
         SwarmProfile {
             speed: self.speed.unwrap_or(base.speed),
@@ -212,13 +273,19 @@ impl SwarmProfileOverrides {
             radius: self.radius.unwrap_or(base.radius),
             separation: self.separation.unwrap_or(base.separation),
             sight: self.sight.unwrap_or(base.sight),
+            splash: self.splash.unwrap_or(base.splash),
+            damage_type: self.damage_type.unwrap_or(base.damage_type),
+            armor: self.armor.unwrap_or(base.armor),
+            leak_damage: self.leak_damage.unwrap_or(base.leak_damage),
+            leak_x: self.leak_x.unwrap_or(base.leak_x),
         }
     }
 
     /// Parse the flat JSON object the script binding sends. The shape is
     /// strict external data: malformed JSON, a non-object, an unknown key, a
     /// non-number value or a fractional `attack_ticks` answers an English
-    /// error instead of panicking.
+    /// error instead of panicking. The two codes `damage_type` and `armor`
+    /// accept integer JSON numbers only; range checks happen in `validate`.
     pub fn from_json(json: &str) -> Result<Self, String> {
         let value: serde_json::Value = serde_json::from_str(json)
             .map_err(|error| format!("overrides is not valid JSON: {error}"))?;
@@ -235,6 +302,11 @@ impl SwarmProfileOverrides {
                 "radius" => overrides.radius = Some(json_f32(value, key)?),
                 "separation" => overrides.separation = Some(json_f32(value, key)?),
                 "sight" => overrides.sight = Some(json_f32(value, key)?),
+                "splash" => overrides.splash = Some(json_f32(value, key)?),
+                "leak_damage" => overrides.leak_damage = Some(json_f32(value, key)?),
+                "leak_x" => overrides.leak_x = Some(json_f32(value, key)?),
+                "damage_type" => overrides.damage_type = Some(json_code(value, key)?),
+                "armor" => overrides.armor = Some(json_code(value, key)?),
                 "attack_ticks" => {
                     let number = value
                         .as_number()
@@ -246,6 +318,23 @@ impl SwarmProfileOverrides {
         }
         Ok(overrides)
     }
+}
+
+/// One JSON override code as a `u8`; a non-number is refused as such and a
+/// fractional or out-of-byte integer is refused as not an integer in range.
+fn json_code(value: &serde_json::Value, key: &str) -> Result<u8, String> {
+    let number = value
+        .as_number()
+        .ok_or_else(|| format!("override \"{key}\" must be a number"))?;
+    if let Some(code) = number.as_i64() {
+        return u8::try_from(code)
+            .map_err(|_| format!("SwarmProfile.{key} must be an integer in [0, 3], got {code}"));
+    }
+    if let Some(code) = number.as_u64() {
+        return u8::try_from(code)
+            .map_err(|_| format!("SwarmProfile.{key} must be an integer in [0, 3], got {code}"));
+    }
+    Err(format!("SwarmProfile.{key} must be an integer"))
 }
 
 /// One JSON override field as an `f32`; a non-number is refused as such.
@@ -338,7 +427,7 @@ fn variant_scale(local: Option<&LocalTransform>) -> Vec2 {
     }
 }
 
-/// Whether two resolved profiles agree bit for bit on all eight fields.
+/// Whether two resolved profiles agree bit for bit on all thirteen fields.
 fn profile_bits_eq(a: &SwarmProfile, b: &SwarmProfile) -> bool {
     a.speed.to_bits() == b.speed.to_bits()
         && a.health.to_bits() == b.health.to_bits()
@@ -348,6 +437,11 @@ fn profile_bits_eq(a: &SwarmProfile, b: &SwarmProfile) -> bool {
         && a.radius.to_bits() == b.radius.to_bits()
         && a.separation.to_bits() == b.separation.to_bits()
         && a.sight.to_bits() == b.sight.to_bits()
+        && a.splash.to_bits() == b.splash.to_bits()
+        && a.damage_type == b.damage_type
+        && a.armor == b.armor
+        && a.leak_damage.to_bits() == b.leak_damage.to_bits()
+        && a.leak_x.to_bits() == b.leak_x.to_bits()
 }
 
 /// One live usable member of the current tick, in canonical row order.
@@ -481,13 +575,15 @@ impl FlatGrid {
     }
 }
 
-/// One coarse separation cell: member count and position sum of the
-/// contributing rows accumulated in canonical row order.
+/// One coarse separation cell: member count, position sum and largest
+/// separation radius of the contributing rows accumulated in canonical row
+/// order.
 #[derive(Clone, Copy, Debug, Default)]
 struct DensityCell {
     count: u32,
     sum_x: f32,
     sum_y: f32,
+    max_sep: f32,
 }
 
 /// Dense coarse separation density grid over one tick's bounding box.
@@ -512,6 +608,19 @@ impl DensityGrid {
         self.w = 0;
         self.h = 0;
         self.cells.clear();
+    }
+
+    /// Record one contributing row: saturating count, position sum and largest
+    /// separation radius.
+    #[inline(always)]
+    fn accumulate(&mut self, cell: usize, x: f32, y: f32, separation: f32) {
+        let cell = &mut self.cells[cell];
+        cell.count = cell.count.saturating_add(1);
+        cell.sum_x += x;
+        cell.sum_y += y;
+        if separation > cell.max_sep {
+            cell.max_sep = separation;
+        }
     }
 
     /// Cell contents; the empty cell when `(cx, cy)` lies outside the grid.
@@ -599,9 +708,10 @@ pub struct SwarmScratch {
     separation_neighbors: Vec<(u32, f32, f32)>,
     /// Live usable members in canonical (`OrderSerial`) order for this tick.
     rows: Vec<SwarmRow>,
-    /// `serial -> (SwarmProfile, profile node entity)` table, sorted by serial
-    /// for binary search.
-    profiles: Vec<(u64, SwarmProfile, Entity)>,
+    /// `serial -> (SwarmProfile, profile node entity, tracked)` table, sorted
+    /// by serial for binary search; `tracked` is whether the profile node
+    /// carried a `SwarmTally` when the tick's table was collected.
+    profiles: Vec<(u64, SwarmProfile, Entity, bool)>,
     /// Cached chase cell coordinates per canonical row.
     chase_coords: Vec<(i64, i64)>,
     /// Cached coarse separation cell coordinates per canonical row.
@@ -882,6 +992,36 @@ fn run_phase(
         }
         let profile = profiles[row.profile_slot as usize].1;
         let attacker_profile = profiles[row.profile_slot as usize].2;
+
+        // A leaking row stops where it stands: no chase queries, no attack and
+        // no death tally; the beat end reaps it like any other zero-hp member.
+        if profile.leak_damage > 0.0 && row_leaks(&row, &profile) {
+            if let Some(mut slot) = world.get_mut::<Velocity>(row.entity) {
+                slot.0 = Vec2::ZERO;
+            }
+            rows[i].hp = 0.0;
+            if let Some(mut member) = world.get_mut::<SwarmMember>(row.entity) {
+                member.hp = 0.0;
+            }
+            if let Some(slot) = team_slot(row.team) {
+                if let Some(mut tally) = world.get_mut::<SwarmTally>(attacker_profile) {
+                    tally.leaks[slot] = tally.leaks[slot].saturating_add(1);
+                }
+            }
+            queue_swarm_event(
+                world,
+                SwarmEvent {
+                    kind: SwarmEventKind::Leak,
+                    x: row.x,
+                    y: row.y,
+                    amount: profile.leak_damage,
+                    team: row.team,
+                    profile: row.profile_serial,
+                },
+            );
+            continue;
+        }
+
         let heading = world
             .get::<Velocity>(row.entity)
             .map_or((0.0, 0.0), |velocity| normalize(velocity.0.x, velocity.0.y));
@@ -929,25 +1069,28 @@ fn run_phase(
         };
         candidate_tests = candidate_tests.saturating_add(separation_tests);
 
-        let (chase_x, chase_y) = match best_target {
+        let (chase_x, chase_y, eff_reach) = match best_target {
             Some(index) => {
                 let target = rows[index as usize];
                 let dx = target.x - row.x;
                 let dy = target.y - row.y;
                 let d2 = dx * dx + dy * dy;
-                let reach = profile.reach;
-                if d2 <= reach * reach {
-                    (0.0, 0.0)
+                let eff_reach = effective_reach(profile.reach, row.separation, target.separation);
+                if d2 <= eff_reach * eff_reach {
+                    (0.0, 0.0, eff_reach)
                 } else {
-                    normalize(dx, dy)
+                    let (ux, uy) = normalize(dx, dy);
+                    (ux, uy, eff_reach)
                 }
             }
             None => {
                 let (sum_x, sum_y, count) = enemy_sums(teams, row.team);
                 if count > 0 {
-                    normalize(sum_x / count as f32 - row.x, sum_y / count as f32 - row.y)
+                    let (ux, uy) =
+                        normalize(sum_x / count as f32 - row.x, sum_y / count as f32 - row.y);
+                    (ux, uy, 0.0)
                 } else {
-                    (0.0, 0.0)
+                    (0.0, 0.0, 0.0)
                 }
             }
         };
@@ -976,46 +1119,61 @@ fn run_phase(
         let dx = rows[target_index].x - rows[i].x;
         let dy = rows[target_index].y - rows[i].y;
         let d2 = dx * dx + dy * dy;
-        let reach = profile.reach;
-        if d2 <= reach * reach {
-            rows[target_index].hp -= profile.damage;
-            let victim = rows[target_index];
-            if let Some(mut member) = world.get_mut::<SwarmMember>(victim.entity) {
-                member.hp = victim.hp;
-            }
-            let victim_profile = (victim.profile_slot != UNRESOLVED_PROFILE)
-                .then(|| profiles[victim.profile_slot as usize].2);
-            record_hit_tally(
+        if d2 <= eff_reach * eff_reach {
+            let modifier =
+                damage_modifier(profile.damage_type, row_armor(rows, profiles, target_index));
+            settle_hit(
                 world,
+                rows,
+                profiles,
                 attacker_profile,
                 row.team,
-                profile.damage,
-                &victim,
-                victim_profile,
+                target_index,
+                profile.damage * modifier,
             );
-            queue_swarm_event(
-                world,
-                SwarmEvent {
-                    kind: SwarmEventKind::Damage,
-                    x: victim.x,
-                    y: victim.y,
-                    amount: profile.damage,
-                    team: victim.team,
-                    profile: victim.profile_serial,
-                },
-            );
-            if victim.hp <= 0.0 {
-                queue_swarm_event(
-                    world,
-                    SwarmEvent {
-                        kind: SwarmEventKind::Death,
-                        x: victim.x,
-                        y: victim.y,
-                        amount: 0.0,
-                        team: victim.team,
-                        profile: victim.profile_serial,
-                    },
+            if profile.splash > 0.0 {
+                let splash = profile.splash;
+                let query = if direct {
+                    SplashQuery::Direct
+                } else if use_flat {
+                    SplashQuery::Flat(chase.as_slice())
+                } else {
+                    SplashQuery::Hash(chase_fallback.as_slice())
+                };
+                let center = if direct {
+                    (0, 0)
+                } else {
+                    chase_coords[target_index]
+                };
+                let candidates = collect_splash_targets(
+                    query,
+                    rows.as_slice(),
+                    row.team,
+                    rows[target_index].team,
+                    target_index,
+                    center,
+                    splash,
                 );
+                for j in 0..candidates.len {
+                    let (index, distance2) = candidates.entries[j];
+                    let index = index as usize;
+                    let distance = libm::sqrtf(distance2);
+                    let modifier =
+                        damage_modifier(profile.damage_type, row_armor(rows, profiles, index));
+                    let damage = splash_damage(profile.damage, distance, splash, modifier);
+                    if damage <= 0.0 {
+                        continue;
+                    }
+                    settle_hit(
+                        world,
+                        rows,
+                        profiles,
+                        attacker_profile,
+                        row.team,
+                        index,
+                        damage,
+                    );
+                }
             }
             // `attack_ticks` is validated in `1..=65535`, so the reload fits u16.
             let cooldown = u16::try_from(profile.attack_ticks - 1).unwrap_or(0);
@@ -1026,6 +1184,279 @@ fn run_phase(
         }
     }
     candidate_tests
+}
+
+/// Whether `row` has crossed `profile`'s leak line in its team's attack
+/// direction: team 1 moves toward negative x and team 0 toward positive x.
+fn row_leaks(row: &SwarmRow, profile: &SwarmProfile) -> bool {
+    match row.team {
+        0 => row.x >= profile.leak_x,
+        1 => row.x <= profile.leak_x,
+        _ => false,
+    }
+}
+
+/// Pair distance from two separation radii: the larger radius applies to both
+/// members of the pair.
+fn pair_separation(self_separation: f32, neighbor_separation: f32) -> f32 {
+    self_separation.max(neighbor_separation)
+}
+
+/// Effective reach of an attack: the larger of the profile reach and the pair
+/// separation distance, shared by the stop-chase and attack checks.
+fn effective_reach(reach: f32, self_separation: f32, target_separation: f32) -> f32 {
+    reach.max(pair_separation(self_separation, target_separation))
+}
+
+/// One damage-type row against one armor column; the validated tables make
+/// every index exist, and an out-of-range code falls back to the neutral
+/// modifier.
+fn damage_modifier(damage_type: u8, armor: u8) -> f32 {
+    DAMAGE_MODIFIER
+        .get(usize::from(damage_type))
+        .and_then(|row| row.get(usize::from(armor)))
+        .copied()
+        .unwrap_or(1.0)
+}
+
+/// Armor code of the row at `index`: an unresolved profile counts as
+/// unarmored.
+fn row_armor(
+    rows: &[SwarmRow],
+    profiles: &[(u64, SwarmProfile, Entity, bool)],
+    index: usize,
+) -> u8 {
+    let slot = rows[index].profile_slot;
+    if slot == UNRESOLVED_PROFILE {
+        0
+    } else {
+        profiles.get(slot as usize).map_or(0, |entry| entry.1.armor)
+    }
+}
+
+/// Splash damage at `distance` from the main target: linear falloff to half
+/// the main-target damage at the splash edge, scaled by the armor modifier.
+fn splash_damage(damage: f32, distance: f32, splash: f32, modifier: f32) -> f32 {
+    damage * (1.0 - 0.5 * distance / splash) * modifier
+}
+
+/// Candidate query path for one splash hit.
+enum SplashQuery<'a> {
+    Direct,
+    Flat(&'a [(u8, FlatGrid)]),
+    Hash(&'a [(u8, CellMap<BucketEntry>)]),
+}
+
+/// Bounded buffer of the nearest splash candidates: at most
+/// `MAX_SPLASH_TARGETS` `(row index, squared distance)` pairs kept in
+/// ascending `(d2, row index)` order without sorting every candidate.
+struct SplashBuffer {
+    entries: [(u32, f32); MAX_SPLASH_TARGETS],
+    len: usize,
+}
+
+impl SplashBuffer {
+    fn new() -> Self {
+        Self {
+            entries: [(0, 0.0); MAX_SPLASH_TARGETS],
+            len: 0,
+        }
+    }
+
+    /// Keep the offered candidate when it ranks among the nearest
+    /// `MAX_SPLASH_TARGETS` by `(d2, row index)`.
+    fn offer(&mut self, row: u32, d2: f32) {
+        if self.len == MAX_SPLASH_TARGETS {
+            let (worst_row, worst_d2) = self.entries[MAX_SPLASH_TARGETS - 1];
+            if d2 > worst_d2 || (d2 == worst_d2 && row >= worst_row) {
+                return;
+            }
+        }
+        let mut insert = self.len;
+        for (index, &(kept_row, kept_d2)) in self.entries[..self.len].iter().enumerate() {
+            if d2 < kept_d2 || (d2 == kept_d2 && row < kept_row) {
+                insert = index;
+                break;
+            }
+        }
+        let end = if self.len == MAX_SPLASH_TARGETS {
+            MAX_SPLASH_TARGETS
+        } else {
+            self.len + 1
+        };
+        if insert >= end {
+            return;
+        }
+        let mut slot = end - 1;
+        while slot > insert {
+            self.entries[slot] = self.entries[slot - 1];
+            slot -= 1;
+        }
+        self.entries[insert] = (row, d2);
+        self.len = end;
+    }
+}
+
+/// Offer one row index to the splash buffer when it is a live enemy other than
+/// the main target and lies strictly inside the splash radius.
+fn consider_splash_candidate(
+    buffer: &mut SplashBuffer,
+    rows: &[SwarmRow],
+    attacker_team: u8,
+    main_target: usize,
+    center: (f32, f32),
+    splash2: f32,
+    index: u32,
+) {
+    let candidate_index = index as usize;
+    if candidate_index == main_target || candidate_index >= rows.len() {
+        return;
+    }
+    let candidate = &rows[candidate_index];
+    if candidate.team == attacker_team || candidate.hp <= 0.0 {
+        return;
+    }
+    let dx = candidate.x - center.0;
+    let dy = candidate.y - center.1;
+    let d2 = dx * dx + dy * dy;
+    if d2 < splash2 {
+        buffer.offer(index, d2);
+    }
+}
+
+/// Collect the nearest splash candidates around `main_target`: the direct
+/// path scans every row, while the flat and hash fallback paths scan the
+/// `(2n + 1)^2` cells of the victim team's chase grid around the main target's
+/// cell, `n = ceil(splash / SWARM_CELL)`.
+fn collect_splash_targets(
+    query: SplashQuery<'_>,
+    rows: &[SwarmRow],
+    attacker_team: u8,
+    victim_team: u8,
+    main_target: usize,
+    center: (i64, i64),
+    splash: f32,
+) -> SplashBuffer {
+    let splash2 = splash * splash;
+    let center_position = (rows[main_target].x, rows[main_target].y);
+    let mut buffer = SplashBuffer::new();
+    match query {
+        SplashQuery::Direct => {
+            for index in 0..rows.len() {
+                consider_splash_candidate(
+                    &mut buffer,
+                    rows,
+                    attacker_team,
+                    main_target,
+                    center_position,
+                    splash2,
+                    index as u32,
+                );
+            }
+        }
+        SplashQuery::Flat(chase) => {
+            let Some((_, grid)) = chase.iter().find(|(team, _)| *team == victim_team) else {
+                return buffer;
+            };
+            let n = cell_radius(splash);
+            for dy in -n..=n {
+                for dx in -n..=n {
+                    let cx = center.0 + dx;
+                    let cy = center.1 + dy;
+                    for entry in grid.cell_entries(cx, cy) {
+                        consider_splash_candidate(
+                            &mut buffer,
+                            rows,
+                            attacker_team,
+                            main_target,
+                            center_position,
+                            splash2,
+                            entry.row,
+                        );
+                    }
+                }
+            }
+        }
+        SplashQuery::Hash(chase) => {
+            let Some((_, table)) = chase.iter().find(|(team, _)| *team == victim_team) else {
+                return buffer;
+            };
+            let n = cell_radius(splash);
+            for dy in -n..=n {
+                for dx in -n..=n {
+                    let cx = center.0 + dx;
+                    let cy = center.1 + dy;
+                    if let Some(bucket) = table.get(&(cx, cy)) {
+                        for entry in bucket {
+                            consider_splash_candidate(
+                                &mut buffer,
+                                rows,
+                                attacker_team,
+                                main_target,
+                                center_position,
+                                splash2,
+                                entry.row,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    buffer
+}
+
+/// Settle one hit on `victim_index`: subtract the damage from the row and the
+/// component, fold the actual damage and any kill or death into the tallies,
+/// and queue the `Damage` event plus a `Death` event on a lethal hit.
+fn settle_hit(
+    world: &mut World,
+    rows: &mut [SwarmRow],
+    profiles: &[(u64, SwarmProfile, Entity, bool)],
+    attacker_profile: Entity,
+    attacker_team: u8,
+    victim_index: usize,
+    damage: f32,
+) {
+    rows[victim_index].hp -= damage;
+    let victim = rows[victim_index];
+    if let Some(mut member) = world.get_mut::<SwarmMember>(victim.entity) {
+        member.hp = victim.hp;
+    }
+    let victim_profile = (victim.profile_slot != UNRESOLVED_PROFILE)
+        .then(|| profiles[victim.profile_slot as usize].2);
+    record_hit_tally(
+        world,
+        attacker_profile,
+        attacker_team,
+        damage,
+        &victim,
+        victim_profile,
+    );
+    queue_swarm_event(
+        world,
+        SwarmEvent {
+            kind: SwarmEventKind::Damage,
+            x: victim.x,
+            y: victim.y,
+            amount: damage,
+            team: victim.team,
+            profile: victim.profile_serial,
+        },
+    );
+    if victim.hp <= 0.0 {
+        queue_swarm_event(
+            world,
+            SwarmEvent {
+                kind: SwarmEventKind::Death,
+                x: victim.x,
+                y: victim.y,
+                amount: 0.0,
+                team: victim.team,
+                profile: victim.profile_serial,
+            },
+        );
+    }
 }
 
 /// Team index into a [`SwarmTally`] array for the two game teams; other team
@@ -1099,16 +1530,49 @@ fn update_meters(
     let mut team0 = 0u32;
     let mut team1 = 0u32;
     let mut unresolved = snapshot.unusable_unresolved;
-    for row in scratch.rows.iter() {
-        if row.hp > 0.0 {
-            live = live.saturating_add(1);
-            match row.team {
-                0 => team0 = team0.saturating_add(1),
-                1 => team1 = team1.saturating_add(1),
-                _ => {}
-            }
-            if row.profile_slot == UNRESOLVED_PROFILE {
-                unresolved = unresolved.saturating_add(1);
+    {
+        let mut profile_lives = world.get_resource_mut::<SwarmProfileLives>();
+        if let Some(lives) = profile_lives.as_mut() {
+            lives.entries.clear();
+            lives.entries.extend(
+                scratch
+                    .profiles
+                    .iter()
+                    .map(|(serial, _, _, _)| (*serial, SwarmProfileLive::default())),
+            );
+        }
+        for row in scratch.rows.iter() {
+            if row.hp > 0.0 {
+                live = live.saturating_add(1);
+                match row.team {
+                    0 => team0 = team0.saturating_add(1),
+                    1 => team1 = team1.saturating_add(1),
+                    _ => {}
+                }
+                if row.profile_slot == UNRESOLVED_PROFILE {
+                    unresolved = unresolved.saturating_add(1);
+                } else if let Some(lives) = profile_lives.as_mut() {
+                    let slot = row.profile_slot as usize;
+                    let tracked = scratch
+                        .profiles
+                        .get(slot)
+                        .is_some_and(|(_, _, _, tracked)| *tracked);
+                    if tracked {
+                        if let Some((_, reading)) = lives.entries.get_mut(slot) {
+                            match row.team {
+                                0 => {
+                                    reading.live_team0 = reading.live_team0.saturating_add(1);
+                                    reading.hp_team0 += f64::from(row.hp);
+                                }
+                                1 => {
+                                    reading.live_team1 = reading.live_team1.saturating_add(1);
+                                    reading.hp_team1 += f64::from(row.hp);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1582,23 +2046,25 @@ impl EngineWorld {
     }
 }
 
-/// Fill `profiles` with every validated `OrderSerial -> SwarmProfile` entry,
-/// sorted by serial for binary search. Invalid profiles never enter the table.
-fn collect_profiles(world: &World, profiles: &mut Vec<(u64, SwarmProfile, Entity)>) {
+/// Fill `profiles` with every validated `OrderSerial -> SwarmProfile` entry
+/// plus whether the node carries a `SwarmTally`, sorted by serial for binary
+/// search. Invalid profiles never enter the table.
+fn collect_profiles(world: &World, profiles: &mut Vec<(u64, SwarmProfile, Entity, bool)>) {
     if let Some(query) = QueryState::<(Entity, &OrderSerial, &SwarmProfile)>::try_new(world) {
         for (entity, serial, profile) in query.iter_manual(world) {
             if profile.validate().is_ok() {
-                profiles.push((serial.0, *profile, entity));
+                let tracked = world.get::<SwarmTally>(entity).is_some();
+                profiles.push((serial.0, *profile, entity, tracked));
             }
         }
     }
-    profiles.sort_unstable_by_key(|(serial, _, _)| *serial);
+    profiles.sort_unstable_by_key(|(serial, _, _, _)| *serial);
 }
 
 /// Resolve one profile serial to its slot in the sorted per-tick table.
-fn profile_of(profiles: &[(u64, SwarmProfile, Entity)], serial: u64) -> Option<u32> {
+fn profile_of(profiles: &[(u64, SwarmProfile, Entity, bool)], serial: u64) -> Option<u32> {
     profiles
-        .binary_search_by_key(&serial, |(key, _, _)| *key)
+        .binary_search_by_key(&serial, |(key, _, _, _)| *key)
         .ok()
         .map(|index| index as u32)
 }
@@ -1913,11 +2379,9 @@ fn build_grids(
             let sy = separation_coord(row.y, coarse_edge);
             separation_coords.push((sx, sy));
             if separation_active(row) {
-                let cell = &mut separation.cells
-                    [(sy - separation.y0) as usize * separation.w + (sx - separation.x0) as usize];
-                cell.count = cell.count.saturating_add(1);
-                cell.sum_x += row.x;
-                cell.sum_y += row.y;
+                let cell =
+                    (sy - separation.y0) as usize * separation.w + (sx - separation.x0) as usize;
+                separation.accumulate(cell, row.x, row.y, row.separation);
             }
         }
     }
@@ -2332,18 +2796,18 @@ fn sort_neighbors(neighbors: &mut [(u32, f32, f32)]) {
 /// Coarse separation query for one row: walks the 3 x 3 cells around the
 /// row's cell in fixed row-major order (`dy` then `dx` from `-1` to `1`). The
 /// own cell first drops the row itself (`count - 1`, position sum minus the
-/// row's position); empty and self-only cells are skipped. Each remaining cell
-/// pushes away from its centroid by
-/// `unit * ((separation - dist) / separation)` for `0 < dist < separation`,
-/// skipping a coincident centroid. Returns the push and the number of
-/// non-empty cells whose centroid distance was examined.
+/// row's position, keeping `max_sep`); empty and self-only cells are skipped.
+/// Each remaining cell uses the pair radius `max(row.separation,
+/// cell.max_sep)` and pushes away from the cell centroid by
+/// `unit * ((radius - dist) / radius)` for `0 < dist < radius`, skipping a
+/// coincident centroid. Returns the push and the number of non-empty cells
+/// whose centroid distance was examined.
 fn separation_push_coarse(
     separation: &DensityGrid,
     row: &SwarmRow,
     center: (i64, i64),
 ) -> ((f32, f32), u64) {
-    let radius = row.separation;
-    if radius <= 0.0 {
+    if row.separation <= 0.0 {
         return ((0.0, 0.0), 0);
     }
     let mut push_x = 0.0f32;
@@ -2361,6 +2825,7 @@ fn separation_push_coarse(
                 continue;
             }
             tests += 1;
+            let radius = pair_separation(row.separation, cell.max_sep);
             let centroid_x = cell.sum_x / cell.count as f32;
             let centroid_y = cell.sum_y / cell.count as f32;
             let offset_x = row.x - centroid_x;
@@ -2382,8 +2847,9 @@ fn separation_push_coarse(
 }
 
 /// Sum the separation pushes of the row at `index` against every other row on
-/// the direct path, in canonical row order. Returns the push and the number of
-/// squared distances computed; a zero radius scans nothing.
+/// the direct path, in canonical row order; each pair uses the larger of the
+/// two separation radii. Returns the push and the number of squared distances
+/// computed; a zero radius scans nothing.
 fn direct_separation_push(
     rows: &[SwarmRow],
     index: usize,
@@ -2405,10 +2871,11 @@ fn direct_separation_push(
             row.x,
             row.y,
             row.serial,
+            separation,
             neighbor.x,
             neighbor.y,
             neighbor.serial,
-            separation,
+            neighbor.separation,
         );
         push_x += px;
         push_y += py;
@@ -2448,16 +2915,18 @@ fn separation_push_for_row(
                     let offset_x = row.x - entry.x;
                     let offset_y = row.y - entry.y;
                     let d2 = offset_x * offset_x + offset_y * offset_y;
-                    if d2 == 0.0 || (d2 > 0.0 && d2 < separation_radius * separation_radius) {
-                        let neighbor = rows[entry.row as usize];
+                    let neighbor = rows[entry.row as usize];
+                    let radius = pair_separation(separation_radius, neighbor.separation);
+                    if d2 == 0.0 || (d2 > 0.0 && d2 < radius * radius) {
                         let (px, py) = separation_push(
                             row.x,
                             row.y,
                             row.serial,
+                            separation_radius,
                             entry.x,
                             entry.y,
                             neighbor.serial,
-                            separation_radius,
+                            neighbor.separation,
                         );
                         if px != 0.0 || py != 0.0 {
                             neighbors.push((entry.row, px, py));
@@ -2531,20 +3000,24 @@ fn normalize(x: f32, y: f32) -> (f32, f32) {
     }
 }
 
-/// Separation push from one neighbour onto the row at `(self_x, self_y)`:
+/// Separation push from one neighbour onto the row at `(self_x, self_y)`
+/// using the pair distance `max(self_separation, neighbor_separation)`:
 /// `(self - neighbor) / dist * ((separation - dist) / separation)` for
 /// `0 < dist < separation`. Coincident positions push apart along x by
-/// `OrderSerial` (the larger serial goes to `+x`); `separation == 0` disables
+/// `OrderSerial` (the larger serial goes to `+x`); both radii zero disables
 /// separation entirely.
+#[allow(clippy::too_many_arguments)]
 fn separation_push(
     self_x: f32,
     self_y: f32,
     self_serial: u64,
+    self_separation: f32,
     neighbor_x: f32,
     neighbor_y: f32,
     neighbor_serial: u64,
-    separation: f32,
+    neighbor_separation: f32,
 ) -> (f32, f32) {
+    let separation = pair_separation(self_separation, neighbor_separation);
     if separation <= 0.0 {
         return (0.0, 0.0);
     }
@@ -2847,39 +3320,49 @@ mod tests {
     #[test]
     fn separation_push_handles_edges_and_serial_coincidence() {
         assert_eq!(
-            separation_push(0.0, 0.0, 1, 10.0, 0.0, 2, 0.0),
+            separation_push(0.0, 0.0, 1, 0.0, 10.0, 0.0, 2, 0.0),
             (0.0, 0.0),
             "zero separation disables separation"
         );
         // dist 10, separation 16 -> weight (16 - 10) / 16 = 0.375.
         assert_eq!(
-            separation_push(0.0, 0.0, 1, 10.0, 0.0, 2, 16.0),
+            separation_push(0.0, 0.0, 1, 16.0, 10.0, 0.0, 2, 16.0),
             (-0.375, 0.0)
         );
         assert_eq!(
-            separation_push(0.0, 0.0, 1, 10.0, 0.0, 2, 10.0),
+            separation_push(0.0, 0.0, 1, 0.0, 10.0, 0.0, 2, 16.0),
+            (-0.375, 0.0),
+            "the pair takes the larger separation radius"
+        );
+        assert_eq!(
+            separation_push(0.0, 0.0, 1, 16.0, 10.0, 0.0, 2, 0.0),
+            (-0.375, 0.0),
+            "the pair takes the larger separation radius on either side"
+        );
+        assert_eq!(
+            separation_push(0.0, 0.0, 1, 10.0, 10.0, 0.0, 2, 10.0),
             (0.0, 0.0),
             "dist equal to separation pushes nothing"
         );
         assert_eq!(
-            separation_push(0.0, 0.0, 1, 11.0, 0.0, 2, 10.0),
+            separation_push(0.0, 0.0, 1, 10.0, 11.0, 0.0, 2, 10.0),
             (0.0, 0.0),
             "beyond separation pushes nothing"
         );
         // Coincident positions: the smaller serial is pushed to -x, the larger
         // to +x, independent of neighbour visit order.
         assert_eq!(
-            separation_push(5.0, 5.0, 10, 5.0, 5.0, 11, 16.0),
+            separation_push(5.0, 5.0, 10, 16.0, 5.0, 5.0, 11, 16.0),
             (-1.0, 0.0)
         );
         assert_eq!(
-            separation_push(5.0, 5.0, 11, 5.0, 5.0, 10, 16.0),
+            separation_push(5.0, 5.0, 11, 16.0, 5.0, 5.0, 10, 16.0),
             (1.0, 0.0)
         );
         let dist = libm::sqrtf(25.0);
         let weight = (10.0 - dist) / 10.0;
         assert_eq!(
-            separation_push(0.0, 0.0, 1, 3.0, 4.0, 2, 10.0),
+            separation_push(0.0, 0.0, 1, 10.0, 3.0, 4.0, 2, 10.0),
             ((-3.0 / dist) * weight, (-4.0 / dist) * weight)
         );
     }
@@ -3097,8 +3580,8 @@ mod tests {
         assert_eq!(target_tests, 1, "only the live enemy row is tested");
         let ((push_x, push_y), push_tests) = direct_separation_push(&rows, 0, &rows[0], 32.0);
         assert_eq!(push_tests, 2, "separation tests every other row");
-        let (dead_x, dead_y) = separation_push(0.0, 0.0, 1, 10.0, 0.0, 2, 32.0);
-        let (live_x, live_y) = separation_push(0.0, 0.0, 1, 0.0, 10.0, 3, 32.0);
+        let (dead_x, dead_y) = separation_push(0.0, 0.0, 1, 32.0, 10.0, 0.0, 2, 32.0);
+        let (live_x, live_y) = separation_push(0.0, 0.0, 1, 32.0, 0.0, 10.0, 3, 32.0);
         assert_eq!(push_x.to_bits(), (dead_x + live_x).to_bits());
         assert_eq!(push_y.to_bits(), (dead_y + live_y).to_bits());
     }
@@ -3306,21 +3789,24 @@ mod tests {
             }
             let mut brute_x = 0.0f32;
             let mut brute_y = 0.0f32;
-            for (j, neighbor) in rows.iter().enumerate() {
-                if j == i {
-                    continue;
+            if profile.separation > 0.0 {
+                for (j, neighbor) in rows.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    let (px, py) = separation_push(
+                        row.x,
+                        row.y,
+                        row.serial,
+                        profile.separation,
+                        neighbor.x,
+                        neighbor.y,
+                        neighbor.serial,
+                        neighbor.separation,
+                    );
+                    brute_x += px;
+                    brute_y += py;
                 }
-                let (px, py) = separation_push(
-                    row.x,
-                    row.y,
-                    row.serial,
-                    neighbor.x,
-                    neighbor.y,
-                    neighbor.serial,
-                    profile.separation,
-                );
-                brute_x += px;
-                brute_y += py;
             }
             assert_eq!(target, brute_target, "row {i} target");
             assert_eq!(hash_target, brute_target, "row {i} fallback target");
@@ -3451,10 +3937,11 @@ mod tests {
                 rows[0].x,
                 rows[0].y,
                 rows[0].serial,
+                16.0,
                 neighbor.x,
                 neighbor.y,
                 neighbor.serial,
-                16.0,
+                neighbor.separation,
             );
             assert!(
                 px != 0.0 || py != 0.0,
@@ -3649,6 +4136,11 @@ mod tests {
         );
         assert_eq!(cell.sum_x.to_bits(), 34.0f32.to_bits());
         assert_eq!(cell.sum_y.to_bits(), 12.0f32.to_bits());
+        assert_eq!(
+            cell.max_sep.to_bits(),
+            20.0f32.to_bits(),
+            "the cell remembers its largest separation radius"
+        );
         let mut neighbors = Vec::new();
         for i in 0..rows.len() {
             let row = rows[i];
@@ -3674,10 +4166,11 @@ mod tests {
                     row.x,
                     row.y,
                     row.serial,
+                    row.separation,
                     neighbor.x,
                     neighbor.y,
                     neighbor.serial,
-                    row.separation,
+                    neighbor.separation,
                 );
                 expected_x += px;
                 expected_y += py;
@@ -3874,10 +4367,11 @@ mod tests {
             rows[1].x,
             rows[1].y,
             rows[1].serial,
+            1.0e-25,
             rows[0].x,
             rows[0].y,
             rows[0].serial,
-            1.0e-25,
+            rows[0].separation,
         );
         let ((hash_push_x, hash_push_y), _) = separation_push_for_row(
             &rows,
@@ -3994,21 +4488,24 @@ mod tests {
             }
             let mut brute_x = 0.0f32;
             let mut brute_y = 0.0f32;
-            for (j, neighbor) in rows.iter().enumerate() {
-                if j == i {
-                    continue;
+            if profile.separation > 0.0 {
+                for (j, neighbor) in rows.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    let (px, py) = separation_push(
+                        row.x,
+                        row.y,
+                        row.serial,
+                        profile.separation,
+                        neighbor.x,
+                        neighbor.y,
+                        neighbor.serial,
+                        neighbor.separation,
+                    );
+                    brute_x += px;
+                    brute_y += py;
                 }
-                let (px, py) = separation_push(
-                    row.x,
-                    row.y,
-                    row.serial,
-                    neighbor.x,
-                    neighbor.y,
-                    neighbor.serial,
-                    profile.separation,
-                );
-                brute_x += px;
-                brute_y += py;
             }
             assert_eq!(target, brute_target, "row {i} target");
             assert_eq!(push_x.to_bits(), brute_x.to_bits(), "row {i} push_x");
@@ -4061,10 +4558,11 @@ mod tests {
             row.x,
             row.y,
             row.serial,
+            16.0,
             rows[1].x,
             rows[1].y,
             rows[1].serial,
-            16.0,
+            rows[1].separation,
         );
         assert_eq!(push_x.to_bits(), expected_x.to_bits());
         assert_eq!(push_y.to_bits(), expected_y.to_bits());
@@ -4700,6 +5198,275 @@ mod tests {
                 candidate_tests: 0,
                 dropped: 0,
             }
+        );
+    }
+
+    #[test]
+    fn damage_modifier_table_covers_every_type_and_armor() {
+        let expected = [
+            [1.0f32, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.25, 0.75],
+            [1.0, 1.25, 0.75, 1.0],
+            [1.0, 1.0, 1.0, 1.25],
+        ];
+        for (damage_type, row) in expected.iter().enumerate() {
+            for (armor, value) in row.iter().enumerate() {
+                assert_eq!(
+                    damage_modifier(damage_type as u8, armor as u8).to_bits(),
+                    value.to_bits(),
+                    "damage type {damage_type} against armor {armor}"
+                );
+            }
+        }
+        assert_eq!(
+            damage_modifier(7, 0).to_bits(),
+            1.0f32.to_bits(),
+            "an out-of-range code falls back to the neutral modifier"
+        );
+        assert_eq!(damage_modifier(0, 9).to_bits(), 1.0f32.to_bits());
+    }
+
+    #[test]
+    fn splash_damage_falls_off_linearly_to_half_at_the_edge() {
+        assert_eq!(
+            splash_damage(10.0, 0.0, 64.0, 1.0).to_bits(),
+            10.0f32.to_bits()
+        );
+        assert_eq!(
+            splash_damage(10.0, 32.0, 64.0, 1.0).to_bits(),
+            7.5f32.to_bits()
+        );
+        assert_eq!(
+            splash_damage(10.0, 64.0, 64.0, 1.0).to_bits(),
+            5.0f32.to_bits()
+        );
+        let scaled = splash_damage(8.0, 16.0, 64.0, 1.25);
+        let expected = 8.0f32 * (1.0 - 0.5 * 16.0 / 64.0) * 1.25;
+        assert_eq!(scaled.to_bits(), expected.to_bits());
+    }
+
+    #[test]
+    fn splash_buffer_keeps_nearest_thirty_two_and_breaks_ties_by_row() {
+        let mut buffer = SplashBuffer::new();
+        for index in (0..40u32).rev() {
+            buffer.offer(index, index as f32);
+        }
+        assert_eq!(buffer.len, MAX_SPLASH_TARGETS);
+        for (slot, &(row, d2)) in buffer.entries[..buffer.len].iter().enumerate() {
+            assert_eq!((row, d2), (slot as u32, slot as f32), "slot {slot}");
+        }
+        let mut ties = SplashBuffer::new();
+        for index in [9u32, 2, 7, 0, 5] {
+            ties.offer(index, 16.0);
+        }
+        let order: Vec<u32> = ties.entries[..ties.len]
+            .iter()
+            .map(|&(row, _)| row)
+            .collect();
+        assert_eq!(order, vec![0, 2, 5, 7, 9]);
+        let mut full = SplashBuffer::new();
+        for index in 10..42u32 {
+            full.offer(index, 8.0);
+        }
+        full.offer(3, 8.0);
+        full.offer(99, 8.0);
+        let kept: Vec<u32> = full.entries[..full.len]
+            .iter()
+            .map(|&(row, _)| row)
+            .collect();
+        assert_eq!(kept.len(), MAX_SPLASH_TARGETS);
+        assert_eq!(kept[0], 3);
+        assert_eq!(kept[MAX_SPLASH_TARGETS - 1], 40);
+        assert!(!kept.contains(&41));
+        assert!(!kept.contains(&99));
+    }
+
+    #[test]
+    fn splash_candidates_follow_cap_ties_and_all_three_paths() {
+        let profile = Some(test_profile(256.0, 0.0));
+        let mut rows = Vec::new();
+        rows.push(test_row(1, 1, 0.0, 0.0, profile));
+        rows.push(test_row(2, 1, 0.0, 0.0, profile));
+        rows[1].hp = 0.0;
+        for serial in 3..=42u64 {
+            rows.push(test_row(serial, 1, 0.0, 0.0, profile));
+        }
+        rows.push(test_row(43, 1, 64.0, 0.0, profile));
+        rows.push(test_row(44, 0, 0.0, 0.0, profile));
+        let (scratch, _) = build_scratch(&mut rows);
+        let center = scratch.chase_coords[0];
+        let splash = 64.0f32;
+        let direct = collect_splash_targets(SplashQuery::Direct, &rows, 0, 1, 0, center, splash);
+        let flat = collect_splash_targets(
+            SplashQuery::Flat(&scratch.chase),
+            &rows,
+            0,
+            1,
+            0,
+            center,
+            splash,
+        );
+        let hash = collect_splash_targets(
+            SplashQuery::Hash(&scratch.chase_fallback),
+            &rows,
+            0,
+            1,
+            0,
+            center,
+            splash,
+        );
+        let expected: Vec<(u32, f32)> = (2..=33u32).map(|index| (index, 0.0)).collect();
+        assert_eq!(direct.len, MAX_SPLASH_TARGETS);
+        assert_eq!(direct.entries[..direct.len].to_vec(), expected);
+        assert_eq!(flat.entries[..flat.len].to_vec(), expected);
+        assert_eq!(hash.entries[..hash.len].to_vec(), expected);
+    }
+
+    #[test]
+    fn splash_candidates_match_brute_force_on_a_crowded_field() {
+        let profile_cycle = [
+            test_profile(148.0, 16.0),
+            test_profile(256.0, 20.0),
+            test_profile(73.0, 0.0),
+        ];
+        let mut state = 0x2468_ace0u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let mut rows = Vec::with_capacity(600);
+        for i in 0..600u64 {
+            let serial = (i * 7919) % 1000;
+            let team = (i % 2) as u8;
+            let x = (next() % 1600) as f32 * 0.5 - 400.0;
+            let y = (next() % 1600) as f32 * 0.5 - 400.0;
+            let profile = if i % 37 == 0 {
+                None
+            } else {
+                Some(profile_cycle[(i % 3) as usize])
+            };
+            let mut row = test_row(serial, team, x, y, profile);
+            if i % 11 == 0 {
+                row.hp = 0.0;
+            }
+            rows.push(row);
+        }
+        rows.sort_unstable_by_key(|row| row.serial);
+        let (scratch, _) = build_scratch(&mut rows);
+        assert!(rows.len() > SWARM_DIRECT_LIMIT);
+        let mut checks = 0u32;
+        for main_target in (0..rows.len()).step_by(37) {
+            let victim_team = rows[main_target].team;
+            let attacker_team = 1 - victim_team;
+            let center = scratch.chase_coords[main_target];
+            for splash in [17.0f32, 64.0, 128.0] {
+                let center_x = rows[main_target].x;
+                let center_y = rows[main_target].y;
+                let splash2 = splash * splash;
+                let mut expected: Vec<(u32, f32)> = Vec::new();
+                for (index, candidate) in rows.iter().enumerate() {
+                    if index == main_target
+                        || candidate.team == attacker_team
+                        || candidate.hp <= 0.0
+                    {
+                        continue;
+                    }
+                    let dx = candidate.x - center_x;
+                    let dy = candidate.y - center_y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < splash2 {
+                        expected.push((index as u32, d2));
+                    }
+                }
+                expected.sort_unstable_by(|a, b| {
+                    a.1.partial_cmp(&b.1)
+                        .expect("finite distances")
+                        .then(a.0.cmp(&b.0))
+                });
+                expected.truncate(MAX_SPLASH_TARGETS);
+                let direct = collect_splash_targets(
+                    SplashQuery::Direct,
+                    &rows,
+                    attacker_team,
+                    victim_team,
+                    main_target,
+                    center,
+                    splash,
+                );
+                let flat = collect_splash_targets(
+                    SplashQuery::Flat(&scratch.chase),
+                    &rows,
+                    attacker_team,
+                    victim_team,
+                    main_target,
+                    center,
+                    splash,
+                );
+                let hash = collect_splash_targets(
+                    SplashQuery::Hash(&scratch.chase_fallback),
+                    &rows,
+                    attacker_team,
+                    victim_team,
+                    main_target,
+                    center,
+                    splash,
+                );
+                assert_eq!(
+                    direct.entries[..direct.len].to_vec(),
+                    expected,
+                    "row {main_target} splash {splash} direct"
+                );
+                assert_eq!(
+                    flat.entries[..flat.len].to_vec(),
+                    expected,
+                    "row {main_target} splash {splash} flat"
+                );
+                assert_eq!(
+                    hash.entries[..hash.len].to_vec(),
+                    expected,
+                    "row {main_target} splash {splash} hash"
+                );
+                checks += 1;
+            }
+        }
+        assert!(checks > 0);
+    }
+
+    #[test]
+    fn coarse_separation_uses_cell_max_sep_for_the_pair_radius() {
+        let sep16 = Some(test_profile(200.0, 16.0));
+        let sep20 = Some(test_profile(200.0, 20.0));
+        for (self_profile, neighbor_profile, label) in [
+            (sep16, sep20, "small row against a larger cell"),
+            (sep20, sep16, "large row keeps its cell max_sep"),
+        ] {
+            let mut rows = vec![
+                test_row(1, 0, 0.0, 0.0, self_profile),
+                test_row(2, 1, 10.0, 0.0, neighbor_profile),
+            ];
+            let (scratch, _) = build_scratch(&mut rows);
+            let cell = scratch.separation.cell(0, 0);
+            assert_eq!(cell.count, 2, "{label}");
+            assert_eq!(cell.max_sep.to_bits(), 20.0f32.to_bits(), "{label}");
+            let ((push_x, push_y), tests) =
+                separation_push_coarse(&scratch.separation, &rows[0], (0, 0));
+            assert_eq!(tests, 1, "{label}");
+            assert_eq!(push_x.to_bits(), (-0.5f32).to_bits(), "{label}");
+            assert_eq!(push_y, 0.0, "{label}");
+        }
+    }
+
+    #[test]
+    fn effective_reach_takes_the_pair_separation_and_keeps_reach_when_larger() {
+        assert_eq!(
+            effective_reach(16.0, 16.0, 16.0).to_bits(),
+            16.0f32.to_bits()
+        );
+        assert_eq!(effective_reach(8.0, 40.0, 4.0).to_bits(), 40.0f32.to_bits());
+        assert_eq!(effective_reach(8.0, 0.0, 40.0).to_bits(), 40.0f32.to_bits());
+        assert_eq!(
+            effective_reach(100.0, 16.0, 20.0).to_bits(),
+            100.0f32.to_bits()
         );
     }
 }
