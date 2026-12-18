@@ -2862,3 +2862,84 @@ fn default_profiles_keep_the_pre_combat_digest_and_save_bytes() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn statusless_worlds_keep_the_pre_status_digest_and_save_bytes() {
+    const SCENE: &str = r#"{
+      "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+      "nodes": [
+        {"id": 1, "parent": null, "order": 0, "name": "Unit",
+         "components": {"Transform": {"translation": [0, 0]},
+           "SwarmProfile": {"speed": 60, "health": 10, "damage": 1, "reach": 16,
+             "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256}}}
+      ]
+    }"#;
+    let rows = [
+        (
+            "forty untracked",
+            40u32,
+            120u32,
+            false,
+            "79cb363c42c7a7ef1b297929450f05a9",
+            6648usize,
+            "8b6882b21b13f522",
+        ),
+        (
+            "forty tracked",
+            40,
+            120,
+            true,
+            "f7890f0e246d98f98a99aa787d541d69",
+            6671,
+            "f52b318b8a40289f",
+        ),
+        (
+            "crowd untracked",
+            300,
+            30,
+            false,
+            "78b44e7544425caf307bb60309cfd796",
+            49243,
+            "afc724f3cd7d3ae9",
+        ),
+        (
+            "crowd tracked",
+            300,
+            180,
+            true,
+            "e88ce0ed3c1598be4412d180e6beaa33",
+            46240,
+            "09c6e1e8793f1cde",
+        ),
+    ];
+    for (label, n, ticks, tracked, digest_hex, length, fnv_hex) in rows {
+        let mut world = EngineWorld::with_seed(DET_SEED);
+        world
+            .spawn_scene_file(SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+            .expect("the probe scene loads");
+        let unit = resolve_handle(world.world(), EntityHandle::Local(1))
+            .expect("the profile node is live");
+        if tracked {
+            world.track_swarm_profile(unit).expect("the profile tracks");
+        }
+        world
+            .spawn_swarm(unit, 0, n, 400.0, 360.0, None, None)
+            .expect("team 0 spawns");
+        world
+            .spawn_swarm(unit, 1, n, 760.0, 360.0, None, None)
+            .expect("team 1 spawns");
+        for _ in 0..ticks {
+            world.tick(1.0 / 60.0);
+        }
+        let digest = state_hash(world.world()).expect("the probe world hashes");
+        let body = world.save_body().expect("the probe world saves");
+        assert_eq!(digest.to_hex(), digest_hex, "{label}: digest");
+        assert_eq!(body.len(), length, "{label}: save length");
+        assert_eq!(
+            format!("{:016x}", fnv1a64(&body)),
+            fnv_hex,
+            "{label}: save FNV-1a"
+        );
+    }
+}
