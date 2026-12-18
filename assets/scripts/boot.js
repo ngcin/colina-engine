@@ -77,6 +77,34 @@
 //
 // Wrong argument types throw; a value the engine refuses answers false and
 // is logged.
+//
+// Swarm statuses, batch primitives and the script event ring:
+//
+//   engine.swarm.state(slot, values?) -> bool
+//   engine.swarm.apply(filter, slot, ticks) -> number
+//   engine.swarm.clear(filter, slot?) -> number
+//   engine.swarm.hit(filter, { damage, pct, damageType, by, byTeam }) -> number
+//   engine.swarm.heal(filter, { damage, pct }) -> number
+//   engine.swarm.query(filter) -> { count, hp, x, y }
+//   engine.swarm.densest(team, radius) -> { x, y, count }
+//   engine.swarm.events(cursor?) -> { events, next, dropped }
+//   engine.swarm.profile(id) -> object | null
+//   engine.swarm.lineage(id) -> number[]
+//
+// A filter is a plain object { team, profile?, lineage?, circles?, cap? };
+// status values take speed / damage / attackRate / reach / armor. Wrong
+// argument types throw; a refused value answers 0 / false (or an all-zero
+// object) and is logged.
+//
+// Entity and data-plane queries:
+//
+//   engine.node(id) -> { x, y }                       // zeroes when unknown
+//   engine.exists(ids) -> boolean[]                   // one flag per id
+//   engine.state.extend(defaults) -> frozen view      // keeps current values
+//   engine.user.raw(id, schema) -> object | null      // ignores declarations
+//   engine.user.find(schema, field, value) -> number[]
+//
+// Wrong argument types throw; a missing entity or block answers null or zeros.
 
 let tick = 0;
 const state = engine.state.declare({ ticks: 0, spawned: 0 });

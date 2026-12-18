@@ -24,7 +24,7 @@ use colina_engine::{
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
     prelude::{Opt, Rest},
-    Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, IntoJs, Object,
+    Array, Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, IntoJs, Object,
     Result as JsResult, Runtime, Type, Value,
 };
 
@@ -428,45 +428,50 @@ const UI_KIT_JS: &str = include_str!("../../../assets/scripts/ui_kit.js");
 /// `engine.state.*`: the public table over the declaration and typed accessor
 /// natives. The shim checks `typeof` before a write (QuickJS would otherwise
 /// coerce a number into a string argument) and builds one accessor pair per
-/// declared field. The raw natives are removed so the surface is exactly
-/// `declare` plus the frozen view.
+/// declared field. `declare` and `extend` share the same validation and view
+/// builder; the raw natives are removed so the surface is exactly those two
+/// calls plus the frozen views they return.
 const STATE_SHIM: &str = r#"{
     const state = engine.state;
     const declareNative = state._declare;
+    const extendNative = state._extend;
     const readNumber = state._readNumber;
     const readBool = state._readBool;
     const readString = state._readString;
     const write = state._write;
     delete state._declare;
+    delete state._extend;
     delete state._readNumber;
     delete state._readBool;
     delete state._readString;
     delete state._write;
     const readers = { number: readNumber, boolean: readBool, string: readString };
     const kindOf = (value) => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-    state.declare = (defaults) => {
+    const declarations = (defaults, call) => {
         if (typeof defaults !== "object" || defaults === null || Array.isArray(defaults)) {
-            throw new Error("engine.state.declare: defaults must be an object");
+            throw new Error(call + ": defaults must be an object");
         }
         const declaration = Object.create(null);
         for (const name of Object.keys(defaults)) {
             const value = defaults[name];
             if (typeof value === "number") {
                 if (!Number.isFinite(value)) {
-                    throw new Error("engine.state.declare: '" + name + "' must default to a finite number, a boolean or a string");
+                    throw new Error(call + ": '" + name + "' must default to a finite number, a boolean or a string");
                 }
             } else if (typeof value !== "boolean" && typeof value !== "string") {
-                throw new Error("engine.state.declare: '" + name + "' must default to a finite number, a boolean or a string, got " + kindOf(value));
+                throw new Error(call + ": '" + name + "' must default to a finite number, a boolean or a string, got " + kindOf(value));
             }
             declaration[name] = value;
         }
-        const current = JSON.parse(declareNative(JSON.stringify(declaration)));
+        return declaration;
+    };
+    const view = (current, call) => {
         const view = Object.create(null);
         for (const name of Object.keys(current)) {
             const kind = typeof current[name];
             const read = readers[kind];
             if (read === undefined) {
-                throw new Error("engine.state.declare: the engine returned an unsupported value for '" + name + "'");
+                throw new Error(call + ": the engine returned an unsupported value for '" + name + "'");
             }
             Object.defineProperty(view, name, {
                 enumerable: true,
@@ -475,6 +480,16 @@ const STATE_SHIM: &str = r#"{
             });
         }
         return Object.freeze(view);
+    };
+    state.declare = (defaults) => {
+        const declaration = declarations(defaults, "engine.state.declare");
+        const current = JSON.parse(declareNative(JSON.stringify(declaration)));
+        return view(current, "engine.state.declare");
+    };
+    state.extend = (defaults) => {
+        const declaration = declarations(defaults, "engine.state.extend");
+        const current = JSON.parse(extendNative(JSON.stringify(declaration)));
+        return view(current, "engine.state.extend");
     };
 }
 "#;
@@ -540,9 +555,10 @@ const CAMERA_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.input.*`, `engine.find` and `engine.velocity`: the public shapes
-/// over the natives. Wrong argument types are English throws; a key that is
-/// not held is `false`, a pointer outside the drawn world is `null`.
+/// `engine.input.*`, `engine.find`, `engine.velocity`, `engine.node` and
+/// `engine.exists`: the public shapes over the natives. Wrong argument types
+/// are English throws; a key that is not held is `false`, a pointer outside
+/// the drawn world is `null`, and an unknown node answers `{ x: 0, y: 0 }`.
 const INPUT_SHIM: &str = r#"{
     const input = engine.input;
     const down = input._down, pointer = input._pointer;
@@ -557,8 +573,11 @@ const INPUT_SHIM: &str = r#"{
         return p === undefined ? null : p;
     };
     const find = engine._find, velocity = engine._velocity;
+    const nodeNative = engine._node, existsNative = engine._exists;
     delete engine._find;
     delete engine._velocity;
+    delete engine._node;
+    delete engine._exists;
     engine.find = (name) => {
         if (typeof name !== "string") throw new Error("engine.find: name must be a string");
         return name.length > 256 ? 0 : find(name);
@@ -569,6 +588,18 @@ const INPUT_SHIM: &str = r#"{
         if (ids.length > 1024 || vxs.length > 1024 || vys.length > 1024)
             throw new Error("engine.velocity: at most 1024 entities per call");
         return velocity(ids, vxs, vys);
+    };
+    engine.node = (id) => {
+        if (typeof id !== "number") throw new Error("engine.node: id must be a number");
+        const p = nodeNative(id);
+        return p === undefined || p === null ? { x: 0, y: 0 } : { x: p[0], y: p[1] };
+    };
+    engine.exists = (ids) => {
+        if (!Array.isArray(ids)) throw new Error("engine.exists: ids must be an array");
+        for (const id of ids) {
+            if (typeof id !== "number") throw new Error("engine.exists: ids must be an array of numbers");
+        }
+        return existsNative(ids);
     };
 }
 "#;
@@ -723,22 +754,26 @@ const COLLISION_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.user.*`: the public table over the six per-entity component
-/// natives. Wrong argument types and wrong field value types are English
-/// throws; a value the engine refuses answers `false` with one `engine.user:`
-/// log line (the native half logs it). `get` answers `null` for anything it
-/// cannot read, so a missing field never throws.
+/// `engine.user.*`: the public table over the per-entity component natives,
+/// including the data-plane `raw` / `find` reads. Wrong argument types and
+/// wrong field value types are English throws; a value the engine refuses
+/// answers `false` with one `engine.user:` log line (the native half logs it).
+/// `get` and `raw` answer `null` for anything they cannot read, so a missing
+/// field or block never throws.
 const USER_SHIM: &str = r#"{
     const user = engine.user;
     const declareNative = user._declare, attachNative = user._attach;
     const detachNative = user._detach, hasNative = user._has;
     const getNative = user._get, setNative = user._set;
+    const rawNative = user._raw, findNative = user._find;
     delete user._declare;
     delete user._attach;
     delete user._detach;
     delete user._has;
     delete user._get;
     delete user._set;
+    delete user._raw;
+    delete user._find;
     const kindOf = (value) => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
     const fields = (values, call) => {
         const checked = Object.create(null);
@@ -789,16 +824,28 @@ const USER_SHIM: &str = r#"{
             throw new Error("engine.user.set: value must be a number, a boolean or a string, got " + kindOf(value));
         return setNative(id, name, field, value);
     };
+    user.raw = (id, schema) => {
+        if (typeof id !== "number") throw new Error("engine.user.raw: id must be a number");
+        if (typeof schema !== "string") throw new Error("engine.user.raw: schema must be a string");
+        return JSON.parse(rawNative(id, schema));
+    };
+    user.find = (schema, field, value) => {
+        if (typeof schema !== "string") throw new Error("engine.user.find: schema must be a string");
+        if (typeof field !== "string") throw new Error("engine.user.find: field must be a string");
+        if (typeof value !== "number" && typeof value !== "boolean" && typeof value !== "string")
+            throw new Error("engine.user.find: value must be a number, a boolean or a string, got " + kindOf(value));
+        return findNative(schema, field, value);
+    };
 }
 "#;
 
-/// `engine.swarm.spawn(profileId, team, count, x, y, cols?, gap?)`,
-/// `engine.swarm.recycle(team?)`, `engine.swarm.track(profileId)`,
-/// `engine.swarm.variant(baseId, overrides?)` and
-/// `engine.swarm.stats(profileId?)`: bulk swarm commands, explicit profile
-/// tracking, runtime profile variants and meters over the batch primitives.
-/// Argument types are English throws; a value the engine refuses answers
-/// `false` (or `0` for `variant`) with one `engine.swarm.<call>:` log line.
+/// `engine.swarm.*`: the public table over the swarm natives — bulk commands,
+/// explicit profile tracking, runtime profile variants, meters, statuses,
+/// batch hit / heal primitives, queries and the event ring. Argument types are
+/// English throws; a value the engine refuses answers `false` / `0` (or an
+/// all-zero object for `query` / `densest`) with one `engine.swarm.<call>:`
+/// log line. Filters, status values and hit / heal shapes are checked here and
+/// passed to the natives as JSON or scalars; the engine owns the value ranges.
 const SWARM_SHIM: &str = r#"{
     const spawnSwarm = engine._swarm_spawn;
     const recycleSwarm = engine._swarm_recycle;
@@ -806,14 +853,82 @@ const SWARM_SHIM: &str = r#"{
     const variantSwarm = engine._swarm_variant;
     const statsSwarm = engine._swarm_stats;
     const profileStatsSwarm = engine._swarm_profile_stats;
+    const stateSwarm = engine._swarm_state;
+    const applySwarm = engine._swarm_apply;
+    const clearSwarm = engine._swarm_clear;
+    const hitSwarm = engine._swarm_hit;
+    const healSwarm = engine._swarm_heal;
+    const querySwarm = engine._swarm_query;
+    const densestSwarm = engine._swarm_densest;
+    const eventsSwarm = engine._swarm_events;
+    const profileSwarm = engine._swarm_profile;
+    const lineageSwarm = engine._swarm_lineage;
     delete engine._swarm_spawn;
     delete engine._swarm_recycle;
     delete engine._swarm_track;
     delete engine._swarm_variant;
     delete engine._swarm_stats;
     delete engine._swarm_profile_stats;
+    delete engine._swarm_state;
+    delete engine._swarm_apply;
+    delete engine._swarm_clear;
+    delete engine._swarm_hit;
+    delete engine._swarm_heal;
+    delete engine._swarm_query;
+    delete engine._swarm_densest;
+    delete engine._swarm_events;
+    delete engine._swarm_profile;
+    delete engine._swarm_lineage;
     const swarm = {};
     engine.swarm = swarm;
+    const FILTER_FIELDS = ["team", "profile", "lineage", "circles", "cap"];
+    const STATUS_FIELDS = ["speed", "damage", "attackRate", "reach", "armor"];
+    const HIT_FIELDS = ["damage", "pct", "damageType", "by", "byTeam"];
+    const HEAL_FIELDS = ["damage", "pct"];
+    const filterJson = (value, call) => {
+        if (typeof value !== "object" || value === null || Array.isArray(value))
+            throw new Error(call + ": filter must be an object");
+        for (const key of Object.keys(value)) {
+            if (FILTER_FIELDS.indexOf(key) < 0)
+                throw new Error(call + ": unknown filter field '" + key + "'");
+        }
+        if (typeof value.team !== "number")
+            throw new Error(call + ": team must be a number");
+        if (value.profile !== undefined && typeof value.profile !== "number")
+            throw new Error(call + ": profile must be a number");
+        if (value.lineage !== undefined && typeof value.lineage !== "boolean")
+            throw new Error(call + ": lineage must be a boolean");
+        if (value.circles !== undefined) {
+            if (!Array.isArray(value.circles))
+                throw new Error(call + ": circles must be an array");
+            if (value.circles.length > 16)
+                throw new Error(call + ": circles must have at most 16 entries");
+            for (const circle of value.circles) {
+                if (!Array.isArray(circle) || circle.length !== 3 ||
+                    typeof circle[0] !== "number" || typeof circle[1] !== "number" || typeof circle[2] !== "number")
+                    throw new Error(call + ": circles must be an array of three numbers");
+            }
+        }
+        if (value.cap !== undefined && typeof value.cap !== "number")
+            throw new Error(call + ": cap must be a number");
+        return JSON.stringify(value);
+    };
+    const statusValues = (values) => {
+        const call = "engine.swarm.state";
+        if (values === undefined) return "{}";
+        if (typeof values !== "object" || values === null || Array.isArray(values))
+            throw new Error(call + ": values must be an object");
+        for (const key of Object.keys(values)) {
+            if (STATUS_FIELDS.indexOf(key) < 0)
+                throw new Error(call + ": unknown status value field '" + key + "'");
+            const value = values[key];
+            if (typeof value !== "number")
+                throw new Error(call + ": " + key + " must be a number");
+            if (key === "armor" && !Number.isInteger(value))
+                throw new Error(call + ": armor must be an integer");
+        }
+        return JSON.stringify(values);
+    };
     swarm.spawn = (profileId, team, count, x, y, cols, gap) => {
         if (typeof profileId !== "number") throw new Error("engine.swarm.spawn: profileId must be a number");
         if (typeof team !== "number") throw new Error("engine.swarm.spawn: team must be a number");
@@ -851,6 +966,74 @@ const SWARM_SHIM: &str = r#"{
         if (profileId === undefined) return statsSwarm();
         if (typeof profileId !== "number") throw new Error("engine.swarm.stats: profileId must be a number");
         return profileStatsSwarm(profileId);
+    };
+    swarm.state = (slot, values) => {
+        if (typeof slot !== "number") throw new Error("engine.swarm.state: slot must be a number");
+        return stateSwarm(slot, statusValues(values));
+    };
+    swarm.apply = (filter, slot, ticks) => {
+        const text = filterJson(filter, "engine.swarm.apply");
+        if (typeof slot !== "number") throw new Error("engine.swarm.apply: slot must be a number");
+        if (typeof ticks !== "number") throw new Error("engine.swarm.apply: ticks must be a number");
+        return applySwarm(text, slot, ticks);
+    };
+    swarm.clear = (filter, slot) => {
+        const text = filterJson(filter, "engine.swarm.clear");
+        if (slot !== undefined && typeof slot !== "number")
+            throw new Error("engine.swarm.clear: slot must be a number");
+        return clearSwarm(text, slot);
+    };
+    swarm.hit = (filter, hit) => {
+        const text = filterJson(filter, "engine.swarm.hit");
+        if (typeof hit !== "object" || hit === null || Array.isArray(hit))
+            throw new Error("engine.swarm.hit: hit must be an object");
+        for (const key of Object.keys(hit)) {
+            if (HIT_FIELDS.indexOf(key) < 0)
+                throw new Error("engine.swarm.hit: unknown hit field '" + key + "'");
+            if (typeof hit[key] !== "number")
+                throw new Error("engine.swarm.hit: " + key + " must be a number");
+        }
+        const damage = hit.damage === undefined ? 0 : hit.damage;
+        const pct = hit.pct === undefined ? 0 : hit.pct;
+        const damageType = hit.damageType === undefined ? 0 : hit.damageType;
+        const by = hit.by === undefined ? -1 : hit.by;
+        const byTeam = hit.byTeam === undefined ? -1 : hit.byTeam;
+        return hitSwarm(text, damage, pct, damageType, by, byTeam);
+    };
+    swarm.heal = (filter, heal) => {
+        const text = filterJson(filter, "engine.swarm.heal");
+        if (typeof heal !== "object" || heal === null || Array.isArray(heal))
+            throw new Error("engine.swarm.heal: heal must be an object");
+        for (const key of Object.keys(heal)) {
+            if (HEAL_FIELDS.indexOf(key) < 0)
+                throw new Error("engine.swarm.heal: unknown heal field '" + key + "'");
+            if (typeof heal[key] !== "number")
+                throw new Error("engine.swarm.heal: " + key + " must be a number");
+        }
+        const damage = heal.damage === undefined ? 0 : heal.damage;
+        const pct = heal.pct === undefined ? 0 : heal.pct;
+        return healSwarm(text, damage, pct);
+    };
+    swarm.query = (filter) => JSON.parse(querySwarm(filterJson(filter, "engine.swarm.query")));
+    swarm.densest = (team, radius) => {
+        if (typeof team !== "number") throw new Error("engine.swarm.densest: team must be a number");
+        if (typeof radius !== "number") throw new Error("engine.swarm.densest: radius must be a number");
+        return JSON.parse(densestSwarm(team, radius));
+    };
+    swarm.events = (cursor) => {
+        let value = cursor;
+        if (value === undefined) value = -1;
+        else if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+            throw new Error("engine.swarm.events: cursor must be a non-negative safe integer");
+        return JSON.parse(eventsSwarm(value)[0]);
+    };
+    swarm.profile = (id) => {
+        if (typeof id !== "number") throw new Error("engine.swarm.profile: id must be a number");
+        return JSON.parse(profileSwarm(id));
+    };
+    swarm.lineage = (id) => {
+        if (typeof id !== "number") throw new Error("engine.swarm.lineage: id must be a number");
+        return lineageSwarm(id);
     };
 }
 "#;
@@ -1097,6 +1280,23 @@ impl<'js> IntoJs<'js> for JsSwarmProfileStats {
         stats.set("live_team1", self.0.live_team1)?;
         stats.set("hp_team1", self.0.hp_team1)?;
         Ok(stats.into_value())
+    }
+}
+
+/// `engine.swarm.events(cursor)`: the page JSON text paired with its record
+/// count, so the native charges one step per returned event and the shim
+/// parses the page without touching the count.
+struct JsSwarmEvents {
+    json: String,
+    count: usize,
+}
+
+impl<'js> IntoJs<'js> for JsSwarmEvents {
+    fn into_js(self, ctx: &Ctx<'js>) -> JsResult<Value<'js>> {
+        let pair = Array::new(ctx.clone())?;
+        pair.set(0, self.json)?;
+        pair.set(1, self.count)?;
+        Ok(pair.into_value())
     }
 }
 
@@ -1869,6 +2069,22 @@ impl QuickJsVm {
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, json: String| -> Result<String, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        counters.entity_call();
+                        api.borrow_mut()
+                            .api_state_extend(&json)
+                            .map_err(|message| Exception::throw_message(&ctx, &message))
+                    },
+                )?;
+                state.set("_extend", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let f = Function::new(
                     ctx.clone(),
                     move |ctx: Ctx<'_>, field: String| -> Result<f64, JsError> {
@@ -2144,6 +2360,43 @@ impl QuickJsVm {
                 )?;
                 table.set("_velocity", f)?;
             }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64| -> Result<Option<Vec<f64>>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.node")?;
+                        counters.entity_call();
+                        Ok(api
+                            .borrow()
+                            .api_node(id)
+                            .map(|(x, y)| vec![f64::from(x), f64::from(y)]))
+                    },
+                )?;
+                table.set("_node", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, ids: Vec<f64>| -> Result<Vec<bool>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let mut id_bits = Vec::with_capacity(ids.len());
+                        for id in ids {
+                            id_bits.push(entity_id(&ctx, id, "engine.exists")?);
+                        }
+                        steps.set(steps.get().saturating_add(id_bits.len() as u64));
+                        counters.entity_call();
+                        Ok(api.borrow().api_exists(&id_bits))
+                    },
+                )?;
+                table.set("_exists", f)?;
+            }
 
             // `engine.collider` / `engine.overlaps` / `engine.overlaps_with`:
             // the shim below owns the public shapes and checks every argument
@@ -2391,6 +2644,199 @@ impl QuickJsVm {
                 )?;
                 table.set("_swarm_profile_stats", f)?;
             }
+            {
+                // `engine.swarm.state(slot, valuesJson)`: the shim checked the
+                // slot type and values shape; the native checks the slot is an
+                // integer and the engine validates the values.
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, slot: f64, values: String| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.state";
+                        let slot = swarm_integer(&ctx, slot, call, "slot")?;
+                        counters.entity_call();
+                        Ok(api.borrow_mut().api_swarm_status(slot, &values))
+                    },
+                )?;
+                table.set("_swarm_state", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          filter: String,
+                          slot: f64,
+                          ticks: f64|
+                          -> Result<u64, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.apply";
+                        let slot = swarm_integer(&ctx, slot, call, "slot")?;
+                        let ticks = swarm_integer(&ctx, ticks, call, "ticks")?;
+                        counters.entity_call();
+                        let count = api.borrow_mut().api_swarm_apply(&filter, slot, ticks);
+                        steps.set(steps.get().saturating_add(count as u64));
+                        Ok(count as u64)
+                    },
+                )?;
+                table.set("_swarm_apply", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, filter: String, slot: Value<'_>| -> Result<u64, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.clear";
+                        let slot = optional_number(&ctx, &slot, call, "slot")?;
+                        let slot = match slot {
+                            Some(value) => Some(swarm_integer(&ctx, value, call, "slot")?),
+                            None => None,
+                        };
+                        counters.entity_call();
+                        let count = api.borrow_mut().api_swarm_clear(&filter, slot);
+                        steps.set(steps.get().saturating_add(count as u64));
+                        Ok(count as u64)
+                    },
+                )?;
+                table.set("_swarm_clear", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          filter: String,
+                          damage: f64,
+                          pct: f64,
+                          damage_type: f64,
+                          by: f64,
+                          by_team: f64|
+                          -> Result<u64, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.swarm.hit";
+                        let damage_type = swarm_integer(&ctx, damage_type, call, "damageType")?;
+                        let by = swarm_integer(&ctx, by, call, "by")?;
+                        let by_team = swarm_integer(&ctx, by_team, call, "byTeam")?;
+                        counters.entity_call();
+                        let count = api.borrow_mut().api_swarm_hit(
+                            &filter,
+                            damage,
+                            pct,
+                            damage_type,
+                            by,
+                            by_team,
+                        );
+                        steps.set(steps.get().saturating_add(count as u64));
+                        Ok(count as u64)
+                    },
+                )?;
+                table.set("_swarm_hit", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |filter: String, damage: f64, pct: f64| -> u64 {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        counters.entity_call();
+                        let count = api
+                            .borrow_mut()
+                            .api_swarm_heal(&filter, damage, pct);
+                        steps.set(steps.get().saturating_add(count as u64));
+                        count as u64
+                    },
+                )?;
+                table.set("_swarm_heal", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(ctx.clone(), move |filter: String| -> String {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    counters.entity_call();
+                    api.borrow_mut().api_swarm_query(&filter)
+                })?;
+                table.set("_swarm_query", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, team: f64, radius: f64| -> Result<String, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let team =
+                            swarm_integer(&ctx, team, "engine.swarm.densest", "team")?;
+                        counters.entity_call();
+                        Ok(api.borrow_mut().api_swarm_densest(team, radius))
+                    },
+                )?;
+                table.set("_swarm_densest", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, cursor: f64| -> Result<JsSwarmEvents, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let cursor =
+                            swarm_integer(&ctx, cursor, "engine.swarm.events", "cursor")?;
+                        counters.entity_call();
+                        let (json, count) = api.borrow_mut().api_swarm_events(cursor);
+                        steps.set(steps.get().saturating_add(count as u64));
+                        Ok(JsSwarmEvents { json, count })
+                    },
+                )?;
+                table.set("_swarm_events", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64| -> Result<String, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.swarm.profile")?;
+                        counters.entity_call();
+                        Ok(api.borrow_mut().api_swarm_profile(id))
+                    },
+                )?;
+                table.set("_swarm_profile", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64| -> Result<Vec<f64>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.swarm.lineage")?;
+                        counters.entity_call();
+                        let ids = api.borrow_mut().api_swarm_lineage(id);
+                        steps.set(steps.get().saturating_add(ids.len() as u64));
+                        Ok(ids.into_iter().map(|id| id as f64).collect())
+                    },
+                )?;
+                table.set("_swarm_lineage", f)?;
+            }
 
             // `engine.user.*`: six per-entity component natives. The shim
             // below owns the public table and checks every argument type; each
@@ -2499,6 +2945,46 @@ impl QuickJsVm {
                     },
                 )?;
                 user.set("_set", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64, schema: String| -> Result<String, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.user.raw")?;
+                        counters.entity_call();
+                        Ok(api
+                            .borrow()
+                            .api_user_raw(id, &schema)
+                            .unwrap_or_else(|| "null".to_owned()))
+                    },
+                )?;
+                user.set("_raw", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          schema: String,
+                          field: String,
+                          value: Value<'_>|
+                          -> Result<Vec<f64>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let call = "engine.user.find";
+                        let value = user_value(&ctx, &value, call, "value")?;
+                        counters.entity_call();
+                        let ids = api.borrow().api_user_find(&schema, &field, &value);
+                        steps.set(steps.get().saturating_add(ids.len() as u64));
+                        Ok(ids.into_iter().map(|id| id as f64).collect())
+                    },
+                )?;
+                user.set("_find", f)?;
             }
             table.set("user", user)?;
 
