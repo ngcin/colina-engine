@@ -26,8 +26,8 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SwarmMember, SwarmProfile, SwarmTally, SwarmVariant, Team, UserFields, UserValue, Velocity,
-    WorldWrap,
+    SwarmMember, SwarmProfile, SwarmStatus, SwarmStatusSlot, SwarmTally, SwarmVariant, Team,
+    UserFields, UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -173,6 +173,10 @@ pub enum SaveError {
     BadSwarmTally {
         row: u32,
     },
+    /// A swarm status record breaks its row or slot invariants.
+    BadSwarmStatus {
+        row: u32,
+    },
     /// A row carries more user schemas than an entity may hold.
     TooManyUserSchemas {
         row: u32,
@@ -304,6 +308,10 @@ impl std::fmt::Display for SaveError {
             Self::BadSwarmTally { row } => {
                 write!(f, "save row {row} has a swarm tally with negative damage")
             }
+            Self::BadSwarmStatus { row } => write!(
+                f,
+                "save row {row} has a swarm status record without a swarm member, with an empty slot before a used slot, with no used slot or with duplicate states"
+            ),
             Self::TooManyUserSchemas { row, count, limit } => write!(
                 f,
                 "save row {row} has {count} user schemas (limit {limit})"
@@ -692,6 +700,10 @@ enum SavedExtension {
     /// them is non-default and only beside a [`SavedExtension::SwarmProfile`]
     /// record of the same row.
     SwarmCombat(SavedSwarmCombat),
+    /// The timed statuses of a swarm member; written only when at least one
+    /// slot is used and only beside a [`SavedExtension::SwarmMember`] record of
+    /// the same row.
+    SwarmStatus(SavedSwarmStatus),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1002,6 +1014,67 @@ impl From<SwarmVariant> for SavedSwarmVariant {
 impl From<SavedSwarmVariant> for SwarmVariant {
     fn from(saved: SavedSwarmVariant) -> Self {
         Self { base: saved.base }
+    }
+}
+
+/// One timed status slot in wire form.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedSwarmStatusSlot {
+    state: u8,
+    expires: u32,
+}
+
+/// The swarm member statuses in wire form: all three slots, non-empty ones
+/// compact in front. Validated before it reaches the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SavedSwarmStatus {
+    slots: [SavedSwarmStatusSlot; SwarmStatus::MAX_SLOTS],
+}
+
+impl From<SwarmStatus> for SavedSwarmStatus {
+    fn from(status: SwarmStatus) -> Self {
+        Self {
+            slots: status.slots.map(|slot| SavedSwarmStatusSlot {
+                state: slot.state,
+                expires: slot.expires,
+            }),
+        }
+    }
+}
+
+impl From<SavedSwarmStatus> for SwarmStatus {
+    fn from(saved: SavedSwarmStatus) -> Self {
+        Self {
+            slots: saved.slots.map(|slot| SwarmStatusSlot {
+                state: slot.state,
+                expires: slot.expires,
+            }),
+        }
+    }
+}
+
+impl SavedSwarmStatus {
+    /// External-data bounds of one status record: at least one used slot,
+    /// used slots before empty ones, non-zero distinct states.
+    fn validate(&self, row: u32) -> Result<(), SaveError> {
+        let mut seen_empty = false;
+        let mut states = [0u8; SwarmStatus::MAX_SLOTS];
+        let mut count = 0usize;
+        for slot in &self.slots {
+            if slot.state == 0 {
+                seen_empty = true;
+                continue;
+            }
+            if seen_empty || states[..count].contains(&slot.state) {
+                return Err(SaveError::BadSwarmStatus { row });
+            }
+            states[count] = slot.state;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(SaveError::BadSwarmStatus { row });
+        }
+        Ok(())
     }
 }
 
@@ -1739,6 +1812,11 @@ impl SavedEntity {
                     .get::<SwarmVariant>(entity)
                     .map(|variant| SavedExtension::SwarmVariant(SavedSwarmVariant::from(*variant))),
             )
+            .chain(world.get::<SwarmStatus>(entity).and_then(|status| {
+                status
+                    .has_any()
+                    .then(|| SavedExtension::SwarmStatus(SavedSwarmStatus::from(*status)))
+            }))
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1834,6 +1912,16 @@ impl SavedEntity {
                 // The base serial has no invalid wire value; the duplicate
                 // check below still keeps a row to one variant record.
                 SavedExtension::SwarmVariant(_) => {}
+                SavedExtension::SwarmStatus(saved) => {
+                    let paired = self
+                        .extensions
+                        .iter()
+                        .any(|other| matches!(other, SavedExtension::SwarmMember(_)));
+                    if !paired {
+                        return Err(SaveError::BadSwarmStatus { row });
+                    }
+                    saved.validate(row)?;
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -1884,6 +1972,9 @@ impl SavedEntity {
                 }
                 SavedExtension::SwarmVariant(saved) => {
                     entity.insert(SwarmVariant::from(*saved));
+                }
+                SavedExtension::SwarmStatus(saved) => {
+                    entity.insert(SwarmStatus::from(*saved));
                 }
             }
         }
@@ -2381,7 +2472,8 @@ mod tests {
         // skipped record. The animator is 0, the anchor 1, the set 2, the
         // collider 3, the user component 4, the color 5, the world wrap 6, the
         // swarm profile 7, the swarm member 8, the swarm tally 9, the swarm
-        // variant 10 and the swarm combat 11, so 12 is unknown.
+        // variant 10, the swarm combat 11 and the swarm status 12, so 13 is
+        // unknown.
         let known = postcard::to_stdvec(&record(100)).expect("a record serializes");
         assert_eq!(known[0], 0, "the animator is variant 0");
         let anchor = postcard::to_stdvec(&SavedExtension::SpriteAnchor(SavedAnchor {
@@ -2462,7 +2554,25 @@ mod tests {
         }))
         .expect("a swarm combat record serializes");
         assert_eq!(combat[0], 11, "the swarm combat is the appended variant 11");
-        assert!(postcard::from_bytes::<SavedExtension>(&[12, 0]).is_err());
+        let status = postcard::to_stdvec(&SavedExtension::SwarmStatus(SavedSwarmStatus {
+            slots: [
+                SavedSwarmStatusSlot {
+                    state: 1,
+                    expires: 4,
+                },
+                SavedSwarmStatusSlot {
+                    state: 0,
+                    expires: 0,
+                },
+                SavedSwarmStatusSlot {
+                    state: 0,
+                    expires: 0,
+                },
+            ],
+        }))
+        .expect("a swarm status record serializes");
+        assert_eq!(status[0], 12, "the swarm status is the appended variant 12");
+        assert!(postcard::from_bytes::<SavedExtension>(&[13, 0]).is_err());
 
         // A set record must have something to bind and an animator to land on,
         // whichever order the two records come in.
@@ -2708,6 +2818,80 @@ mod tests {
             restored.save_body().expect("the restored world saves"),
             body,
             "save -> load -> save keeps all three swarm records"
+        );
+    }
+
+    #[test]
+    fn swarm_status_records_round_trip_and_bad_slots_are_refused() {
+        let status = |slots: [(u8, u32); 3]| {
+            SavedExtension::SwarmStatus(SavedSwarmStatus {
+                slots: slots.map(|(state, expires)| SavedSwarmStatusSlot { state, expires }),
+            })
+        };
+        let member = SavedExtension::SwarmMember(SavedSwarmMember {
+            profile: 1,
+            hp: 10.0,
+            cooldown: 0,
+        });
+        let mut save = empty_save();
+        save.entities = vec![row(Some(0), vec![])];
+        save.head.next_serial = 1;
+        let valid = status([(1, 5), (2, 9), (0, 0)]);
+        save.entities[0].extensions = vec![valid.clone(), member.clone()];
+        assert!(
+            save.validate().is_ok(),
+            "a used status beside a member is valid"
+        );
+        save.entities[0].extensions = vec![member.clone(), valid.clone()];
+        assert!(
+            save.validate().is_ok(),
+            "the record order in the row does not matter"
+        );
+
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        save.entities[0].insert_components(&mut world, entity);
+        assert_eq!(
+            world.get::<SwarmStatus>(entity),
+            Some(&SwarmStatus {
+                slots: [
+                    SwarmStatusSlot {
+                        state: 1,
+                        expires: 5,
+                    },
+                    SwarmStatusSlot {
+                        state: 2,
+                        expires: 9,
+                    },
+                    SwarmStatusSlot::EMPTY,
+                ],
+            })
+        );
+
+        save.entities[0].extensions = vec![valid];
+        assert_eq!(
+            save.validate(),
+            Err(SaveError::BadSwarmStatus { row: 0 }),
+            "a status without a member record is refused"
+        );
+        for (label, bad) in [
+            ("empty before used", [(0, 0), (1, 5), (0, 0)]),
+            ("duplicate state", [(1, 5), (1, 9), (0, 0)]),
+            ("all empty", [(0, 0), (0, 0), (0, 0)]),
+        ] {
+            save.entities[0].extensions = vec![member.clone(), status(bad)];
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::BadSwarmStatus { row: 0 }),
+                "{label}"
+            );
+        }
+        save.entities[0].extensions = vec![member.clone(), status([(1, 1), (2, 2), (3, 3)])];
+        assert!(save.validate().is_ok(), "three distinct states are valid");
+        let message = SaveError::BadSwarmStatus { row: 4 }.to_string();
+        assert!(
+            message.contains("row 4") && message.contains("swarm status"),
+            "{message}"
         );
     }
 

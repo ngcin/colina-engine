@@ -24,7 +24,7 @@
 //! squared values or `libm::sqrtf` only; no `HashMap` key order, wall clock or
 //! stateful RNG is read.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use bevy_ecs::prelude::*;
@@ -33,8 +33,8 @@ use glam::Vec2;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally, SwarmVariant,
-    Team, Velocity,
+    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmStatus, SwarmStatusSlot,
+    SwarmTally, SwarmVariant, Team, Velocity,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -82,6 +82,220 @@ const DAMAGE_MODIFIER: [[f32; 4]; 4] = [
     [1.0, 1.25, 0.75, 1.0],
     [1.0, 1.0, 1.0, 1.25],
 ];
+
+/// Most circles one [`SwarmFilter`] may carry.
+pub const MAX_SWARM_CIRCLES: usize = 16;
+/// Largest radius one filter circle may carry.
+const MAX_SWARM_CIRCLE_RADIUS: f32 = 1_000_000.0;
+/// Speed ceiling after status multipliers, matching profile validation.
+const MAX_STATUS_SPEED: f32 = 2000.0;
+/// Damage ceiling after status multipliers, matching profile validation.
+const MAX_STATUS_DAMAGE: f32 = 10_000_000.0;
+/// Reach ceiling after status multipliers, matching profile validation.
+const MAX_STATUS_REACH: f32 = 1024.0;
+/// Attack interval ceiling after status multipliers, matching profile validation.
+const MAX_STATUS_ATTACK_TICKS: f32 = 65_535.0;
+
+/// Values one [`SwarmStatusDefs`] slot defines: four positive finite
+/// multipliers and an armor code (`-1` keeps the profile armor, `0..=3`
+/// overrides it). The script defaults are `1` for each multiplier and `-1`
+/// for armor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwarmStatusValues {
+    /// Speed multiplier.
+    pub speed: f32,
+    /// Damage multiplier.
+    pub damage: f32,
+    /// Attack-rate multiplier (divides the attack interval).
+    pub attack_rate: f32,
+    /// Reach multiplier.
+    pub reach: f32,
+    /// Armor override (`-1` keeps the profile armor, `0..=3` replaces it).
+    pub armor: i8,
+}
+
+impl Default for SwarmStatusValues {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            damage: 1.0,
+            attack_rate: 1.0,
+            reach: 1.0,
+            armor: -1,
+        }
+    }
+}
+
+impl SwarmStatusValues {
+    /// English reason these values are unusable: a multiplier must be finite
+    /// and positive, armor `-1` or in `0..=3`.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("speed", self.speed),
+            ("damage", self.damage),
+            ("attack_rate", self.attack_rate),
+            ("reach", self.reach),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!(
+                    "swarm status {name} must be finite and positive, got {value}"
+                ));
+            }
+        }
+        if self.armor != -1 && !(0..=3).contains(&self.armor) {
+            return Err(format!(
+                "swarm status armor must be -1 or in 0..=3, got {}",
+                self.armor
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Status definition table resource: slot numbers `1..=255` map to their
+/// [`SwarmStatusValues`]. Redefining a slot replaces it immediately.
+///
+/// Runtime data: never hashed or saved; a play snapshot copies it beside
+/// `UserSchemas`. The resource also remembers which undeclared slot numbers
+/// already produced a log line, so each one is reported once per world.
+#[derive(Resource, Clone, Debug, PartialEq)]
+pub struct SwarmStatusDefs {
+    slots: [Option<SwarmStatusValues>; 256],
+    reported: [u64; 4],
+    pending: Vec<String>,
+}
+
+impl Default for SwarmStatusDefs {
+    fn default() -> Self {
+        Self {
+            slots: [None; 256],
+            reported: [0; 4],
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl SwarmStatusDefs {
+    /// Define or replace one status slot. Slot `0` and invalid values are
+    /// refused with an English reason and leave the table untouched.
+    pub fn define(&mut self, slot: u8, values: SwarmStatusValues) -> Result<(), String> {
+        if slot == 0 {
+            return Err("swarm status slot must be in 1..=255, got 0".to_owned());
+        }
+        values
+            .validate()
+            .map_err(|reason| format!("swarm status slot {slot}: {reason}"))?;
+        self.slots[usize::from(slot)] = Some(values);
+        Ok(())
+    }
+
+    /// Values defined for `slot`, if any.
+    pub fn get(&self, slot: u8) -> Option<SwarmStatusValues> {
+        if slot == 0 {
+            return None;
+        }
+        self.slots[usize::from(slot)]
+    }
+
+    /// Mark an undeclared slot as reported; `true` the first time only.
+    fn report_missing(&mut self, slot: u8) -> bool {
+        if slot == 0 {
+            return false;
+        }
+        let slot = usize::from(slot);
+        let word = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        if self.reported[word] & bit != 0 {
+            return false;
+        }
+        self.reported[word] |= bit;
+        true
+    }
+
+    /// Take the log lines queued by the simulation phase for the world to
+    /// forward to the script log.
+    pub(crate) fn take_pending(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Filter shared by the swarm status and batch primitives: team, optional
+/// profile lineage, union of circles and a result cap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwarmFilter {
+    /// Team (`0` or `1`).
+    pub team: u8,
+    /// `OrderSerial` of a profile node; `None` accepts every profile.
+    pub profile: Option<u64>,
+    /// Whether the profile filter follows `SwarmVariant.base` descendants.
+    pub lineage: bool,
+    /// Circle union: `(x, y, radius)` triples; empty means any position.
+    pub circles: Vec<(f32, f32, f32)>,
+    /// Most candidates to keep after serial sorting; `None` keeps all.
+    pub cap: Option<u32>,
+}
+
+impl Default for SwarmFilter {
+    fn default() -> Self {
+        Self {
+            team: 0,
+            profile: None,
+            lineage: true,
+            circles: Vec::new(),
+            cap: None,
+        }
+    }
+}
+
+impl SwarmFilter {
+    /// English reason this filter is unusable: team outside `0` / `1`, more
+    /// than [`MAX_SWARM_CIRCLES`] circles, a non-finite center, a radius
+    /// outside `(0, 1e6]` or a zero cap.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.team > 1 {
+            return Err(format!(
+                "swarm filter team must be 0 or 1, got {}",
+                self.team
+            ));
+        }
+        if self.circles.len() > MAX_SWARM_CIRCLES {
+            return Err(format!(
+                "swarm filter takes at most {MAX_SWARM_CIRCLES} circles, got {}",
+                self.circles.len()
+            ));
+        }
+        for &(x, y, radius) in &self.circles {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!(
+                    "swarm filter circle center ({x}, {y}) must be finite"
+                ));
+            }
+            if !radius.is_finite() || radius <= 0.0 || radius > MAX_SWARM_CIRCLE_RADIUS {
+                return Err(format!(
+                    "swarm filter circle radius must be finite in (0, 1e6], got {radius}"
+                ));
+            }
+        }
+        if self.cap == Some(0) {
+            return Err("swarm filter cap must be a positive integer, got 0".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// One filter candidate: its entity, serial and the component values the
+/// bulk entry points read.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct SwarmCandidate {
+    pub entity: Entity,
+    pub serial: u64,
+    pub x: f32,
+    pub y: f32,
+    pub profile: u64,
+    pub team: u8,
+    pub hp: f32,
+}
 
 /// Kind of one [`SwarmEvent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,6 +674,8 @@ struct SwarmRow {
     profile_slot: u32,
     cooldown: u16,
     team: u8,
+    /// Non-empty status slots on the member when the row was rebuilt.
+    statuses: u8,
 }
 
 /// Position sum of one team, accumulated in canonical row order.
@@ -769,6 +985,314 @@ impl SwarmScratch {
     }
 }
 
+/// The `OrderSerial`s of `root` and every live `SwarmVariant` whose base chain
+/// reaches it. Cycles cannot loop because each serial enters the set once.
+fn lineage_serials(world: &World, root: u64) -> BTreeSet<u64> {
+    let mut allowed = BTreeSet::new();
+    allowed.insert(root);
+    let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    if let Some(query) = QueryState::<(Entity, &OrderSerial, &SwarmVariant)>::try_new(world) {
+        for (_entity, serial, variant) in query.iter_manual(world) {
+            children.entry(variant.base).or_default().push(serial.0);
+        }
+    }
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        if let Some(next) = children.get(&parent) {
+            for &serial in next {
+                if allowed.insert(serial) {
+                    pending.push(serial);
+                }
+            }
+        }
+    }
+    allowed
+}
+
+/// Members matching `filter` in ascending `OrderSerial` order, capped when
+/// requested. Bad filters answer an English reason before touching anything.
+pub(crate) fn select_swarm_members(
+    world: &World,
+    filter: &SwarmFilter,
+) -> Result<Vec<SwarmCandidate>, String> {
+    filter.validate()?;
+    let allowed = match (filter.profile, filter.lineage) {
+        (Some(root), true) => Some(lineage_serials(world, root)),
+        (Some(root), false) => {
+            let mut single = BTreeSet::new();
+            single.insert(root);
+            Some(single)
+        }
+        (None, _) => None,
+    };
+    let mut candidates = Vec::new();
+    if let Some(query) = QueryState::<(
+        Entity,
+        &OrderSerial,
+        &SwarmMember,
+        Option<&Team>,
+        Option<&GlobalTransform>,
+    )>::try_new(world)
+    {
+        for (entity, serial, member, team, global) in query.iter_manual(world) {
+            if member.hp.is_nan() || member.hp <= 0.0 {
+                continue;
+            }
+            let Some(team) = team else {
+                continue;
+            };
+            if team.0 != filter.team {
+                continue;
+            }
+            if let Some(allowed) = &allowed {
+                if !allowed.contains(&member.profile) {
+                    continue;
+                }
+            }
+            let Some(global) = global else {
+                continue;
+            };
+            let center = global.translation();
+            if !center.x.is_finite() || !center.y.is_finite() {
+                continue;
+            }
+            if !filter.circles.is_empty()
+                && !filter.circles.iter().any(|&(cx, cy, radius)| {
+                    let dx = center.x - cx;
+                    let dy = center.y - cy;
+                    dx * dx + dy * dy <= radius * radius
+                })
+            {
+                continue;
+            }
+            candidates.push(SwarmCandidate {
+                entity,
+                serial: serial.0,
+                x: center.x,
+                y: center.y,
+                profile: member.profile,
+                team: team.0,
+                hp: member.hp,
+            });
+        }
+    }
+    candidates.sort_unstable_by_key(|candidate| (candidate.serial, candidate.entity.to_bits()));
+    if let Some(cap) = filter.cap {
+        candidates.truncate(cap as usize);
+    }
+    Ok(candidates)
+}
+
+/// Apply one status to `slots`: refresh an existing state to the newest slot,
+/// append into a free slot or evict the smallest `expires` (ties to the
+/// earliest slot) when all three are full. Empty slots stay behind.
+fn apply_status_slot(
+    slots: &mut [SwarmStatusSlot; SwarmStatus::MAX_SLOTS],
+    state: u8,
+    expires: u32,
+) {
+    let mut kept = [SwarmStatusSlot::EMPTY; SwarmStatus::MAX_SLOTS];
+    let mut len = 0usize;
+    for slot in slots.iter() {
+        if slot.state != 0 && slot.state != state && len < SwarmStatus::MAX_SLOTS {
+            kept[len] = *slot;
+            len += 1;
+        }
+    }
+    if len == SwarmStatus::MAX_SLOTS {
+        let mut evict = 0;
+        for index in 1..len {
+            if kept[index].expires < kept[evict].expires {
+                evict = index;
+            }
+        }
+        for index in evict..len - 1 {
+            kept[index] = kept[index + 1];
+        }
+        len -= 1;
+    }
+    kept[len] = SwarmStatusSlot { state, expires };
+    len += 1;
+    kept[len..].fill(SwarmStatusSlot::EMPTY);
+    *slots = kept;
+}
+
+/// Remove every matching non-empty slot, compacting the rest; returns how
+/// many slot entries were removed.
+fn clear_status_slots(status: &mut SwarmStatus, state: Option<u8>) -> usize {
+    let mut kept = [SwarmStatusSlot::EMPTY; SwarmStatus::MAX_SLOTS];
+    let mut len = 0usize;
+    let mut removed = 0usize;
+    for slot in status.slots.iter() {
+        if slot.state == 0 {
+            continue;
+        }
+        let clear = match state {
+            Some(state) => slot.state == state,
+            None => true,
+        };
+        if clear {
+            removed += 1;
+            continue;
+        }
+        if len < SwarmStatus::MAX_SLOTS {
+            kept[len] = *slot;
+            len += 1;
+        }
+    }
+    status.slots = kept;
+    removed
+}
+
+/// Drop slots whose `expires <= tick` from one row in its own phase, compact
+/// the survivors and remove the component when the last slot goes.
+fn expire_status(world: &mut World, row: &mut SwarmRow, tick: u32) {
+    if row.statuses == 0 {
+        return;
+    }
+    let Some(status) = world.get::<SwarmStatus>(row.entity).copied() else {
+        row.statuses = 0;
+        return;
+    };
+    let mut kept = SwarmStatus::EMPTY;
+    let mut len = 0usize;
+    for slot in status.slots.iter() {
+        if slot.state == 0 || tick >= slot.expires {
+            continue;
+        }
+        if len < SwarmStatus::MAX_SLOTS {
+            kept.slots[len] = *slot;
+            len += 1;
+        }
+    }
+    row.statuses = len as u8;
+    if kept == status {
+        return;
+    }
+    if len == 0 {
+        if let Ok(mut entity) = world.get_entity_mut(row.entity) {
+            entity.remove::<SwarmStatus>();
+        }
+    } else if let Some(mut existing) = world.get_mut::<SwarmStatus>(row.entity) {
+        *existing = kept;
+    }
+}
+
+/// Definition of `slot`; a missing definition is recorded once per slot and
+/// queues one log line for the world to forward.
+fn status_def(world: &mut World, slot: u8) -> Option<SwarmStatusValues> {
+    let found = world
+        .get_resource::<SwarmStatusDefs>()
+        .and_then(|defs| defs.get(slot));
+    if found.is_some() {
+        return found;
+    }
+    if let Some(mut defs) = world.get_resource_mut::<SwarmStatusDefs>() {
+        if defs.report_missing(slot) {
+            defs.pending
+                .push(format!("engine.swarm.status: slot {slot} is not declared"));
+        }
+    }
+    None
+}
+
+/// Effective attributes computed from a profile and a member's stored slots.
+#[derive(Clone, Copy, Debug)]
+struct EffectiveStats {
+    speed: f32,
+    damage: f32,
+    attack_ticks: i32,
+    reach: f32,
+}
+
+impl EffectiveStats {
+    fn from_profile(profile: &SwarmProfile) -> Self {
+        Self {
+            speed: profile.speed,
+            damage: profile.damage,
+            attack_ticks: profile.attack_ticks,
+            reach: profile.reach,
+        }
+    }
+}
+
+/// Fold the stored slots over `profile` in slot order (oldest first): the
+/// four multipliers scale their attributes, each finite result clamps to the
+/// profile range and a non-finite result falls back to the profile value.
+/// Undeclared slots do not participate.
+fn effective_stats(
+    profile: &SwarmProfile,
+    status: Option<&SwarmStatus>,
+    world: &mut World,
+) -> EffectiveStats {
+    let Some(status) = status else {
+        return EffectiveStats::from_profile(profile);
+    };
+    let mut speed = profile.speed;
+    let mut damage = profile.damage;
+    let mut reach = profile.reach;
+    let mut attack_ticks = profile.attack_ticks as f32;
+    for slot in status.slots.iter() {
+        if slot.state == 0 {
+            continue;
+        }
+        let Some(values) = status_def(world, slot.state) else {
+            continue;
+        };
+        speed *= values.speed;
+        damage *= values.damage;
+        reach *= values.reach;
+        attack_ticks /= values.attack_rate;
+    }
+    let speed = if speed.is_finite() {
+        speed.clamp(0.0, MAX_STATUS_SPEED)
+    } else {
+        profile.speed
+    };
+    let damage = if damage.is_finite() {
+        damage.clamp(0.0, MAX_STATUS_DAMAGE)
+    } else {
+        profile.damage
+    };
+    let reach = if reach.is_finite() {
+        reach.clamp(0.0, MAX_STATUS_REACH)
+    } else {
+        profile.reach
+    };
+    let attack_ticks = if attack_ticks.is_finite() {
+        libm::roundf(attack_ticks).clamp(1.0, MAX_STATUS_ATTACK_TICKS) as i32
+    } else {
+        profile.attack_ticks
+    };
+    EffectiveStats {
+        speed,
+        damage,
+        attack_ticks,
+        reach,
+    }
+}
+
+/// Effective armor over the stored slots: the latest slot whose definition
+/// carries an armor override wins; otherwise the base armor stays.
+fn effective_armor(base_armor: u8, status: Option<&SwarmStatus>, world: &mut World) -> u8 {
+    let Some(status) = status else {
+        return base_armor;
+    };
+    let mut armor = base_armor;
+    for slot in status.slots.iter() {
+        if slot.state == 0 {
+            continue;
+        }
+        let Some(values) = status_def(world, slot.state) else {
+            continue;
+        };
+        if values.armor != -1 {
+            armor = values.armor as u8;
+        }
+    }
+    armor
+}
+
 /// Per-tick grid configuration derived while rebuilding the tick snapshot.
 #[derive(Clone, Copy, Debug)]
 struct TickSnapshot {
@@ -815,7 +1339,7 @@ pub fn swarm(world: &mut World) {
     let candidate_tests = if scratch.rows.is_empty() {
         0
     } else {
-        run_phase(world, &mut scratch, &snapshot, phase)
+        run_phase(world, &mut scratch, &snapshot, phase, tick.tick)
     };
     update_meters(world, &scratch, &snapshot, candidate_tests);
     if phase + 1 == BEAT_TICKS {
@@ -861,9 +1385,10 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
         &SwarmMember,
         Option<&Team>,
         Option<&GlobalTransform>,
+        Option<&SwarmStatus>,
     )>::try_new(world)
     {
-        for (entity, serial, member, team, global) in query.iter_manual(world) {
+        for (entity, serial, member, team, global, status) in query.iter_manual(world) {
             if member.hp > 0.0 {
                 let profile_slot = profile_of(profiles, member.profile);
                 let separation = profile_slot
@@ -884,6 +1409,7 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
                             profile_slot: profile_slot.unwrap_or(UNRESOLVED_PROFILE),
                             cooldown: member.cooldown,
                             team: team.0,
+                            statuses: status.map_or(0, |status| status.non_empty_count()),
                         });
                         usable = true;
                     }
@@ -961,6 +1487,7 @@ fn run_phase(
     scratch: &mut SwarmScratch,
     snapshot: &TickSnapshot,
     phase: u32,
+    tick: u32,
 ) -> u64 {
     let SwarmScratch {
         chase,
@@ -983,6 +1510,9 @@ fn run_phase(
         if rows[i].serial % u64::from(BEAT_TICKS) != u64::from(phase) {
             continue;
         }
+        if rows[i].statuses > 0 {
+            expire_status(world, &mut rows[i], tick);
+        }
         if rows[i].hp <= 0.0 {
             continue;
         }
@@ -992,6 +1522,12 @@ fn run_phase(
         }
         let profile = profiles[row.profile_slot as usize].1;
         let attacker_profile = profiles[row.profile_slot as usize].2;
+        let effective = if rows[i].statuses > 0 {
+            let status = world.get::<SwarmStatus>(row.entity).copied();
+            effective_stats(&profile, status.as_ref(), world)
+        } else {
+            EffectiveStats::from_profile(&profile)
+        };
 
         // A leaking row stops where it stands: no chase queries, no attack and
         // no death tally; the beat end reaps it like any other zero-hp member.
@@ -1075,7 +1611,7 @@ fn run_phase(
                 let dx = target.x - row.x;
                 let dy = target.y - row.y;
                 let d2 = dx * dx + dy * dy;
-                let eff_reach = effective_reach(profile.reach, row.separation, target.separation);
+                let eff_reach = effective_reach(effective.reach, row.separation, target.separation);
                 if d2 <= eff_reach * eff_reach {
                     (0.0, 0.0, eff_reach)
                 } else {
@@ -1094,7 +1630,7 @@ fn run_phase(
                 }
             }
         };
-        let velocity = steer_velocity(chase_x, chase_y, push_x, push_y, profile.speed);
+        let velocity = steer_velocity(chase_x, chase_y, push_x, push_y, effective.speed);
         if let Some(mut slot) = world.get_mut::<Velocity>(row.entity) {
             slot.0 = velocity;
         }
@@ -1120,8 +1656,10 @@ fn run_phase(
         let dy = rows[target_index].y - rows[i].y;
         let d2 = dx * dx + dy * dy;
         if d2 <= eff_reach * eff_reach {
-            let modifier =
-                damage_modifier(profile.damage_type, row_armor(rows, profiles, target_index));
+            let modifier = damage_modifier(
+                profile.damage_type,
+                row_armor(world, rows, profiles, target_index),
+            );
             settle_hit(
                 world,
                 rows,
@@ -1129,7 +1667,7 @@ fn run_phase(
                 attacker_profile,
                 row.team,
                 target_index,
-                profile.damage * modifier,
+                effective.damage * modifier,
             );
             if profile.splash > 0.0 {
                 let splash = profile.splash;
@@ -1158,9 +1696,11 @@ fn run_phase(
                     let (index, distance2) = candidates.entries[j];
                     let index = index as usize;
                     let distance = libm::sqrtf(distance2);
-                    let modifier =
-                        damage_modifier(profile.damage_type, row_armor(rows, profiles, index));
-                    let damage = splash_damage(profile.damage, distance, splash, modifier);
+                    let modifier = damage_modifier(
+                        profile.damage_type,
+                        row_armor(world, rows, profiles, index),
+                    );
+                    let damage = splash_damage(effective.damage, distance, splash, modifier);
                     if damage <= 0.0 {
                         continue;
                     }
@@ -1175,8 +1715,8 @@ fn run_phase(
                     );
                 }
             }
-            // `attack_ticks` is validated in `1..=65535`, so the reload fits u16.
-            let cooldown = u16::try_from(profile.attack_ticks - 1).unwrap_or(0);
+            // Effective attack ticks clamp to `1..=65535`, so the reload fits u16.
+            let cooldown = u16::try_from(effective.attack_ticks - 1).unwrap_or(0);
             rows[i].cooldown = cooldown;
             if let Some(mut member) = world.get_mut::<SwarmMember>(row.entity) {
                 member.cooldown = cooldown;
@@ -1222,16 +1762,22 @@ fn damage_modifier(damage_type: u8, armor: u8) -> f32 {
 /// Armor code of the row at `index`: an unresolved profile counts as
 /// unarmored.
 fn row_armor(
+    world: &mut World,
     rows: &[SwarmRow],
     profiles: &[(u64, SwarmProfile, Entity, bool)],
     index: usize,
 ) -> u8 {
     let slot = rows[index].profile_slot;
-    if slot == UNRESOLVED_PROFILE {
+    let base_armor = if slot == UNRESOLVED_PROFILE {
         0
     } else {
         profiles.get(slot as usize).map_or(0, |entry| entry.1.armor)
+    };
+    if rows[index].statuses == 0 {
+        return base_armor;
     }
+    let status = world.get::<SwarmStatus>(rows[index].entity).copied();
+    effective_armor(base_armor, status.as_ref(), world)
 }
 
 /// Splash damage at `distance` from the main target: linear falloff to half
@@ -1972,6 +2518,113 @@ impl EngineWorld {
                 .insert(SwarmTally::default());
         }
         Ok(())
+    }
+
+    /// Define or replace one status slot's values in the [`SwarmStatusDefs`]
+    /// table. Slot `0`, a non-positive or non-finite multiplier or an armor
+    /// code outside `-1` and `0..=3` answers an English reason and leaves the
+    /// table untouched. Redefinition replaces the whole entry at once.
+    pub fn define_swarm_status(
+        &mut self,
+        slot: u8,
+        values: SwarmStatusValues,
+    ) -> Result<(), String> {
+        let world = self.world_mut();
+        match world.get_resource_mut::<SwarmStatusDefs>() {
+            Some(mut defs) => defs.define(slot, values),
+            None => {
+                let mut defs = SwarmStatusDefs::default();
+                defs.define(slot, values)?;
+                world.insert_resource(defs);
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply the declared status `slot` for `ticks` ticks to every member
+    /// matching `filter`, returning how many members it reached.
+    ///
+    /// Members are processed in ascending `OrderSerial` order. A member that
+    /// already carries the slot refreshes its `expires` and moves it to the
+    /// newest slot; otherwise a free slot takes it, or the full array evicts
+    /// the slot with the smallest `expires` (ties keep the earliest slot
+    /// position). `expires` is the current tick plus `ticks` (saturating).
+    /// A bad filter, zero ticks or an undeclared slot answers an English
+    /// reason and leaves the world untouched.
+    pub fn apply_swarm_status(
+        &mut self,
+        filter: &SwarmFilter,
+        slot: u8,
+        ticks: u32,
+    ) -> Result<usize, String> {
+        filter.validate()?;
+        if ticks == 0 {
+            return Err("swarm status ticks must be a positive integer, got 0".to_owned());
+        }
+        let declared = self
+            .world()
+            .get_resource::<SwarmStatusDefs>()
+            .and_then(|defs| defs.get(slot))
+            .is_some();
+        if slot == 0 || !declared {
+            return Err(format!("swarm status slot {slot} is not declared"));
+        }
+        let tick = self
+            .world()
+            .get_resource::<SimTick>()
+            .map_or(0, |tick| tick.tick);
+        let expires = tick.saturating_add(ticks);
+        let candidates = select_swarm_members(self.world(), filter)?;
+        let count = candidates.len();
+        let world = self.world_mut();
+        for candidate in &candidates {
+            if world.get::<SwarmStatus>(candidate.entity).is_some() {
+                if let Some(mut current) = world.get_mut::<SwarmStatus>(candidate.entity) {
+                    apply_status_slot(&mut current.slots, slot, expires);
+                }
+            } else if let Ok(mut entity) = world.get_entity_mut(candidate.entity) {
+                let mut status = SwarmStatus::EMPTY;
+                apply_status_slot(&mut status.slots, slot, expires);
+                entity.insert(status);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Clear the status `slot` (or every status when `slot` is `None`) from
+    /// every member matching `filter`, returning how many members lost at
+    /// least one slot. Clearing the last slot removes the component; later
+    /// slots compact forward. A bad filter or slot `0` answers an English
+    /// reason and leaves the world untouched.
+    pub fn clear_swarm_status(
+        &mut self,
+        filter: &SwarmFilter,
+        slot: Option<u8>,
+    ) -> Result<usize, String> {
+        filter.validate()?;
+        if slot == Some(0) {
+            return Err("swarm status slot must be in 1..=255, got 0".to_owned());
+        }
+        let candidates = select_swarm_members(self.world(), filter)?;
+        let mut affected = 0usize;
+        let world = self.world_mut();
+        for candidate in &candidates {
+            let Some(mut status) = world.get::<SwarmStatus>(candidate.entity).copied() else {
+                continue;
+            };
+            if clear_status_slots(&mut status, slot) == 0 {
+                continue;
+            }
+            affected += 1;
+            if status.has_any() {
+                if let Some(mut current) = world.get_mut::<SwarmStatus>(candidate.entity) {
+                    *current = status;
+                }
+            } else if let Ok(mut entity) = world.get_entity_mut(candidate.entity) {
+                entity.remove::<SwarmStatus>();
+            }
+        }
+        Ok(affected)
     }
 
     /// Record one leaked member against its profile's tally: reads the
@@ -3155,6 +3808,7 @@ fn placeholder_row() -> SwarmRow {
         profile_slot: UNRESOLVED_PROFILE,
         cooldown: 0,
         team: 0,
+        statuses: 0,
     }
 }
 
@@ -3408,6 +4062,7 @@ mod tests {
             profile_slot,
             cooldown: 0,
             team,
+            statuses: 0,
         }
     }
 

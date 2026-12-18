@@ -31,8 +31,8 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SpriteRect, SwarmMember, SwarmProfile, SwarmTally, SwarmVariant, Team, UserFields, UserValue,
-    Velocity, WorldWrap,
+    SpriteRect, SwarmMember, SwarmProfile, SwarmStatus, SwarmTally, SwarmVariant, Team, UserFields,
+    UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -238,7 +238,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 9] = [
+const TAGGED_BLOCKS: [TaggedEntry; 10] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -284,6 +284,11 @@ const TAGGED_BLOCKS: [TaggedEntry; 9] = [
         type_id: TypeId::of::<SwarmVariant>(),
         hash: hash_swarm_variant,
     },
+    TaggedEntry {
+        name: "SwarmStatus",
+        type_id: TypeId::of::<SwarmStatus>(),
+        hash: hash_swarm_status,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -325,6 +330,10 @@ const SWARM_VARIANT_TAG: u8 = 0xC7;
 /// component tag in [`TAGGED_BLOCKS`], only written when a combat field is
 /// non-default so default profiles keep their exact bytes.
 const SWARM_COMBAT_TAG: u8 = 0xC8;
+
+/// Opens the swarm status block; distinct from the existence flags and every
+/// tag above.
+const SWARM_STATUS_TAG: u8 = 0xC9;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -508,6 +517,29 @@ fn hash_swarm_variant(entity: &EntityRef, hasher: &mut StateHasher) {
     };
     hasher.write_u8(SWARM_VARIANT_TAG);
     hasher.write_u64(variant.base);
+}
+
+/// `[SWARM_STATUS_TAG, count, per non-empty slot: state, expires]`: the timed
+/// statuses on one member, oldest slot first. An absent component and one
+/// with every slot empty write nothing, so every digest taken before the
+/// component existed is unchanged.
+fn hash_swarm_status(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(status) = entity.get::<SwarmStatus>() else {
+        return;
+    };
+    let count = status.non_empty_count();
+    if count == 0 {
+        return;
+    }
+    hasher.write_u8(SWARM_STATUS_TAG);
+    hasher.write_u8(count);
+    for slot in &status.slots {
+        if slot.state == 0 {
+            continue;
+        }
+        hasher.write_u8(slot.state);
+        hasher.write_u32(slot.expires);
+    }
 }
 
 /// Presence-only component: the marker carries no simulation state.
@@ -1193,14 +1225,16 @@ mod tests {
                 "SwarmMember",
                 "SwarmTally",
                 "SwarmVariant",
+                "SwarmStatus",
             ],
             "tagged blocks are append-only: the digest order is the table order"
         );
-        assert_eq!(TAGGED_BLOCKS.len(), 9);
+        assert_eq!(TAGGED_BLOCKS.len(), 10);
         assert_eq!(SWARM_PROFILE_TAG, 0xC4);
         assert_eq!(SWARM_MEMBER_TAG, 0xC5);
         assert_eq!(SWARM_TALLY_TAG, 0xC6);
         assert_eq!(SWARM_VARIANT_TAG, 0xC7);
+        assert_eq!(SWARM_STATUS_TAG, 0xC9);
         let tags: BTreeSet<u8> = [
             ANIM_TAG,
             COLLIDER_TAG,
@@ -1211,11 +1245,12 @@ mod tests {
             SWARM_MEMBER_TAG,
             SWARM_TALLY_TAG,
             SWARM_VARIANT_TAG,
+            SWARM_STATUS_TAG,
             SET_TAG,
         ]
         .into_iter()
         .collect();
-        assert_eq!(tags.len(), 10, "every block tag is distinct");
+        assert_eq!(tags.len(), 11, "every block tag is distinct");
         assert_eq!(SWARM_COMBAT_TAG, 0xC8);
         assert!(
             !tags.contains(&SWARM_COMBAT_TAG),
@@ -1491,6 +1526,84 @@ mod tests {
         hasher.write_f32(1.5);
         hasher.write_bool(true);
         assert_eq!(hasher.finish().to_hex(), "bed0e8937229bd97a52908a323dbaa15");
+    }
+
+    #[test]
+    fn swarm_status_block_changes_only_with_a_used_slot() {
+        use crate::components::SwarmStatusSlot;
+        let (mut world, players) = three_players(11);
+        let baseline = digest(&world);
+        let entity = players[0];
+        world
+            .world_mut()
+            .entity_mut(entity)
+            .insert(SwarmStatus::EMPTY);
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "a manually inserted all-empty status component writes no block"
+        );
+        let first = SwarmStatus {
+            slots: [
+                SwarmStatusSlot {
+                    state: 1,
+                    expires: 10,
+                },
+                SwarmStatusSlot::EMPTY,
+                SwarmStatusSlot::EMPTY,
+            ],
+        };
+        world.world_mut().entity_mut(entity).insert(first);
+        let with_first = digest(&world);
+        assert_ne!(with_first, baseline, "a used status slot is state");
+        world.world_mut().entity_mut(entity).insert(SwarmStatus {
+            slots: [
+                SwarmStatusSlot {
+                    state: 1,
+                    expires: 11,
+                },
+                SwarmStatusSlot::EMPTY,
+                SwarmStatusSlot::EMPTY,
+            ],
+        });
+        assert_ne!(digest(&world), with_first, "expires is part of the block");
+        let with_second = SwarmStatus {
+            slots: [
+                SwarmStatusSlot {
+                    state: 2,
+                    expires: 11,
+                },
+                SwarmStatusSlot::EMPTY,
+                SwarmStatusSlot::EMPTY,
+            ],
+        };
+        world.world_mut().entity_mut(entity).insert(with_second);
+        let with_state = digest(&world);
+        assert_ne!(with_state, with_first, "state is part of the block");
+        world.world_mut().entity_mut(entity).insert(SwarmStatus {
+            slots: [
+                SwarmStatusSlot {
+                    state: 2,
+                    expires: 11,
+                },
+                SwarmStatusSlot {
+                    state: 3,
+                    expires: 12,
+                },
+                SwarmStatusSlot::EMPTY,
+            ],
+        });
+        assert_ne!(
+            digest(&world),
+            with_state,
+            "a second used slot is part of the block"
+        );
+        world.world_mut().entity_mut(entity).remove::<SwarmStatus>();
+        assert_eq!(
+            digest(&world),
+            baseline,
+            "removing the status block restores the digest exactly"
+        );
     }
 
     #[test]

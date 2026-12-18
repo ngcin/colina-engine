@@ -24,7 +24,7 @@ use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember,
-    SwarmProfile, SwarmTally, SwarmVariant, Team, UserFields, Velocity, WorldWrap,
+    SwarmProfile, SwarmStatus, SwarmTally, SwarmVariant, Team, UserFields, Velocity, WorldWrap,
 };
 use crate::identity::{OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer};
@@ -34,6 +34,7 @@ use crate::scene_runtime::SceneNodeMeta;
 use crate::script_state::ScriptState;
 use crate::sim::SimTime;
 use crate::state_hash::{audited_entities, hashed_components, StateHashError};
+use crate::swarm::SwarmStatusDefs;
 use crate::transform::{GlobalTransform, LocalTransform};
 use crate::user::UserSchemas;
 use crate::world::{EngineWorld, LocalIdAllocator, SpawnCounter};
@@ -67,7 +68,7 @@ const fn copy_entry<T: Component + Clone>() -> CopyEntry {
 /// Components copied value by value. It is the digest's component table plus
 /// the authoring metadata, minus `ChildOf`: links are rebuilt from `Children`
 /// so their order survives, and `Children` itself is derived by bevy.
-const COPY_TABLE: [CopyEntry; 24] = [
+const COPY_TABLE: [CopyEntry; 25] = [
     copy_entry::<LocalTransform>(),
     copy_entry::<GlobalTransform>(),
     copy_entry::<SpriteRect>(),
@@ -92,6 +93,7 @@ const COPY_TABLE: [CopyEntry; 24] = [
     copy_entry::<SwarmMember>(),
     copy_entry::<SwarmTally>(),
     copy_entry::<SwarmVariant>(),
+    copy_entry::<SwarmStatus>(),
 ];
 
 impl EngineWorld {
@@ -101,7 +103,7 @@ impl EngineWorld {
     /// observers and simulation schedule. Component values, `ChildOf` links in
     /// `Children` order, the scalar resources (`SimTick`, `SimRng`, `SimTime`,
     /// `OrderSerialAllocator`, `LocalIdAllocator`, `SpawnCounter`, `LayerMask`,
-    /// `ScriptState`, `UserSchemas`) and the export-base document are carried
+    /// `ScriptState`, `UserSchemas`, `SwarmStatusDefs`) and the export-base document are carried
     /// over; the column store is rebuilt once from the copy. `ScriptLog` and
     /// `StructureRev` stay with the host and the copy respectively.
     ///
@@ -227,6 +229,7 @@ fn copy_resources(source: &World, target: &mut World) {
     copy_resource::<LayerMask>(source, target);
     copy_resource::<ScriptState>(source, target);
     copy_resource::<UserSchemas>(source, target);
+    copy_resource::<SwarmStatusDefs>(source, target);
 }
 
 fn copy_resource<R: Resource + Clone>(source: &World, target: &mut World) {
@@ -245,7 +248,7 @@ mod tests {
     fn the_copy_table_carries_every_hashed_component() {
         assert_eq!(
             COPY_TABLE.len(),
-            24,
+            25,
             "the copy table tracks the digest's component table and tagged blocks"
         );
         let mut world = EngineWorld::new();
@@ -259,6 +262,16 @@ mod tests {
             },
             SwarmTally::default(),
             SwarmVariant { base: 9 },
+            SwarmStatus {
+                slots: [
+                    crate::components::SwarmStatusSlot {
+                        state: 2,
+                        expires: 100,
+                    },
+                    crate::components::SwarmStatusSlot::EMPTY,
+                    crate::components::SwarmStatusSlot::EMPTY,
+                ],
+            },
         ));
         let copy_ids = copy_component_ids(world.world());
         assert_eq!(
@@ -287,12 +300,37 @@ mod tests {
             cooldown: 3,
         };
         let variant = SwarmVariant { base: 17 };
+        let status = SwarmStatus {
+            slots: [
+                crate::components::SwarmStatusSlot {
+                    state: 2,
+                    expires: 40,
+                },
+                crate::components::SwarmStatusSlot {
+                    state: 3,
+                    expires: 90,
+                },
+                crate::components::SwarmStatusSlot::EMPTY,
+            ],
+        };
         let mut source = EngineWorld::with_seed(7);
         let entity = source.spawn_player(1.0, 2.0);
         source
             .world_mut()
             .entity_mut(entity)
-            .insert((profile, member, variant));
+            .insert((profile, member, variant, status));
+        source
+            .define_swarm_status(
+                2,
+                crate::swarm::SwarmStatusValues {
+                    speed: 2.0,
+                    damage: 1.5,
+                    attack_rate: 1.0,
+                    reach: 1.0,
+                    armor: -1,
+                },
+            )
+            .expect("the status defines");
 
         let copy = source.snapshot_world().expect("the world snapshots");
         assert_eq!(
@@ -309,6 +347,20 @@ mod tests {
         assert_eq!(copy.world().get::<SwarmProfile>(copied), Some(&profile));
         assert_eq!(copy.world().get::<SwarmMember>(copied), Some(&member));
         assert_eq!(copy.world().get::<SwarmVariant>(copied), Some(&variant));
+        assert_eq!(copy.world().get::<SwarmStatus>(copied), Some(&status));
+        assert_eq!(
+            copy.world()
+                .get_resource::<SwarmStatusDefs>()
+                .and_then(|defs| defs.get(2)),
+            Some(crate::swarm::SwarmStatusValues {
+                speed: 2.0,
+                damage: 1.5,
+                attack_rate: 1.0,
+                reach: 1.0,
+                armor: -1,
+            }),
+            "the status definition table travels with the copy"
+        );
     }
 
     fn fields(score: f64) -> UserFields {

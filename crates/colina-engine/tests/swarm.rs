@@ -6,8 +6,8 @@ use glam::Vec2;
 use serde_json::{json, Value};
 
 use colina_engine::components::{
-    Collider, Health, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmTally,
-    SwarmVariant, Team, UserFields, Velocity, WorldWrap,
+    Collider, Health, SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile,
+    SwarmStatus, SwarmStatusSlot, SwarmTally, SwarmVariant, Team, UserFields, Velocity, WorldWrap,
 };
 use colina_engine::identity::OrderSerialAllocator;
 use colina_engine::layers::VisibilityLayer;
@@ -20,8 +20,9 @@ use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::DET_SEED;
 use colina_engine::{
     export_scene_file, Animator, AssetGuid, ComponentRegistry, EngineWorld, EntityHandle,
-    FieldValue, OrderSerial, SceneNodeMeta, SpriteTexture, SwarmProfileOverrides, MAX_SWARM_SPAWN,
-    MAX_SWARM_VARIANTS, WORLD_SAVE_VERSION,
+    FieldValue, OrderSerial, SceneNodeMeta, SpriteTexture, SwarmFilter, SwarmProfileOverrides,
+    SwarmStatusDefs, SwarmStatusValues, MAX_SWARM_CIRCLES, MAX_SWARM_SPAWN, MAX_SWARM_VARIANTS,
+    WORLD_SAVE_VERSION,
 };
 
 const PROFILE_SCENE: &str = r#"{
@@ -2942,4 +2943,461 @@ fn statusless_worlds_keep_the_pre_status_digest_and_save_bytes() {
             "{label}: save FNV-1a"
         );
     }
+}
+
+fn test_tick(world: &mut EngineWorld, ticks: u32) {
+    for _ in 0..ticks {
+        world.tick(1.0 / 60.0);
+    }
+}
+
+fn test_slot(state: u8, expires: u32) -> SwarmStatusSlot {
+    SwarmStatusSlot { state, expires }
+}
+
+fn test_status(world: &EngineWorld, entity: Entity) -> Option<SwarmStatus> {
+    world.world().get::<SwarmStatus>(entity).copied()
+}
+
+fn spawn_test_member(
+    world: &mut EngineWorld,
+    serial: u64,
+    team: u8,
+    profile: u64,
+    x: f32,
+    y: f32,
+    hp: f32,
+) -> Entity {
+    let mut allocator = world.world_mut().resource_mut::<OrderSerialAllocator>();
+    if allocator.next_value() <= serial {
+        *allocator = OrderSerialAllocator::with_next(serial + 1);
+    }
+    let local = LocalTransform::from_translation(Vec2::new(x, y));
+    world
+        .world_mut()
+        .spawn((
+            local,
+            GlobalTransform::from_local(local),
+            OrderSerial(serial),
+            Team(team),
+            Velocity(Vec2::ZERO),
+            SwarmMember {
+                profile,
+                hp,
+                cooldown: 0,
+            },
+        ))
+        .id()
+}
+
+#[test]
+fn swarm_status_component_is_twenty_four_bytes() {
+    assert_eq!(std::mem::size_of::<SwarmStatus>(), 24);
+}
+
+#[test]
+fn swarm_filter_selects_circles_union_cap_and_lineage() {
+    let (mut world, base) = world_with_profile();
+    let base_serial = world
+        .world()
+        .get::<OrderSerial>(base)
+        .expect("the base is keyed")
+        .0;
+    world
+        .world_mut()
+        .spawn((OrderSerial(20), SwarmVariant { base: base_serial }));
+    world
+        .world_mut()
+        .spawn((OrderSerial(21), SwarmVariant { base: 20 }));
+    {
+        let mut allocator = world.world_mut().resource_mut::<OrderSerialAllocator>();
+        *allocator = OrderSerialAllocator::with_next(22);
+    }
+    let a = spawn_test_member(&mut world, 10, 0, base_serial, 0.0, 0.0, 10.0);
+    let b = spawn_test_member(&mut world, 11, 0, 20, 10.0, 0.0, 10.0);
+    let c = spawn_test_member(&mut world, 12, 0, 21, 100.0, 0.0, 10.0);
+    let _dead = spawn_test_member(&mut world, 13, 0, base_serial, 0.0, 0.0, 0.0);
+    let _other_team = spawn_test_member(&mut world, 14, 1, base_serial, 0.0, 0.0, 10.0);
+    let _bad_position = spawn_test_member(&mut world, 15, 0, base_serial, f32::NAN, 0.0, 10.0);
+    world
+        .define_swarm_status(1, SwarmStatusValues::default())
+        .expect("slot 1 defines");
+
+    let one_circle = SwarmFilter {
+        team: 0,
+        circles: vec![(0.0, 0.0, 5.0)],
+        ..SwarmFilter::default()
+    };
+    assert_eq!(world.apply_swarm_status(&one_circle, 1, 10), Ok(1));
+    assert!(test_status(&world, a).is_some());
+    assert!(test_status(&world, b).is_none());
+    assert!(test_status(&world, c).is_none());
+    assert_eq!(world.clear_swarm_status(&one_circle, None), Ok(1));
+    assert!(test_status(&world, a).is_none());
+
+    let union = SwarmFilter {
+        team: 0,
+        circles: vec![(0.0, 0.0, 15.0), (100.0, 0.0, 5.0)],
+        ..SwarmFilter::default()
+    };
+    assert_eq!(world.apply_swarm_status(&union, 1, 10), Ok(3));
+    for entity in [a, b, c] {
+        assert!(test_status(&world, entity).is_some());
+    }
+    let all_team0 = SwarmFilter {
+        team: 0,
+        ..SwarmFilter::default()
+    };
+    assert_eq!(world.clear_swarm_status(&all_team0, None), Ok(3));
+
+    let capped = SwarmFilter {
+        cap: Some(2),
+        ..union.clone()
+    };
+    assert_eq!(world.apply_swarm_status(&capped, 1, 10), Ok(2));
+    assert!(test_status(&world, a).is_some());
+    assert!(test_status(&world, b).is_some());
+    assert!(test_status(&world, c).is_none());
+    assert_eq!(world.clear_swarm_status(&all_team0, None), Ok(2));
+
+    let lineage_on = SwarmFilter {
+        team: 0,
+        profile: Some(base_serial),
+        lineage: true,
+        ..SwarmFilter::default()
+    };
+    assert_eq!(world.apply_swarm_status(&lineage_on, 1, 10), Ok(3));
+    assert_eq!(world.clear_swarm_status(&lineage_on, None), Ok(3));
+    let lineage_off = SwarmFilter {
+        lineage: false,
+        ..lineage_on
+    };
+    assert_eq!(world.apply_swarm_status(&lineage_off, 1, 10), Ok(1));
+    assert!(test_status(&world, a).is_some());
+    assert!(test_status(&world, b).is_none());
+    assert!(test_status(&world, c).is_none());
+    let from_variant = SwarmFilter {
+        team: 0,
+        profile: Some(20),
+        ..SwarmFilter::default()
+    };
+    assert_eq!(world.apply_swarm_status(&from_variant, 1, 10), Ok(2));
+    assert!(test_status(&world, b).is_some());
+    assert!(test_status(&world, c).is_some());
+}
+
+#[test]
+fn swarm_status_apply_refresh_evicts_earliest_and_clear_compacts() {
+    let (mut world, base) = world_with_profile();
+    let base_serial = world
+        .world()
+        .get::<OrderSerial>(base)
+        .expect("the base is keyed")
+        .0;
+    let member = spawn_test_member(&mut world, 10, 0, base_serial, 0.0, 0.0, 10.0);
+    for slot in 1..=4 {
+        world
+            .define_swarm_status(slot, SwarmStatusValues::default())
+            .expect("the slot defines");
+    }
+    let filter = SwarmFilter {
+        team: 0,
+        ..SwarmFilter::default()
+    };
+    let slots = |world: &EngineWorld| test_status(world, member).map(|status| status.slots);
+    let empty = SwarmStatusSlot::EMPTY;
+
+    assert_eq!(world.apply_swarm_status(&filter, 1, 100), Ok(1));
+    assert_eq!(slots(&world), Some([test_slot(1, 100), empty, empty]));
+    assert_eq!(world.apply_swarm_status(&filter, 2, 200), Ok(1));
+    assert_eq!(
+        slots(&world),
+        Some([test_slot(1, 100), test_slot(2, 200), empty])
+    );
+    assert_eq!(world.apply_swarm_status(&filter, 3, 300), Ok(1));
+    assert_eq!(
+        slots(&world),
+        Some([test_slot(1, 100), test_slot(2, 200), test_slot(3, 300)])
+    );
+    assert_eq!(world.apply_swarm_status(&filter, 1, 400), Ok(1));
+    assert_eq!(
+        slots(&world),
+        Some([test_slot(2, 200), test_slot(3, 300), test_slot(1, 400)]),
+        "refreshing moves the slot to the newest position"
+    );
+    assert_eq!(world.apply_swarm_status(&filter, 4, 150), Ok(1));
+    assert_eq!(
+        slots(&world),
+        Some([test_slot(3, 300), test_slot(1, 400), test_slot(4, 150)]),
+        "a fourth status evicts the smallest expires before adding itself"
+    );
+    assert_eq!(world.clear_swarm_status(&filter, None), Ok(1));
+    assert_eq!(
+        slots(&world),
+        None,
+        "clearing the last slot removes the component"
+    );
+
+    assert_eq!(world.apply_swarm_status(&filter, 1, 100), Ok(1));
+    assert_eq!(world.apply_swarm_status(&filter, 2, 100), Ok(1));
+    assert_eq!(world.apply_swarm_status(&filter, 3, 300), Ok(1));
+    assert_eq!(world.apply_swarm_status(&filter, 4, 500), Ok(1));
+    assert_eq!(
+        slots(&world),
+        Some([test_slot(2, 100), test_slot(3, 300), test_slot(4, 500)]),
+        "an expires tie evicts the earliest slot position"
+    );
+    assert_eq!(world.clear_swarm_status(&filter, Some(4)), Ok(1));
+    assert_eq!(
+        slots(&world),
+        Some([test_slot(2, 100), test_slot(3, 300), empty])
+    );
+    assert_eq!(world.clear_swarm_status(&filter, Some(4)), Ok(0));
+    assert_eq!(world.clear_swarm_status(&filter, Some(2)), Ok(1));
+    assert_eq!(slots(&world), Some([test_slot(3, 300), empty, empty]));
+    assert_eq!(world.clear_swarm_status(&filter, Some(9)), Ok(0));
+    assert_eq!(world.clear_swarm_status(&filter, None), Ok(1));
+    assert_eq!(world.clear_swarm_status(&filter, None), Ok(0));
+    assert_eq!(slots(&world), None);
+}
+
+#[test]
+fn swarm_status_saves_round_trips_layers_and_expires_after_load() {
+    let (mut world, profile) = world_with_profile();
+    world
+        .define_swarm_status(
+            1,
+            SwarmStatusValues {
+                speed: 2.0,
+                damage: 1.5,
+                attack_rate: 2.0,
+                reach: 1.5,
+                armor: 2,
+            },
+        )
+        .expect("slot 1 defines");
+    world
+        .define_swarm_status(
+            2,
+            SwarmStatusValues {
+                speed: 1.5,
+                damage: 1.25,
+                attack_rate: 0.5,
+                reach: 1.0,
+                armor: -1,
+            },
+        )
+        .expect("slot 2 defines");
+    assert_eq!(
+        world.spawn_swarm(profile, 0, 2, 0.0, 0.0, None, None),
+        Ok(2)
+    );
+    let filter = SwarmFilter {
+        team: 0,
+        ..SwarmFilter::default()
+    };
+    assert_eq!(world.apply_swarm_status(&filter, 1, 24), Ok(2));
+    assert_eq!(world.apply_swarm_status(&filter, 2, 6), Ok(2));
+    let digest = state_hash(world.world()).expect("the source hashes");
+    let body = world.save_body().expect("the source saves");
+    let mut restored =
+        EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the status body loads");
+    assert_eq!(
+        state_hash(restored.world()).expect("the restored world hashes"),
+        digest,
+        "the save round trip preserves the status digest"
+    );
+    assert_eq!(
+        restored.save_body().expect("the restored world saves"),
+        body,
+        "save -> load -> save is byte-identical"
+    );
+    let restored_members = members(&restored);
+    assert_eq!(restored_members.len(), 2);
+    for &(_, entity) in &restored_members {
+        let status = test_status(&restored, entity).expect("both status layers travel");
+        assert_eq!(
+            status.slots,
+            [test_slot(1, 24), test_slot(2, 6), SwarmStatusSlot::EMPTY]
+        );
+    }
+    test_tick(&mut restored, 12);
+    for &(_, entity) in &restored_members {
+        let status = test_status(&restored, entity).expect("the longer layer stays");
+        assert_eq!(
+            status.slots,
+            [
+                test_slot(1, 24),
+                SwarmStatusSlot::EMPTY,
+                SwarmStatusSlot::EMPTY
+            ],
+            "the shorter layer expires in its own phase after load"
+        );
+    }
+    test_tick(&mut restored, 18);
+    for &(_, entity) in &restored_members {
+        assert!(
+            test_status(&restored, entity).is_none(),
+            "the last layer removes the component"
+        );
+    }
+}
+
+#[test]
+fn empty_status_component_is_never_hashed_or_saved() {
+    let (mut world, profile) = world_with_profile();
+    assert_eq!(
+        world.spawn_swarm(profile, 0, 1, 10.0, 10.0, None, None),
+        Ok(1)
+    );
+    let (_, entity) = members(&world)[0];
+    let digest = state_hash(world.world()).expect("the world hashes");
+    let body = world.save_body().expect("the world saves");
+    world
+        .world_mut()
+        .entity_mut(entity)
+        .insert(SwarmStatus::EMPTY);
+    assert_eq!(
+        state_hash(world.world()).expect("the marked world hashes"),
+        digest,
+        "an all-empty component writes no digest block"
+    );
+    assert_eq!(
+        world.save_body().expect("the marked world saves"),
+        body,
+        "an all-empty component writes no save record"
+    );
+    assert_eq!(
+        world.world().get::<SwarmStatus>(entity),
+        Some(&SwarmStatus::EMPTY),
+        "the manual component stays in the world"
+    );
+}
+
+#[test]
+fn swarm_status_primitives_reject_bad_arguments_without_changing_the_world() {
+    let (mut world, base) = world_with_profile();
+    let base_serial = world
+        .world()
+        .get::<OrderSerial>(base)
+        .expect("the base is keyed")
+        .0;
+    let member = spawn_test_member(&mut world, 10, 0, base_serial, 0.0, 0.0, 10.0);
+    let before = state_hash(world.world()).expect("the world hashes");
+    let values = SwarmStatusValues {
+        speed: 2.0,
+        damage: 2.0,
+        attack_rate: 2.0,
+        reach: 2.0,
+        armor: 1,
+    };
+    assert!(world.define_swarm_status(0, values).is_err());
+    for bad in [
+        SwarmStatusValues {
+            speed: 0.0,
+            ..values
+        },
+        SwarmStatusValues {
+            speed: f32::NAN,
+            ..values
+        },
+        SwarmStatusValues {
+            damage: -1.0,
+            ..values
+        },
+        SwarmStatusValues {
+            attack_rate: f32::INFINITY,
+            ..values
+        },
+        SwarmStatusValues {
+            reach: 0.0,
+            ..values
+        },
+        SwarmStatusValues {
+            armor: -2,
+            ..values
+        },
+        SwarmStatusValues { armor: 4, ..values },
+    ] {
+        assert!(world.define_swarm_status(1, bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        world
+            .world()
+            .get_resource::<SwarmStatusDefs>()
+            .and_then(|defs| defs.get(1)),
+        None,
+        "a refused definition leaves the table untouched"
+    );
+    world
+        .define_swarm_status(1, values)
+        .expect("slot 1 defines");
+    assert!(world
+        .define_swarm_status(1, SwarmStatusValues { armor: 4, ..values })
+        .is_err());
+    assert_eq!(
+        world
+            .world()
+            .get_resource::<SwarmStatusDefs>()
+            .and_then(|defs| defs.get(1)),
+        Some(values),
+        "a refused redefinition keeps the old values"
+    );
+
+    let filter = SwarmFilter {
+        team: 0,
+        ..SwarmFilter::default()
+    };
+    assert!(world.apply_swarm_status(&filter, 2, 10).is_err());
+    assert!(world.apply_swarm_status(&filter, 1, 0).is_err());
+    let mut many_circles = vec![(0.0, 0.0, 1.0); MAX_SWARM_CIRCLES];
+    many_circles.push((0.0, 0.0, 1.0));
+    for bad in [
+        SwarmFilter {
+            team: 2,
+            ..SwarmFilter::default()
+        },
+        SwarmFilter {
+            cap: Some(0),
+            ..SwarmFilter::default()
+        },
+        SwarmFilter {
+            circles: vec![(0.0, 0.0, 0.0)],
+            ..SwarmFilter::default()
+        },
+        SwarmFilter {
+            circles: vec![(0.0, 0.0, 1_000_001.0)],
+            ..SwarmFilter::default()
+        },
+        SwarmFilter {
+            circles: vec![(f32::NAN, 0.0, 1.0)],
+            ..SwarmFilter::default()
+        },
+        SwarmFilter {
+            circles: vec![(0.0, f32::INFINITY, 1.0)],
+            ..SwarmFilter::default()
+        },
+        SwarmFilter {
+            circles: many_circles,
+            ..SwarmFilter::default()
+        },
+    ] {
+        assert!(world.apply_swarm_status(&bad, 1, 10).is_err());
+        assert!(world.clear_swarm_status(&bad, None).is_err());
+    }
+    assert!(world.clear_swarm_status(&filter, Some(0)).is_err());
+    assert_eq!(world.clear_swarm_status(&filter, Some(9)), Ok(0));
+    assert_eq!(world.clear_swarm_status(&filter, None), Ok(0));
+    assert_eq!(
+        world.world().get::<SwarmStatus>(member),
+        None,
+        "refused calls never attach a status"
+    );
+    assert_eq!(
+        state_hash(world.world()).expect("the world still hashes"),
+        before,
+        "refused calls leave the world unchanged"
+    );
+    assert_eq!(world.apply_swarm_status(&filter, 1, 10), Ok(1));
+    assert!(test_status(&world, member).is_some());
 }

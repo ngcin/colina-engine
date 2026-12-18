@@ -5,14 +5,17 @@ use std::collections::HashMap;
 use bevy_ecs::prelude::*;
 use glam::Vec2;
 
-use colina_engine::components::{SwarmMember, SwarmProfile, SwarmTally, Team, Velocity};
+use colina_engine::components::{
+    SpriteAnchor, SpriteRect, SwarmMember, SwarmProfile, SwarmStatus, SwarmStatusSlot, SwarmTally,
+    Team, Velocity,
+};
 use colina_engine::identity::OrderSerialAllocator;
 use colina_engine::state_hash::state_hash;
 use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::{
     EngineWorld, OrderSerial, ScriptApi, SwarmEvent, SwarmEventKind, SwarmEvents, SwarmMeters,
-    SwarmProfileStats, SwarmScratch, SwarmTeamLive, SWARM_CELL, SWARM_EVENT_CAPACITY,
-    WORLD_SAVE_VERSION,
+    SwarmProfileStats, SwarmScratch, SwarmStatusValues, SwarmTeamLive, SWARM_CELL,
+    SWARM_EVENT_CAPACITY, WORLD_SAVE_VERSION,
 };
 
 const STEP: f32 = 1.0 / 60.0;
@@ -2633,4 +2636,473 @@ fn combat_outcomes_are_reproducible_and_ignore_layout_and_spawn_order() {
         expected, actual,
         "layout and spawn order do not change the combat result"
     );
+}
+
+const fn status_slot(state: u8, expires: u32) -> SwarmStatusSlot {
+    SwarmStatusSlot { state, expires }
+}
+
+fn define_status(world: &mut EngineWorld, slot: u8, values: SwarmStatusValues) {
+    world
+        .define_swarm_status(slot, values)
+        .expect("the status defines");
+}
+
+fn attach_status(world: &mut EngineWorld, entity: Entity, slots: &[SwarmStatusSlot]) {
+    let mut status = SwarmStatus::EMPTY;
+    for (index, &slot) in slots.iter().take(SwarmStatus::MAX_SLOTS).enumerate() {
+        status.slots[index] = slot;
+    }
+    world.world_mut().entity_mut(entity).insert(status);
+}
+
+#[test]
+fn effective_status_attributes_clamp_and_fall_back() {
+    let chase_speed = |multiplier: f32| -> Vec2 {
+        let mut world = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut world,
+            1,
+            swarm_profile(100.0, 10.0, 1.0, 16.0, 10, 0.0, 512.0),
+        );
+        let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+        let _enemy = spawn_member(&mut world, 11, 1, 999, 100.0, 0.0, 10.0);
+        define_status(
+            &mut world,
+            1,
+            SwarmStatusValues {
+                speed: multiplier,
+                ..SwarmStatusValues::default()
+            },
+        );
+        attach_status(&mut world, attacker, &[status_slot(1, 1_000)]);
+        tick(&mut world, 4);
+        velocity(&world, attacker)
+    };
+    assert_eq!(chase_speed(2.0), Vec2::new(200.0, 0.0));
+    assert_eq!(
+        chase_speed(1e30),
+        Vec2::new(2000.0, 0.0),
+        "speed clamps to the profile ceiling"
+    );
+    assert_eq!(
+        chase_speed(1e38),
+        Vec2::new(100.0, 0.0),
+        "a non-finite speed product falls back to the profile"
+    );
+
+    let hit_damage = |multiplier: f32| -> f32 {
+        let mut world = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut world,
+            1,
+            swarm_profile(0.0, 10.0, 10.0, 32.0, 2, 0.0, 256.0),
+        );
+        let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+        let _victim = spawn_member(&mut world, 11, 1, 999, 5.0, 0.0, 100.0);
+        define_status(
+            &mut world,
+            1,
+            SwarmStatusValues {
+                damage: multiplier,
+                ..SwarmStatusValues::default()
+            },
+        );
+        attach_status(&mut world, attacker, &[status_slot(1, 1_000)]);
+        tick(&mut world, 4);
+        let (events, _) = world.take_swarm_events();
+        assert_eq!(events[0].kind, SwarmEventKind::Damage);
+        events[0].amount
+    };
+    assert_eq!(hit_damage(3.0), 30.0);
+    assert_eq!(
+        hit_damage(1e30),
+        10_000_000.0,
+        "damage clamps to the profile ceiling"
+    );
+    assert_eq!(
+        hit_damage(1e38),
+        10.0,
+        "a non-finite damage product falls back to the profile"
+    );
+
+    let reach_outcome = |multiplier: f32| -> (Vec2, f32) {
+        let mut world = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut world,
+            1,
+            swarm_profile(100.0, 10.0, 10.0, 16.0, 2, 0.0, 512.0),
+        );
+        let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+        let victim = spawn_member(&mut world, 11, 1, 999, 20.0, 0.0, 100.0);
+        define_status(
+            &mut world,
+            1,
+            SwarmStatusValues {
+                reach: multiplier,
+                ..SwarmStatusValues::default()
+            },
+        );
+        attach_status(&mut world, attacker, &[status_slot(1, 1_000)]);
+        tick(&mut world, 4);
+        (velocity(&world, attacker), member(&world, victim).hp)
+    };
+    assert_eq!(
+        reach_outcome(2.0),
+        (Vec2::ZERO, 90.0),
+        "doubled reach stops and attacks at distance 20"
+    );
+    assert_eq!(
+        reach_outcome(1e38),
+        (Vec2::new(100.0, 0.0), 100.0),
+        "a non-finite reach product falls back to the profile"
+    );
+
+    let cooldown_after = |rate: f32| -> u16 {
+        let mut world = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut world,
+            1,
+            swarm_profile(0.0, 10.0, 4.0, 32.0, 10, 0.0, 256.0),
+        );
+        let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+        let _victim = spawn_member(&mut world, 11, 1, 999, 5.0, 0.0, 20.0);
+        define_status(
+            &mut world,
+            1,
+            SwarmStatusValues {
+                attack_rate: rate,
+                ..SwarmStatusValues::default()
+            },
+        );
+        attach_status(&mut world, attacker, &[status_slot(1, 1_000)]);
+        tick(&mut world, 4);
+        member(&world, attacker).cooldown
+    };
+    assert_eq!(cooldown_after(2.0), 4, "attack interval halves to 5 ticks");
+    assert_eq!(
+        cooldown_after(1e30),
+        0,
+        "attack interval clamps to one tick"
+    );
+    assert_eq!(
+        cooldown_after(0.0001),
+        65_534,
+        "attack interval clamps to the profile ceiling"
+    );
+    assert_eq!(
+        cooldown_after(1e-38),
+        9,
+        "a non-finite attack interval falls back to the profile"
+    );
+}
+
+#[test]
+fn victim_effective_armor_uses_the_latest_override_and_expired_slots() {
+    let hit_victim = |slots: &[SwarmStatusSlot]| -> f32 {
+        let mut world = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut world,
+            1,
+            SwarmProfile {
+                damage_type: 1,
+                ..swarm_profile(0.0, 10.0, 10.0, 32.0, 2, 0.0, 256.0)
+            },
+        );
+        define_status(
+            &mut world,
+            1,
+            SwarmStatusValues {
+                armor: 2,
+                ..SwarmStatusValues::default()
+            },
+        );
+        define_status(
+            &mut world,
+            2,
+            SwarmStatusValues {
+                armor: 3,
+                ..SwarmStatusValues::default()
+            },
+        );
+        define_status(
+            &mut world,
+            3,
+            SwarmStatusValues {
+                armor: -1,
+                ..SwarmStatusValues::default()
+            },
+        );
+        let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+        let victim = spawn_member(&mut world, 11, 1, 999, 5.0, 0.0, 20.0);
+        attach_status(&mut world, victim, slots);
+        tick(&mut world, 4);
+        member(&world, victim).hp
+    };
+
+    assert_eq!(
+        hit_victim(&[status_slot(1, 100), status_slot(2, 100)]),
+        12.5,
+        "the latest slot (armor 3) applies to a piercing hit"
+    );
+    assert_eq!(
+        hit_victim(&[status_slot(2, 100), status_slot(1, 100)]),
+        7.5,
+        "reordering the slots changes which armor is latest"
+    );
+    assert_eq!(
+        hit_victim(&[status_slot(1, 100), status_slot(3, 100)]),
+        7.5,
+        "a neutral armor override leaves the earlier override in force"
+    );
+
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        SwarmProfile {
+            damage_type: 1,
+            ..swarm_profile(0.0, 10.0, 10.0, 32.0, 2, 0.0, 256.0)
+        },
+    );
+    define_status(
+        &mut world,
+        1,
+        SwarmStatusValues {
+            armor: 2,
+            ..SwarmStatusValues::default()
+        },
+    );
+    let _attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let victim = spawn_member(&mut world, 11, 1, 999, 5.0, 0.0, 20.0);
+    attach_status(&mut world, victim, &[status_slot(1, 4)]);
+    tick(&mut world, 4);
+    assert_eq!(
+        member(&world, victim).hp,
+        7.5,
+        "an expired slot still counts before the victim's own phase"
+    );
+    assert!(world.world().get::<SwarmStatus>(victim).is_some());
+    tick(&mut world, 1);
+    assert!(
+        world.world().get::<SwarmStatus>(victim).is_none(),
+        "the slot expires in the victim's own phase"
+    );
+}
+
+#[test]
+fn status_expires_in_its_own_phase_within_one_phase() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 0.0, 16.0, 10, 0.0, 256.0),
+    );
+    let resolved = spawn_member(&mut world, 11, 0, 1, 0.0, 0.0, 10.0);
+    let unresolved = spawn_member(&mut world, 17, 0, 999, 10.0, 0.0, 10.0);
+    attach_status(&mut world, resolved, &[status_slot(1, 8)]);
+    attach_status(&mut world, unresolved, &[status_slot(1, 8)]);
+    tick(&mut world, 10);
+    assert!(
+        world.world().get::<SwarmStatus>(resolved).is_some(),
+        "the phase-5 row has not run since expires"
+    );
+    assert!(
+        world.world().get::<SwarmStatus>(unresolved).is_some(),
+        "the unresolved profile still holds its status until its phase"
+    );
+    tick(&mut world, 1);
+    assert!(
+        world.world().get::<SwarmStatus>(resolved).is_none(),
+        "expiry runs at tick 11, the row's own phase"
+    );
+    assert!(
+        world.world().get::<SwarmStatus>(unresolved).is_none(),
+        "expiry runs even when the profile is unresolved"
+    );
+}
+
+#[test]
+fn undeclared_status_slot_is_ignored_and_logged_once() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(0.0, 10.0, 10.0, 32.0, 2, 0.0, 512.0),
+    );
+    let attacker = spawn_member(&mut world, 10, 0, 1, 0.0, 0.0, 10.0);
+    let other = spawn_member(&mut world, 16, 0, 1, -1_000.0, 0.0, 10.0);
+    let victim = spawn_member(&mut world, 11, 1, 999, 5.0, 0.0, 100.0);
+    attach_status(&mut world, attacker, &[status_slot(9, 1_000)]);
+    attach_status(&mut world, other, &[status_slot(9, 1_000)]);
+    tick(&mut world, 4);
+    assert_eq!(
+        member(&world, victim).hp,
+        90.0,
+        "an undeclared slot does not change any attribute"
+    );
+    let log = world.drain_script_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].contains('9') && log[0].contains("not declared"),
+        "{log:?}"
+    );
+    tick(&mut world, 12);
+    assert!(
+        world.drain_script_log().is_empty(),
+        "the undeclared slot is reported once per slot number"
+    );
+    assert!(world.world().get::<SwarmStatus>(attacker).is_some());
+}
+
+#[test]
+fn status_behavior_is_reproducible_and_layout_independent() {
+    fn build(varied: bool) -> EngineWorld {
+        let mut world = EngineWorld::new();
+        let _p0 = spawn_profile(
+            &mut world,
+            1,
+            swarm_profile(80.0, 20.0, 2.0, 24.0, 2, 8.0, 256.0),
+        );
+        let _p1 = spawn_profile(
+            &mut world,
+            2,
+            swarm_profile(80.0, 20.0, 2.0, 24.0, 2, 8.0, 256.0),
+        );
+        define_status(
+            &mut world,
+            1,
+            SwarmStatusValues {
+                speed: 2.0,
+                damage: 1.5,
+                attack_rate: 2.0,
+                reach: 1.5,
+                armor: 1,
+            },
+        );
+        define_status(
+            &mut world,
+            2,
+            SwarmStatusValues {
+                speed: 1.5,
+                damage: 2.0,
+                attack_rate: 1.0,
+                reach: 1.0,
+                armor: 2,
+            },
+        );
+        #[derive(Clone, Copy)]
+        struct StatusSpec {
+            serial: u64,
+            team: u8,
+            profile: u64,
+            x: f32,
+            y: f32,
+            hp: f32,
+            slots: [SwarmStatusSlot; 2],
+            slot_count: usize,
+        }
+        let empty = SwarmStatusSlot::EMPTY;
+        let specs = [
+            StatusSpec {
+                serial: 10,
+                team: 0,
+                profile: 1,
+                x: 0.0,
+                y: 0.0,
+                hp: 20.0,
+                slots: [status_slot(1, 200), status_slot(2, 150)],
+                slot_count: 2,
+            },
+            StatusSpec {
+                serial: 11,
+                team: 1,
+                profile: 2,
+                x: 34.0,
+                y: 0.0,
+                hp: 20.0,
+                slots: [status_slot(1, 200), empty],
+                slot_count: 1,
+            },
+            StatusSpec {
+                serial: 12,
+                team: 0,
+                profile: 1,
+                x: 5.0,
+                y: 0.0,
+                hp: 20.0,
+                slots: [status_slot(2, 150), empty],
+                slot_count: 1,
+            },
+            StatusSpec {
+                serial: 13,
+                team: 1,
+                profile: 2,
+                x: 39.0,
+                y: 0.0,
+                hp: 20.0,
+                slots: [status_slot(2, 12), empty],
+                slot_count: 1,
+            },
+        ];
+        let order = if varied { [3, 1, 0, 2] } else { [0, 1, 2, 3] };
+        for index in order {
+            let spec = specs[index];
+            let entity = spawn_member(
+                &mut world,
+                spec.serial,
+                spec.team,
+                spec.profile,
+                spec.x,
+                spec.y,
+                spec.hp,
+            );
+            attach_status(&mut world, entity, &spec.slots[..spec.slot_count]);
+            if varied {
+                match spec.serial {
+                    10 => {
+                        world
+                            .world_mut()
+                            .entity_mut(entity)
+                            .insert(SpriteRect::square(8.0));
+                    }
+                    11 => {
+                        world
+                            .world_mut()
+                            .entity_mut(entity)
+                            .insert(SpriteAnchor(Vec2::new(0.25, 0.75)));
+                    }
+                    12 => {
+                        world
+                            .world_mut()
+                            .entity_mut(entity)
+                            .insert((SpriteRect::square(8.0), SpriteAnchor(Vec2::new(0.25, 0.75))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        world
+    }
+    let mut first = build(false);
+    let mut second = build(false);
+    let mut varied = build(true);
+    tick(&mut first, 45);
+    tick(&mut second, 45);
+    tick(&mut varied, 45);
+    let first_hash = state_hash(first.world()).expect("the first world hashes");
+    assert_eq!(
+        state_hash(second.world()).expect("the second world hashes"),
+        first_hash,
+        "the same seed and statuses hash the same twice"
+    );
+    assert_eq!(
+        state_hash(varied.world()).expect("the varied world hashes"),
+        first_hash,
+        "archetype layout does not change the status hash"
+    );
+    let first_events = first.take_swarm_events();
+    assert!(!first_events.0.is_empty(), "the armies fought");
+    assert_eq!(second.take_swarm_events(), first_events);
+    assert_eq!(varied.take_swarm_events(), first_events);
 }

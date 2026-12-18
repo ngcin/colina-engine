@@ -37,7 +37,8 @@ use crate::soa::{
     StructureRev,
 };
 use crate::swarm::{
-    swarm, SwarmEvents, SwarmMeters, SwarmProfileLives, SwarmScratch, SwarmTeamLive,
+    swarm, SwarmEvents, SwarmMeters, SwarmProfileLives, SwarmScratch, SwarmStatusDefs,
+    SwarmTeamLive,
 };
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
 use crate::ui::{
@@ -216,12 +217,14 @@ impl EngineWorld {
         app.init_resource::<SwarmMeters>();
         app.init_resource::<SwarmTeamLive>();
         app.init_resource::<SwarmProfileLives>();
+        app.init_resource::<SwarmStatusDefs>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
         app.insert_resource(SimRng { seed });
         app.init_resource::<SimTick>();
         {
             let world = app.world_mut();
+            world.register_component::<SwarmStatus>();
             world
                 .add_observer(count_monster_spawns)
                 .insert(EngineObserver);
@@ -730,6 +733,14 @@ impl EngineWorld {
             if let Err(err) = self.world_mut().try_run_schedule(Sim) {
                 self.sim_order = Err(SimOrderViolation::Run(err.to_string()));
             }
+        }
+        let pending_logs = self
+            .world_mut()
+            .get_resource_mut::<SwarmStatusDefs>()
+            .map(|mut defs| defs.take_pending())
+            .unwrap_or_default();
+        for line in pending_logs {
+            self.api_log(&line);
         }
         self.world_mut().clear_trackers();
         self.refresh_sprites()

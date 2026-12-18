@@ -308,6 +308,61 @@ pub struct SwarmVariant {
     pub base: u64,
 }
 
+/// One timed status slot carried by a member: the slot id and the tick it
+/// expires at. `state == 0` marks an unused slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwarmStatusSlot {
+    /// Status slot number; `0` is an empty slot.
+    pub state: u8,
+    /// Tick index (`SimTick.tick`) at which the slot expires.
+    pub expires: u32,
+}
+
+impl SwarmStatusSlot {
+    /// The unused slot value.
+    pub const EMPTY: Self = Self {
+        state: 0,
+        expires: 0,
+    };
+}
+
+/// The statuses currently active on one swarm member.
+///
+/// A runtime-only component: never authored in a scene and never shown by the
+/// Inspector. It travels through the digest, the play snapshot and the save.
+/// Non-empty slots are compact in front in application order (oldest first),
+/// empty slots follow, and no two non-empty slots share a state. Clearing the
+/// last non-empty slot removes the component.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwarmStatus {
+    pub slots: [SwarmStatusSlot; Self::MAX_SLOTS],
+}
+
+impl SwarmStatus {
+    /// Most statuses one member carries at once.
+    pub const MAX_SLOTS: usize = 3;
+    /// All slots unused.
+    pub const EMPTY: Self = Self {
+        slots: [SwarmStatusSlot::EMPTY; Self::MAX_SLOTS],
+    };
+
+    /// Number of slots with a non-zero state.
+    pub fn non_empty_count(&self) -> u8 {
+        self.slots.iter().filter(|slot| slot.state != 0).count() as u8
+    }
+
+    /// Whether any slot carries a state.
+    pub fn has_any(&self) -> bool {
+        self.slots.iter().any(|slot| slot.state != 0)
+    }
+}
+
+impl Default for SwarmStatus {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
 /// Cumulative swarm measurements for one tracked profile node.
 ///
 /// A runtime-only component: added explicitly by
