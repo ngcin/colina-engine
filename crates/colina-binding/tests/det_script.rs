@@ -408,6 +408,90 @@ fn swarm_cycle_matches_golden() {
     }
 }
 
+const SWARM_STATUS_TICKS: u32 = 180;
+const SWARM_STATUS_SCENE: &str = r#"{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 2,
+  "nodes": [
+    {"id": 1, "parent": null, "order": 0, "name": "Grunt",
+     "components": {"Transform": {"translation": [0, 0]},
+       "SwarmProfile": {
+         "speed": 60, "health": 10, "damage": 1, "reach": 16,
+         "attack_ticks": 10, "radius": 8, "separation": 16, "sight": 256
+       }}}
+  ]
+}"#;
+const SWARM_STATUS_SCRIPT: &str = r#"
+engine.swarm.state(1, { speed: 1.5 });
+engine.swarm.state(2, { armor: 2 });
+engine.swarm.state(3, { attackRate: 2 });
+globalThis.grunt = engine.find("Grunt");
+function update(dt) {
+  const tick = engine.tick();
+  if (tick === 1) {
+    engine.swarm.spawn(grunt, 0, 40, 400, 360);
+    engine.swarm.spawn(grunt, 1, 40, 800, 360);
+  }
+  if (tick === 2) {
+    engine.swarm.apply({ team: 0 }, 1, 60);
+    engine.swarm.apply({ team: 1 }, 2, 60);
+  }
+  if (tick === 40) {
+    engine.swarm.apply({ team: 0 }, 3, 60);
+  }
+}
+"#;
+
+fn swarm_status_world(seed: u64) -> EngineWorld {
+    let mut world = EngineWorld::with_seed(seed);
+    world
+        .spawn_scene_file(SWARM_STATUS_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the swarm status scene loads");
+    world
+}
+
+fn swarm_status_probe(seed: u64, ticks: u32) -> String {
+    let mut sim = AppSim::resume(swarm_status_world(seed), SWARM_STATUS_SCRIPT);
+    for _ in 0..ticks {
+        sim.tick(STEP);
+    }
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "the swarm status script must not throw: {:?}",
+        sim.last_script_error()
+    );
+    let engine = sim.engine.borrow();
+    state_hash(engine.world())
+        .expect("the swarm status script world must hash cleanly")
+        .to_hex()
+}
+
+#[test]
+fn swarm_status_matches_golden() {
+    let actual = swarm_status_probe(DET_SEED, SWARM_STATUS_TICKS);
+    let again = swarm_status_probe(DET_SEED, SWARM_STATUS_TICKS);
+    assert_eq!(
+        again, actual,
+        "two swarm status script probes must be reproducible"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let golden = parse_record(GOLDEN, "swarm_status");
+        assert_eq!(
+            golden.seed, DET_SEED,
+            "the swarm status fixture uses DET_SEED"
+        );
+        assert_eq!(
+            golden.ticks, SWARM_STATUS_TICKS,
+            "the swarm status fixture pins {SWARM_STATUS_TICKS} ticks"
+        );
+        assert_eq!(
+            actual, golden.digest,
+            "the swarm status script probe diverges from tests/fixtures/det_script_golden.txt"
+        );
+    }
+}
+
 #[test]
 fn script_boot_matches_golden() {
     let actual = script_boot(DET_SEED, GOLDEN_TICKS)
@@ -735,6 +819,10 @@ fn regenerate_golden() {
     text.push_str(&format!(
         "swarm_cycle seed=0x{DET_SEED:x} ticks={SWARM_SCRIPT_TICKS} {}\n",
         swarm_script_probe(DET_SEED, SWARM_SCRIPT_TICKS)
+    ));
+    text.push_str(&format!(
+        "swarm_status seed=0x{DET_SEED:x} ticks={SWARM_STATUS_TICKS} {}\n",
+        swarm_status_probe(DET_SEED, SWARM_STATUS_TICKS)
     ));
     let path = fixture_path();
     std::fs::write(&path, text).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));

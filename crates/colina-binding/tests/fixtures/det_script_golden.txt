@@ -6,3 +6,4 @@ input_keys seed=0x5eedcafe ticks=240 4fb700cec058d888c9107a15054b60b8
 sprite_spawn seed=0x5eedcafe ticks=240 38e6025ded3b7c580d3990d0f2ea0f3a
 collision_pairs seed=0x5eedcafe ticks=240 3b8995ed65d58f3929598bcfa3271c35
 swarm_cycle seed=0x5eedcafe ticks=300 77173e56587aaefd2064f4abc75fbaf7
+swarm_status seed=0x5eedcafe ticks=180 b7d77618b0977fb6d5b6cb5094df6a8f
