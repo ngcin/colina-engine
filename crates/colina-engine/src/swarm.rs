@@ -242,15 +242,19 @@ pub struct SwarmStatusDefs {
 
 impl Default for SwarmStatusDefs {
     fn default() -> Self {
-        Self {
-            slots: [None; 256],
-            reported: [0; 4],
-            pending: Vec::new(),
-        }
+        Self::EMPTY
     }
 }
 
 impl SwarmStatusDefs {
+    /// An all-empty table: no declared slots, no reported bits and no
+    /// pending log lines.
+    const EMPTY: Self = Self {
+        slots: [None; 256],
+        reported: [0; 4],
+        pending: Vec::new(),
+    };
+
     /// Define or replace one status slot. Slot `0` and invalid values are
     /// refused with an English reason and leave the table untouched.
     pub fn define(&mut self, slot: u8, values: SwarmStatusValues) -> Result<(), String> {
@@ -1567,14 +1571,16 @@ fn clear_status_slots(status: &mut SwarmStatus, state: Option<u8>) -> usize {
 }
 
 /// Drop slots whose `expires <= tick` from one row in its own phase, compact
-/// the survivors and remove the component when the last slot goes.
-fn expire_status(world: &mut World, row: &mut SwarmRow, tick: u32) {
+/// the survivors and remove the component when the last slot goes. Returns
+/// the cleaned status carried by a surviving member so the phase does not
+/// read the component a second time.
+fn expire_status(world: &mut World, row: &mut SwarmRow, tick: u32) -> Option<SwarmStatus> {
     if row.statuses == 0 {
-        return;
+        return None;
     }
     let Some(status) = world.get::<SwarmStatus>(row.entity).copied() else {
         row.statuses = 0;
-        return;
+        return None;
     };
     let mut kept = SwarmStatus::EMPTY;
     let mut len = 0usize;
@@ -1589,25 +1595,27 @@ fn expire_status(world: &mut World, row: &mut SwarmRow, tick: u32) {
     }
     row.statuses = len as u8;
     if kept == status {
-        return;
+        return if len == 0 { None } else { Some(kept) };
     }
     if len == 0 {
         if let Ok(mut entity) = world.get_entity_mut(row.entity) {
             entity.remove::<SwarmStatus>();
         }
+        None
     } else if let Some(mut existing) = world.get_mut::<SwarmStatus>(row.entity) {
         *existing = kept;
+        Some(kept)
+    } else {
+        None
     }
 }
 
 /// Definition of `slot`; a missing definition is recorded once per slot and
-/// queues one log line for the world to forward.
-fn status_def(world: &mut World, slot: u8) -> Option<SwarmStatusValues> {
-    let found = world
-        .get_resource::<SwarmStatusDefs>()
-        .and_then(|defs| defs.get(slot));
-    if found.is_some() {
-        return found;
+/// queues one log line for the world to forward. The phase's cloned table
+/// answers declared slots without touching the world resource.
+fn status_def(defs: &SwarmStatusDefs, world: &mut World, slot: u8) -> Option<SwarmStatusValues> {
+    if let Some(values) = defs.get(slot) {
+        return Some(values);
     }
     if let Some(mut defs) = world.get_resource_mut::<SwarmStatusDefs>() {
         if defs.report_missing(slot) {
@@ -1646,6 +1654,7 @@ impl EffectiveStats {
 fn effective_stats(
     profile: &SwarmProfile,
     status: Option<&SwarmStatus>,
+    defs: &SwarmStatusDefs,
     world: &mut World,
 ) -> EffectiveStats {
     let Some(status) = status else {
@@ -1659,7 +1668,7 @@ fn effective_stats(
         if slot.state == 0 {
             continue;
         }
-        let Some(values) = status_def(world, slot.state) else {
+        let Some(values) = status_def(defs, world, slot.state) else {
             continue;
         };
         speed *= values.speed;
@@ -1697,7 +1706,12 @@ fn effective_stats(
 
 /// Effective armor over the stored slots: the latest slot whose definition
 /// carries an armor override wins; otherwise the base armor stays.
-fn effective_armor(base_armor: u8, status: Option<&SwarmStatus>, world: &mut World) -> u8 {
+fn effective_armor(
+    base_armor: u8,
+    status: Option<&SwarmStatus>,
+    defs: &SwarmStatusDefs,
+    world: &mut World,
+) -> u8 {
     let Some(status) = status else {
         return base_armor;
     };
@@ -1706,7 +1720,7 @@ fn effective_armor(base_armor: u8, status: Option<&SwarmStatus>, world: &mut Wor
         if slot.state == 0 {
             continue;
         }
-        let Some(values) = status_def(world, slot.state) else {
+        let Some(values) = status_def(defs, world, slot.state) else {
             continue;
         };
         if values.armor != -1 {
@@ -1729,6 +1743,8 @@ struct TickSnapshot {
     direct: bool,
     /// Unresolved unusable members counted when this tick's rows were built.
     unusable_unresolved: u32,
+    /// Whether any rebuilt row carries at least one non-empty status slot.
+    any_status: bool,
 }
 
 /// Audited `Sim` system: the swarm behaviour phases.
@@ -1802,6 +1818,7 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
     // `GlobalTransform`; a failed profile resolution counts as unresolved even
     // when the member still takes part as a target.
     let mut unusable_unresolved = 0u32;
+    let mut any_status = false;
     if let Some(query) = QueryState::<(
         Entity,
         &OrderSerial,
@@ -1821,6 +1838,10 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
                 if let (Some(team), Some(global)) = (team, global) {
                     let center = global.translation();
                     if center.x.is_finite() && center.y.is_finite() {
+                        let statuses = status.map_or(0, |status| status.non_empty_count());
+                        if statuses > 0 {
+                            any_status = true;
+                        }
                         rows.push(SwarmRow {
                             entity,
                             serial: serial.0,
@@ -1832,7 +1853,7 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
                             profile_slot: profile_slot.unwrap_or(UNRESOLVED_PROFILE),
                             cooldown: member.cooldown,
                             team: team.0,
-                            statuses: status.map_or(0, |status| status.non_empty_count()),
+                            statuses,
                         });
                         usable = true;
                     }
@@ -1880,6 +1901,7 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
         use_flat,
         direct,
         unusable_unresolved,
+        any_status,
     }
 }
 
@@ -1928,14 +1950,24 @@ fn run_phase(
     let use_flat = snapshot.use_flat;
     let separation_edge = snapshot.separation_edge;
     let direct = snapshot.direct;
+    let status_defs = if snapshot.any_status {
+        world
+            .get_resource::<SwarmStatusDefs>()
+            .cloned()
+            .unwrap_or(SwarmStatusDefs::EMPTY)
+    } else {
+        SwarmStatusDefs::EMPTY
+    };
     let mut candidate_tests = 0u64;
     for i in 0..rows.len() {
         if rows[i].serial % u64::from(BEAT_TICKS) != u64::from(phase) {
             continue;
         }
-        if rows[i].statuses > 0 {
-            expire_status(world, &mut rows[i], tick);
-        }
+        let status = if rows[i].statuses > 0 {
+            expire_status(world, &mut rows[i], tick)
+        } else {
+            None
+        };
         if rows[i].hp <= 0.0 {
             continue;
         }
@@ -1945,11 +1977,9 @@ fn run_phase(
         }
         let profile = profiles[row.profile_slot as usize].1;
         let attacker_profile = profiles[row.profile_slot as usize].2;
-        let effective = if rows[i].statuses > 0 {
-            let status = world.get::<SwarmStatus>(row.entity).copied();
-            effective_stats(&profile, status.as_ref(), world)
-        } else {
-            EffectiveStats::from_profile(&profile)
+        let effective = match status.as_ref() {
+            Some(status) => effective_stats(&profile, Some(status), &status_defs, world),
+            None => EffectiveStats::from_profile(&profile),
         };
 
         // A leaking row stops where it stands: no chase queries, no attack and
@@ -2081,7 +2111,7 @@ fn run_phase(
         if d2 <= eff_reach * eff_reach {
             let modifier = damage_modifier(
                 profile.damage_type,
-                row_armor(world, rows, profiles, target_index),
+                row_armor(world, rows, profiles, &status_defs, target_index),
             );
             settle_row_hit(
                 world,
@@ -2121,7 +2151,7 @@ fn run_phase(
                     let distance = libm::sqrtf(distance2);
                     let modifier = damage_modifier(
                         profile.damage_type,
-                        row_armor(world, rows, profiles, index),
+                        row_armor(world, rows, profiles, &status_defs, index),
                     );
                     let damage = splash_damage(effective.damage, distance, splash, modifier);
                     if damage <= 0.0 {
@@ -2188,6 +2218,7 @@ fn row_armor(
     world: &mut World,
     rows: &[SwarmRow],
     profiles: &[(u64, SwarmProfile, Entity, bool)],
+    defs: &SwarmStatusDefs,
     index: usize,
 ) -> u8 {
     let slot = rows[index].profile_slot;
@@ -2200,7 +2231,7 @@ fn row_armor(
         return base_armor;
     }
     let status = world.get::<SwarmStatus>(rows[index].entity).copied();
-    effective_armor(base_armor, status.as_ref(), world)
+    effective_armor(base_armor, status.as_ref(), defs, world)
 }
 
 /// Splash damage at `distance` from the main target: linear falloff to half
@@ -3173,6 +3204,11 @@ impl EngineWorld {
         let mut profiles = Vec::new();
         collect_profiles(self.world(), &mut profiles);
         let count = candidates.len();
+        let status_defs = self
+            .world()
+            .get_resource::<SwarmStatusDefs>()
+            .cloned()
+            .unwrap_or_default();
         let world = self.world_mut();
         for candidate in &candidates {
             let slot = profile_of(&profiles, candidate.profile);
@@ -3180,7 +3216,7 @@ impl EngineWorld {
             let base_armor = slot.map_or(0, |slot| profiles[slot as usize].1.armor);
             let victim_profile = slot.map(|slot| profiles[slot as usize].2);
             let status = world.get::<SwarmStatus>(candidate.entity).copied();
-            let armor = effective_armor(base_armor, status.as_ref(), world);
+            let armor = effective_armor(base_armor, status.as_ref(), &status_defs, world);
             let modifier = damage_modifier(hit.damage_type, armor);
             let damage = (hit.damage + hit.pct * base_health) * modifier;
             let victim = HitVictim {
