@@ -5,4 +5,4 @@ script_boot seed=0x5eedcafe ticks=1200 08f6c90e88526957dc60d8a12809d6ae
 input_keys seed=0x5eedcafe ticks=240 4fb700cec058d888c9107a15054b60b8
 sprite_spawn seed=0x5eedcafe ticks=240 38e6025ded3b7c580d3990d0f2ea0f3a
 collision_pairs seed=0x5eedcafe ticks=240 3b8995ed65d58f3929598bcfa3271c35
-swarm_cycle seed=0x5eedcafe ticks=300 fac1a4ea3a7a72e1991ae8b28dc3cc76
+swarm_cycle seed=0x5eedcafe ticks=300 a041c0ba0412c144cd8dfed3d0c09117

@@ -269,9 +269,10 @@ fn phases_process_matching_rows_from_the_first_tick() {
     }
 
     // Tick 4 is phase 4: the attacker acts and its hit lands in the component
-    // immediately.
+    // immediately. The target is already inside reach, so the attacker holds
+    // position instead of chasing.
     world.tick(STEP);
-    assert_eq!(velocity(&world, attacker), Vec2::new(10.0, 0.0));
+    assert_eq!(velocity(&world, attacker), Vec2::ZERO);
     assert_eq!(velocity(&world, target), Vec2::ZERO);
     assert_eq!(member(&world, attacker).hp, 10.0);
     assert_eq!(member(&world, attacker).cooldown, 1);
@@ -294,10 +295,11 @@ fn phases_process_matching_rows_from_the_first_tick() {
         }
     );
 
-    // Tick 5 is phase 5: the target acts on the already damaged row.
+    // Tick 5 is phase 5: the target acts on the already damaged row, and both
+    // rows stay put inside reach.
     world.tick(STEP);
-    assert_eq!(velocity(&world, attacker), Vec2::new(10.0, 0.0));
-    assert_eq!(velocity(&world, target), Vec2::new(-10.0, 0.0));
+    assert_eq!(velocity(&world, attacker), Vec2::ZERO);
+    assert_eq!(velocity(&world, target), Vec2::ZERO);
     for entity in [attacker, target] {
         assert_eq!(member(&world, entity).hp, 9.0);
         assert_eq!(member(&world, entity).cooldown, 1);
@@ -322,8 +324,8 @@ fn phases_process_matching_rows_from_the_first_tick() {
     // Tick 6 is phase 0: the beat counter advances, but neither serial belongs
     // to phase 0.
     world.tick(STEP);
-    assert_eq!(velocity(&world, attacker), Vec2::new(10.0, 0.0));
-    assert_eq!(velocity(&world, target), Vec2::new(-10.0, 0.0));
+    assert_eq!(velocity(&world, attacker), Vec2::ZERO);
+    assert_eq!(velocity(&world, target), Vec2::ZERO);
     for entity in [attacker, target] {
         assert_eq!(member(&world, entity).hp, 9.0);
         assert_eq!(member(&world, entity).cooldown, 1);
@@ -677,7 +679,7 @@ fn death_reap_order_is_serial_at_phase_five() {
             beats: 1,
             live: 3,
             unresolved: 0,
-            candidate_tests: 3,
+            candidate_tests: 6,
             dropped: 0,
         }
     );
@@ -723,16 +725,47 @@ fn separation_zero_and_single_team_stay_put() {
         right_velocity.x > 0.0 && right_velocity.y == 0.0,
         "the larger serial is pushed to +x: {right_velocity:?}"
     );
+    assert!(
+        left_velocity.length() <= 0.5 * 60.0 && right_velocity.length() <= 0.5 * 60.0,
+        "steering caps the separation push at half speed"
+    );
     tick(&mut pushed, 12);
     let left_after = position(&pushed, left);
     let right_after = position(&pushed, right);
     assert!(
-        left_after.x < -4.0 && right_after.x > 14.0,
-        "separation kept pushing: {left_after:?} {right_after:?}"
+        left_after.x < -3.0 && right_after.x > 12.5,
+        "separation kept pushing apart: {left_after:?} {right_after:?}"
     );
-    assert_eq!(velocity(&pushed, left), Vec2::ZERO, "apart: no push left");
-    assert_eq!(velocity(&pushed, right), Vec2::ZERO);
+    assert!(
+        right_after.x - left_after.x > 15.5,
+        "the pair approaches its separation radius: {:?}",
+        right_after.x - left_after.x
+    );
+    let left_velocity = velocity(&pushed, left);
+    let right_velocity = velocity(&pushed, right);
+    assert!(
+        left_velocity.x <= 0.0 && left_velocity.x >= -30.0,
+        "left velocity stays a bounded outward push: {left_velocity:?}"
+    );
+    assert!(
+        right_velocity.x >= 0.0 && right_velocity.x <= 30.0,
+        "right velocity stays a bounded outward push: {right_velocity:?}"
+    );
     assert_eq!(pushed.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+
+    let mut apart = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut apart,
+        1,
+        swarm_profile(60.0, 10.0, 0.0, 16.0, 10, 16.0, 256.0),
+    );
+    let left = spawn_member(&mut apart, 10, 0, 1, 0.0, 0.0, 10.0);
+    let right = spawn_member(&mut apart, 11, 0, 1, 20.0, 0.0, 10.0);
+    tick(&mut apart, 30);
+    assert_eq!(position(&apart, left), Vec2::new(0.0, 0.0));
+    assert_eq!(position(&apart, right), Vec2::new(20.0, 0.0));
+    assert_eq!(velocity(&apart, left), Vec2::ZERO);
+    assert_eq!(velocity(&apart, right), Vec2::ZERO);
 }
 
 #[test]
@@ -928,7 +961,10 @@ fn unusable_members_are_skipped_and_removed_from_the_grid() {
     let meters = far.take_swarm_meters();
     assert_eq!(meters.live, 2);
     assert_eq!(meters.unresolved, 0);
-    assert_eq!(meters.candidate_tests, 0);
+    assert_eq!(
+        meters.candidate_tests, 4,
+        "the direct path computes every live enemy pair even beyond sight"
+    );
 }
 
 #[test]
@@ -1544,5 +1580,228 @@ fn swarm_stats_split_live_counts_and_profile_stats_read_tracked_tallies() {
         world.api_swarm_profile_stats(dead_id),
         SwarmProfileStats::default(),
         "a dead entity answers all zeros"
+    );
+}
+
+#[test]
+fn target_inside_reach_stops_chase_while_target_outside_reach_chases() {
+    for (reach, target_x, expected) in [(16.0f32, 10.0f32, 6.0f32), (100.0, 90.0, 6.0)] {
+        let mut inside = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut inside,
+            1,
+            swarm_profile(60.0, 10.0, 4.0, reach, 1, 0.0, 512.0),
+        );
+        let attacker = spawn_member(&mut inside, 4, 0, 1, 0.0, 0.0, 10.0);
+        let target = spawn_member(&mut inside, 5, 1, 1, target_x, 0.0, 10.0);
+        tick(&mut inside, 4);
+        assert_eq!(
+            velocity(&inside, attacker),
+            Vec2::ZERO,
+            "in-reach reach {reach} holds position"
+        );
+        assert_eq!(velocity(&inside, target), Vec2::ZERO);
+        assert_eq!(member(&inside, target).hp, expected);
+        assert_eq!(member(&inside, attacker).cooldown, 0);
+        inside.tick(STEP);
+        assert_eq!(velocity(&inside, target), Vec2::ZERO);
+        assert_eq!(member(&inside, attacker).hp, expected);
+        let (events, dropped) = inside.take_swarm_events();
+        assert_eq!(dropped, 0);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, SwarmEventKind::Damage);
+        assert_eq!(events[0].team, 1);
+        assert_eq!(events[1].kind, SwarmEventKind::Damage);
+        assert_eq!(events[1].team, 0);
+    }
+
+    for (reach, target_x) in [(16.0f32, 20.0f32), (100.0, 120.0)] {
+        let mut outside = EngineWorld::new();
+        let _profile = spawn_profile(
+            &mut outside,
+            1,
+            swarm_profile(60.0, 10.0, 4.0, reach, 1, 0.0, 512.0),
+        );
+        let attacker = spawn_member(&mut outside, 4, 0, 1, 0.0, 0.0, 10.0);
+        let target = spawn_member(&mut outside, 5, 1, 1, target_x, 0.0, 10.0);
+        tick(&mut outside, 4);
+        assert_eq!(
+            velocity(&outside, attacker),
+            Vec2::new(60.0, 0.0),
+            "outside reach {reach} chases the target"
+        );
+        assert_eq!(member(&outside, target).hp, 10.0);
+        assert_eq!(member(&outside, attacker).cooldown, 0);
+        assert_eq!(outside.take_swarm_events(), (Vec::<SwarmEvent>::new(), 0));
+    }
+
+    let mut boundary = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut boundary,
+        1,
+        swarm_profile(60.0, 10.0, 4.0, 16.0, 1, 0.0, 512.0),
+    );
+    let attacker = spawn_member(&mut boundary, 4, 0, 1, 0.0, 0.0, 10.0);
+    let target = spawn_member(&mut boundary, 5, 1, 1, 16.0, 0.0, 10.0);
+    tick(&mut boundary, 4);
+    assert_eq!(velocity(&boundary, attacker), Vec2::ZERO);
+    assert_eq!(member(&boundary, target).hp, 6.0);
+    let (events, _) = boundary.take_swarm_events();
+    assert_eq!(events.len(), 1, "only the phase-4 attacker acted");
+    assert_eq!(events[0].kind, SwarmEventKind::Damage);
+}
+
+#[test]
+fn steering_removes_backward_push_and_keeps_forward_motion() {
+    let mut world = EngineWorld::new();
+    let _attacker_profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(100.0, 10.0, 1.0, 16.0, 10, 32.0, 512.0),
+    );
+    let _blocker_profile = spawn_profile(
+        &mut world,
+        2,
+        swarm_profile(0.0, 10.0, 1.0, 16.0, 10, 32.0, 512.0),
+    );
+    let row = spawn_member(&mut world, 4, 0, 1, 0.0, 0.0, 10.0);
+    let _enemy = spawn_member(&mut world, 5, 1, 1, 200.0, 0.0, 10.0);
+    for serial in 6..=8u64 {
+        spawn_member(&mut world, serial, 0, 2, 10.0, 0.0, 10.0);
+    }
+    tick(&mut world, 4);
+    assert_eq!(
+        velocity(&world, row),
+        Vec2::new(100.0, 0.0),
+        "a backward push ahead of the row is removed instead of reversing chase"
+    );
+}
+
+#[test]
+fn zero_chase_separation_is_capped_at_half_speed() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(60.0, 10.0, 0.0, 16.0, 10, 32.0, 256.0),
+    );
+    let left = spawn_member(&mut world, 4, 0, 1, 0.0, 0.0, 10.0);
+    let right = spawn_member(&mut world, 5, 0, 1, 10.0, 0.0, 10.0);
+    tick(&mut world, 4);
+    let pushed = velocity(&world, left);
+    assert!(
+        (pushed.x + 30.0).abs() < 1e-3 && pushed.y == 0.0,
+        "zero chase moves by the capped push: {pushed:?}"
+    );
+    assert!(pushed.length() <= 30.0 + 1e-3);
+    assert_eq!(velocity(&world, right), Vec2::ZERO);
+}
+
+#[test]
+fn heading_preference_picks_targets_from_previous_velocity() {
+    let profile = |reach: f32| swarm_profile(60.0, 10.0, 1.0, reach, 10, 0.0, 512.0);
+
+    let mut front_first = EngineWorld::new();
+    let _profile = spawn_profile(&mut front_first, 9, profile(200.0));
+    let unit = spawn_member(&mut front_first, 1, 0, 9, 0.0, 0.0, 10.0);
+    let front = spawn_member(&mut front_first, 4, 1, 9, 100.0, 0.0, 10.0);
+    let behind = spawn_member(&mut front_first, 5, 1, 9, -90.0, 0.0, 10.0);
+    front_first.world_mut().get_mut::<Velocity>(unit).unwrap().0 = Vec2::new(1.0, 0.0);
+    front_first.tick(STEP);
+    assert_eq!(
+        member(&front_first, front).hp,
+        9.0,
+        "the slightly closer behind target loses to the front target"
+    );
+    assert_eq!(member(&front_first, behind).hp, 10.0);
+
+    let mut closer_behind = EngineWorld::new();
+    let _profile = spawn_profile(&mut closer_behind, 9, profile(200.0));
+    let unit = spawn_member(&mut closer_behind, 1, 0, 9, 0.0, 0.0, 10.0);
+    let front = spawn_member(&mut closer_behind, 4, 1, 9, 100.0, 0.0, 10.0);
+    let behind = spawn_member(&mut closer_behind, 5, 1, 9, -60.0, 0.0, 10.0);
+    closer_behind
+        .world_mut()
+        .get_mut::<Velocity>(unit)
+        .unwrap()
+        .0 = Vec2::new(1.0, 0.0);
+    closer_behind.tick(STEP);
+    assert_eq!(member(&closer_behind, front).hp, 10.0);
+    assert_eq!(
+        member(&closer_behind, behind).hp,
+        9.0,
+        "a clearly closer behind target is still selected"
+    );
+
+    let mut zero_heading = EngineWorld::new();
+    let _profile = spawn_profile(&mut zero_heading, 9, profile(200.0));
+    let _unit = spawn_member(&mut zero_heading, 1, 0, 9, 0.0, 0.0, 10.0);
+    let front = spawn_member(&mut zero_heading, 4, 1, 9, 100.0, 0.0, 10.0);
+    let behind = spawn_member(&mut zero_heading, 5, 1, 9, -90.0, 0.0, 10.0);
+    zero_heading.tick(STEP);
+    assert_eq!(member(&zero_heading, front).hp, 10.0);
+    assert_eq!(
+        member(&zero_heading, behind).hp,
+        9.0,
+        "a zero heading picks the nearest target"
+    );
+
+    let mut tie = EngineWorld::new();
+    let _profile = spawn_profile(&mut tie, 9, profile(200.0));
+    let _unit = spawn_member(&mut tie, 1, 0, 9, 0.0, 0.0, 10.0);
+    let first = spawn_member(&mut tie, 4, 1, 9, 100.0, 0.0, 10.0);
+    let second = spawn_member(&mut tie, 5, 1, 9, 0.0, 100.0, 10.0);
+    tie.tick(STEP);
+    assert_eq!(
+        member(&tie, first).hp,
+        9.0,
+        "equal scores prefer the smaller row index"
+    );
+    assert_eq!(member(&tie, second).hp, 10.0);
+}
+
+#[test]
+fn same_tick_death_skips_chase_but_stays_in_direct_separation() {
+    let mut world = EngineWorld::new();
+    let _profile = spawn_profile(
+        &mut world,
+        1,
+        swarm_profile(60.0, 10.0, 5.0, 16.0, 5, 32.0, 256.0),
+    );
+    let first = spawn_member(&mut world, 4, 0, 1, 0.0, 0.0, 10.0);
+    let victim = spawn_member(&mut world, 5, 1, 1, 10.0, 0.0, 5.0);
+    let second = spawn_member(&mut world, 10, 0, 1, 0.0, 1.0, 10.0);
+    let far_enemy = spawn_member(&mut world, 11, 1, 1, 0.0, 200.0, 10.0);
+    tick(&mut world, 4);
+    assert_eq!(member(&world, victim).hp, 0.0);
+    assert!(world.world().get_entity(far_enemy).is_ok());
+    let (events, dropped) = world.take_swarm_events();
+    assert_eq!(dropped, 0);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, SwarmEventKind::Damage);
+    assert_eq!(events[0].amount, 5.0);
+    assert_eq!(events[1].kind, SwarmEventKind::Death);
+    assert_eq!(events[1].amount, 0.0);
+    let first_velocity = velocity(&world, first);
+    assert!(first_velocity.x < 0.0 && first_velocity.y < 0.0);
+    assert!(first_velocity.length() <= 30.0 + 1e-3);
+    let second_velocity = velocity(&world, second);
+    assert!(
+        second_velocity.x < -1.0 && second_velocity.y > 0.0,
+        "the dead victim still contributes a separation push: {second_velocity:?}"
+    );
+    assert!(
+        (second_velocity.length() - 60.0).abs() < 1e-3,
+        "a chasing row keeps full speed: {second_velocity:?}"
+    );
+    assert_eq!(
+        world.take_swarm_meters(),
+        SwarmMeters {
+            beats: 0,
+            live: 3,
+            unresolved: 0,
+            candidate_tests: 9,
+            dropped: 0,
+        }
     );
 }
