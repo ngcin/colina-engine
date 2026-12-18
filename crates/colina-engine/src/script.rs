@@ -26,6 +26,7 @@ use crate::swarm::{
     profile_serial_of_id, SwarmEventKind, SwarmFilter, SwarmHeal, SwarmHit, SwarmMeters,
     SwarmProfileLives, SwarmProfileOverrides, SwarmStatusValues, SwarmTeamLive,
 };
+use crate::transform::GlobalTransform;
 use crate::ui::{UiCommands, UiEdit, UiEvents};
 use crate::world::EngineWorld;
 
@@ -412,6 +413,13 @@ pub trait ScriptApi {
     /// that survives with the same kind keeps its value. Errors are English
     /// text for the script; the previous schema is left untouched.
     fn api_state_declare(&mut self, json: &str) -> Result<String, String>;
+    /// `engine.state.extend(defaults) -> JSON text`: merge new fields into the
+    /// declared schema without dropping existing ones and return all current
+    /// values as a JSON object (`{name: value}`). An existing field of the
+    /// same kind keeps its value; a new field takes its default. A kind change
+    /// or a merged table over the limit is refused with English text and
+    /// leaves the previous schema and values untouched.
+    fn api_state_extend(&mut self, json: &str) -> Result<String, String>;
     /// Read one declared field.
     fn api_state_read(&self, name: &str) -> Result<StateValue, String>;
     /// Write one declared field; the kind must match the declaration.
@@ -441,6 +449,15 @@ pub trait ScriptApi {
     /// `engine.user.get(id, name, field) -> value | null`: a declared field
     /// value; anything unreadable answers `None` instead of throwing.
     fn api_user_get(&self, id: i64, name: &str, field: &str) -> Option<UserValue>;
+    /// `engine.user.raw(id, schema) -> JSON text | null`: one schema block of
+    /// a live entity as a JSON object of its stored fields. Data plane only:
+    /// no declaration is consulted, and `None` answers when the id names no
+    /// live entity or the entity carries no such block.
+    fn api_user_raw(&self, id: i64, schema: &str) -> Option<String>;
+    /// `engine.user.find(schema, field, value) -> number[]`: script ids of
+    /// live entities carrying the block with that stored field value, ordered
+    /// by `(OrderSerial, entity bits)` ascending with serial-less entities last.
+    fn api_user_find(&self, schema: &str, field: &str, value: &UserValue) -> Vec<i64>;
     /// `engine.user.set(id, name, field, value) -> bool`: write one declared
     /// field. A value of the wrong kind or outside the value bounds answers
     /// `false` and one log line; the stored value is untouched.
@@ -473,6 +490,12 @@ pub trait ScriptApi {
     /// `engine.find(name) -> id`: the first authored node with that name, `0`
     /// when none is live.
     fn api_find(&mut self, name: &str) -> i64;
+    /// `engine.node(id) -> [x, y] | null`: the live entity's world
+    /// translation; `None` for an unknown, dead or transform-less entity.
+    fn api_node(&self, id: i64) -> Option<(f32, f32)>;
+    /// `engine.exists(ids) -> bool[]`: one liveness flag per id, same length
+    /// and order as the input; an id that names no live entity answers `false`.
+    fn api_exists(&self, ids: &[i64]) -> Vec<bool>;
     /// `engine.velocity(ids, vxs, vys) -> count`: replace or attach `Velocity`
     /// on a validated batch of entities.
     fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String>;
@@ -532,7 +555,7 @@ pub trait ScriptApi {
     fn api_swarm_profile_stats(&mut self, profile: i64) -> SwarmProfileStats;
     /// `engine.swarm.state(slot, values) -> bool`: define or replace one
     /// status slot from the JSON status values object. Bad JSON, values or
-    /// slot answers `false` with one `engine.swarm.status:` log line.
+    /// slot answers `false` with one `engine.swarm.state:` log line.
     fn api_swarm_status(&mut self, slot: i64, values_json: &str) -> bool;
     /// `engine.swarm.apply(filter, slot, ticks) -> number`: apply one status
     /// slot to the filtered members. Refusals answer `0` with one
@@ -558,11 +581,13 @@ pub trait ScriptApi {
     /// `engine.swarm.heal(filter, damage, pct) -> number`: apply one batch
     /// heal. Refusals answer `0` with one `engine.swarm.heal:` log line.
     fn api_swarm_heal(&mut self, filter_json: &str, damage: f64, pct: f64) -> usize;
-    /// `engine.swarm.query(filter) -> { count, hp, x, y }`: JSON query result
-    /// or `"null"` with one `engine.swarm.query:` log line on refusal.
+    /// `engine.swarm.query(filter) -> { count, hp, x, y }`: JSON query result;
+    /// a refusal answers an all-zero object with one `engine.swarm.query:`
+    /// log line.
     fn api_swarm_query(&mut self, filter_json: &str) -> String;
-    /// `engine.swarm.densest(team, radius) -> { x, y, count }`: JSON result
-    /// or `"null"` with one `engine.swarm.densest:` log line on refusal.
+    /// `engine.swarm.densest(team, radius) -> { x, y, count }`: JSON result;
+    /// a refusal answers an all-zero object with one `engine.swarm.densest:`
+    /// log line.
     fn api_swarm_densest(&mut self, team: i64, radius: f64) -> String;
     /// `engine.swarm.events(cursor) -> { events, next, dropped }`: JSON page
     /// and its record count. A negative cursor means omitted.
@@ -837,16 +862,18 @@ impl ScriptApi for EngineWorld {
         state
             .declare_from_json(json)
             .map_err(|error| error.to_string())?;
-        let mut values = serde_json::Map::new();
-        for (name, field) in state.fields() {
-            let value = serde_json::to_value(&field.value).map_err(|error| {
-                format!("engine.state.declare: cannot serialize '{name}': {error}")
-            })?;
-            values.insert(name.to_owned(), value);
-        }
-        serde_json::to_string(&values).map_err(|error| {
-            format!("engine.state.declare: cannot serialize the current values: {error}")
-        })
+        state_values_json(&state, "declare")
+    }
+
+    fn api_state_extend(&mut self, json: &str) -> Result<String, String> {
+        let mut state = self
+            .world_mut()
+            .get_resource_mut::<ScriptState>()
+            .ok_or_else(|| "engine.state: the world has no script state".to_owned())?;
+        state
+            .extend_from_json(json)
+            .map_err(|error| error.to_string())?;
+        state_values_json(&state, "extend")
     }
 
     fn api_state_read(&self, name: &str) -> Result<StateValue, String> {
@@ -906,6 +933,14 @@ impl ScriptApi for EngineWorld {
 
     fn api_user_get(&self, id: i64, name: &str, field: &str) -> Option<UserValue> {
         self.user_get(id, name, field)
+    }
+
+    fn api_user_raw(&self, id: i64, schema: &str) -> Option<String> {
+        self.user_raw(id, schema)
+    }
+
+    fn api_user_find(&self, schema: &str, field: &str, value: &UserValue) -> Vec<i64> {
+        self.user_find(schema, field, value)
     }
 
     fn api_user_set(&mut self, id: i64, name: &str, field: &str, value: UserValue) -> bool {
@@ -1032,6 +1067,14 @@ impl ScriptApi for EngineWorld {
 
     fn api_find(&mut self, name: &str) -> i64 {
         self.find_by_name(name)
+    }
+
+    fn api_node(&self, id: i64) -> Option<(f32, f32)> {
+        self.node_position(id)
+    }
+
+    fn api_exists(&self, ids: &[i64]) -> Vec<bool> {
+        self.entities_exist(ids)
     }
 
     fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String> {
@@ -1192,7 +1235,7 @@ impl ScriptApi for EngineWorld {
         let values = match SwarmStatusValues::from_json(values_json) {
             Ok(values) => values,
             Err(reason) => {
-                self.api_log(&format!("engine.swarm.status: {reason}"));
+                self.api_log(&format!("engine.swarm.state: {reason}"));
                 return false;
             }
         };
@@ -1200,7 +1243,7 @@ impl ScriptApi for EngineWorld {
             Ok(slot) if slot != 0 => slot,
             _ => {
                 self.api_log(&format!(
-                    "engine.swarm.status: swarm status slot must be in 1..=255, got {slot}"
+                    "engine.swarm.state: swarm status slot must be in 1..=255, got {slot}"
                 ));
                 return false;
             }
@@ -1208,7 +1251,7 @@ impl ScriptApi for EngineWorld {
         match self.define_swarm_status(slot, values) {
             Ok(()) => true,
             Err(reason) => {
-                self.api_log(&format!("engine.swarm.status: {reason}"));
+                self.api_log(&format!("engine.swarm.state: {reason}"));
                 false
             }
         }
@@ -1369,11 +1412,20 @@ impl ScriptApi for EngineWorld {
     }
 
     fn api_swarm_query(&mut self, filter_json: &str) -> String {
+        let zero = || {
+            serde_json::json!({
+                "count": 0,
+                "hp": 0.0,
+                "x": 0.0,
+                "y": 0.0,
+            })
+            .to_string()
+        };
         let filter = match SwarmFilter::from_json(self.world(), filter_json) {
             Ok(filter) => filter,
             Err(reason) => {
                 self.api_log(&format!("engine.swarm.query: {reason}"));
-                return "null".to_owned();
+                return zero();
             }
         };
         match self.swarm_query(&filter) {
@@ -1386,19 +1438,27 @@ impl ScriptApi for EngineWorld {
             .to_string(),
             Err(reason) => {
                 self.api_log(&format!("engine.swarm.query: {reason}"));
-                "null".to_owned()
+                zero()
             }
         }
     }
 
     fn api_swarm_densest(&mut self, team: i64, radius: f64) -> String {
+        let zero = || {
+            serde_json::json!({
+                "x": 0.0,
+                "y": 0.0,
+                "count": 0,
+            })
+            .to_string()
+        };
         let team = match u8::try_from(team) {
             Ok(team) => team,
             Err(_) => {
                 self.api_log(&format!(
                     "engine.swarm.densest: swarm densest team must be 0 or 1, got {team}"
                 ));
-                return "null".to_owned();
+                return zero();
             }
         };
         match self.swarm_densest(team, radius as f32) {
@@ -1410,7 +1470,7 @@ impl ScriptApi for EngineWorld {
             .to_string(),
             Err(reason) => {
                 self.api_log(&format!("engine.swarm.densest: {reason}"));
-                "null".to_owned()
+                zero()
             }
         }
     }
@@ -1472,6 +1532,20 @@ impl ScriptApi for EngineWorld {
     fn api_swarm_lineage(&mut self, id: i64) -> Vec<i64> {
         self.swarm_lineage(id)
     }
+}
+
+/// The current script-state table as a JSON object of `{name: value}`, used
+/// by both `engine.state.declare` and `engine.state.extend` answers.
+fn state_values_json(state: &ScriptState, call: &str) -> Result<String, String> {
+    let mut values = serde_json::Map::new();
+    for (name, field) in state.fields() {
+        let value = serde_json::to_value(&field.value)
+            .map_err(|error| format!("engine.state.{call}: cannot serialize '{name}': {error}"))?;
+        values.insert(name.to_owned(), value);
+    }
+    serde_json::to_string(&values).map_err(|error| {
+        format!("engine.state.{call}: cannot serialize the current values: {error}")
+    })
 }
 
 /// Answer a refused `engine.anim` call: `false` and one line in the bounded
@@ -1541,6 +1615,28 @@ impl EngineWorld {
             .get_resource_mut::<SpriteFlashQueue>()
             .map(|mut queue| queue.drain())
             .unwrap_or_default()
+    }
+
+    /// `engine.node`: the world-space translation of one live entity's
+    /// [`GlobalTransform`]. `None` for an id that is not a live entity or one
+    /// without a global transform.
+    pub fn node_position(&self, id: i64) -> Option<(f32, f32)> {
+        let entity = script_entity(id)?;
+        if self.world().get_entity(entity).is_err() {
+            return None;
+        }
+        let translation = self.world().get::<GlobalTransform>(entity)?.translation();
+        Some((translation.x, translation.y))
+    }
+
+    /// `engine.exists`: whether each id in `ids` names a live entity, one flag
+    /// per input id in the same order.
+    pub fn entities_exist(&self, ids: &[i64]) -> Vec<bool> {
+        ids.iter()
+            .map(|id| {
+                script_entity(*id).is_some_and(|entity| self.world().get_entity(entity).is_ok())
+            })
+            .collect()
     }
 
     /// The entity's animator and the clip it plays; `None` without either.

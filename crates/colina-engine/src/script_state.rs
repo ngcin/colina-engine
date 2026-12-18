@@ -27,8 +27,8 @@ use crate::state_hash::{StateDigest, StateHasher};
 pub const SCRIPT_STATE_FORMAT: u64 = 1;
 
 /// Declared fields kept at most. A shape is a game's vocabulary, not a store:
-/// sixty-four named values cover a slice with room to spare.
-pub const MAX_FIELDS: usize = 64;
+/// two hundred fifty-six named values give a full slice room to spare.
+pub const MAX_FIELDS: usize = 256;
 /// Longest field name, in bytes.
 pub const MAX_NAME_BYTES: usize = 64;
 /// Longest string value, in bytes.
@@ -254,49 +254,58 @@ impl ScriptState {
         Ok(())
     }
 
+    /// Add or define fields without dropping the rest of the schema. An
+    /// existing field of the same kind keeps its current value; a new field
+    /// takes its default; a field already declared with another kind refuses
+    /// the whole extension. Fields not named here stay as they are, and the
+    /// merged table is bounded by [`MAX_FIELDS`]. A refused extension leaves
+    /// the previous table untouched.
+    pub fn extend(&mut self, declarations: Vec<(String, StateValue)>) -> Result<(), StateError> {
+        let mut next = self.fields.clone();
+        for (name, default) in declarations {
+            validate_name(&name)?;
+            validate_value(&name, &default)?;
+            match next.get(&name) {
+                Some(existing) if existing.kind == default.kind() => {}
+                Some(existing) => {
+                    return Err(StateError::KindMismatch {
+                        name,
+                        declared: existing.kind,
+                        found: default.kind(),
+                    })
+                }
+                None => {
+                    next.insert(
+                        name,
+                        StateField {
+                            kind: default.kind(),
+                            value: default.canonical(),
+                        },
+                    );
+                }
+            }
+        }
+        if next.len() > MAX_FIELDS {
+            return Err(StateError::TooManyFields { count: next.len() });
+        }
+        self.fields = next;
+        Ok(())
+    }
+
     /// Parse the declaration object the script shim stringified, then apply it
     /// through [`declare`](Self::declare). This is external script input: a
     /// malformed or oversized document is a readable error, never a panic.
     pub fn declare_from_json(&mut self, json: &str) -> Result<(), StateError> {
-        if json.len() > MAX_DECLARE_BYTES {
-            return Err(StateError::BadDeclaration {
-                detail: format!(
-                    "the declaration is {} bytes (limit {MAX_DECLARE_BYTES})",
-                    json.len()
-                ),
-            });
-        }
-        let value: serde_json::Value =
-            serde_json::from_str(json).map_err(|error| StateError::BadDeclaration {
-                detail: format!("the declaration is not valid JSON: {error}"),
-            })?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| StateError::BadDeclaration {
-                detail: "the declaration must be a JSON object of field defaults".to_owned(),
-            })?;
-        let mut declarations = Vec::with_capacity(object.len());
-        for (name, default) in object {
-            let value = match default {
-                serde_json::Value::Number(number) => {
-                    let number = number.as_f64().ok_or_else(|| StateError::BadDeclaration {
-                        detail: format!("field '{name}' is not a finite number"),
-                    })?;
-                    StateValue::Number(number)
-                }
-                serde_json::Value::Bool(flag) => StateValue::Bool(*flag),
-                serde_json::Value::String(text) => StateValue::String(text.clone()),
-                other => {
-                    let detail = format!(
-                        "field '{name}' defaults to {}; use a finite number, a boolean or a string",
-                        json_kind(other)
-                    );
-                    return Err(StateError::BadDeclaration { detail });
-                }
-            };
-            declarations.push((name.clone(), value));
-        }
+        let declarations = parse_declarations_json(json)?;
         self.declare(declarations)
+    }
+
+    /// Parse an extension object with the same bounds as
+    /// [`declare_from_json`](Self::declare_from_json), then apply it through
+    /// [`extend`](Self::extend).
+    pub fn extend_from_json(&mut self, json: &str) -> Result<(), StateError> {
+        let declarations = parse_declarations_json(json)?;
+        self.extend(declarations)
     }
 
     /// Build a state table from a decoded save.
@@ -373,6 +382,48 @@ impl ScriptState {
             }
         }
     }
+}
+
+fn parse_declarations_json(json: &str) -> Result<Vec<(String, StateValue)>, StateError> {
+    if json.len() > MAX_DECLARE_BYTES {
+        return Err(StateError::BadDeclaration {
+            detail: format!(
+                "the declaration is {} bytes (limit {MAX_DECLARE_BYTES})",
+                json.len()
+            ),
+        });
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| StateError::BadDeclaration {
+            detail: format!("the declaration is not valid JSON: {error}"),
+        })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| StateError::BadDeclaration {
+            detail: "the declaration must be a JSON object of field defaults".to_owned(),
+        })?;
+    let mut declarations = Vec::with_capacity(object.len());
+    for (name, default) in object {
+        let value = match default {
+            serde_json::Value::Number(number) => {
+                let number = number.as_f64().ok_or_else(|| StateError::BadDeclaration {
+                    detail: format!("field '{name}' is not a finite number"),
+                })?;
+                StateValue::Number(number)
+            }
+            serde_json::Value::Bool(flag) => StateValue::Bool(*flag),
+            serde_json::Value::String(text) => StateValue::String(text.clone()),
+            other => {
+                let detail = format!(
+                    "field '{name}' defaults to {}; use a finite number, a boolean or a string",
+                    json_kind(other)
+                );
+                return Err(StateError::BadDeclaration { detail });
+            }
+        };
+        declarations.push((name.clone(), value));
+    }
+    Ok(declarations)
 }
 
 fn validate_name(name: &str) -> Result<(), StateError> {
@@ -628,5 +679,178 @@ mod tests {
         assert!(
             !matches!(state.read("gold"), Ok(StateValue::Number(value)) if value.is_sign_negative())
         );
+    }
+
+    #[test]
+    fn extend_keeps_current_values_and_keeps_unmentioned_fields() {
+        let mut state = ScriptState::default();
+        declare(
+            &mut state,
+            &[
+                ("gold", number(1.0)),
+                ("title", StateValue::String("run".into())),
+            ],
+        )
+        .unwrap();
+        state.write("gold", number(9.0)).unwrap();
+
+        state
+            .extend(vec![
+                ("gold".to_owned(), number(0.0)),
+                ("title".to_owned(), StateValue::String("default".into())),
+                ("fresh".to_owned(), StateValue::Bool(false)),
+                ("count".to_owned(), number(3.0)),
+            ])
+            .expect("an extension keeps values and adds defaults");
+        assert_eq!(state.read("gold"), Ok(&number(9.0)));
+        assert_eq!(state.read("title"), Ok(&StateValue::String("run".into())));
+        assert_eq!(state.read("fresh"), Ok(&StateValue::Bool(false)));
+        assert_eq!(state.read("count"), Ok(&number(3.0)));
+        assert_eq!(state.len(), 4);
+
+        state
+            .extend(vec![("extra".to_owned(), number(1.0))])
+            .expect("a later extension leaves earlier fields alone");
+        assert_eq!(state.read("gold"), Ok(&number(9.0)));
+        assert_eq!(state.read("fresh"), Ok(&StateValue::Bool(false)));
+        assert_eq!(state.read("extra"), Ok(&number(1.0)));
+        assert_eq!(state.len(), 5);
+    }
+
+    #[test]
+    fn a_kind_change_on_extend_is_refused_atomically() {
+        let mut state = ScriptState::default();
+        declare(&mut state, &[("gold", number(4.0))]).unwrap();
+        let before = state.clone();
+        let err = state
+            .extend(vec![
+                ("fresh".to_owned(), StateValue::Bool(true)),
+                ("gold".to_owned(), StateValue::String("4".into())),
+            ])
+            .expect_err("a kind change must be refused");
+        assert!(matches!(err, StateError::KindMismatch { .. }), "{err}");
+        assert_eq!(
+            state, before,
+            "a refused extension leaves the table untouched"
+        );
+        assert_eq!(state.get("fresh"), None);
+        assert_eq!(state.read("gold"), Ok(&number(4.0)));
+    }
+
+    #[test]
+    fn an_extension_over_the_limit_is_refused_atomically() {
+        let mut state = ScriptState::default();
+        let first: Vec<(String, StateValue)> = (0..MAX_FIELDS - 1)
+            .map(|index| (format!("f{index}"), number(0.0)))
+            .collect();
+        state.declare(first).expect("the first fields fit");
+        let before = state.clone();
+        let err = state
+            .extend(vec![
+                ("newA".to_owned(), number(0.0)),
+                ("newB".to_owned(), number(0.0)),
+            ])
+            .expect_err("the merged table exceeds the limit");
+        assert!(matches!(err, StateError::TooManyFields { .. }), "{err}");
+        assert_eq!(state, before, "a refused extension changes nothing");
+
+        state
+            .extend(vec![("last".to_owned(), number(0.0))])
+            .expect("the last slot fits");
+        assert_eq!(state.len(), MAX_FIELDS);
+        state
+            .extend(vec![
+                ("last".to_owned(), number(5.0)),
+                ("f0".to_owned(), number(1.0)),
+            ])
+            .expect("extending existing fields at the limit fits");
+        assert_eq!(state.len(), MAX_FIELDS);
+        assert!(matches!(
+            state.extend(vec![("overflow".to_owned(), number(0.0))]),
+            Err(StateError::TooManyFields { .. })
+        ));
+        assert_eq!(state.len(), MAX_FIELDS);
+        assert_eq!(state.read("last"), Ok(&number(0.0)));
+    }
+
+    #[test]
+    fn declare_then_extend_accumulates_fifty_one_fields() {
+        let mut state = ScriptState::default();
+        let declared: Vec<(String, StateValue)> = (0..31)
+            .map(|index| (format!("d{index}"), number(index as f64)))
+            .collect();
+        state.declare(declared).expect("thirty-one fields fit");
+        let extended: Vec<(String, StateValue)> = (0..20)
+            .map(|index| (format!("e{index}"), number(0.0)))
+            .collect();
+        state.extend(extended).expect("twenty more fields fit");
+        assert_eq!(state.len(), 51);
+        for index in 0..31 {
+            assert_eq!(state.read(&format!("d{index}")), Ok(&number(index as f64)));
+        }
+        for index in 0..20 {
+            assert_eq!(state.read(&format!("e{index}")), Ok(&number(0.0)));
+        }
+    }
+
+    #[test]
+    fn the_field_bound_accepts_the_limit_and_refuses_one_more() {
+        let mut state = ScriptState::default();
+        let limit: Vec<(String, StateValue)> = (0..MAX_FIELDS)
+            .map(|index| (format!("f{index}"), number(0.0)))
+            .collect();
+        state.declare(limit).expect("the limit itself declares");
+        assert_eq!(state.len(), MAX_FIELDS);
+
+        let over: Vec<(String, StateValue)> = (0..=MAX_FIELDS)
+            .map(|index| (format!("g{index}"), number(0.0)))
+            .collect();
+        assert!(matches!(
+            state.declare(over),
+            Err(StateError::TooManyFields { .. })
+        ));
+        assert_eq!(
+            state.len(),
+            MAX_FIELDS,
+            "a refused declaration changes nothing"
+        );
+
+        let restored = ScriptState::restore(
+            (0..MAX_FIELDS)
+                .map(|index| (format!("r{index}"), number(0.0)))
+                .collect(),
+        )
+        .expect("the limit restores");
+        assert_eq!(restored.len(), MAX_FIELDS);
+        let too_many = ScriptState::restore(
+            (0..=MAX_FIELDS)
+                .map(|index| (format!("r{index}"), number(0.0)))
+                .collect(),
+        );
+        assert!(matches!(too_many, Err(StateError::TooManyFields { .. })));
+    }
+
+    #[test]
+    fn an_extension_from_json_shares_the_declaration_bounds() {
+        let mut state = ScriptState::default();
+        declare(&mut state, &[("gold", number(5.0))]).unwrap();
+        state
+            .extend_from_json(r#"{"gold": 0, "title": "run"}"#)
+            .expect("a compatible object extends");
+        assert_eq!(state.read("gold"), Ok(&number(5.0)));
+        assert_eq!(state.read("title"), Ok(&StateValue::String("run".into())));
+        for bad in ["not json", "[1]", r#"{"gold": "5"}"#, r#"{"x": 1e999}"#] {
+            assert!(
+                state.extend_from_json(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        let oversized = format!("{{\"x\": \"{}\"}}", "y".repeat(MAX_DECLARE_BYTES));
+        assert!(matches!(
+            state.extend_from_json(&oversized),
+            Err(StateError::BadDeclaration { .. })
+        ));
+        assert_eq!(state.read("gold"), Ok(&number(5.0)));
+        assert_eq!(state.read("title"), Ok(&StateValue::String("run".into())));
     }
 }

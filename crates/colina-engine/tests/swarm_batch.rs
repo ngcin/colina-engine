@@ -855,13 +855,24 @@ fn swarm_script_api_returns_shapes_and_logs_refusals() {
     assert_eq!(query["hp"], 6.0);
     assert_eq!(query["x"], 3.0);
     assert_eq!(query["y"], 4.0);
-    assert_eq!(world.api_swarm_query(r#"{"team":2}"#), "null");
+    let refused_query: serde_json::Value =
+        serde_json::from_str(&world.api_swarm_query(r#"{"team":2}"#)).expect("query refusal JSON");
+    assert_eq!(refused_query.as_object().expect("object").len(), 4);
+    assert_eq!(refused_query["count"], 0);
+    assert_eq!(refused_query["hp"], 0.0);
+    assert_eq!(refused_query["x"], 0.0);
+    assert_eq!(refused_query["y"], 0.0);
     let densest: serde_json::Value =
         serde_json::from_str(&world.api_swarm_densest(0, 10.0)).expect("densest JSON");
     assert_eq!(densest["x"], 32.0);
     assert_eq!(densest["y"], 32.0);
     assert_eq!(densest["count"], 1);
-    assert_eq!(world.api_swarm_densest(2, 10.0), "null");
+    let refused_densest: serde_json::Value =
+        serde_json::from_str(&world.api_swarm_densest(2, 10.0)).expect("densest refusal JSON");
+    assert_eq!(refused_densest.as_object().expect("object").len(), 3);
+    assert_eq!(refused_densest["x"], 0.0);
+    assert_eq!(refused_densest["y"], 0.0);
+    assert_eq!(refused_densest["count"], 0);
     let profile_json: serde_json::Value =
         serde_json::from_str(&world.api_swarm_profile(script_id(profile))).expect("profile JSON");
     assert_eq!(profile_json.as_object().expect("object").len(), 13);
@@ -911,7 +922,7 @@ fn swarm_script_api_returns_shapes_and_logs_refusals() {
     );
     let log = world.drain_script_log();
     for prefix in [
-        "engine.swarm.status:",
+        "engine.swarm.state:",
         "engine.swarm.query:",
         "engine.swarm.densest:",
         "engine.swarm.hit:",

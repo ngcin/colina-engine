@@ -22,15 +22,15 @@ use bevy_ecs::prelude::*;
 use serde_json::Value;
 
 use crate::components::{UserFields, UserValue};
-use crate::identity::EntityHandle;
+use crate::identity::{EntityHandle, OrderSerial};
 use crate::pick::resolve_handle;
 use crate::script::script_entity;
 use crate::script_state::StateKind;
 use crate::world::EngineWorld;
 
 /// Schemas the declaration table holds at most.
-pub const MAX_USER_SCHEMAS: usize = 64;
-/// Fields one schema declares at most; the same bound as `ScriptState`.
+pub const MAX_USER_SCHEMAS: usize = 128;
+/// Fields one schema declares at most; each block keeps its own limit.
 pub const MAX_USER_FIELDS: usize = 64;
 /// Schemas one entity may carry at most.
 pub const MAX_ENTITY_SCHEMAS: usize = 8;
@@ -188,6 +188,18 @@ fn json_kind(value: &serde_json::Value) -> &'static str {
         serde_json::Value::String(_) => "a string",
         serde_json::Value::Array(_) => "an array",
         serde_json::Value::Object(_) => "an object",
+    }
+}
+
+/// JSON form of one stored user value. Validated paths never store a
+/// non-finite number; one handed in outside them writes `null` instead of
+/// panicking.
+fn user_value_to_json(value: &UserValue) -> Value {
+    match value {
+        UserValue::Number(number) if number.is_finite() => Value::from(*number),
+        UserValue::Number(_) => Value::Null,
+        UserValue::Bool(flag) => Value::from(*flag),
+        UserValue::String(text) => Value::from(text.to_string()),
     }
 }
 
@@ -400,6 +412,48 @@ impl EngineWorld {
             .filter(|entity| self.world().get_entity(*entity).is_ok())
             .and_then(|entity| self.world().get::<UserFields>(entity))
             .is_some_and(|fields| fields.entries.contains_key(name))
+    }
+
+    /// `engine.user.raw`: one schema block of a live entity as a JSON object
+    /// of its stored fields. This is the data plane: no declaration is
+    /// consulted, so a value loaded from a scene or kept after its declaration
+    /// was dropped stays visible. `None` when the id names no live entity or
+    /// the entity carries no such block.
+    pub fn user_raw(&self, id: i64, schema: &str) -> Option<String> {
+        let world = self.world();
+        let entity = script_entity(id)?;
+        if world.get_entity(entity).is_err() {
+            return None;
+        }
+        let block = world.get::<UserFields>(entity)?.entries.get(schema)?;
+        let mut object = serde_json::Map::new();
+        for (field, value) in block {
+            object.insert(field.to_string(), user_value_to_json(value));
+        }
+        serde_json::to_string(&Value::Object(object)).ok()
+    }
+
+    /// `engine.user.find`: script entity ids of live entities carrying
+    /// `schema` with `field` equal to `value`, ordered by `(OrderSerial,
+    /// entity bits)` ascending; an entity without an `OrderSerial` sorts last.
+    /// Values compare as stored.
+    pub fn user_find(&self, schema: &str, field: &str, value: &UserValue) -> Vec<i64> {
+        let world = self.world();
+        let Some(query) = QueryState::<(Entity, &UserFields, Option<&OrderSerial>)>::try_new(world)
+        else {
+            return Vec::new();
+        };
+        let mut matches: Vec<(u64, u64)> = query
+            .iter_manual(world)
+            .filter_map(|(entity, fields, serial)| {
+                if fields.entries.get(schema)?.get(field)? != value {
+                    return None;
+                }
+                Some((serial.map_or(u64::MAX, |serial| serial.0), entity.to_bits()))
+            })
+            .collect();
+        matches.sort_unstable();
+        matches.into_iter().map(|(_, bits)| bits as i64).collect()
     }
 
     /// `engine.user.get`: one declared field of a live entity. Anything that
@@ -806,11 +860,18 @@ mod tests {
     #[test]
     fn the_declared_limits_are_enforced() {
         let mut full = EngineWorld::new();
-        for index in 0..MAX_USER_SCHEMAS {
+        for index in 0..128 {
             full.set_user_schema(&format!("s{index}"), "{\"n\": 0}")
-                .expect("a table entry fits");
+                .expect("the 128th schema fits");
         }
-        assert!(full.set_user_schema("overflow", "{\"n\": 0}").is_err());
+        assert_eq!(
+            full.world().resource::<UserSchemas>().schemas.len(),
+            MAX_USER_SCHEMAS
+        );
+        assert!(
+            full.set_user_schema("s128", "{\"n\": 0}").is_err(),
+            "the 129th schema is refused"
+        );
         assert!(
             full.set_user_schema("s0", "{\"n\": 0}").is_ok(),
             "replacing one schema at a full table fits"

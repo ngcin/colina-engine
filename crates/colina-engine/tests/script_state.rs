@@ -1,7 +1,7 @@
 //! Script state is simulation state: it moves the world digest, survives a
 //! play-session snapshot and never depends on the order a script declared it.
 
-use colina_engine::{state_hash, EngineWorld, ScriptState, StateValue};
+use colina_engine::{state_hash, EngineWorld, ScriptApi, ScriptState, StateValue};
 
 fn declare(world: &mut EngineWorld, json: &str) {
     world
@@ -73,6 +73,34 @@ fn a_snapshot_carries_state_values_and_digest() {
     assert_eq!(state.read("level"), Ok(&StateValue::Number(2.0)));
     assert_eq!(state.read("title"), Ok(&StateValue::String("arena".into())));
     assert_eq!(state.read("muted"), Ok(&StateValue::Bool(true)));
+}
+
+#[test]
+fn extend_keeps_state_values_and_returns_the_whole_table() {
+    let mut world = EngineWorld::with_seed(5);
+    declare(&mut world, r#"{"gold": 3, "title": "run"}"#);
+    write(&mut world, "gold", StateValue::Number(10.0));
+
+    let text = world
+        .api_state_extend(r#"{"gold": 0, "title": "other", "fresh": false}"#)
+        .expect("a compatible extension applies");
+    let view: serde_json::Value = serde_json::from_str(&text).expect("the view is JSON");
+    assert_eq!(view["gold"], 10.0);
+    assert_eq!(view["title"], "run");
+    assert_eq!(view["fresh"], false);
+    assert_eq!(view.as_object().expect("object").len(), 3);
+
+    let before = digest(&world);
+    let error = world
+        .api_state_extend(r#"{"fresh": 1}"#)
+        .expect_err("a kind change refuses the extension");
+    assert!(error.contains("declared as boolean"), "{error}");
+    assert!(world.api_state_extend("not json").is_err());
+    assert_eq!(
+        digest(&world),
+        before,
+        "a refused extension leaves the state untouched"
+    );
 }
 
 #[test]
