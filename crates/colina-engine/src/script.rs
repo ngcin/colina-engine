@@ -86,6 +86,63 @@ impl ScriptLog {
     }
 }
 
+/// Bounded sink for `engine.warn(msg)`. A warning is host display data: it
+/// never counts toward the script fuse and never enters a save, snapshot or
+/// the state digest.
+#[derive(Resource, Default)]
+pub struct ScriptWarnings {
+    lines: VecDeque<String>,
+    /// Lines dropped because `lines` was full; reported once on the next drain.
+    dropped: u64,
+}
+
+impl ScriptWarnings {
+    /// Lines kept at most; an older one is dropped for every line past this.
+    pub const CAPACITY: usize = 256;
+    /// Longest line kept, in bytes; the rest of a longer one is cut.
+    pub const MAX_LINE_BYTES: usize = 4096;
+
+    fn push(&mut self, line: &str) {
+        let (kept, cut) = if line.len() > Self::MAX_LINE_BYTES {
+            // never cuts inside a UTF-8 sequence: the boundary only moves back
+            let mut end = Self::MAX_LINE_BYTES;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            (&line[..end], true)
+        } else {
+            (line, false)
+        };
+        if self.lines.len() == Self::CAPACITY {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(if cut {
+            format!("{kept}…")
+        } else {
+            kept.to_owned()
+        });
+    }
+
+    /// Take every buffered line, oldest first; a batch that lost lines starts
+    /// with one line saying how many.
+    pub(crate) fn drain(&mut self) -> Vec<String> {
+        let mut lines: Vec<String> = self.lines.drain(..).collect();
+        if self.dropped > 0 {
+            lines.insert(
+                0,
+                format!(
+                    "[colina] {} engine.warn line(s) dropped (the warnings keep {})",
+                    self.dropped,
+                    Self::CAPACITY
+                ),
+            );
+            self.dropped = 0;
+        }
+        lines
+    }
+}
+
 /// One host-directed event a script emitted with `engine.emit`.
 ///
 /// `payload` is JSON text: the VM's JS wrapper stringifies the value, so a host
@@ -380,6 +437,9 @@ pub trait ScriptApi {
     fn api_count(&self, kind: &str) -> u64;
     /// `engine.log(msg)` <!-- libm-exempt: script API doc line, not a math call -->
     fn api_log(&mut self, msg: &str);
+    /// `engine.warn(msg)`: queue one host warning line without counting toward
+    /// the script fuse.
+    fn api_warn(&mut self, msg: &str);
     /// `engine.rand(domain, key) -> number` in `[0, 1)`; the counter is the
     /// current engine tick. `key` is used as its i64 bit pattern; the script
     /// surface only admits safe integers (see the binding).
@@ -806,6 +866,14 @@ impl ScriptApi for EngineWorld {
         // a host without a stdout drains the same line from the world
         if let Some(mut log) = self.world_mut().get_resource_mut::<ScriptLog>() {
             log.push(msg);
+        }
+    }
+
+    fn api_warn(&mut self, msg: &str) {
+        println!("[js] {msg}");
+        // a host without a stdout drains the same line from the world
+        if let Some(mut warnings) = self.world_mut().get_resource_mut::<ScriptWarnings>() {
+            warnings.push(msg);
         }
     }
 

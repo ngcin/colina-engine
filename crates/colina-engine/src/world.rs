@@ -26,7 +26,7 @@ use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
 use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile, SceneKind};
 use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
-use crate::script::{ScriptApi, ScriptEvent, ScriptEvents, ScriptLog};
+use crate::script::{ScriptApi, ScriptEvent, ScriptEvents, ScriptLog, ScriptWarnings};
 use crate::script_state::ScriptState;
 use crate::sim::*;
 use crate::sim_order::{
@@ -201,6 +201,7 @@ impl EngineWorld {
         app.init_resource::<StructureDelta>();
         app.init_resource::<BindingsDirty>();
         app.init_resource::<ScriptLog>();
+        app.init_resource::<ScriptWarnings>();
         app.init_resource::<ScriptEvents>();
         app.init_resource::<ScriptState>();
         app.init_resource::<crate::user::UserSchemas>();
@@ -906,6 +907,14 @@ impl EngineWorld {
         self.world_mut()
             .get_resource_mut::<ScriptLog>()
             .map(|mut log| log.drain())
+            .unwrap_or_default()
+    }
+
+    /// Take the `engine.warn` lines buffered since the last call, oldest first.
+    pub fn drain_script_warnings(&mut self) -> Vec<String> {
+        self.world_mut()
+            .get_resource_mut::<ScriptWarnings>()
+            .map(|mut warnings| warnings.drain())
             .unwrap_or_default()
     }
 

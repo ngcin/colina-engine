@@ -1216,6 +1216,11 @@ impl AppSim {
         self.engine.borrow_mut().drain_script_log()
     }
 
+    /// `engine.warn` lines since the last call, oldest first.
+    pub fn drain_script_warnings(&mut self) -> Vec<String> {
+        self.engine.borrow_mut().drain_script_warnings()
+    }
+
     /// The share this frame draws between the previous tick and the current
     /// one: the fixed-step accumulator's leftover fraction, or exactly `1`
     /// when the host asked for the current pose (paused / after an edit).

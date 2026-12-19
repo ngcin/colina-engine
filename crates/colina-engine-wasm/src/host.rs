@@ -2945,6 +2945,13 @@ impl EngineHost {
         self.sim.drain_script_log()
     }
 
+    /// Take the `engine.warn` lines the script wrote since the last call,
+    /// oldest first. They never count toward the script fuse and stay out of
+    /// the log queue.
+    pub fn drain_warnings(&mut self) -> Vec<String> {
+        self.sim.drain_script_warnings()
+    }
+
     /// Snapshot for host statistics displays, as a JS object shaped like
     /// `StatsPayload`: counters, script state, the time controls, whether a
     /// play session runs, and the renderer's live GPU objects. Never throws;

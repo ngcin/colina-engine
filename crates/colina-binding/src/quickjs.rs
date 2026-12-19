@@ -1910,6 +1910,17 @@ impl QuickJsVm {
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |msg: String| {
+                    // A warning call copies the message too; charge it so a
+                    // loop of warnings is cut by the budget, not by one poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_warn(&msg)
+                })?;
+                table.set("warn", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
                 let interrupted = Rc::clone(&self.interrupted);
                 let f = Function::new(
                     ctx.clone(),
