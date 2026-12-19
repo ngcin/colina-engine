@@ -1014,6 +1014,46 @@ impl EngineHost {
         self.after_edit(outcome)
     }
 
+    /// Replace (or create) one user-component block on the entity behind a
+    /// handle. `json` is the block's field map (`field -> number | boolean |
+    /// string`); every name, count, string length and value is validated
+    /// before the component changes, so a refused block leaves the world
+    /// untouched and reads as English text. Refused while a play session runs.
+    pub fn set_user_block(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        schema: &str,
+        json: &str,
+    ) -> Result<(), JsValue> {
+        self.require_authoring("set_user_block")?;
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = {
+            let mut engine = self.sim.engine.borrow_mut();
+            crate::user_block::set_user_block(&mut engine, handle, schema, json)
+        };
+        self.after_edit(outcome)
+    }
+
+    /// Remove one user-component block from the entity behind a handle; a
+    /// missing entity or block is an English error and changes nothing.
+    /// Removing the last block removes the `UserFields` component with it.
+    /// Refused while a play session runs.
+    pub fn remove_user_block(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        schema: &str,
+    ) -> Result<(), JsValue> {
+        self.require_authoring("remove_user_block")?;
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = {
+            let mut engine = self.sim.engine.borrow_mut();
+            crate::user_block::remove_user_block(&mut engine, handle, schema)
+        };
+        self.after_edit(outcome)
+    }
+
     /// Write one writable leaf of a component on an entity of the running
     /// play world. The handle, kind and value rules are the same as
     /// `set_component_field`; refused when no play session runs.

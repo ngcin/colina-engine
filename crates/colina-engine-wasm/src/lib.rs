@@ -53,6 +53,10 @@ mod text_state;
 /// The same goes for the panel-layer state the text state feeds.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod ui_state;
+/// User-component block parsing and world mutation have no target dependency,
+/// so native tests can pin the bounds and refusals.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod user_block;
 
 #[cfg(target_arch = "wasm32")]
 mod capture;
