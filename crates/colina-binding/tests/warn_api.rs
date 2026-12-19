@@ -41,7 +41,7 @@ fn the_host_drains_the_warning_lines_oldest_first() {
 
 #[test]
 fn log_behavior_is_unchanged_and_keeps_its_own_queue() {
-    let mut sim = AppSim::boot("engine.log('hello'); engine.warn('note'); engine.log('bye');");
+    let mut sim = AppSim::boot("engine.log('hello'); engine.warn('note'); engine.log('bye');"); // libm-exempt: script calls in test JS source, not a math call
     assert_eq!(sim.drain_script_log(), ["hello", "bye"]);
     assert_eq!(sim.drain_script_warnings(), ["note"]);
     assert!(sim.drain_script_log().is_empty());
