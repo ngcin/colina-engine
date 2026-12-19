@@ -304,9 +304,10 @@ fn export_user_fields(
 }
 
 /// Writes the leaves that differ from the loaded copy into the source block,
-/// drops schemas the live component lost, and preserves the author's shape and
-/// unknown fields; `false` when a schema slot is not an object and cannot take
-/// a dynamic key.
+/// inserts an empty object for a live schema the source map does not have,
+/// drops schemas the live component lost, and preserves the author's shape
+/// and unknown fields; `false` when a schema slot is not an object and cannot
+/// take a dynamic key.
 fn edit_user_fields(source: &mut Value, load: &UserFieldEntries, live: &UserFieldEntries) -> bool {
     let Value::Object(schemas) = source else {
         return false;
@@ -318,6 +319,13 @@ fn edit_user_fields(source: &mut Value, load: &UserFieldEntries, live: &UserFiel
                 continue;
             }
             ok &= write_user_leaf(schemas, schema, field, value);
+        }
+    }
+    // A live schema the source map does not have (an empty block created by
+    // an edit) would otherwise be dropped; write it as an empty object.
+    for schema in live.keys() {
+        if !schemas.contains_key(schema.as_ref()) {
+            schemas.insert(schema.to_string(), Value::Object(Map::new()));
         }
     }
     // A schema the file declared and the live component lost leaves the block;

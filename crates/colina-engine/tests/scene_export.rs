@@ -3,6 +3,8 @@
 //! nodes append after the source rows. Every result is either a valid document
 //! or an `Err`; nothing here panics on document or world content.
 
+use std::collections::BTreeMap;
+
 use bevy_ecs::prelude::*;
 use serde_json::{json, Map, Value};
 
@@ -11,7 +13,7 @@ use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind, SceneNode};
 use colina_engine::{
     export_scene_file, AssetGuid, EngineWorld, EntityHandle, LocalIdAllocator, LocalTransform,
-    NewNode, SceneError, UserValue,
+    NewNode, SceneError, UserFields, UserValue,
 };
 
 const FIXTURE: &str = include_str!("fixtures/scene_roundtrip.scene");
@@ -835,6 +837,32 @@ fn user_fields_round_trip_verbatim_and_edit_only_the_changed_leaf() {
             "future": { "n": 4, "flag": true },
         }),
         "only the changed leaf moves; the sibling values and unknown schemas stay"
+    );
+}
+
+#[test]
+fn a_new_empty_user_block_is_written_to_the_file() {
+    let registry = registry();
+    let block = r#"{ "hero": { "score": 1 }, "future": { "n": 4, "flag": true } }"#;
+    let source = SceneFile::from_json_str(&user_scene(block)).expect("the source parses");
+    let mut world = load_user_scene(block);
+    let entity = resolve_handle(world.world(), EntityHandle::Local(1)).expect("node 1 is live");
+    world
+        .world_mut()
+        .get_mut::<UserFields>(entity)
+        .expect("the user component is live")
+        .entries
+        .insert("empty".into(), BTreeMap::new());
+
+    let exported = export_source(&world, &registry, &source);
+    assert_eq!(
+        component(&exported, 1, "UserFields"),
+        &json!({
+            "hero": { "score": 1 },
+            "future": { "n": 4, "flag": true },
+            "empty": {},
+        }),
+        "a live empty block is written beside the untouched source blocks"
     );
 }
 
