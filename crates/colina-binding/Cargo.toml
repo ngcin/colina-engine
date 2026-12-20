@@ -14,10 +14,10 @@ path = "src/lib.rs"
 colina-engine = { path = "../colina-engine" }
 rquickjs = { workspace = true }
 log = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 colina-save = { path = "../colina-save" }
-serde_json = { workspace = true }
 
 # One test file, two hosts: `tests/watchdog.rs` also runs on wasm32 via Node.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

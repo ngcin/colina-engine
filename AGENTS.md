@@ -29,6 +29,7 @@ bash tools/l0.sh colina-engine colina-binding     # while developing: fmt + chec
 bash tools/gate.sh                                # batch close-out: l0, tests, redlines, golden; one verdict line per group
 bash tools/gate.sh l0 tests redlines              # a subset, when the batch cannot affect the goldens
 cargo test --workspace                            # full unit tests only
+cargo build --release -p colina-binding --bin colina-sim   # headless sim CLI: --scene <file> --script <file> --watch <field>
 ```
 
 **Three compile loops** (do not wait on compiles): the logic loop (`tools/l0.sh`, or `bacon check`; engine logic never touches wasm), the wasm loop (`bash tools/dev-wasm.sh` watches `crates` and `assets` and rebuilds the wasm package incrementally), and the gate / shipping loop (`tools/gate.sh`, CI, release builds — occasional and slow by design). `RUSTC_WRAPPER=sccache` speeds builds up (do not write it into `.cargo/config.toml`). Concurrent cargo runs wait on the package-cache lock: before timing or delivering, make sure no other cargo is running.
