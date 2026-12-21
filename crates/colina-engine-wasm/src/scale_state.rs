@@ -169,26 +169,34 @@ mod tests {
         assert!(scale.floats.pending_layout().count() == 1 && scale.ghosts.alive() == 1);
         // Lay the float out so its anchor and fade are observable.
         scale.floats.store_layout(0, &[float_quad()]);
-        let before = scale.floats.quads()[0];
+        assert_eq!(scale.floats.quads().len(), 2, "outline then glyph");
+        let before_outline = scale.floats.quads()[0];
+        let before = scale.floats.quads()[1];
         let ghosts_before = scale.ghosts.cols().color[0][3];
         assert_eq!(ghosts_before, 1.0, "a fresh corpse keeps full alpha");
         scale.frame(&mut world, None);
         assert_eq!(
-            scale.floats.quads()[0],
+            scale.floats.quads()[1],
             before,
             "a paused frame freezes floats"
         );
+        assert_eq!(scale.floats.quads()[0], before_outline);
         assert_eq!(scale.ghosts.cols().color[0][3], 1.0);
 
-        scale.frame(&mut world, Some(0.4));
-        let after = scale.floats.quads()[0];
+        let half_life = FLOAT_LIFE / 2.0;
+        scale.frame(&mut world, Some(half_life));
+        let after = scale.floats.quads()[1];
         assert_eq!(after.x0, before.x0);
         assert!(after.y0 < before.y0, "a running frame lifts the number");
         assert!(
             (after.color[3] - 0.5).abs() < 1e-6,
             "half the lifetime elapsed"
         );
-        let ghost_alpha = 1.0 - 0.4 / colina_fx::GHOST_LIFE;
+        let outline = scale.floats.quads()[0];
+        assert!((outline.color[3] - 0.85 * 0.5).abs() < 1e-6);
+        assert_eq!(outline.x0, after.x0 + 1.5);
+        assert_eq!(outline.y0, after.y0 + 1.5);
+        let ghost_alpha = 1.0 - half_life / colina_fx::GHOST_LIFE;
         assert!((scale.ghosts.cols().color[0][3] - ghost_alpha).abs() < 1e-6);
         scale.frame(&mut world, Some(FLOAT_LIFE));
         assert_eq!(scale.counts(), (0, 0, 0, 0), "both pools expired");

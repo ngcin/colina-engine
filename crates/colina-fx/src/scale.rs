@@ -13,7 +13,7 @@
 //! whose cached glyphs predate the current atlas generation is skipped until
 //! it is laid out again.
 
-use colina_engine::color::team_color_linear;
+use colina_engine::color::{srgb_to_linear, team_color_linear};
 use colina_engine::rng::{mix, to_unit_f32, RngDomain};
 use colina_engine::soa::SpriteCols;
 use colina_engine::{QuadCols, SwarmBar, TextQuad};
@@ -31,13 +31,19 @@ pub const BAR_PLATE: [f32; 4] = [0.0, 0.0, 0.0, 0.55];
 /// Most floating damage numbers kept at once.
 pub const FLOAT_CAP: usize = 1_024;
 /// Floating number lifetime, in seconds.
-pub const FLOAT_LIFE: f32 = 0.8;
+pub const FLOAT_LIFE: f32 = 1.0;
 /// Floating number rise speed, world units per second.
-pub const FLOAT_RISE: f32 = 24.0;
+pub const FLOAT_RISE: f32 = 34.0;
 /// Half-width of the horizontal spawn jitter, world units.
-pub const FLOAT_JITTER: f32 = 6.0;
+pub const FLOAT_JITTER: f32 = 18.0;
+/// Half-height of the vertical spawn jitter, world units.
+const FLOAT_Y_JITTER: f32 = 6.0;
 /// Glyph pixel size the host lays a floating number out at, world units.
-pub const FLOAT_PX: f32 = 12.0;
+pub const FLOAT_PX: f32 = 20.0;
+/// Offset of each glyph's dark outline quad, world units on both axes.
+const OUTLINE_OFFSET: f32 = 1.5;
+/// Alpha factor of each glyph's dark outline quad.
+const OUTLINE_ALPHA: f32 = 0.85;
 /// Most fading corpses in the ring.
 pub const GHOST_CAP: usize = 4_096;
 /// Corpse lifetime, in seconds.
@@ -340,7 +346,7 @@ impl FloatTexts {
             generation: vec![0; FLOAT_CAP],
             dropped: 0,
             skipped: 0,
-            quads: Vec::with_capacity(FLOAT_CAP * 8),
+            quads: Vec::with_capacity(FLOAT_CAP * 16),
         }
     }
 
@@ -348,8 +354,9 @@ impl FloatTexts {
     ///
     /// A non-finite position, or a non-finite or non-positive amount, is
     /// refused and counted as skipped; a full pool refuses the newest float
-    /// and counts it as dropped. The accepted float's x is jittered from the
-    /// pool's addressed RNG stream.
+    /// and counts it as dropped. The accepted float's x and y are jittered
+    /// from the pool's addressed RNG stream and its tint is the team's
+    /// damage colour.
     pub fn push(&mut self, x: f32, y: f32, amount: f32, team: u8) -> bool {
         if !x.is_finite() || !y.is_finite() || !amount.is_finite() || amount <= 0.0 {
             self.skipped += 1;
@@ -361,12 +368,14 @@ impl FloatTexts {
         }
         let jitter =
             (to_unit_f32(mix(self.seed, self.domain, self.pushes, 0)) - 0.5) * 2.0 * FLOAT_JITTER;
+        let jitter_y =
+            (to_unit_f32(mix(self.seed, self.domain, self.pushes, 1)) - 0.5) * 2.0 * FLOAT_Y_JITTER;
         let (bytes, text_len) = format_amount(amount);
         let at = self.len;
         self.x[at] = x + jitter;
-        self.y[at] = y;
+        self.y[at] = y + jitter_y;
         self.age[at] = 0.0;
-        let (r, g, b) = team_color_linear(team);
+        let (r, g, b) = damage_color_linear(team);
         self.tint[at] = [r, g, b, 1.0];
         self.text[at] = bytes;
         self.text_len[at] = text_len;
@@ -442,7 +451,9 @@ impl FloatTexts {
 
     /// This frame's text quads in pool order: every glyph of every float laid
     /// out for the current generation, offset from the float's anchor and
-    /// tinted by its team colour faded toward zero.
+    /// tinted by its team colour faded toward zero. Each glyph emits a dark
+    /// outline quad shifted by the outline offset at the outline alpha before
+    /// the glyph itself.
     pub fn quads(&mut self) -> &[TextQuad] {
         let Self {
             len,
@@ -466,14 +477,28 @@ impl FloatTexts {
             let fade = (1.0 - age[index] / FLOAT_LIFE).clamp(0.0, 1.0);
             let base = tint[index];
             let color = [base[0], base[1], base[2], fade];
+            let outline_color = [0.0, 0.0, 0.0, fade * OUTLINE_ALPHA];
             let anchor_x = x[index];
             let anchor_y = y[index];
             for glyph in &glyphs[index][..glyph_len[index] as usize] {
+                let x0 = anchor_x + glyph.x0;
+                let y0 = anchor_y + glyph.y0;
+                let x1 = anchor_x + glyph.x1;
+                let y1 = anchor_y + glyph.y1;
                 out.push(TextQuad {
-                    x0: anchor_x + glyph.x0,
-                    y0: anchor_y + glyph.y0,
-                    x1: anchor_x + glyph.x1,
-                    y1: anchor_y + glyph.y1,
+                    x0: x0 + OUTLINE_OFFSET,
+                    y0: y0 + OUTLINE_OFFSET,
+                    x1: x1 + OUTLINE_OFFSET,
+                    y1: y1 + OUTLINE_OFFSET,
+                    page: glyph.page,
+                    atlas: glyph.atlas,
+                    color: outline_color,
+                });
+                out.push(TextQuad {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
                     page: glyph.page,
                     atlas: glyph.atlas,
                     color,
@@ -554,6 +579,16 @@ fn row_position(cols: &SpriteCols<'_>, row: usize, alpha: f32) -> (f32, f32) {
     let prev_x = prev_x as f32;
     let prev_y = prev_y as f32;
     (prev_x + (x - prev_x) * alpha, prev_y + (y - prev_y) * alpha)
+}
+
+/// Floating damage number rgb in linear space: warm gold for hits on team 1,
+/// bright red-orange for hits on team 0, white for every other team.
+fn damage_color_linear(team: u8) -> (f32, f32, f32) {
+    match team {
+        1 => srgb_to_linear((1.0, 0.84, 0.32)),
+        0 => srgb_to_linear((1.0, 0.42, 0.34)),
+        _ => (1.0, 1.0, 1.0),
+    }
 }
 
 /// Format a damage amount into at most seven ASCII bytes: a whole number as
@@ -833,32 +868,50 @@ mod tests {
             (anchor_x - 100.0).abs() <= FLOAT_JITTER,
             "jitter stays inside the half-width"
         );
-        assert_eq!(anchor_y, 200.0);
+        let expected_y = 200.0
+            + (to_unit_f32(mix(3, RngDomain::from_name(DOMAIN_NAME), 0, 1)) - 0.5)
+                * 2.0
+                * FLOAT_Y_JITTER;
+        assert_eq!(
+            anchor_y, expected_y,
+            "vertical jitter is drawn from the second RNG channel"
+        );
         pool.store_layout(0, &[quad_layout(0.0)]);
         let quads = pool.quads().to_vec();
-        assert_eq!(quads.len(), 1);
-        assert_eq!(quads[0].x0, anchor_x);
-        assert_eq!(quads[0].y0, anchor_y - 10.0);
-        assert_eq!(quads[0].x1, anchor_x + 6.0);
-        assert_eq!(quads[0].y1, anchor_y);
+        assert_eq!(quads.len(), 2, "outline then glyph");
+        assert_eq!(quads[0].x0, anchor_x + OUTLINE_OFFSET);
+        assert_eq!(quads[0].y0, anchor_y - 10.0 + OUTLINE_OFFSET);
+        assert_eq!(quads[0].x1, anchor_x + 6.0 + OUTLINE_OFFSET);
+        assert_eq!(quads[0].y1, anchor_y + OUTLINE_OFFSET);
         assert_eq!(quads[0].atlas, [1.0, 2.0, 7.0, 12.0]);
-        let (r, g, b) = team_color_linear(1);
-        assert_eq!(quads[0].color, [r, g, b, 1.0]);
+        assert_eq!(quads[0].color, [0.0, 0.0, 0.0, OUTLINE_ALPHA]);
+        assert_eq!(quads[1].x0, anchor_x);
+        assert_eq!(quads[1].y0, anchor_y - 10.0);
+        assert_eq!(quads[1].x1, anchor_x + 6.0);
+        assert_eq!(quads[1].y1, anchor_y);
+        assert_eq!(quads[1].atlas, [1.0, 2.0, 7.0, 12.0]);
+        let (r, g, b) = srgb_to_linear((1.0, 0.84, 0.32));
+        assert_eq!(quads[1].color, [r, g, b, 1.0]);
 
         pool.step(FLOAT_LIFE / 2.0);
         let quads = pool.quads().to_vec();
-        assert_eq!(quads.len(), 1);
+        assert_eq!(quads.len(), 2);
         assert_eq!(
-            quads[0].y0,
+            quads[1].y0,
             anchor_y - FLOAT_RISE * (FLOAT_LIFE / 2.0) - 10.0
         );
-        assert!((quads[0].color[3] - 0.5).abs() < 1e-6);
+        assert!((quads[1].color[3] - 0.5).abs() < 1e-6);
         assert_eq!(
-            quads[0].color[0], r,
+            quads[1].color[0], r,
             "rgb keeps the team colour while fading"
         );
-        assert_eq!(quads[0].color[1], g);
-        assert_eq!(quads[0].color[2], b);
+        assert_eq!(quads[1].color[1], g);
+        assert_eq!(quads[1].color[2], b);
+        assert!(
+            (quads[0].color[3] - OUTLINE_ALPHA * 0.5).abs() < 1e-6,
+            "the outline fades with the glyph"
+        );
+        assert_eq!(quads[0].y0, quads[1].y0 + OUTLINE_OFFSET);
 
         // A bad delta moves and ages nothing.
         let before = pool.quads()[0];
@@ -872,12 +925,25 @@ mod tests {
     }
 
     #[test]
+    fn floats_tint_damage_by_team() {
+        let mut pool = FloatTexts::new(5);
+        assert!(pool.push(0.0, 0.0, 1.0, 1));
+        assert!(pool.push(0.0, 0.0, 1.0, 0));
+        assert!(pool.push(0.0, 0.0, 1.0, 2));
+        let gold = srgb_to_linear((1.0, 0.84, 0.32));
+        let red = srgb_to_linear((1.0, 0.42, 0.34));
+        assert_eq!(pool.tint[0], [gold.0, gold.1, gold.2, 1.0]);
+        assert_eq!(pool.tint[1], [red.0, red.1, red.2, 1.0]);
+        assert_eq!(pool.tint[2], [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
     fn floats_with_stale_glyph_generations_are_not_drawn() {
         let mut pool = FloatTexts::new(4);
         assert!(pool.push(0.0, 0.0, 1.0, 0));
         assert_eq!(pending(&pool), vec![(0, "1".to_owned())]);
         pool.store_layout(0, &[quad_layout(0.0)]);
-        assert_eq!(pool.quads().len(), 1);
+        assert_eq!(pool.quads().len(), 2);
 
         // An atlas page eviction bumps the generation: old glyphs are not
         // drawn and the float is pending again.
@@ -886,8 +952,8 @@ mod tests {
         assert_eq!(pending(&pool), vec![(0, "1".to_owned())]);
         pool.store_layout(0, &[quad_layout(5.0)]);
         let quads = pool.quads().to_vec();
-        assert_eq!(quads.len(), 1);
-        assert_eq!(quads[0].x0, pool.x[0] + 5.0);
+        assert_eq!(quads.len(), 2);
+        assert_eq!(quads[1].x0, pool.x[0] + 5.0);
 
         // A float pushed after the generation change is pending and hidden
         // until its layout is stored.
@@ -897,15 +963,15 @@ mod tests {
             vec![(1, "2".to_owned())],
             "only the new float is pending"
         );
-        assert_eq!(pool.quads().len(), 1);
-        pool.store_layout(1, &[quad_layout(0.0)]);
         assert_eq!(pool.quads().len(), 2);
+        pool.store_layout(1, &[quad_layout(0.0)]);
+        assert_eq!(pool.quads().len(), 4);
 
         // More than eight glyphs: the first eight are kept and the excess
         // counted.
         let many: Vec<TextQuad> = (0..9).map(|i| quad_layout(i as f32)).collect();
         pool.store_layout(1, &many);
-        assert_eq!(pool.quads().len(), 1 + 8);
+        assert_eq!(pool.quads().len(), 2 + 8 * 2);
         assert_eq!(pool.counts(), (2, 1, 0));
         // Out-of-range indices are ignored.
         pool.store_layout(99, &many);
