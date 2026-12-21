@@ -1011,11 +1011,15 @@ dependencies = [
 name = "colina-runtime"
 version = "0.1.0"
 dependencies = [
+ "colina-asset",
+ "colina-audio",
  "colina-binding",
  "colina-engine",
+ "colina-host",
  "colina-render",
  "env_logger",
  "pollster",
+ "serde_json",
  "wgpu",
  "winit",
 ]

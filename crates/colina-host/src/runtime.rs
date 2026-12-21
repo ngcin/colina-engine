@@ -868,6 +868,17 @@ impl Runtime {
         payload
     }
 
+    /// The simulation state digest as 32 lowercase hex digits. It folds the
+    /// simulation state only; host display state stays out.
+    // Native shell only: the runtime probe calls this; the wasm hand-off does not.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn state_hash(&self) -> Result<String, String> {
+        let engine = self.sim.engine.borrow();
+        colina_engine::state_hash(engine.world())
+            .map(|digest| digest.to_hex())
+            .map_err(|error| error.to_string())
+    }
+
     pub fn in_session(&self) -> bool {
         self.parked.is_some()
     }
@@ -1387,12 +1398,27 @@ impl Runtime {
                 None => merged.push(write),
             }
         }
-        merged.sort_by(|a, b| a.key.cmp(&b.key));
-        self.prefs_table = merged;
+        self.apply_prefs_table(merged);
+        Ok(())
+    }
+
+    /// Store a validated prefs table in ascending key order and hand it to a
+    /// running session.
+    fn apply_prefs_table(&mut self, mut table: Vec<PrefWrite>) {
+        table.sort_by(|a, b| a.key.cmp(&b.key));
+        self.prefs_table = table;
         if self.parked.is_some() {
             self.sim.set_prefs_table(&self.prefs_table);
         }
-        Ok(())
+    }
+
+    /// Install a prefs table from a host that already holds binding-typed rows,
+    /// skipping the input limits: keys are stored in ascending order and a
+    /// running session receives the table.
+    // Native shell only: the package runner hands over pre-built rows; the wasm hand-off does not.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn install_prefs_table(&mut self, table: Vec<PrefWrite>) {
+        self.apply_prefs_table(table);
     }
 
     /// Take the script's save requests since the last call, oldest first.

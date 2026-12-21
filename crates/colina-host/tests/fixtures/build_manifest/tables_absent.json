@@ -1,0 +1,10 @@
+{
+  "format": "colina",
+  "kind": "web",
+  "version": 1,
+  "engine": "deadbeef",
+  "project": { "name": "demo" },
+  "entryScene": { "file": "scene/main.scene" },
+  "script": { "file": "scripts/main.js" },
+  "font": { "file": "fonts/ui.otf" }
+}

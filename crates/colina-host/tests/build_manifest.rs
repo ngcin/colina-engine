@@ -1,0 +1,202 @@
+use std::fs;
+use std::path::PathBuf;
+
+use colina_host::{
+    is_safe_file_ref, parse_manifest, validate_manifest, BuildManifest, ManifestKind,
+};
+use serde_json::Value;
+
+const TABLES: [&str; 6] = ["index", "textures", "packs", "clips", "sets", "audio"];
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build_manifest")
+}
+
+fn kept_count(manifest: Option<&BuildManifest>, table: &str) -> usize {
+    match (manifest, table) {
+        (None, _) => 0,
+        (Some(manifest), "index") => manifest.index.len(),
+        (Some(manifest), "textures") => manifest.textures.len(),
+        (Some(manifest), "packs") => manifest.packs.len(),
+        (Some(manifest), "clips") => manifest.clips.len(),
+        (Some(manifest), "sets") => manifest.sets.len(),
+        (Some(manifest), "audio") => manifest.audio.len(),
+        (Some(_), other) => panic!("unknown table in expectations: {other}"),
+    }
+}
+
+fn kind_name(kind: ManifestKind) -> &'static str {
+    match kind {
+        ManifestKind::Web => "web",
+        ManifestKind::Desktop => "desktop",
+    }
+}
+
+#[test]
+fn fixtures_match_expected_native_and_web_structure() {
+    let dir = fixtures_dir();
+    let expectations_text =
+        fs::read_to_string(dir.join("expectations.json")).expect("read expectations.json");
+    let expectations: Value =
+        serde_json::from_str(&expectations_text).expect("parse expectations.json");
+    let cases = expectations["cases"]
+        .as_array()
+        .expect("expectations must have a cases array");
+    assert!(
+        cases.len() >= 18,
+        "expected at least 18 fixture cases, got {}",
+        cases.len()
+    );
+
+    for case in cases {
+        let name = case["name"].as_str().expect("case name must be a string");
+        let side = case["side"].as_str().expect("case side must be a string");
+        let text = fs::read_to_string(dir.join(format!("{name}.json")))
+            .unwrap_or_else(|error| panic!("case {name}: cannot read fixture: {error}"));
+        let raw: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("case {name}: fixture is not valid JSON: {error}"));
+        let check = validate_manifest(&raw);
+        let native_ok = check.fatal.is_empty() && check.manifest.is_some();
+
+        let native = &case["native"];
+        assert_eq!(
+            native_ok,
+            native["ok"].as_bool().unwrap_or(false),
+            "case {name}: native ok"
+        );
+        let expected_errors = native["errors"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("case {name}: native errors must be a number"))
+            as usize;
+        assert_eq!(
+            check.errors.len(),
+            expected_errors,
+            "case {name}: native error count"
+        );
+        for table in TABLES {
+            let expected_kept = native["kept"][table]
+                .as_u64()
+                .unwrap_or_else(|| panic!("case {name}: native kept.{table} must be a number"))
+                as usize;
+            assert_eq!(
+                kept_count(check.manifest.as_ref(), table),
+                expected_kept,
+                "case {name}: native kept.{table}"
+            );
+        }
+        if native_ok {
+            let manifest = check
+                .manifest
+                .as_ref()
+                .expect("native ok implies a manifest");
+            let expected_kind = native["kind"]
+                .as_str()
+                .unwrap_or_else(|| panic!("case {name}: native kind must be a string"));
+            assert_eq!(
+                kind_name(manifest.kind),
+                expected_kind,
+                "case {name}: native kind"
+            );
+            let expected_engine = raw.get("engine").and_then(Value::as_str).map(str::to_owned);
+            assert_eq!(
+                manifest.engine, expected_engine,
+                "case {name}: native engine"
+            );
+        }
+
+        match side {
+            "web" => {
+                let web = &case["web"];
+                let web_ok = web["ok"].as_bool().expect("web ok must be a boolean");
+                assert_eq!(
+                    native_ok, web_ok,
+                    "case {name}: native and web ok must agree"
+                );
+                let web_errors = web
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map_or(0, |errors| errors.len());
+                assert_eq!(
+                    check.errors.len(),
+                    web_errors,
+                    "case {name}: native and web error counts must agree"
+                );
+                if web_ok {
+                    let manifest = check
+                        .manifest
+                        .as_ref()
+                        .expect("native ok implies a manifest");
+                    for table in TABLES {
+                        let expected_kept = web["kept"][table].as_u64().unwrap_or_else(|| {
+                            panic!("case {name}: web kept.{table} must be a number")
+                        }) as usize;
+                        assert_eq!(
+                            kept_count(check.manifest.as_ref(), table),
+                            expected_kept,
+                            "case {name}: web kept.{table}"
+                        );
+                    }
+                    let web_has_project = web.get("project").is_some_and(Value::is_string);
+                    assert_eq!(
+                        manifest.project.is_some(),
+                        web_has_project,
+                        "case {name}: project presence"
+                    );
+                    let web_kind = web["kind"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("case {name}: web kind must be a string"));
+                    assert_eq!(kind_name(manifest.kind), web_kind, "case {name}: web kind");
+                } else {
+                    assert!(
+                        check.manifest.is_none(),
+                        "case {name}: failed native check must have no manifest"
+                    );
+                    assert!(
+                        web.get("error").and_then(Value::as_str).is_some(),
+                        "case {name}: failed web check must name its error"
+                    );
+                }
+            }
+            "desktop" => {
+                let web = &case["web"];
+                assert_eq!(
+                    web["ok"].as_bool(),
+                    Some(false),
+                    "case {name}: web rejects a desktop manifest"
+                );
+                assert!(native_ok, "case {name}: native accepts a desktop manifest");
+            }
+            other => panic!("case {name}: unknown side {other}"),
+        }
+    }
+}
+
+#[test]
+fn parse_manifest_reports_invalid_json() {
+    let error = parse_manifest("{").expect_err("invalid JSON must be an error");
+    assert!(
+        error.starts_with("manifest is not valid JSON"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn file_refs_accept_relative_paths_and_refuse_escapes() {
+    for value in ["a/b.baked", "a%2Fb.baked"] {
+        assert!(is_safe_file_ref(value), "expected safe: {value}");
+    }
+    for value in [
+        "",
+        "/a",
+        "//a",
+        "a\\b",
+        "a/../b",
+        "a/%2e%2e/b",
+        "a/%zz",
+        "a/%C3.scene",
+        "data:x",
+        "C:x",
+    ] {
+        assert!(!is_safe_file_ref(value), "expected to be rejected: {value}");
+    }
+}

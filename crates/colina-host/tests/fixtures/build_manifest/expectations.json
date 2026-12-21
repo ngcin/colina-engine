@@ -1,0 +1,280 @@
+{
+  "cases": [
+    {
+      "name": "kind_web",
+      "side": "web",
+      "web": {
+        "ok": true,
+        "errors": [],
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "project": "demo",
+        "kind": "web"
+      },
+      "native": {
+        "ok": true,
+        "errors": 0,
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kind": "web"
+      }
+    },
+    {
+      "name": "kind_desktop",
+      "side": "desktop",
+      "web": {
+        "ok": false,
+        "error": "manifest kind must be \"web\""
+      },
+      "native": {
+        "ok": true,
+        "errors": 0,
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kind": "desktop"
+      }
+    },
+    {
+      "name": "kind_missing",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest kind must be \"web\""
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "kind_other",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest kind must be \"web\""
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "root_format_wrong",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest format must be \"colina\""
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "version_wrong",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest version must be 1"
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "entry_missing",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest entryScene: missing or not an object"
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "script_unsafe",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest script.file: not a safe relative path"
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "font_protocol",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest font.file: not a safe relative path"
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "font_encoded_traversal",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest font.file: not a safe relative path"
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "font_bad_escape",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest font.file: not a safe relative path"
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "entry_bad_utf8_escape",
+      "side": "web",
+      "web": {
+        "ok": false,
+        "error": "manifest entryScene.file: not a safe relative path"
+      },
+      "native": {
+        "ok": false,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+      }
+    },
+    {
+      "name": "name_missing",
+      "side": "web",
+      "web": {
+        "ok": true,
+        "errors": [
+          "manifest project.name: missing or not a string, saves are disabled for this page"
+        ],
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "project": null,
+        "kind": "web"
+      },
+      "native": {
+        "ok": true,
+        "errors": 1,
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kind": "web"
+      }
+    },
+    {
+      "name": "name_empty",
+      "side": "web",
+      "web": {
+        "ok": true,
+        "errors": [
+          "manifest project.name: missing or not a string, saves are disabled for this page"
+        ],
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "project": null,
+        "kind": "web"
+      },
+      "native": {
+        "ok": true,
+        "errors": 1,
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kind": "web"
+      }
+    },
+    {
+      "name": "rows_mixed",
+      "side": "web",
+      "web": {
+        "ok": true,
+        "errors": [
+          "manifest index[1]: skipped, malformed row",
+          "manifest textures[1]: skipped, malformed row",
+          "manifest packs[1]: skipped, malformed row",
+          "manifest sets[1]: skipped, malformed row",
+          "manifest audio[1]: skipped, malformed row"
+        ],
+        "kept": { "index": 1, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "project": "demo",
+        "kind": "web"
+      },
+      "native": {
+        "ok": true,
+        "errors": 5,
+        "kept": { "index": 1, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kind": "web"
+      }
+    },
+    {
+      "name": "tables_absent",
+      "side": "web",
+      "web": {
+        "ok": true,
+        "errors": [],
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 },
+        "project": "demo",
+        "kind": "web"
+      },
+      "native": {
+        "ok": true,
+        "errors": 0,
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 },
+        "kind": "web"
+      }
+    },
+    {
+      "name": "backslash_and_double_slash",
+      "side": "web",
+      "web": {
+        "ok": true,
+        "errors": [
+          "manifest textures[0]: skipped, malformed row",
+          "manifest textures[1]: skipped, malformed row"
+        ],
+        "kept": { "index": 2, "textures": 0, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "project": "demo",
+        "kind": "web"
+      },
+      "native": {
+        "ok": true,
+        "errors": 2,
+        "kept": { "index": 2, "textures": 0, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kind": "web"
+      }
+    },
+    {
+      "name": "engine_number",
+      "side": "web",
+      "web": {
+        "ok": true,
+        "errors": [],
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "project": "demo",
+        "kind": "web"
+      },
+      "native": {
+        "ok": true,
+        "errors": 0,
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kind": "web"
+      }
+    }
+  ]
+}
