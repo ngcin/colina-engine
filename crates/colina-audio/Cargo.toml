@@ -10,8 +10,17 @@ publish.workspace = true
 name = "colina_audio"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Native output layer: kira device output and its decoders. Not built on
+# wasm32 (the web host owns its own sink) and off by default.
+kira = ["dep:kira"]
+
 [dependencies]
 colina-engine = { path = "../colina-engine" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+kira = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

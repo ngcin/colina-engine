@@ -3,10 +3,11 @@
 # committed, as one command. Each group prints one verdict line and keeps its
 # full output in target/gate/<group>.log, so a red run leaves a trace.
 #
-#   l0        fmt --check, clippy -D warnings on every target, and the
-#             wasm32 clippy for the host crate (its host and renderer modules
-#             exist only on that target)
-#   tests     cargo test --workspace
+#   l0        fmt --check, clippy -D warnings on every target, the wasm32
+#             clippy for the host crate (its host and renderer modules exist
+#             only on that target), and the clippy of colina-audio's kira
+#             feature (its native sink exists only behind that feature)
+#   tests     cargo test --workspace, then colina-audio's kira feature
 #   redlines  every tools/redline_*.sh
 #   golden    tools/det-check.sh + tools/save-check.sh (native against the
 #             determinism and save fixtures; wasm same-host reproducibility)
@@ -27,8 +28,16 @@ verdicts=
 group_l0() {
   cargo fmt --all --check || return 1
   cargo clippy --workspace --all-targets -- -D warnings || return 1
+  # colina-audio's native output sink is a non-default feature.
+  cargo clippy -p colina-audio --features kira --all-targets -- -D warnings || return 1
   # host.rs and renderer.rs exist only on wasm32: a native lint never sees them.
   cargo clippy -p colina-engine-wasm --target wasm32-unknown-unknown -- -D warnings || return 1
+}
+
+group_tests() {
+  cargo test --workspace || return 1
+  # colina-audio's native output sink is a non-default feature.
+  cargo test -p colina-audio --features kira
 }
 
 group_redlines() {
@@ -92,7 +101,7 @@ done
 for g in "$@"; do
   case "$g" in
     l0) run l0 group_l0 ;;
-    tests) run tests cargo test --workspace ;;
+    tests) run tests group_tests ;;
     redlines) run redlines group_redlines ;;
     golden) run golden group_golden ;;
   esac

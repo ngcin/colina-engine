@@ -8,13 +8,19 @@
 //! here, and it produces the deterministic [`SinkOp`] stream the sinks
 //! execute in order. Audio never feeds back into the simulation.
 //!
-//! Two sinks exist: the WebAudio sink in the wasm host and the recording
+//! Three sinks exist: the WebAudio sink in the wasm host, the recording
 //! silent sink here (native development shell, Node tests, an environment
-//! with no audio device).
+//! with no audio device), and the native kira sink behind the non-default
+//! `kira` feature.
 
 mod policy;
 mod silent;
 
+#[cfg(all(feature = "kira", not(target_arch = "wasm32")))]
+mod kira_sink;
+
+#[cfg(all(feature = "kira", not(target_arch = "wasm32")))]
+pub use kira_sink::KiraSink;
 pub use policy::{
     AudioPolicy, AudioReport, AudioRequest, ClipId, PolicyError, PolicyStats, MAX_WAIT_TICKS,
     PER_CLIP_CAP, PITCH_JITTER, RETRIGGER_COOLDOWN_TICKS, TICK_HZ, VOICE_CAP, WAIT_CAPACITY,

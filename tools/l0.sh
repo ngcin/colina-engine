@@ -37,4 +37,12 @@ esac
 case " $* " in
   *" colina-asset "*) cargo clippy -p colina-asset --target wasm32-unknown-unknown -- -D warnings ;;
 esac
+# colina-audio's native output sink (kira/cpal) is a non-default feature; a
+# default L0 never compiles it.
+case " $* " in
+  *" colina-audio "*)
+    cargo clippy -p colina-audio --features kira --all-targets -- -D warnings
+    cargo test -p colina-audio --features kira
+    ;;
+esac
 echo "L0 OK: $* ($(( $(date +%s) - t0 ))s)"

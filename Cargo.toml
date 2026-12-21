@@ -68,6 +68,18 @@ glam = "0.34"
 # importer owns decoding, spacing and the bake format.
 guillotiere = "0.6.2"
 js-sys = "0.3"
+# Native audio output layer (non-default `kira` feature of colina-audio only):
+# cpal device output plus the symphonia decoders; default features stay off so
+# Linux hosts need no dbus headers.
+kira = { version = "0.12.6", default-features = false, features = [
+    "cpal",
+    "mp3",
+    "ogg",
+    "vorbis",
+    "flac",
+    "wav",
+    "pcm",
+] }
 libm = "0.2.16"
 log = "0.4"
 pollster = "1.0"

@@ -17,9 +17,10 @@
 #   (l) colina-fx's closure bans render/VM/runtime-UI/wasm boundaries (the
 #       presentation particle pool knows the engine's burst shape and addressed
 #       RNG, nothing above the core).
-#   (m) colina-audio's closure bans render/VM/runtime-UI/wasm boundaries (the
-#       policy layer knows the engine's command shapes and addressed RNG,
-#       nothing above the core).
+#   (m) colina-audio's default closure bans render/VM/runtime-UI/wasm boundaries
+#       (the policy layer knows the engine's command shapes and addressed RNG,
+#       nothing above the core) and the native output stack (kira/cpal/symphonia
+#       sit behind the non-default `kira` feature).
 #   (n) colina-host's closure bans platform, rendering and shell crates (the
 #       runtime shared by the native and wasm hosts has no target dependency).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
@@ -95,6 +96,8 @@ PANEL_DENY='^colina-ui$'
 PANEL_ISOLATION_DENY="$UPPER_DENY|$VM_DENY|^(colina-engine|colina-binding|colina-save|colina-asset|colina-text)$"
 # (h) also bans the shared host runtime that sits beside the renderer.
 RENDER_DENY="$VM_DENY|$UI_DENY|$PANEL_DENY|colina-host"
+# (m) the native output stack is behind colina-audio's non-default `kira` feature.
+AUDIO_OUTPUT_DENY='^(kira|cpal|symphonia.*)$'
 
 check_closure colina-engine      "$VM_DENY|$UPPER_DENY|$PANEL_DENY" b
 check_closure colina-binding     "$UPPER_DENY|$PANEL_DENY"          c
@@ -105,7 +108,7 @@ check_closure colina-asset       "$VM_DENY|$UPPER_DENY|$PANEL_DENY" i
 check_closure colina-text        "$VM_DENY|$UPPER_DENY|$PANEL_DENY" j
 check_closure colina-ui          "$PANEL_ISOLATION_DENY"            k
 check_closure colina-fx          "$VM_DENY|$UPPER_DENY|$PANEL_DENY"  l
-check_closure colina-audio       "$VM_DENY|$UPPER_DENY|$PANEL_DENY"  m
+check_closure colina-audio       "$VM_DENY|$UPPER_DENY|$PANEL_DENY|$AUDIO_OUTPUT_DENY" m
 check_closure colina-host        "$HOST_DENY"                         n
 
 # (e) colina-engine must not depend on RNG / entropy crates directly. The full

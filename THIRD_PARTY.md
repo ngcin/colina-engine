@@ -11,6 +11,7 @@
 | glam | 0.34.1 | MIT OR Apache-2.0 | 数学类型（Vec2 等） |
 | wgpu | 30.0.1 | MIT OR Apache-2.0 | 渲染抽象 |
 | winit | 0.30.13 | MIT OR Apache-2.0 | 窗口与事件（原生壳） |
+| kira | 0.12.6（`colina-audio` 的可选依赖，只在非 wasm32 目标生效，经非默认 feature `kira` 启用；`default-features = false`，只开 `cpal`、`mp3`、`ogg`、`vorbis`、`flac`、`wav`、`pcm`，不开默认的 `cpal-realtime-dbus`，Linux 因此不需要 dbus 头文件） | MIT OR Apache-2.0 | 原生输出层：设备输出加整条解码进内存的静态声部。传递 cpal 0.18.2（Apache-2.0）与 symphonia 0.6.1 全家（MPL-2.0）等共 30 个包，许可都在白名单内，无需放宽；默认构建、wasm32 档与 Linux CI 都不编它，只有带 `--features kira` 的构建参与 |
 | pollster | 1.0.1 | MIT OR Apache-2.0 | 阻塞执行 wgpu 异步初始化 |
 | bytemuck | 1.25.2（derive） | MIT OR Apache-2.0 | POD 转字节（GPU 缓冲上传，derive 免手写 unsafe） |
 | log | 0.4.34 | MIT OR Apache-2.0 | 日志门面 |
