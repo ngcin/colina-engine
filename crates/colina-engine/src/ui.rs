@@ -226,6 +226,10 @@ pub struct UiScroll {
     pub y: f32,
     /// Net offsets, logical pixels.
     pub offset: [f32; 2],
+    /// Raw wheel step this state carried, logical pixels; `[0, 0]` when none.
+    /// Reported as its own `wheel` event so a clamped scroll still reaches the
+    /// script (a wheel at the end of a container would otherwise vanish).
+    pub wheel: [f32; 2],
 }
 
 /// One discrete pointer action the host queued, stamped with its tick.
@@ -286,14 +290,22 @@ impl UiEvents {
         self.hover = hover;
     }
 
-    /// Replace one container's scroll state.
+    /// Replace one container's scroll state; raw wheel steps accumulate until
+    /// the next report.
     pub fn set_scroll(&mut self, scroll: UiScroll) {
         match self
             .scrolls
             .iter_mut()
             .find(|state| state.node == scroll.node)
         {
-            Some(slot) => *slot = scroll,
+            Some(slot) => {
+                let wheel = [
+                    slot.wheel[0] + scroll.wheel[0],
+                    slot.wheel[1] + scroll.wheel[1],
+                ];
+                *slot = scroll;
+                slot.wheel = wheel;
+            }
             None => self.scrolls.push(scroll),
         }
     }
@@ -332,7 +344,7 @@ impl UiEvents {
                 reported_scrolls,
                 ..
             } = self;
-            for current in scrolls.iter() {
+            for current in scrolls.iter_mut() {
                 let previous = reported_scrolls
                     .iter()
                     .find(|(node, _)| *node == current.node)
@@ -349,19 +361,31 @@ impl UiEvents {
                     Some(slot) => slot.1 = current.offset,
                     None => reported_scrolls.push((current.node, current.offset)),
                 }
-                if delta == [0.0, 0.0] {
-                    continue;
+                if delta != [0.0, 0.0] {
+                    events.push(serde_json::json!({
+                        "type": "scroll",
+                        "node": current.node,
+                        "path": current.path,
+                        "x": current.x,
+                        "y": current.y,
+                        "tick": tick,
+                        "dx": delta[0],
+                        "dy": delta[1],
+                    }));
                 }
-                events.push(serde_json::json!({
-                    "type": "scroll",
-                    "node": current.node,
-                    "path": current.path,
-                    "x": current.x,
-                    "y": current.y,
-                    "tick": tick,
-                    "dx": delta[0],
-                    "dy": delta[1],
-                }));
+                if current.wheel != [0.0, 0.0] {
+                    events.push(serde_json::json!({
+                        "type": "wheel",
+                        "node": current.node,
+                        "path": current.path,
+                        "x": current.x,
+                        "y": current.y,
+                        "tick": tick,
+                        "dx": current.wheel[0],
+                        "dy": current.wheel[1],
+                    }));
+                    current.wheel = [0.0, 0.0];
+                }
             }
         }
         if events.is_empty() && self.queue.is_empty() {
@@ -514,6 +538,7 @@ mod tests {
             x: 3.0,
             y: 4.0,
             offset: [0.0, 30.0],
+            wheel: [0.0, 0.0],
         });
         assert!(events.push_pointer(action(UiPointerKind::Down, 5)));
         let parsed = report_events(&mut events, 100);
@@ -564,6 +589,7 @@ mod tests {
             x: 0.0,
             y: 0.0,
             offset: [0.0, y],
+            wheel: [0.0, 0.0],
         };
         events.set_scroll(scroll(3, 10.0));
         events.set_scroll(scroll(4, 5.0));
@@ -581,6 +607,42 @@ mod tests {
         // A state that did not move emits nothing.
         events.set_scroll(scroll(3, 0.0));
         assert_eq!(events.report(3), "");
+    }
+
+    #[test]
+    fn wheel_steps_report_even_when_the_scroll_is_clamped() {
+        let mut events = UiEvents::default();
+        let step = |offset: f32, wheel: f32| UiScroll {
+            node: 9,
+            path: vec![9],
+            x: 3.0,
+            y: 4.0,
+            offset: [0.0, offset],
+            wheel: [0.0, wheel],
+        };
+        // A wheel up at the top clamps the offset but still reaches the script.
+        events.set_scroll(step(0.0, -120.0));
+        let first = report_events(&mut events, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["type"], "wheel");
+        assert_eq!(first[0]["node"], 9);
+        assert_eq!(first[0]["dy"], -120.0);
+        assert_eq!(events.report(2), "");
+        // Two steps before one report sum into one wheel event; the offset
+        // still reports its own net scroll.
+        events.set_scroll(step(10.0, 60.0));
+        events.set_scroll(step(30.0, 40.0));
+        let second = report_events(&mut events, 3);
+        let wheel = second
+            .iter()
+            .find(|e| e["type"] == "wheel")
+            .expect("wheel event");
+        assert_eq!(wheel["dy"], 100.0);
+        let scroll = second
+            .iter()
+            .find(|e| e["type"] == "scroll")
+            .expect("scroll event");
+        assert_eq!(scroll["dy"], 30.0);
     }
 
     #[test]

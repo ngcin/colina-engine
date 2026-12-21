@@ -1947,6 +1947,7 @@ impl EngineHost {
             x: x as f32,
             y: y as f32,
             offset: outcome.offset,
+            wheel: [0.0, dy as f32],
         });
         true
     }

@@ -258,6 +258,7 @@ fn ui_events_cross_the_shim_once_with_state_diffs_then_actions() {
         x: 0.0,
         y: 0.0,
         offset: [0.0, 30.0],
+        wheel: [0.0, 0.0],
     });
     sim.push_ui_pointer(
         colina_engine::UiPointerKind::Down,
