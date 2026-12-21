@@ -14,10 +14,9 @@ crate-type = ["cdylib", "rlib"]
 colina-engine = { path = "../colina-engine" }
 colina-binding = { path = "../colina-binding" }
 colina-render = { path = "../colina-render" }
+colina-host = { path = "../colina-host" }
 colina-asset = { path = "../colina-asset" }
-colina-text = { path = "../colina-text" }
 colina-ui = { path = "../colina-ui" }
-colina-fx = { path = "../colina-fx" }
 colina-audio = { path = "../colina-audio" }
 bevy_ecs = { workspace = true }
 glam = { workspace = true }

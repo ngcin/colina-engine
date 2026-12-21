@@ -6,9 +6,11 @@
 //! `colina_render::Renderer`, so the canvas viewport and the native shell
 //! cannot drift apart.
 
+use colina_asset::TextureFilterSetting;
 use colina_engine::{
     Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, ScaleCols, SpriteCols, TextCols, UiCols,
 };
+use colina_host::View;
 use colina_render::{Renderer, Target, TextureFilter};
 use web_sys::HtmlCanvasElement;
 
@@ -316,5 +318,64 @@ impl CanvasRenderer {
     /// The queue the viewport submits on.
     pub(crate) fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+}
+
+impl View for CanvasRenderer {
+    fn size(&self) -> (u32, u32) {
+        CanvasRenderer::size(self)
+    }
+
+    fn visible_sprites(&self) -> u32 {
+        CanvasRenderer::visible_sprites(self)
+    }
+
+    fn gpu_counts(&self) -> GpuCounts {
+        CanvasRenderer::gpu_counts(self)
+    }
+
+    fn upload_texture(
+        &mut self,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: TextureFilterSetting,
+    ) -> Result<(), String> {
+        let filter = match filter {
+            TextureFilterSetting::Nearest => TextureFilter::Nearest,
+            TextureFilterSetting::Linear => TextureFilter::Linear,
+        };
+        CanvasRenderer::upload_texture(self, slot, width, height, rgba, filter)
+    }
+
+    fn release_texture(&mut self, slot: u32) {
+        CanvasRenderer::release_texture(self, slot);
+    }
+
+    fn upload_text_atlas(
+        &mut self,
+        page: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        CanvasRenderer::upload_text_atlas(self, page, width, height, rgba)
+    }
+
+    fn set_camera(&mut self, camera: Camera2d, fit: Fit) {
+        CanvasRenderer::set_camera(self, camera, fit);
+    }
+
+    fn render(
+        &mut self,
+        cols: SpriteCols<'_>,
+        overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
+        text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
+    ) -> Result<(), String> {
+        CanvasRenderer::render(self, cols, overlay, particles, text, ui, scale)
     }
 }

@@ -19,7 +19,7 @@ pub use policy::{
     AudioPolicy, AudioReport, AudioRequest, ClipId, PolicyError, PolicyStats, MAX_WAIT_TICKS,
     PER_CLIP_CAP, PITCH_JITTER, RETRIGGER_COOLDOWN_TICKS, TICK_HZ, VOICE_CAP, WAIT_CAPACITY,
 };
-pub use silent::{AudioSink, SilentSink, SinkContext};
+pub use silent::{AudioSink, DecodeResult, SilentSink, SinkContext};
 
 use colina_engine::AudioBus;
 

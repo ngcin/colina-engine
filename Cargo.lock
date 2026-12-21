@@ -954,9 +954,8 @@ dependencies = [
  "colina-audio",
  "colina-binding",
  "colina-engine",
- "colina-fx",
+ "colina-host",
  "colina-render",
- "colina-text",
  "colina-ui",
  "console_error_panic_hook",
  "glam 0.34.1",
@@ -977,6 +976,22 @@ version = "0.1.0"
 dependencies = [
  "colina-engine",
  "libm",
+]
+
+[[package]]
+name = "colina-host"
+version = "0.1.0"
+dependencies = [
+ "colina-asset",
+ "colina-audio",
+ "colina-binding",
+ "colina-engine",
+ "colina-fx",
+ "colina-text",
+ "colina-ui",
+ "glam 0.34.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,26 @@
+[package]
+name = "colina-host"
+version = "0.1.0"
+edition = "2021"
+description = "colina host runtime: display state and session logic shared by the native and wasm shells"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "colina_host"
+path = "src/lib.rs"
+
+[dependencies]
+colina-binding = { path = "../colina-binding" }
+colina-engine = { path = "../colina-engine" }
+colina-asset = { path = "../colina-asset" }
+colina-text = { path = "../colina-text" }
+colina-ui = { path = "../colina-ui" }
+colina-fx = { path = "../colina-fx" }
+colina-audio = { path = "../colina-audio" }
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

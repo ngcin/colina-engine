@@ -16,7 +16,7 @@ use colina_engine::GpuCounts;
 /// every other category stays as it was. A negative net (the host can unload
 /// texture slots during a session, so it may end with fewer bound textures than
 /// it started) saturates each shifted count at zero.
-pub(crate) fn shift_for_uploads(enter: GpuCounts, net_textures: i64) -> GpuCounts {
+pub fn shift_for_uploads(enter: GpuCounts, net_textures: i64) -> GpuCounts {
     fn shift(count: u32, delta: i64) -> u32 {
         let shifted = i64::from(count).saturating_add(delta).max(0);
         u32::try_from(shifted).unwrap_or(u32::MAX)

@@ -5,7 +5,7 @@
 //! every accepted op so tests and the native development shell can observe the
 //! stream without an audio device.
 
-use crate::SinkOp;
+use crate::{ClipId, SinkOp};
 
 /// What the sink's audio context is doing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +21,26 @@ pub enum SinkContext {
 pub trait AudioSink {
     fn apply(&mut self, op: &SinkOp);
     fn context(&self) -> SinkContext;
+
+    /// Admit one clip's encoded bytes for decoding; `true` when the sink took
+    /// them. A sink with no decoder leaves them and answers `false`, so the
+    /// host keeps the clip's timing nominal.
+    fn load(&mut self, clip: ClipId, bytes: &[u8]) -> bool {
+        let _ = (clip, bytes);
+        false
+    }
+
+    /// Every decode that finished since the last call.
+    fn take_decodes(&mut self) -> Vec<DecodeResult> {
+        Vec::new()
+    }
+}
+
+/// One finished decode as the frame loop reads it.
+pub struct DecodeResult {
+    pub clip: ClipId,
+    pub seconds: f32,
+    pub error: Option<String>,
 }
 
 /// A sink that records the ops it received and reports [`SinkContext::Silent`].
@@ -77,6 +97,14 @@ mod tests {
         assert_eq!(sink.ops()[0], start);
         assert_eq!(sink.context(), SinkContext::Silent);
         sink.clear();
+        assert!(sink.ops().is_empty());
+    }
+
+    #[test]
+    fn a_silent_sink_takes_no_decodes_and_answers_false() {
+        let mut sink = SilentSink::new();
+        assert!(!sink.load(ClipId(3), b"\0"));
+        assert!(sink.take_decodes().is_empty());
         assert!(sink.ops().is_empty());
     }
 }

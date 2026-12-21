@@ -130,7 +130,7 @@ impl AudioState {
     }
 
     /// The clip an indexed project path names.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(dead_code)]
     pub fn clip_for_path(&self, path: &str) -> Option<ClipId> {
         self.index.get(path).copied()
     }
@@ -302,7 +302,7 @@ impl AudioState {
     }
 
     /// The running session's policy report, for tests and native hosts.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(dead_code)]
     pub fn session_report(&self) -> AudioReport {
         self.policy
             .as_ref()

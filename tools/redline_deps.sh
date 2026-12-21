@@ -20,6 +20,8 @@
 #   (m) colina-audio's closure bans render/VM/runtime-UI/wasm boundaries (the
 #       policy layer knows the engine's command shapes and addressed RNG,
 #       nothing above the core).
+#   (n) colina-host's closure bans platform, rendering and shell crates (the
+#       runtime shared by the native and wasm hosts has no target dependency).
 # Method: cargo tree resolves each crate's normal+build dependency closure; a denied hit = red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -84,23 +86,27 @@ check_closure() {
 }
 
 VM_DENY='^(rquickjs|rquickjs-sys)$'
-UPPER_DENY='^(wgpu|winit|egui|eframe|web-sys|wasm-bindgen|js-sys|colina-editor|colina-engine-wasm|colina-runtime|colina-render)$'
+UPPER_DENY='^(wgpu|winit|egui|eframe|web-sys|wasm-bindgen|js-sys|colina-editor|colina-engine-wasm|colina-runtime|colina-render|colina-host)$'
+HOST_DENY='^(wgpu|winit|egui|eframe|web-sys|wasm-bindgen|js-sys|colina-editor|colina-engine-wasm|colina-runtime|colina-render)$'
 UI_DENY='^(egui|eframe|colina-editor)$'
 # The runtime panel layer is a leaf above the renderer; only a host may own it.
 PANEL_DENY='^colina-ui$'
 # (k) pins the other direction: the panel crate reaches no engine or GPU crate.
 PANEL_ISOLATION_DENY="$UPPER_DENY|$VM_DENY|^(colina-engine|colina-binding|colina-save|colina-asset|colina-text)$"
+# (h) also bans the shared host runtime that sits beside the renderer.
+RENDER_DENY="$VM_DENY|$UI_DENY|$PANEL_DENY|colina-host"
 
 check_closure colina-engine      "$VM_DENY|$UPPER_DENY|$PANEL_DENY" b
 check_closure colina-binding     "$UPPER_DENY|$PANEL_DENY"          c
 check_closure colina-engine-wasm "$UI_DENY"                         d
 check_closure colina-save        "$VM_DENY|$UPPER_DENY|$PANEL_DENY" g
-check_closure colina-render      "$VM_DENY|$UI_DENY|$PANEL_DENY"    h
+check_closure colina-render      "$RENDER_DENY"                     h
 check_closure colina-asset       "$VM_DENY|$UPPER_DENY|$PANEL_DENY" i
 check_closure colina-text        "$VM_DENY|$UPPER_DENY|$PANEL_DENY" j
 check_closure colina-ui          "$PANEL_ISOLATION_DENY"            k
 check_closure colina-fx          "$VM_DENY|$UPPER_DENY|$PANEL_DENY"  l
 check_closure colina-audio       "$VM_DENY|$UPPER_DENY|$PANEL_DENY"  m
+check_closure colina-host        "$HOST_DENY"                         n
 
 # (e) colina-engine must not depend on RNG / entropy crates directly. The full
 #     closure cannot be checked: bevy pulls fastrand (bevy_tasks) and getrandom

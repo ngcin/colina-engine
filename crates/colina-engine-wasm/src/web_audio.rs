@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use colina_audio::{AudioSink, ClipId, SilentSink, SinkContext, SinkOp};
+use colina_audio::{AudioSink, ClipId, DecodeResult, SilentSink, SinkContext, SinkOp};
 use colina_engine::AudioBus;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -21,13 +21,6 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AudioBuffer, AudioBufferSourceNode, AudioContext, AudioScheduledSourceNode, GainNode,
 };
-
-/// One finished decode as the frame loop reads it.
-pub struct DecodeResult {
-    pub clip: ClipId,
-    pub seconds: f32,
-    pub error: Option<String>,
-}
 
 struct VoiceNodes {
     source: AudioBufferSourceNode,
@@ -83,6 +76,20 @@ impl AudioSink for HostAudioSink {
         match self {
             Self::Web(sink) => sink.context(),
             Self::Silent(sink) => sink.context(),
+        }
+    }
+
+    fn load(&mut self, clip: ClipId, bytes: &[u8]) -> bool {
+        match self {
+            Self::Web(sink) => sink.load(clip, bytes),
+            Self::Silent(sink) => sink.load(clip, bytes),
+        }
+    }
+
+    fn take_decodes(&mut self) -> Vec<DecodeResult> {
+        match self {
+            Self::Web(sink) => sink.take_decodes(),
+            Self::Silent(sink) => sink.take_decodes(),
         }
     }
 }
@@ -164,50 +171,6 @@ impl WebAudioSink {
             visibility.as_ref().unchecked_ref(),
         );
         self.shared.borrow_mut().listeners.push(visibility);
-    }
-
-    /// Decode encoded audio bytes off the frame path. The promise may resolve
-    /// after this call returns; the buffer lands in the shared map and the
-    /// result in the mailbox.
-    pub fn load(&self, clip: ClipId, bytes: &[u8]) {
-        let Some(ctx) = self.shared.borrow().ctx.clone() else {
-            return;
-        };
-        let data = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
-        data.copy_from(bytes);
-        let buffer_js = data.buffer();
-        let shared = Rc::clone(&self.shared);
-        wasm_bindgen_futures::spawn_local(async move {
-            let decoded = match ctx.decode_audio_data(&buffer_js) {
-                Ok(promise) => match JsFuture::from(promise).await {
-                    Ok(value) => value.dyn_into::<AudioBuffer>(),
-                    Err(error) => Err(error),
-                },
-                Err(error) => Err(error),
-            };
-            let mut shared = shared.borrow_mut();
-            match decoded {
-                Ok(buffer) => {
-                    let seconds = buffer.duration() as f32;
-                    shared.buffers.insert(clip, buffer);
-                    shared.mailbox.push_back(DecodeResult {
-                        clip,
-                        seconds,
-                        error: None,
-                    });
-                }
-                Err(error) => shared.mailbox.push_back(DecodeResult {
-                    clip,
-                    seconds: 0.0,
-                    error: Some(js_error_text(&error)),
-                }),
-            }
-        });
-    }
-
-    /// Take every finished decode since the last call.
-    pub fn take_decodes(&mut self) -> Vec<DecodeResult> {
-        self.shared.borrow_mut().mailbox.drain(..).collect()
     }
 
     /// Start, stop, suspend or resume one voice, or set a bus gain. A JS
@@ -359,6 +322,51 @@ impl AudioSink for WebAudioSink {
             Some("suspended") | Some("interrupted") => SinkContext::Suspended,
             _ => SinkContext::Silent,
         }
+    }
+
+    /// Decode encoded audio bytes off the frame path. The promise may resolve
+    /// after this call returns; the buffer lands in the shared map and the
+    /// result in the mailbox.
+    fn load(&mut self, clip: ClipId, bytes: &[u8]) -> bool {
+        let Some(ctx) = self.shared.borrow().ctx.clone() else {
+            return true;
+        };
+        let data = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
+        data.copy_from(bytes);
+        let buffer_js = data.buffer();
+        let shared = Rc::clone(&self.shared);
+        wasm_bindgen_futures::spawn_local(async move {
+            let decoded = match ctx.decode_audio_data(&buffer_js) {
+                Ok(promise) => match JsFuture::from(promise).await {
+                    Ok(value) => value.dyn_into::<AudioBuffer>(),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            let mut shared = shared.borrow_mut();
+            match decoded {
+                Ok(buffer) => {
+                    let seconds = buffer.duration() as f32;
+                    shared.buffers.insert(clip, buffer);
+                    shared.mailbox.push_back(DecodeResult {
+                        clip,
+                        seconds,
+                        error: None,
+                    });
+                }
+                Err(error) => shared.mailbox.push_back(DecodeResult {
+                    clip,
+                    seconds: 0.0,
+                    error: Some(js_error_text(&error)),
+                }),
+            }
+        });
+        true
+    }
+
+    /// Take every finished decode since the last call.
+    fn take_decodes(&mut self) -> Vec<DecodeResult> {
+        self.shared.borrow_mut().mailbox.drain(..).collect()
     }
 }
 
