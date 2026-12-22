@@ -1,5 +1,6 @@
 //! Native package runner: argument parsing, usage text and exit codes.
 
+mod input;
 mod package_run;
 mod probe;
 mod surface;

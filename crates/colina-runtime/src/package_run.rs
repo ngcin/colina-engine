@@ -13,11 +13,12 @@ use colina_host::{parse_manifest, BuildManifest, FrameHooks, Runtime, View};
 use serde_json::{json, Value};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::input;
 use crate::probe::{Probe, ProbeOptions};
 use crate::surface::{HostServices, Surface};
 
@@ -223,6 +224,9 @@ pub fn run(package_dir: PathBuf, repl: Vec<String>, probe_options: Option<ProbeO
         prefs_write_warned: false,
         exit_code: 0,
         started: false,
+        modifiers: ModifiersState::empty(),
+        ui_pressed: false,
+        last_pointer: None,
     };
     match event_loop.run_app(&mut app) {
         Ok(()) => app.finish(),
@@ -249,6 +253,11 @@ struct PackageApp {
     prefs_write_warned: bool,
     exit_code: u8,
     started: bool,
+    modifiers: ModifiersState,
+    ui_pressed: bool,
+    /// Last cursor position in physical surface pixels; button and wheel
+    /// events carry no position of their own.
+    last_pointer: Option<(f64, f64)>,
 }
 
 impl PackageApp {
@@ -423,6 +432,54 @@ impl PackageApp {
             }
         }
         Ok(())
+    }
+
+    /// The window's current scale factor, or 1 when there is no usable one.
+    fn pointer_scale(&self) -> f64 {
+        let scale = self.window.map_or(1.0, |window| window.scale_factor());
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Mirror a physical surface point into the script's world pointer: the
+    /// world point when it resolves to finite coordinates, else clear it.
+    fn forward_pointer_world(&mut self, x: f64, y: f64) {
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
+        let (width, height) = surface.size();
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        match runtime.screen_to_world(x as f32, y as f32, width as f32, height as f32) {
+            Some(point) if point.x.is_finite() && point.y.is_finite() => {
+                runtime.set_pointer_world(point.x as f64, point.y as f64);
+            }
+            _ => runtime.clear_pointer(),
+        }
+    }
+
+    /// One physical key event: Escape keeps closing the window (not
+    /// forwarded); the rest follow the shared key rule.
+    fn key_event(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
+        if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
+            if event.state == ElementState::Pressed {
+                event_loop.exit();
+            }
+            return;
+        }
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return;
+        };
+        let down = event.state == ElementState::Pressed;
+        if let Some(down) = input::key_action(down, event.repeat, self.modifiers) {
+            if let Some(runtime) = self.runtime.as_mut() {
+                runtime.set_key(input::dom_code(code), down);
+            }
+        }
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: String) {
@@ -628,11 +685,82 @@ impl ApplicationHandler for PackageApp {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape))
-                {
-                    event_loop.exit();
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if !is_synthetic {
+                    self.key_event(event_loop, event);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x, position.y);
+                self.last_pointer = Some((x, y));
+                let scale = self.pointer_scale();
+                if let Some(runtime) = self.runtime.as_mut() {
+                    runtime.ui_pointer_move(x / scale, y / scale);
+                }
+                self.forward_pointer_world(x, y);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let ui_pressed = self.ui_pressed;
+                if let Some(runtime) = self.runtime.as_mut() {
+                    if !ui_pressed {
+                        runtime.ui_pointer_leave();
+                    }
+                    runtime.clear_pointer();
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some((x, y)) = self.last_pointer {
+                    let scale = self.pointer_scale();
+                    match state {
+                        ElementState::Pressed => {
+                            self.forward_pointer_world(x, y);
+                            let taken = self.runtime.as_mut().is_some_and(|runtime| {
+                                runtime.ui_pointer_down(x / scale, y / scale)
+                            });
+                            if taken {
+                                self.ui_pressed = true;
+                            }
+                        }
+                        ElementState::Released => {
+                            if self.ui_pressed {
+                                self.ui_pressed = false;
+                                if let Some(runtime) = self.runtime.as_mut() {
+                                    let _ = runtime.ui_pointer_up(x / scale, y / scale);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self.pointer_scale();
+                let (_, dy) = input::wheel_delta(delta, scale);
+                if let Some((x, y)) = self.last_pointer {
+                    if let Some(runtime) = self.runtime.as_mut() {
+                        let _ = runtime.ui_wheel(x / scale, y / scale, dy);
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if self.ui_pressed {
+                    self.ui_pressed = false;
+                    if let Some(runtime) = self.runtime.as_mut() {
+                        runtime.ui_pointer_cancel();
+                    }
+                }
+                if let Some(runtime) = self.runtime.as_mut() {
+                    runtime.clear_keys();
                 }
             }
             WindowEvent::Resized(size) => {
