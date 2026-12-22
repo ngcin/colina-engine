@@ -1,0 +1,10 @@
+{
+  "slots": {
+    "1": "first run"
+  },
+  "prefs": [
+    { "key": "volume", "value": 0.5 },
+    { "key": "audio.muted", "value": true },
+    { "key": "theme", "value": "dark" }
+  ]
+}

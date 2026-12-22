@@ -1,0 +1,14 @@
+{
+  "format": "colina",
+  "version": 1,
+  "slots": {
+    "1": "万潮",
+    "2": "run \"two\"",
+    "3": "slash \\ test",
+    "4": "four",
+    "5": "存档五",
+    "6": "six",
+    "7": "seven",
+    "8": "line\nbreak"
+  }
+}

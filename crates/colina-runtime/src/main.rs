@@ -4,6 +4,7 @@ mod audio_gate;
 mod input;
 mod package_run;
 mod probe;
+mod storage;
 mod surface;
 mod window;
 
@@ -13,13 +14,15 @@ use std::process::ExitCode;
 use crate::probe::ProbeOptions;
 
 const USAGE: &str = "\
-usage: colina run <package directory or build.cln> [--repl <file or script>]... [--probe [--frames N] [--min-live N] [--ticks N] [--out <file>]]
+usage: colina run <package directory or build.cln> [--repl <file or script>]... [--user-dir <dir>] [--probe [--frames N] [--min-live N] [--ticks N] [--out <file>]]
 
 Run a built package in a 1280x720 window.
   <package directory or build.cln>  package directory; a file path names its directory,
                                     and the manifest is always build.cln in that directory
   --repl <file or script>           evaluate a script file, or one script line, after the
                                     session starts; may be repeated in order
+  --user-dir <dir>                  store saves and preferences under <dir> instead of
+                                    ~/Library/Application Support/colina
   --probe                           measure per-frame timing and print a NATIVE TIMING line
   --frames N                        frames to sample (default 300)
   --min-live N                      wait for at least N live swarm members before sampling
@@ -36,6 +39,7 @@ struct RunArgs {
     package_dir: PathBuf,
     repl: Vec<String>,
     probe: Option<ProbeOptions>,
+    user_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +78,7 @@ fn parse_args(
         package_path.to_path_buf()
     };
     let mut repl = Vec::new();
+    let mut user_dir = None;
     let mut probe_seen = false;
     let mut probe_field_seen = false;
     let mut probe = ProbeOptions::default();
@@ -91,6 +96,15 @@ fn parse_args(
                     value.clone()
                 };
                 repl.push(script);
+            }
+            "--user-dir" => {
+                let Some(value) = iter.next() else {
+                    return Err(ArgError::Usage);
+                };
+                if value.is_empty() {
+                    return Err(ArgError::Usage);
+                }
+                user_dir = Some(PathBuf::from(value));
             }
             "--probe" => {
                 if probe_seen {
@@ -138,6 +152,7 @@ fn parse_args(
         package_dir,
         repl,
         probe: probe_seen.then_some(probe),
+        user_dir,
     })
 }
 
@@ -157,7 +172,12 @@ fn main() -> ExitCode {
         &|path: &Path| std::fs::read_to_string(path).map_err(|error| error.to_string()),
     );
     match parsed {
-        Ok(run) => ExitCode::from(package_run::run(run.package_dir, run.repl, run.probe)),
+        Ok(run) => ExitCode::from(package_run::run(
+            run.package_dir,
+            run.repl,
+            run.probe,
+            run.user_dir,
+        )),
         Err(ArgError::Usage) => {
             println!("{USAGE}");
             ExitCode::from(2)
@@ -378,6 +398,48 @@ mod tests {
                 "line one\nline two".to_owned(),
                 "globalThis.probe = 1".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn user_dir_argument_replaces_the_user_data_root() {
+        let parsed = parse_args(
+            &strings(&["run", "packages/demo", "--user-dir", "/tmp/colina-store"]),
+            &no_dir,
+            &no_file,
+            &no_read,
+        )
+        .expect("a user dir argument is valid");
+        assert_eq!(parsed.user_dir, Some(PathBuf::from("/tmp/colina-store")));
+
+        let parsed = parse_args(
+            &strings(&["run", "packages/demo"]),
+            &no_dir,
+            &no_file,
+            &no_read,
+        )
+        .expect("run without a user dir is valid");
+        assert_eq!(parsed.user_dir, None);
+
+        assert_eq!(
+            parse_args(
+                &strings(&["run", "packages/demo", "--user-dir"]),
+                &no_dir,
+                &no_file,
+                &no_read
+            ),
+            Err(ArgError::Usage),
+            "--user-dir without a value prints usage"
+        );
+        assert_eq!(
+            parse_args(
+                &strings(&["run", "packages/demo", "--user-dir", ""]),
+                &no_dir,
+                &no_file,
+                &no_read
+            ),
+            Err(ArgError::Usage),
+            "an empty user dir prints usage"
         );
     }
 

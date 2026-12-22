@@ -1,0 +1,21 @@
+{
+  "slots": {
+    "5": "存档五",
+    "2": "run \"two\"",
+    "8": "line\nbreak",
+    "1": "万潮",
+    "4": "four",
+    "3": "slash \\ test",
+    "7": "seven",
+    "6": "six"
+  },
+  "prefs": [
+    { "key": "player.name", "value": "万潮 \"引号\"" },
+    { "key": "scale", "value": 1.25 },
+    { "key": "big", "value": 1e21 },
+    { "key": "tiny", "value": 1e-7 },
+    { "key": "zero", "value": -0 },
+    { "key": "audio.muted", "value": false },
+    { "key": "grid.size", "value": 16 }
+  ]
+}

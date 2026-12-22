@@ -1,0 +1,9 @@
+{
+  "format": "colina",
+  "version": 1,
+  "prefs": {
+    "audio.muted": true,
+    "theme": "dark",
+    "volume": 0.5
+  }
+}

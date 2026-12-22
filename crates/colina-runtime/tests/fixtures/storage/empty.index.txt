@@ -1,0 +1,5 @@
+{
+  "format": "colina",
+  "version": 1,
+  "slots": {}
+}

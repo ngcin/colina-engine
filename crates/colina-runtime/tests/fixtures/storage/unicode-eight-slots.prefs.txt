@@ -1,0 +1,13 @@
+{
+  "format": "colina",
+  "version": 1,
+  "prefs": {
+    "audio.muted": false,
+    "big": 1e+21,
+    "grid.size": 16,
+    "player.name": "万潮 \"引号\"",
+    "scale": 1.25,
+    "tiny": 1e-7,
+    "zero": 0
+  }
+}

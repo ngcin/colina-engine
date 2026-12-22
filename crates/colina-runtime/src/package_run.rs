@@ -1,13 +1,13 @@
-//! Package runner: manifest boot, frame loop and in-memory save/prefs storage.
+//! Package runner: manifest boot, frame loop and script-driven save/prefs pump.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[cfg(feature = "kira")]
 use colina_audio::KiraSink;
 use colina_audio::{AudioSink, SilentSink};
-use colina_binding::app::{PrefWrite, SaveRequest, SaveSlotInfo};
+use colina_binding::app::SaveRequest;
 use colina_engine::{AssetGuid, EngineWorld, OverlayQuad};
 use colina_host::{parse_manifest, BuildManifest, FrameHooks, Runtime, View};
 use serde_json::{json, Value};
@@ -21,6 +21,7 @@ use winit::window::{Window, WindowId};
 use crate::audio_gate::{GateHandle, GatedSink};
 use crate::input;
 use crate::probe::{Probe, ProbeOptions};
+use crate::storage::{select_storage, Storage};
 use crate::surface::{HostServices, Surface};
 use crate::window::{capped_scale, safe_scale, surface_size};
 
@@ -31,71 +32,6 @@ const WINDOW_H: f64 = 720.0;
 const SUSPEND_GAP_SECONDS: f64 = 1.0;
 /// The longest fixed step a frame hands the simulation.
 const MAX_FRAME_STEP: f64 = 0.05;
-
-/// Saves and preferences kept in memory for one process: a slot table keyed by
-/// slot number and a merged preferences table keyed in ascending order.
-pub struct MemoryStorage {
-    slots: BTreeMap<u32, (String, Vec<u8>)>,
-    prefs: Vec<PrefWrite>,
-}
-
-impl Default for MemoryStorage {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MemoryStorage {
-    pub fn new() -> Self {
-        Self {
-            slots: BTreeMap::new(),
-            prefs: Vec::new(),
-        }
-    }
-
-    /// The slot table in ascending slot order.
-    pub fn list(&self) -> Vec<SaveSlotInfo> {
-        self.slots
-            .iter()
-            .map(|(slot, (label, _))| SaveSlotInfo {
-                slot: *slot,
-                label: label.clone(),
-            })
-            .collect()
-    }
-
-    /// One slot's bytes; an empty slot is an English error.
-    pub fn read(&self, slot: u32) -> Result<Vec<u8>, String> {
-        match self.slots.get(&slot) {
-            Some((_, bytes)) => Ok(bytes.clone()),
-            None => Err(format!("save slot {slot} is empty")),
-        }
-    }
-
-    /// Store one slot and return the confirmed slot table.
-    pub fn write(&mut self, slot: u32, label: String, bytes: Vec<u8>) -> Vec<SaveSlotInfo> {
-        self.slots.insert(slot, (label, bytes));
-        self.list()
-    }
-
-    /// Merge preference writes into the table (the last write per key wins)
-    /// and return the table in ascending key order.
-    pub fn write_prefs(&mut self, requests: Vec<PrefWrite>) -> Vec<PrefWrite> {
-        for write in requests {
-            match self.prefs.iter_mut().find(|row| row.key == write.key) {
-                Some(row) => row.value = write.value,
-                None => self.prefs.push(write),
-            }
-        }
-        self.prefs.sort_by(|a, b| a.key.cmp(&b.key));
-        self.prefs.clone()
-    }
-
-    /// The current preferences table in ascending key order.
-    pub fn prefs_table(&self) -> Vec<PrefWrite> {
-        self.prefs.clone()
-    }
-}
 
 /// Read one file inside the package directory. The canonical path must stay
 /// under the canonical package directory; an escape is a read failure.
@@ -168,8 +104,14 @@ fn error_field_or_text(body: &str) -> String {
         .unwrap_or_else(|| body.to_owned())
 }
 
-/// Boot a package from its directory. Returns the process exit code.
-pub fn run(package_dir: PathBuf, repl: Vec<String>, probe_options: Option<ProbeOptions>) -> u8 {
+/// Boot a package from its directory. `user_dir` overrides the platform user
+/// data root. Returns the process exit code.
+pub fn run(
+    package_dir: PathBuf,
+    repl: Vec<String>,
+    probe_options: Option<ProbeOptions>,
+    user_dir: Option<PathBuf>,
+) -> u8 {
     let start = Instant::now();
     // 1. Manifest, before any window exists.
     let manifest_path = package_dir.join("build.cln");
@@ -199,6 +141,13 @@ pub fn run(package_dir: PathBuf, repl: Vec<String>, probe_options: Option<ProbeO
         return 1;
     };
     let saves_enabled = manifest.project.is_some();
+    let storage = select_storage(
+        manifest
+            .project
+            .as_ref()
+            .map(|project| project.name.as_str()),
+        user_dir.as_deref(),
+    );
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
@@ -212,7 +161,7 @@ pub fn run(package_dir: PathBuf, repl: Vec<String>, probe_options: Option<ProbeO
         package_dir,
         manifest,
         repl,
-        storage: MemoryStorage::new(),
+        storage,
         saves_enabled,
         start,
         window: None,
@@ -244,7 +193,7 @@ struct PackageApp {
     package_dir: PathBuf,
     manifest: BuildManifest,
     repl: Vec<String>,
-    storage: MemoryStorage,
+    storage: Box<dyn Storage>,
     saves_enabled: bool,
     start: Instant,
     window: Option<&'static Window>,
@@ -902,7 +851,8 @@ mod tests {
     use colina_host::Services;
 
     use super::*;
-    use colina_binding::app::PrefValue;
+    use crate::storage::MemoryStorage;
+    use colina_binding::app::{PrefValue, PrefWrite, SaveSlotInfo};
 
     struct TestServices;
 
@@ -995,7 +945,7 @@ mod tests {
             package_dir: PathBuf::from("."),
             manifest: test_manifest(),
             repl: Vec::new(),
-            storage: MemoryStorage::new(),
+            storage: Box::new(MemoryStorage::new()),
             saves_enabled: true,
             start: Instant::now(),
             window: None,
