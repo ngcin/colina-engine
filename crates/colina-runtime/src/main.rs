@@ -24,7 +24,7 @@ Run a built package in a 1280x720 window, or check it without one.
   --repl <file or script>           evaluate a script file, or one script line, after the
                                     session starts; may be repeated in order
   --user-dir <dir>                  store saves and preferences under <dir> instead of
-                                    ~/Library/Application Support/colina
+                                    the platform user data folder
   --probe                           measure per-frame timing and print a NATIVE TIMING line
   --frames N                        frames to sample (default 300)
   --min-live N                      wait for at least N live swarm members before sampling
@@ -202,19 +202,20 @@ fn parse_check_args(
 /// What a launch does before argument parsing.
 #[derive(Debug, PartialEq, Eq)]
 enum Launch {
-    /// A bare launch from a bundle's `Contents/MacOS`: run the embedded
-    /// package under `Contents/Resources/app`.
+    /// A bare launch from a bundle's `Contents/MacOS` or a portable layout's
+    /// `app` folder: run the embedded package.
     Bundle(PathBuf),
     /// A command line with arguments: run or check as usual.
     CommandLine,
-    /// A bare launch outside a bundle: print usage.
+    /// A bare launch outside a bundle or portable layout: print usage.
     Usage,
 }
 
 /// Decide a launch from the executable path and arguments. No arguments —
-/// Finder's `-psn…` arguments count as none — runs the package bundled at
-/// `<exe>/../Resources/app` when the executable sits in `Contents/MacOS` and
-/// `build.cln` is there; every other bare launch prints usage.
+/// Finder's `-psn…` arguments count as none — runs the embedded package when
+/// the executable sits in a bundle's `Contents/MacOS` with
+/// `<exe>/../Resources/app/build.cln` present, or in `<dir>` with
+/// `<dir>/app/build.cln` present; every other bare launch prints usage.
 fn launch(exe: Option<&Path>, args: &[String], build_cln_exists: &dyn Fn(&Path) -> bool) -> Launch {
     if args.iter().any(|arg| !arg.starts_with("-psn")) {
         return Launch::CommandLine;
@@ -225,13 +226,18 @@ fn launch(exe: Option<&Path>, args: &[String], build_cln_exists: &dyn Fn(&Path) 
     let Some(exe_dir) = exe.parent() else {
         return Launch::Usage;
     };
-    if !exe_dir.ends_with(Path::new("Contents/MacOS")) {
-        return Launch::Usage;
+    if exe_dir.ends_with(Path::new("Contents/MacOS")) {
+        let Some(contents) = exe_dir.parent() else {
+            return Launch::Usage;
+        };
+        let app_dir = contents.join("Resources").join("app");
+        return if build_cln_exists(&app_dir.join("build.cln")) {
+            Launch::Bundle(app_dir)
+        } else {
+            Launch::Usage
+        };
     }
-    let Some(contents) = exe_dir.parent() else {
-        return Launch::Usage;
-    };
-    let app_dir = contents.join("Resources").join("app");
+    let app_dir = exe_dir.join("app");
     if build_cln_exists(&app_dir.join("build.cln")) {
         Launch::Bundle(app_dir)
     } else {
@@ -631,6 +637,27 @@ mod tests {
             launch(None, &strings(&[]), &exists),
             Launch::Usage,
             "an unknown executable path prints usage"
+        );
+    }
+
+    #[test]
+    fn a_bare_portable_launch_runs_the_bundled_app() {
+        let exe = Path::new("C:/Games/colina/colina.exe");
+        let manifest = Path::new("C:/Games/colina/app/build.cln");
+        let exists = |path: &Path| path == manifest;
+        assert_eq!(
+            launch(Some(exe), &strings(&[]), &exists),
+            Launch::Bundle(PathBuf::from("C:/Games/colina/app"))
+        );
+        assert_eq!(
+            launch(Some(exe), &strings(&[]), &|_| false),
+            Launch::Usage,
+            "a portable folder without app/build.cln prints usage"
+        );
+        assert_eq!(
+            launch(Some(exe), &strings(&["run"]), &exists),
+            Launch::CommandLine,
+            "arguments always take the command-line path"
         );
     }
 }

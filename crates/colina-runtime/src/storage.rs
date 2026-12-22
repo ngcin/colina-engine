@@ -148,18 +148,54 @@ pub(crate) fn data_segment(name: &str) -> String {
     format!("game-{hash:016x}")
 }
 
-/// The user data root: `--user-dir` when given, else
-/// `$HOME/Library/Application Support/colina`.
-fn user_data_root(user_dir: Option<&Path>, home: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(dir) = user_dir {
-        return Ok(dir.to_path_buf());
-    }
+/// User data root for a macOS host: `$HOME/Library/Application Support/colina`.
+#[allow(dead_code)]
+pub(crate) fn macos_user_root(home: Option<&str>) -> Result<PathBuf, String> {
     match home {
         Some(home) if !home.is_empty() => Ok(Path::new(home)
             .join("Library")
             .join("Application Support")
             .join("colina")),
         _ => Err("HOME is not set".to_owned()),
+    }
+}
+
+/// User data root for a Windows host: `%APPDATA%\colina`, else
+/// `%USERPROFILE%\AppData\Roaming\colina`.
+#[allow(dead_code)]
+pub(crate) fn windows_user_root(
+    appdata: Option<&str>,
+    userprofile: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(appdata) = appdata.filter(|value| !value.is_empty()) {
+        return Ok(Path::new(appdata).join("colina"));
+    }
+    if let Some(userprofile) = userprofile.filter(|value| !value.is_empty()) {
+        return Ok(Path::new(userprofile)
+            .join("AppData")
+            .join("Roaming")
+            .join("colina"));
+    }
+    Err("APPDATA is not set".to_owned())
+}
+
+/// The user data root: `--user-dir` when given, else the platform root
+/// (`$HOME/Library/Application Support/colina` on macOS, `%APPDATA%\colina`
+/// on Windows).
+fn user_data_root(user_dir: Option<&Path>, home: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(dir) = user_dir {
+        return Ok(dir.to_path_buf());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = home;
+        let appdata = std::env::var("APPDATA").ok();
+        let userprofile = std::env::var("USERPROFILE").ok();
+        windows_user_root(appdata.as_deref(), userprofile.as_deref())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        macos_user_root(home)
     }
 }
 
@@ -1145,6 +1181,58 @@ mod tests {
             Ok(Some(PathBuf::from(
                 "/tmp/homes/me/Library/Application Support/colina/game-9489d48236acfd48"
             )))
+        );
+    }
+
+    #[test]
+    fn macos_user_root_resolves_home_or_errors() {
+        assert_eq!(
+            macos_user_root(Some("/tmp/homes/me")),
+            Ok(PathBuf::from(
+                "/tmp/homes/me/Library/Application Support/colina"
+            ))
+        );
+        assert_eq!(macos_user_root(None), Err("HOME is not set".to_owned()));
+        assert_eq!(macos_user_root(Some("")), Err("HOME is not set".to_owned()));
+    }
+
+    #[test]
+    fn windows_user_root_resolves_appdata_userprofile_or_errors() {
+        assert_eq!(
+            windows_user_root(Some("/tmp/homes/me/AppData/Roaming"), Some("/tmp/homes/me")),
+            Ok(PathBuf::from("/tmp/homes/me/AppData/Roaming/colina"))
+        );
+        assert_eq!(
+            windows_user_root(None, Some("/tmp/homes/me")),
+            Ok(PathBuf::from("/tmp/homes/me/AppData/Roaming/colina"))
+        );
+        assert_eq!(
+            windows_user_root(Some(""), Some("/tmp/homes/me")),
+            Ok(PathBuf::from("/tmp/homes/me/AppData/Roaming/colina"))
+        );
+        assert_eq!(
+            windows_user_root(None, None),
+            Err("APPDATA is not set".to_owned())
+        );
+        assert_eq!(
+            windows_user_root(Some(""), Some("")),
+            Err("APPDATA is not set".to_owned())
+        );
+    }
+
+    #[test]
+    fn storage_root_user_dir_overrides_the_platform_root() {
+        assert_eq!(
+            storage_root(
+                Some("myriad"),
+                Some(Path::new("/tmp/colina")),
+                Some("/tmp/homes/me")
+            ),
+            Ok(Some(PathBuf::from("/tmp/colina/myriad")))
+        );
+        assert_eq!(
+            storage_root(Some("hello world"), Some(Path::new("/tmp/colina")), None),
+            Ok(Some(PathBuf::from("/tmp/colina/game-779a65e7023cd2e7")))
         );
     }
 
