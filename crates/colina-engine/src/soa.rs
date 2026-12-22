@@ -221,7 +221,6 @@ struct RowEntry {
     global_y: f32,
 }
 
-#[derive(Default)]
 pub struct SpriteSoa {
     x: Vec<f64>,
     y: Vec<f64>,
@@ -252,6 +251,45 @@ pub struct SpriteSoa {
     sorts: u64,
     /// Structural refreshes since the last meter take (display only).
     structural: u64,
+    /// Visibility mask the current `render_index` was sorted under.
+    sort_mask: u32,
+    /// A sort key, row visibility or the mask changed since the last sort.
+    sort_dirty: bool,
+}
+
+impl Default for SpriteSoa {
+    fn default() -> Self {
+        Self {
+            x: Vec::new(),
+            y: Vec::new(),
+            prev_x: Vec::new(),
+            prev_y: Vec::new(),
+            linear: Vec::new(),
+            width: Vec::new(),
+            height: Vec::new(),
+            team: Vec::new(),
+            texture: Vec::new(),
+            uv: Vec::new(),
+            anchor: Vec::new(),
+            tint: Vec::new(),
+            flash: Vec::new(),
+            visibility: Vec::new(),
+            render_index: Vec::new(),
+            order: Vec::new(),
+            serial: Vec::new(),
+            global_y: Vec::new(),
+            entity_of: Vec::new(),
+            row_of: EntityHashMap::default(),
+            generation: 0,
+            last_rev: 0,
+            lent: false,
+            rebuild_pending: false,
+            sorts: 0,
+            structural: 0,
+            sort_mask: 0,
+            sort_dirty: true,
+        }
+    }
 }
 
 impl SpriteSoa {
@@ -384,6 +422,7 @@ impl SpriteSoa {
         let old_len = self.len();
         let survivor_count = old_len - removed_rows.len();
         let mut matched = 0usize;
+        let mut dirty = false;
         {
             let mut query = world.query::<(
                 Entity,
@@ -431,9 +470,22 @@ impl SpriteSoa {
                 self.uv[row] = uv;
                 self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
                 self.tint[row] = tint;
-                self.visibility[row] = visibility.copied().unwrap_or_default();
-                self.order[row] = *order;
-                self.serial[row] = *serial;
+                let visibility = visibility.copied().unwrap_or_default();
+                if self.visibility[row] != visibility {
+                    self.visibility[row] = visibility;
+                    dirty = true;
+                }
+                if self.order[row] != *order {
+                    self.order[row] = *order;
+                    dirty = true;
+                }
+                if order.y_sort {
+                    dirty = true;
+                }
+                if self.serial[row] != *serial {
+                    self.serial[row] = *serial;
+                    dirty = true;
+                }
                 self.global_y[row] = translation.y;
             }
         }
@@ -501,8 +553,38 @@ impl SpriteSoa {
         self.prev_x.copy_from_slice(&self.x);
         self.prev_y.resize(survivor_count, 0.0);
         self.prev_y.copy_from_slice(&self.y);
-        self.sort_render_index(mask);
+        if dirty || self.sort_dirty || mask != self.sort_mask {
+            self.sort_render_index(mask);
+        } else {
+            self.remap_removed_render_index(&removed_rows);
+        }
         true
+    }
+
+    /// Removal frame with no key, visibility or mask change: surviving rows
+    /// keep their keys and relative row order, so map every old row to its
+    /// compacted row, drop the removed ones from the old draw order and shift
+    /// the rest down.
+    fn remap_removed_render_index(&mut self, removed_rows: &[usize]) {
+        let old_len = self.len() + removed_rows.len();
+        let mut remap: Vec<u32> = Vec::with_capacity(old_len);
+        let mut next_removed = 0usize;
+        for old in 0..old_len {
+            if removed_rows.get(next_removed) == Some(&old) {
+                remap.push(u32::MAX);
+                next_removed += 1;
+            } else {
+                remap.push((old - next_removed) as u32);
+            }
+        }
+        let mut filtered: Vec<u32> = Vec::with_capacity(self.render_index.len());
+        for &row in &self.render_index {
+            let mapped = remap[row as usize];
+            if mapped != u32::MAX {
+                filtered.push(mapped);
+            }
+        }
+        self.render_index = filtered;
     }
 
     fn collect(world: &mut World, slots: Option<&TextureSlots>) -> Vec<RowEntry> {
@@ -566,6 +648,7 @@ impl SpriteSoa {
     /// are appended in `(OrderSerial, entity bits)` order. Structural frames
     /// start with `prev = current` (no interpolation across a rebuild).
     fn rebuild_rows(&mut self, entries: &[RowEntry], mask: u32) {
+        self.sort_dirty = true;
         let mut index_of: EntityHashMap<u32> = EntityHashMap::default();
         for (index, entry) in entries.iter().enumerate() {
             index_of.insert(entry.entity, index as u32);
@@ -661,6 +744,7 @@ impl SpriteSoa {
             Option<&SpriteAnchor>,
             Option<&SpriteColor>,
         )>();
+        let mut dirty = false;
         for (entity, global, rect, team, order, serial, visibility, texture, anchor, color) in
             query.iter(world)
         {
@@ -681,9 +765,22 @@ impl SpriteSoa {
             self.uv[row] = uv;
             self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
             self.tint[row] = tint;
-            self.visibility[row] = visibility.copied().unwrap_or_default();
-            self.order[row] = *order;
-            self.serial[row] = *serial;
+            let visibility = visibility.copied().unwrap_or_default();
+            if self.visibility[row] != visibility {
+                self.visibility[row] = visibility;
+                dirty = true;
+            }
+            if self.order[row] != *order {
+                self.order[row] = *order;
+                dirty = true;
+            }
+            if order.y_sort {
+                dirty = true;
+            }
+            if self.serial[row] != *serial {
+                self.serial[row] = *serial;
+                dirty = true;
+            }
             self.global_y[row] = translation.y;
         }
         // Missing history (first frame after a lend/restore) means no
@@ -694,7 +791,7 @@ impl SpriteSoa {
         if self.prev_y.len() != len {
             self.prev_y.clone_from(&self.y);
         }
-        self.sort_render_index(mask);
+        self.refresh_render_index(mask, dirty);
     }
 
     /// Lent steady frame: x/y own memory is out; refresh the owning columns and
@@ -712,6 +809,7 @@ impl SpriteSoa {
             Option<&SpriteAnchor>,
             Option<&SpriteColor>,
         )>();
+        let mut dirty = false;
         for (entity, global, rect, team, order, serial, visibility, texture, anchor, color) in
             query.iter(world)
         {
@@ -729,18 +827,32 @@ impl SpriteSoa {
             self.uv[row] = uv;
             self.anchor[row] = anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array());
             self.tint[row] = tint;
-            self.visibility[row] = visibility.copied().unwrap_or_default();
-            self.order[row] = *order;
-            self.serial[row] = *serial;
+            let visibility = visibility.copied().unwrap_or_default();
+            if self.visibility[row] != visibility {
+                self.visibility[row] = visibility;
+                dirty = true;
+            }
+            if self.order[row] != *order {
+                self.order[row] = *order;
+                dirty = true;
+            }
+            if order.y_sort {
+                dirty = true;
+            }
+            if self.serial[row] != *serial {
+                self.serial[row] = *serial;
+                dirty = true;
+            }
             self.global_y[row] = global.translation().y;
         }
-        self.sort_render_index(mask);
+        self.refresh_render_index(mask, dirty);
     }
 
     /// Recompute the render permutation from row columns (rows never move):
     /// only rows whose visibility-layer slot the mask keeps visible enter
     /// `render_index`, in draw order. Keys come from `RenderKey::for_row`; the
-    /// stable sort keeps rows with equal keys in row order.
+    /// stable sort keeps rows with equal keys in row order. This is the full
+    /// sort path; a refresh skips it while keys, visibility and mask hold.
     fn sort_render_index(&mut self, mask: u32) {
         self.sorts = self.sorts.saturating_add(1);
         let len = self.len();
@@ -758,6 +870,16 @@ impl SpriteSoa {
         self.render_index.clear();
         self.render_index
             .extend(visible.into_iter().map(|(row, _)| row));
+        self.sort_mask = mask;
+        self.sort_dirty = false;
+    }
+
+    /// Sort only when the keys, a row's visibility slot or the mask changed
+    /// since the last sort; otherwise the previous permutation still holds.
+    fn refresh_render_index(&mut self, mask: u32, dirty: bool) {
+        if dirty || self.sort_dirty || mask != self.sort_mask {
+            self.sort_render_index(mask);
+        }
     }
 
     /// Lent-state x/y write: ECS values go into the borrower-provided slices by
@@ -898,7 +1020,8 @@ impl SpriteSoa {
 mod tests {
     use super::*;
     use crate::identity::AssetGuid;
-    use crate::layers::LAYER_MASK_ALL;
+    use crate::layers::{layer_visible, LayerMask, LAYER_MASK_ALL};
+    use crate::ordering::RenderKey;
     use crate::world::EngineWorld;
     use glam::Vec2;
 
@@ -1369,10 +1492,10 @@ mod tests {
             world.sprites_mut().take_meters(),
             SpriteMeters {
                 rows: 2,
-                sorts: 1,
+                sorts: 0,
                 structural: 0,
             },
-            "a steady tick sorts once without a structural refresh"
+            "a steady tick without y-sort leaves the render index unchanged"
         );
         let _ = world.spawn_monster(20.0, 0.0);
         assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
@@ -1384,5 +1507,164 @@ mod tests {
                 structural: 1,
             }
         );
+    }
+
+    fn expected_render_index(sprites: &SpriteSoa, mask: u32) -> Vec<u32> {
+        let mut visible: Vec<(u32, RenderKey)> = Vec::with_capacity(sprites.len());
+        for row in 0..sprites.len() {
+            if !layer_visible(sprites.visibility[row].0, mask) {
+                continue;
+            }
+            visible.push((
+                row as u32,
+                RenderKey::for_row(
+                    sprites.order[row],
+                    sprites.global_y[row],
+                    sprites.serial[row],
+                ),
+            ));
+        }
+        visible.sort_by(|a, b| a.1.cmp_total(&b.1));
+        visible.into_iter().map(|(row, _)| row).collect()
+    }
+
+    #[test]
+    fn steady_frames_without_y_sort_skip_the_sort_and_match_a_full_sort() {
+        let mut world = EngineWorld::new();
+        for i in 0..16 {
+            world.spawn_monster(i as f32 * 13.0, (i % 5) as f32 * 9.0);
+        }
+        let _ = world.tick(1.0 / 60.0);
+        let _ = world.sprites_mut().take_meters();
+        for _ in 0..12 {
+            let _ = world.tick(1.0 / 60.0);
+            let meters = world.sprites_mut().take_meters();
+            assert_eq!(
+                meters.sorts, 0,
+                "a steady tick without y-sort must not sort"
+            );
+            assert_eq!(meters.structural, 0);
+            let sprites = world.sprites();
+            let expected = expected_render_index(sprites, world.layer_mask());
+            assert_eq!(sprites.render_index(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn a_render_order_or_visibility_mask_change_resorts_on_the_next_refresh() {
+        let mut world = EngineWorld::new();
+        let a = world.spawn_monster(10.0, 10.0);
+        let b = world.spawn_monster(20.0, 20.0);
+        let _ = world.tick(1.0 / 60.0);
+        let _ = world.sprites_mut().take_meters();
+        let _ = world.tick(1.0 / 60.0);
+        assert_eq!(world.sprites_mut().take_meters().sorts, 0);
+
+        world
+            .world_mut()
+            .get_mut::<RenderOrder>(b)
+            .expect("render order")
+            .layer = -1;
+        let _ = world.tick(1.0 / 60.0);
+        assert_eq!(world.sprites_mut().take_meters().sorts, 1);
+        let row_a = world.sprites().row_of(a).expect("row a");
+        let row_b = world.sprites().row_of(b).expect("row b");
+        assert_eq!(world.sprites().render_index(), [row_b, row_a].as_slice());
+        let _ = world.tick(1.0 / 60.0);
+        assert_eq!(world.sprites_mut().take_meters().sorts, 0);
+
+        world.world_mut().entity_mut(b).insert(VisibilityLayer(1));
+        let _ = world.tick(1.0 / 60.0);
+        assert_eq!(
+            world.sprites_mut().take_meters().sorts,
+            1,
+            "a visibility layer edit re-sorts"
+        );
+        assert_eq!(world.sprites().render_index(), [row_b, row_a].as_slice());
+        world
+            .world_mut()
+            .insert_resource(LayerMask(LAYER_MASK_ALL & !(1u32 << 1)));
+        let _ = world.tick(1.0 / 60.0);
+        assert_eq!(
+            world.sprites_mut().take_meters().sorts,
+            1,
+            "a mask change re-sorts"
+        );
+        assert_eq!(world.sprites().render_index(), [row_a].as_slice());
+        let _ = world.tick(1.0 / 60.0);
+        assert_eq!(world.sprites_mut().take_meters().sorts, 0);
+    }
+
+    #[test]
+    fn removal_frames_remap_the_render_index_without_sorting_and_match_a_full_sort() {
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..24)
+            .map(|i| world.spawn_monster(i as f32 * 17.0, (i % 5) as f32 * 9.0))
+            .collect();
+        for (i, &entity) in entities.iter().enumerate() {
+            let z = ((i * 7) % 11) as i32 - 5;
+            world
+                .world_mut()
+                .get_mut::<RenderOrder>(entity)
+                .expect("render order")
+                .z = z;
+        }
+        world
+            .world_mut()
+            .entity_mut(entities[3])
+            .insert(VisibilityLayer(1));
+        world
+            .world_mut()
+            .entity_mut(entities[9])
+            .insert(VisibilityLayer(1));
+        world
+            .world_mut()
+            .insert_resource(LayerMask(LAYER_MASK_ALL & !(1u32 << 1)));
+        let _ = world.refresh_sprites();
+        let _ = world.sprites_mut().take_meters();
+
+        for index in [0usize, 3, 4, 11, 23, 2, 17] {
+            world.world_mut().entity_mut(entities[index]).despawn();
+            let before_generation = world.sprites().generation();
+            let refresh = world.refresh_sprites();
+            assert_eq!(refresh, Refresh::Structural(before_generation + 1));
+            let meters = world.sprites_mut().take_meters();
+            assert_eq!(meters.sorts, 0, "a removal frame remaps without sorting");
+            assert_eq!(meters.structural, 1);
+            let state = snapshot(world.sprites());
+            let expected = expected_render_index(world.sprites(), world.layer_mask());
+            assert_eq!(state.render_index, expected);
+            let generation = world.sprites_rebuild();
+            assert_eq!(generation, state.generation);
+            assert_eq!(
+                snapshot(world.sprites()),
+                state,
+                "a removal frame diverged from the full rebuild"
+            );
+            let _ = world.sprites_mut().take_meters();
+        }
+    }
+
+    #[test]
+    fn steady_frames_with_a_y_sorted_row_keep_sorting() {
+        let mut world = EngineWorld::new();
+        let entity = world.spawn_monster(10.0, 10.0);
+        let _ = world.spawn_monster(20.0, 20.0);
+        world
+            .world_mut()
+            .get_mut::<RenderOrder>(entity)
+            .expect("render order")
+            .y_sort = true;
+        let _ = world.tick(1.0 / 60.0);
+        let _ = world.sprites_mut().take_meters();
+        for _ in 0..6 {
+            let _ = world.tick(1.0 / 60.0);
+            let meters = world.sprites_mut().take_meters();
+            assert_eq!(meters.sorts, 1, "a y-sorted row must still sort every tick");
+            assert_eq!(meters.structural, 0);
+            let sprites = world.sprites();
+            let expected = expected_render_index(sprites, world.layer_mask());
+            assert_eq!(sprites.render_index(), expected.as_slice());
+        }
     }
 }
