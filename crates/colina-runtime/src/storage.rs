@@ -1122,25 +1122,28 @@ mod tests {
     #[test]
     fn storage_root_resolves_user_dir_home_and_missing_names() {
         assert_eq!(
-            storage_root(Some("myriad"), None, Some("/Users/me")),
+            storage_root(Some("myriad"), None, Some("/tmp/homes/me")),
             Ok(Some(PathBuf::from(
-                "/Users/me/Library/Application Support/colina/myriad"
+                "/tmp/homes/me/Library/Application Support/colina/myriad"
             )))
         );
         assert_eq!(
             storage_root(Some("myriad"), Some(Path::new("/tmp/colina")), None),
             Ok(Some(PathBuf::from("/tmp/colina/myriad")))
         );
-        assert_eq!(storage_root(None, None, Some("/Users/me")), Ok(None));
-        assert_eq!(storage_root(Some(""), None, Some("/Users/me")), Ok(None));
+        assert_eq!(storage_root(None, None, Some("/tmp/homes/me")), Ok(None));
+        assert_eq!(
+            storage_root(Some(""), None, Some("/tmp/homes/me")),
+            Ok(None)
+        );
         assert_eq!(
             storage_root(Some("myriad"), None, None),
             Err("HOME is not set".to_owned())
         );
         assert_eq!(
-            storage_root(Some("万潮 / 测试"), None, Some("/Users/me")),
+            storage_root(Some("万潮 / 测试"), None, Some("/tmp/homes/me")),
             Ok(Some(PathBuf::from(
-                "/Users/me/Library/Application Support/colina/game-9489d48236acfd48"
+                "/tmp/homes/me/Library/Application Support/colina/game-9489d48236acfd48"
             )))
         );
     }
