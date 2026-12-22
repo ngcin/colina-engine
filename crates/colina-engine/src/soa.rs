@@ -146,7 +146,8 @@ pub enum Refresh {
 pub struct SpriteMeters {
     /// Latest row count of the column store.
     pub rows: u32,
-    /// `sort_render_index` calls since the last take.
+    /// `sort_render_index` calls since the last take; the addition fast path's
+    /// linear merge is not a sort and does not count.
     pub sorts: u64,
     /// Structural refreshes since the last take.
     pub structural: u64,
@@ -219,6 +220,45 @@ struct RowEntry {
     order: RenderOrder,
     serial: OrderSerial,
     global_y: f32,
+}
+
+/// Resolve one entity's row values from its sprite components. Shared by the
+/// full collect and the addition fast path so both resolve rows identically.
+#[allow(clippy::too_many_arguments)]
+fn resolve_row(
+    entity: Entity,
+    global: &GlobalTransform,
+    rect: Option<&SpriteRect>,
+    team: &Team,
+    order: &RenderOrder,
+    serial: &OrderSerial,
+    visibility: Option<&VisibilityLayer>,
+    texture: Option<&SpriteTexture>,
+    anchor: Option<&SpriteAnchor>,
+    color: Option<&SpriteColor>,
+    slots: Option<&TextureSlots>,
+) -> RowEntry {
+    let translation = global.translation();
+    let base = resolve_sprite_rect(texture, rect, slots);
+    let (texture, uv, tint) = resolve_texture(slots, texture, color, team.0);
+    RowEntry {
+        entity,
+        x: translation.x as f64,
+        y: translation.y as f64,
+        linear: global.linear(),
+        width: base.width,
+        height: base.height,
+        team: team.0,
+        texture,
+        uv,
+        anchor: anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array()),
+        tint,
+        flash: 0.0,
+        visibility: visibility.copied().unwrap_or_default(),
+        order: *order,
+        serial: *serial,
+        global_y: translation.y,
+    }
 }
 
 pub struct SpriteSoa {
@@ -364,7 +404,10 @@ impl SpriteSoa {
             let delta = world
                 .get_resource_mut::<StructureDelta>()
                 .map(|mut delta| std::mem::take(&mut *delta));
-            if !self.refresh_removed(world, mask, slots.as_ref(), delta.as_ref()) {
+            let delta = delta.as_ref();
+            if !self.refresh_removed(world, mask, slots.as_ref(), delta)
+                && !self.refresh_added(world, mask, slots.as_ref(), delta)
+            {
                 let entries = Self::collect(world, slots.as_ref());
                 self.rebuild_rows(&entries, mask);
             }
@@ -587,6 +630,196 @@ impl SpriteSoa {
         self.render_index = filtered;
     }
 
+    /// Addition-only structural fast path: existing rows are refreshed in place
+    /// by the steady query and entities without a row are appended at the tail
+    /// in `(OrderSerial, entity bits)` order, matching the full collect +
+    /// rebuild rows item for item. Returns `false` when the full path must run
+    /// instead (missing or non-addition delta, lent store, hidden row, or any
+    /// mismatch between the delta and the ECS).
+    fn refresh_added(
+        &mut self,
+        world: &mut World,
+        mask: u32,
+        slots: Option<&TextureSlots>,
+        delta: Option<&StructureDelta>,
+    ) -> bool {
+        let Some(delta) = delta else {
+            return false;
+        };
+        if self.lent || delta.added == 0 || !delta.removed.is_empty() {
+            return false;
+        }
+        let old_len = self.len();
+        let mut matched = 0usize;
+        let mut added: Vec<RowEntry> = Vec::new();
+        let mut dirty = false;
+        {
+            let mut query = world.query::<(
+                Entity,
+                &GlobalTransform,
+                Option<&SpriteRect>,
+                &Team,
+                &RenderOrder,
+                &OrderSerial,
+                Option<&VisibilityLayer>,
+                Option<&SpriteTexture>,
+                Option<&SpriteAnchor>,
+                Option<&SpriteColor>,
+                Option<&SceneNodeMeta>,
+            )>();
+            for (
+                entity,
+                global,
+                rect,
+                team,
+                order,
+                serial,
+                visibility,
+                texture,
+                anchor,
+                color,
+                meta,
+            ) in query.iter(world)
+            {
+                let hidden = meta.is_some_and(|meta| meta.hidden);
+                let Some(row) = self.row_of.get(&entity).copied() else {
+                    if !hidden {
+                        added.push(resolve_row(
+                            entity, global, rect, team, order, serial, visibility, texture, anchor,
+                            color, slots,
+                        ));
+                    }
+                    continue;
+                };
+                if hidden {
+                    // The full rebuild drops hidden nodes; a hidden node that
+                    // still owns a row is a visibility change the delta cannot
+                    // see.
+                    return false;
+                }
+                let row = row as usize;
+                if row >= old_len || self.entity_of.get(row) != Some(&entity) {
+                    return false;
+                }
+                matched += 1;
+                let entry = resolve_row(
+                    entity, global, rect, team, order, serial, visibility, texture, anchor, color,
+                    slots,
+                );
+                self.x[row] = entry.x;
+                self.y[row] = entry.y;
+                self.linear[row] = entry.linear;
+                self.width[row] = entry.width;
+                self.height[row] = entry.height;
+                self.team[row] = entry.team;
+                self.texture[row] = entry.texture;
+                self.uv[row] = entry.uv;
+                self.anchor[row] = entry.anchor;
+                self.tint[row] = entry.tint;
+                if self.visibility[row] != entry.visibility {
+                    self.visibility[row] = entry.visibility;
+                    dirty = true;
+                }
+                if self.order[row] != entry.order {
+                    self.order[row] = entry.order;
+                    dirty = true;
+                }
+                if entry.order.y_sort {
+                    dirty = true;
+                }
+                if self.serial[row] != entry.serial {
+                    self.serial[row] = entry.serial;
+                    dirty = true;
+                }
+                self.global_y[row] = entry.global_y;
+            }
+        }
+        // An existing row whose entity no longer matches the row query means a
+        // component change the addition delta cannot see: let the full path
+        // drop it like a rebuild would.
+        if matched != old_len {
+            return false;
+        }
+        added.sort_by_key(|entry| (entry.serial, entry.entity.to_bits()));
+        let new_start = old_len;
+        for (offset, entry) in added.iter().enumerate() {
+            let row = new_start + offset;
+            self.x.push(entry.x);
+            self.y.push(entry.y);
+            self.linear.push(entry.linear);
+            self.width.push(entry.width);
+            self.height.push(entry.height);
+            self.team.push(entry.team);
+            self.texture.push(entry.texture);
+            self.uv.push(entry.uv);
+            self.anchor.push(entry.anchor);
+            self.tint.push(entry.tint);
+            self.flash.push(entry.flash);
+            self.visibility.push(entry.visibility);
+            self.order.push(entry.order);
+            self.serial.push(entry.serial);
+            self.global_y.push(entry.global_y);
+            self.entity_of.push(entry.entity);
+            self.row_of.insert(entry.entity, row as u32);
+        }
+        // Structural frames start with prev = current and no flash, for every
+        // row including the appended ones.
+        self.flash.fill(0.0);
+        let new_len = self.len();
+        self.prev_x.resize(new_len, 0.0);
+        self.prev_x.copy_from_slice(&self.x);
+        self.prev_y.resize(new_len, 0.0);
+        self.prev_y.copy_from_slice(&self.y);
+        if dirty || self.sort_dirty || mask != self.sort_mask {
+            self.sort_render_index(mask);
+        } else {
+            self.merge_added_render_index(new_start, mask);
+        }
+        true
+    }
+
+    /// Addition frame with an intact draw order: sort only the newly appended
+    /// visible rows by their render keys and merge them linearly into the old
+    /// `render_index`. Equal keys keep the row order a full stable sort gives:
+    /// older rows precede appended rows, and appended rows are already in row
+    /// order.
+    fn merge_added_render_index(&mut self, new_start: usize, mask: u32) {
+        let len = self.len();
+        let mut added: Vec<(u32, RenderKey)> = Vec::new();
+        for row in new_start..len {
+            if !layer_visible(self.visibility[row].0, mask) {
+                continue;
+            }
+            added.push((
+                row as u32,
+                RenderKey::for_row(self.order[row], self.global_y[row], self.serial[row]),
+            ));
+        }
+        added.sort_by(|a, b| a.1.cmp_total(&b.1));
+        let previous = std::mem::take(&mut self.render_index);
+        let mut merged: Vec<u32> = Vec::with_capacity(previous.len() + added.len());
+        let mut added_iter = added.into_iter().peekable();
+        for &row in &previous {
+            let key = RenderKey::for_row(
+                self.order[row as usize],
+                self.global_y[row as usize],
+                self.serial[row as usize],
+            );
+            while let Some(&(new_row, new_key)) = added_iter.peek() {
+                if new_key.cmp_total(&key) != std::cmp::Ordering::Less {
+                    break;
+                }
+                merged.push(new_row);
+                added_iter.next();
+            }
+            merged.push(row);
+        }
+        merged.extend(added_iter.map(|(row, _)| row));
+        self.render_index = merged;
+        self.sort_mask = mask;
+        self.sort_dirty = false;
+    }
+
     fn collect(world: &mut World, slots: Option<&TextureSlots>) -> Vec<RowEntry> {
         let mut query = world.query::<(
             Entity,
@@ -618,27 +851,10 @@ impl SpriteSoa {
                     color,
                     _,
                 )| {
-                    let translation = global.translation();
-                    let base = resolve_sprite_rect(texture, rect, slots);
-                    let (texture, uv, tint) = resolve_texture(slots, texture, color, team.0);
-                    RowEntry {
-                        entity,
-                        x: translation.x as f64,
-                        y: translation.y as f64,
-                        linear: global.linear(),
-                        width: base.width,
-                        height: base.height,
-                        team: team.0,
-                        texture,
-                        uv,
-                        anchor: anchor.map_or(CENTER_ANCHOR, |anchor| anchor.0.to_array()),
-                        tint,
-                        flash: 0.0,
-                        visibility: visibility.copied().unwrap_or_default(),
-                        order: *order,
-                        serial: *serial,
-                        global_y: translation.y,
-                    }
+                    resolve_row(
+                        entity, global, rect, team, order, serial, visibility, texture, anchor,
+                        color, slots,
+                    )
                 },
             )
             .collect()
@@ -1465,6 +1681,249 @@ mod tests {
     }
 
     #[test]
+    fn addition_fast_path_matches_full_rebuild_across_batches_and_masks() {
+        let mut world = EngineWorld::new();
+        world
+            .world_mut()
+            .insert_resource(LayerMask(LAYER_MASK_ALL & !(1u32 << 1)));
+        for i in 0..6 {
+            world.spawn_monster(i as f32 * 10.0, i as f32 * 3.0);
+        }
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        let _ = world.tick(1.0 / 60.0);
+        let before = snapshot(world.sprites());
+        assert!(
+            before
+                .x
+                .iter()
+                .zip(before.prev_x.iter())
+                .any(|(x, prev)| x != prev),
+            "a steady tick leaves previous positions behind"
+        );
+        let flashed_row = world.sprites().row_of(before.entity_of[0]).expect("row");
+        world.sprites_mut().set_flash(flashed_row, 0.75);
+
+        // Batch 1: new rows with different layers, z and y-sort, one row hidden
+        // by the mask and one hidden scene node (not a row at all).
+        let layered = spawn_scene_sprite(&mut world, 100.0, 50.0, 40, false);
+        let deep = spawn_scene_sprite(&mut world, 120.0, 10.0, 20, false);
+        let ys = spawn_scene_sprite(&mut world, 140.0, 90.0, 30, false);
+        let masked = spawn_scene_sprite(&mut world, 160.0, 30.0, 10, false);
+        let hidden_node = spawn_scene_sprite(&mut world, 180.0, 70.0, 5, true);
+        world
+            .world_mut()
+            .get_mut::<RenderOrder>(layered)
+            .expect("render order")
+            .layer = -2;
+        world
+            .world_mut()
+            .get_mut::<RenderOrder>(deep)
+            .expect("render order")
+            .z = 7;
+        {
+            let mut order = world
+                .world_mut()
+                .get_mut::<RenderOrder>(ys)
+                .expect("render order");
+            order.z = -3;
+            order.y_sort = true;
+        }
+        world
+            .world_mut()
+            .entity_mut(masked)
+            .insert(VisibilityLayer(1));
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert!(delta.added > 0, "spawns record additions");
+            assert!(delta.removed.is_empty());
+        }
+        let state = refresh_and_compare_full(&mut world);
+        assert_eq!(state.x.len(), 10);
+        assert!(snapshot_row(&state, hidden_node).is_none());
+        let masked_row = snapshot_row(&state, masked).expect("masked row");
+        assert!(
+            !state.render_index.contains(&masked_row),
+            "a masked new row stays out of the draw order"
+        );
+        assert_eq!(
+            state.entity_of[6..].to_vec(),
+            vec![masked, deep, ys, layered],
+            "new rows append in serial order"
+        );
+        assert_eq!(state.prev_x, state.x);
+        assert_eq!(state.prev_y, state.y);
+        assert!(
+            state.flash.iter().all(|amount| *amount == 0.0),
+            "a structural refresh resets flash on every row"
+        );
+
+        // Batch 2: an existing row changes its key in the same frame as new
+        // rows arrive, forcing a full re-sort (still an append refresh).
+        world
+            .world_mut()
+            .get_mut::<RenderOrder>(deep)
+            .expect("render order")
+            .layer = 3;
+        let late_a = spawn_scene_sprite(&mut world, 200.0, 10.0, 80, false);
+        let late_b = spawn_scene_sprite(&mut world, 210.0, 20.0, 60, false);
+        let state = refresh_and_compare_full(&mut world);
+        assert_eq!(state.x.len(), 12);
+        assert_eq!(state.entity_of[10..].to_vec(), vec![late_b, late_a]);
+        assert_eq!(state.prev_x, state.x);
+        assert_eq!(state.prev_y, state.y);
+        assert!(state.flash.iter().all(|amount| *amount == 0.0));
+
+        // Batch 3+: successive addition frames keep matching a full rebuild.
+        for batch in 0..3u64 {
+            world.spawn_monster(300.0 + batch as f32 * 10.0, batch as f32 * 7.0);
+            let state = refresh_and_compare_full(&mut world);
+            assert_eq!(state.x.len(), 13 + batch as usize);
+            assert_eq!(state.prev_x, state.x);
+            assert_eq!(state.prev_y, state.y);
+            assert!(state.flash.iter().all(|amount| *amount == 0.0));
+        }
+    }
+
+    #[test]
+    fn addition_fallback_matches_the_full_path_when_rows_leave_the_query_or_hide() {
+        // An existing row's entity stops matching the row query (Team removed):
+        // the matched count differs from the row count, so the full path runs.
+        let mut world = EngineWorld::new();
+        let entities: Vec<Entity> = (0..3)
+            .map(|i| world.spawn_monster(i as f32 * 10.0, 0.0))
+            .collect();
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        world.world_mut().entity_mut(entities[1]).remove::<Team>();
+        let added = world.spawn_monster(50.0, 20.0);
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert!(delta.added > 0 && delta.removed.is_empty());
+        }
+        let state = refresh_and_compare_full(&mut world);
+        assert_eq!(state.x.len(), 3);
+        assert!(snapshot_row(&state, entities[1]).is_none());
+        assert_eq!(snapshot_row(&state, added), Some(2));
+        assert_eq!(state.prev_x, state.x);
+        assert_eq!(state.prev_y, state.y);
+
+        // A hidden scene node that still owns a row forces the full path too.
+        let mut world = EngineWorld::new();
+        let visible = spawn_scene_sprite(&mut world, 10.0, 10.0, 1, false);
+        let to_hide = spawn_scene_sprite(&mut world, 20.0, 20.0, 2, false);
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        assert_eq!(world.sprites().len(), 2);
+        world
+            .world_mut()
+            .get_mut::<SceneNodeMeta>(to_hide)
+            .expect("scene node meta")
+            .hidden = true;
+        let fresh = spawn_scene_sprite(&mut world, 30.0, 30.0, 3, false);
+        {
+            let delta = world.world().resource::<StructureDelta>();
+            assert!(delta.added > 0 && delta.removed.is_empty());
+        }
+        let state = refresh_and_compare_full(&mut world);
+        assert_eq!(state.x.len(), 2);
+        assert!(snapshot_row(&state, to_hide).is_none());
+        assert_eq!(snapshot_row(&state, visible), Some(0));
+        assert_eq!(snapshot_row(&state, fresh), Some(1));
+    }
+
+    #[test]
+    fn addition_fast_path_declines_mismatched_and_non_addition_deltas() {
+        let mut world = World::new();
+        let mut sprites = SpriteSoa::default();
+        let mut entities = Vec::new();
+        for i in 0..3u64 {
+            let local = LocalTransform::from_translation(Vec2::new(i as f32 * 10.0, 0.0));
+            entities.push(
+                world
+                    .spawn((
+                        local,
+                        GlobalTransform::from_local(local),
+                        Team(1),
+                        RenderOrder::default(),
+                        OrderSerial(i),
+                    ))
+                    .id(),
+            );
+        }
+        assert!(matches!(
+            sprites.refresh(&mut world, 1),
+            Refresh::Structural(1)
+        ));
+        let mut fresh = Vec::new();
+        for i in 3..6u64 {
+            let local = LocalTransform::from_translation(Vec2::new(i as f32 * 10.0, i as f32));
+            fresh.push(
+                world
+                    .spawn((
+                        local,
+                        GlobalTransform::from_local(local),
+                        Team(1),
+                        RenderOrder::default(),
+                        OrderSerial(i),
+                    ))
+                    .id(),
+            );
+        }
+        let addition = StructureDelta {
+            added: 3,
+            removed: Vec::new(),
+        };
+        assert!(sprites.refresh_added(&mut world, LAYER_MASK_ALL, None, Some(&addition)));
+        let fast = snapshot(&sprites);
+        assert_eq!(fast.x.len(), 6);
+        assert_eq!(fast.prev_x, fast.x);
+        assert_eq!(fast.prev_y, fast.y);
+        assert!(fast.flash.iter().all(|amount| *amount == 0.0));
+        sprites.rebuild(&mut world);
+        assert_eq!(snapshot(&sprites), fast);
+
+        // Non-addition and missing deltas decline.
+        assert!(!sprites.refresh_added(
+            &mut world,
+            LAYER_MASK_ALL,
+            None,
+            Some(&StructureDelta::default())
+        ));
+        assert!(!sprites.refresh_added(
+            &mut world,
+            LAYER_MASK_ALL,
+            None,
+            Some(&StructureDelta {
+                added: 1,
+                removed: vec![fresh[0]],
+            })
+        ));
+        assert!(!sprites.refresh_added(&mut world, LAYER_MASK_ALL, None, None));
+
+        // A row whose entity left the query declines and lets the full path
+        // rebuild it away.
+        let local = LocalTransform::from_translation(Vec2::new(70.0, 70.0));
+        let extra = world
+            .spawn((
+                local,
+                GlobalTransform::from_local(local),
+                Team(1),
+                RenderOrder::default(),
+                OrderSerial(6),
+            ))
+            .id();
+        world.entity_mut(entities[0]).remove::<Team>();
+        let addition = StructureDelta {
+            added: 1,
+            removed: Vec::new(),
+        };
+        assert!(!sprites.refresh_added(&mut world, LAYER_MASK_ALL, None, Some(&addition)));
+        sprites.rebuild(&mut world);
+        let full = snapshot(&sprites);
+        assert_eq!(full.x.len(), 6);
+        assert!(sprites.row_of(entities[0]).is_none());
+        assert_eq!(sprites.row_of(extra), Some(5));
+    }
+
+    #[test]
     fn sprite_meters_count_rows_sorts_and_structural_refreshes() {
         let mut world = EngineWorld::new();
         let _ = world.spawn_monster(0.0, 0.0);
@@ -1503,9 +1962,10 @@ mod tests {
             world.sprites_mut().take_meters(),
             SpriteMeters {
                 rows: 3,
-                sorts: 1,
+                sorts: 0,
                 structural: 1,
-            }
+            },
+            "an addition-only refresh appends and merges without sorting"
         );
     }
 
