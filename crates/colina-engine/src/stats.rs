@@ -72,5 +72,25 @@ pub struct StatsPayload {
     pub swarm_candidate_tests: f64,
     /// Swarm events dropped since the last host frame.
     pub swarm_dropped: f64,
+    /// Host wall time inside the render call in the last host frame, in
+    /// milliseconds; zero when the host clock does not advance.
+    pub render_ms: f64,
+    /// Sprite texture draw runs submitted by the last drawn frame (display
+    /// data; not part of the world hash).
+    pub draw_runs: f64,
+    /// Sprite column-store rows after the latest refresh (display data; not
+    /// part of the world hash).
+    pub sprite_rows: f64,
+    /// Column-store render-order sorts since the last host frame.
+    pub sprite_sorts: f64,
+    /// Structural column-store refreshes since the last host frame.
+    pub sprite_structural: f64,
+    /// Swarm tick rebuilds since the last host frame.
+    pub swarm_rebuilds: f64,
+    /// Row count of the latest swarm rebuild (display data; not part of the
+    /// world hash).
+    pub swarm_rows: f64,
+    /// Swarm rows processed by the phase pass since the last host frame.
+    pub swarm_phase_rows: f64,
     pub gpu: GpuCounts,
 }

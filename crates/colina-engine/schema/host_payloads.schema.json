@@ -601,6 +601,11 @@
           "format": "double",
           "type": "number"
         },
+        "draw_runs": {
+          "description": "Sprite texture draw runs submitted by the last drawn frame (display\ndata; not part of the world hash).",
+          "format": "double",
+          "type": "number"
+        },
         "elapsed": {
           "format": "float",
           "type": "number"
@@ -650,6 +655,11 @@
           "description": "Whether the world is a play-session snapshot rather than authored state.",
           "type": "boolean"
         },
+        "render_ms": {
+          "description": "Host wall time inside the render call in the last host frame, in\nmilliseconds; zero when the host clock does not advance.",
+          "format": "double",
+          "type": "number"
+        },
         "script_allocs": {
           "description": "QuickJS allocator calls in the last host frame.",
           "format": "double",
@@ -676,6 +686,21 @@
         },
         "script_frame_ms": {
           "description": "Wall time inside user script callbacks in the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
+        "sprite_rows": {
+          "description": "Sprite column-store rows after the latest refresh (display data; not\npart of the world hash).",
+          "format": "double",
+          "type": "number"
+        },
+        "sprite_sorts": {
+          "description": "Column-store render-order sorts since the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
+        "sprite_structural": {
+          "description": "Structural column-store refreshes since the last host frame.",
           "format": "double",
           "type": "number"
         },
@@ -707,6 +732,21 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "swarm_phase_rows": {
+          "description": "Swarm rows processed by the phase pass since the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
+        "swarm_rebuilds": {
+          "description": "Swarm tick rebuilds since the last host frame.",
+          "format": "double",
+          "type": "number"
+        },
+        "swarm_rows": {
+          "description": "Row count of the latest swarm rebuild (display data; not part of the\nworld hash).",
+          "format": "double",
+          "type": "number"
         },
         "swarm_unresolved": {
           "description": "Swarm members whose profile did not resolve after the latest beat.",
@@ -748,6 +788,14 @@
         "swarm_beats",
         "swarm_candidate_tests",
         "swarm_dropped",
+        "render_ms",
+        "draw_runs",
+        "sprite_rows",
+        "sprite_sorts",
+        "sprite_structural",
+        "swarm_rebuilds",
+        "swarm_rows",
+        "swarm_phase_rows",
         "gpu"
       ],
       "type": "object"

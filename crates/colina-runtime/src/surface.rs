@@ -96,6 +96,10 @@ impl View for Surface {
         self.renderer.visible_sprites()
     }
 
+    fn draw_runs(&self) -> u32 {
+        self.renderer.draw_runs()
+    }
+
     fn gpu_counts(&self) -> GpuCounts {
         self.renderer.gpu_counts()
     }

@@ -180,8 +180,9 @@ impl ScriptFuse {
     }
 }
 
-/// One host frame's script cost. The host takes this once per frame; taking
-/// resets the window, so the numbers describe the frame that just ran.
+/// One host frame's script and engine work meters. The host takes this once
+/// per frame; taking resets the window, so the counters describe the frame
+/// that just ran (latest row counts survive a take).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScriptMetrics {
     /// Native `engine.*` calls addressed at one entity (`spawn`, `kill`, and
@@ -199,6 +200,18 @@ pub struct ScriptMetrics {
     /// Host-measured wall time inside the collision queries, in milliseconds;
     /// zero when the host installed no clock.
     pub collision_ms: f64,
+    /// Sprite column-store rows after the latest refresh (latest reading).
+    pub sprite_rows: u32,
+    /// Column-store `sort_render_index` calls in the window.
+    pub sprite_sorts: u64,
+    /// Structural column-store refreshes in the window.
+    pub sprite_structural: u64,
+    /// Swarm tick rebuilds in the window.
+    pub swarm_rebuilds: u64,
+    /// Row count of the latest swarm rebuild (latest reading).
+    pub swarm_rows: u32,
+    /// Swarm rows processed by the phase pass in the window.
+    pub swarm_phase_rows: u64,
 }
 
 /// The UI node links drained `engine.ui` commands have shown, and the ids a
@@ -1003,11 +1016,14 @@ impl AppSim {
         self.counters.has_clock()
     }
 
-    /// Take the script cost since the last take and reset the window. A host
-    /// calls this once per frame, after advancing the simulation.
+    /// Take the script and engine work meters since the last take and reset
+    /// the window. A host calls this once per frame, after advancing the
+    /// simulation.
     pub fn take_script_metrics(&mut self) -> ScriptMetrics {
         let (entity_calls, allocs) = self.counters.take();
         let meters = self.engine.borrow_mut().take_collision_meters();
+        let sprite = self.engine.borrow_mut().sprites_mut().take_meters();
+        let swarm = self.engine.borrow_mut().take_swarm_work_meters();
         ScriptMetrics {
             entity_calls,
             frame_ms: std::mem::take(&mut self.script_ms),
@@ -1015,6 +1031,12 @@ impl AppSim {
             collision_queries: meters.queries,
             collision_pair_tests: meters.pair_tests,
             collision_ms: meters.query_ms,
+            sprite_rows: sprite.rows,
+            sprite_sorts: sprite.sorts,
+            sprite_structural: sprite.structural,
+            swarm_rebuilds: swarm.rebuilds,
+            swarm_rows: swarm.rows,
+            swarm_phase_rows: swarm.phase_rows,
         }
     }
 
@@ -1440,6 +1462,28 @@ mod tests {
 
     const SETTLE_JS: &str =
         "globalThis.got = 0; function settle(seconds) { globalThis.got = seconds; }";
+
+    #[test]
+    fn take_script_metrics_carries_column_store_and_swarm_work_meters() {
+        let mut world = EngineWorld::new();
+        world.spawn_monster(10.0, 20.0);
+        let mut sim = AppSim::without_script(world);
+        sim.tick(STEP);
+        let metrics = sim.take_script_metrics();
+        assert_eq!(metrics.sprite_rows, 1);
+        assert_eq!(metrics.sprite_sorts, 1);
+        assert_eq!(metrics.sprite_structural, 1);
+        assert_eq!(metrics.swarm_rebuilds, 1);
+        assert_eq!(metrics.swarm_rows, 0);
+        assert_eq!(metrics.swarm_phase_rows, 0);
+        let again = sim.take_script_metrics();
+        assert_eq!(again.sprite_rows, 1, "latest row counts survive a take");
+        assert_eq!(again.sprite_sorts, 0);
+        assert_eq!(again.sprite_structural, 0);
+        assert_eq!(again.swarm_rebuilds, 0);
+        assert_eq!(again.swarm_rows, 0);
+        assert_eq!(again.swarm_phase_rows, 0);
+    }
 
     #[test]
     fn settle_clamps_at_the_ceiling_and_leaves_the_fixed_step_ledger_alone() {

@@ -45,6 +45,14 @@ pub struct Sample {
     pub entities: f64,
     pub calls: f64,
     pub allocs: f64,
+    pub render_ms: f64,
+    pub draw_runs: f64,
+    pub sprite_rows: f64,
+    pub sprite_sorts: f64,
+    pub sprite_structural: f64,
+    pub swarm_rebuilds: f64,
+    pub swarm_rows: f64,
+    pub swarm_phase_rows: f64,
 }
 
 /// Timing report built from the collected samples.
@@ -59,6 +67,22 @@ pub struct ProbeReport {
     pub script_frame_ms_p50: f64,
     pub script_frame_ms_p95: f64,
     pub script_frame_ms_mean: f64,
+    /// Mean per-frame host render time in milliseconds.
+    pub render_ms: f64,
+    /// Mean per-frame sprite texture draw runs.
+    pub draw_runs: f64,
+    /// Mean per-frame sprite column-store rows.
+    pub sprite_rows: f64,
+    /// Mean per-frame column-store render-order sorts.
+    pub sprite_sorts: f64,
+    /// Mean per-frame structural column-store refreshes.
+    pub sprite_structural: f64,
+    /// Mean per-frame swarm tick rebuilds.
+    pub swarm_rebuilds: f64,
+    /// Mean per-frame swarm rebuild row count.
+    pub swarm_rows: f64,
+    /// Mean per-frame swarm phase rows.
+    pub swarm_phase_rows: f64,
     pub ticks_per_frame: f64,
     pub per_tick_ms: f64,
     pub script_per_tick_ms: f64,
@@ -123,6 +147,14 @@ impl Probe {
             entities: stats.entities,
             calls: stats.script_entity_calls,
             allocs: stats.script_allocs,
+            render_ms: stats.render_ms,
+            draw_runs: stats.draw_runs,
+            sprite_rows: stats.sprite_rows,
+            sprite_sorts: stats.sprite_sorts,
+            sprite_structural: stats.sprite_structural,
+            swarm_rebuilds: stats.swarm_rebuilds,
+            swarm_rows: stats.swarm_rows,
+            swarm_phase_rows: stats.swarm_phase_rows,
         };
         let elapsed = sample.elapsed;
         self.samples.push(sample);
@@ -154,7 +186,7 @@ impl ProbeReport {
     /// The final stdout timing line.
     pub fn timing_line(&self) -> String {
         let mut line = format!(
-            "NATIVE TIMING: frames={} live={}->{} frame_ms p50={:.2} p95={:.2} mean={:.2} script_frame_ms p50={:.2} p95={:.2} mean={:.2} ticks_per_frame={:.2} per_tick_ms={:.2} script_per_tick_ms={:.2} zero_tick_frames={:.2} settles={} dpr={:.2} size={}x{}",
+            "NATIVE TIMING: frames={} live={}->{} frame_ms p50={:.2} p95={:.2} mean={:.2} script_frame_ms p50={:.2} p95={:.2} mean={:.2} ticks_per_frame={:.2} per_tick_ms={:.2} script_per_tick_ms={:.2} zero_tick_frames={:.2} settles={} dpr={:.2} size={}x{} render_ms={:.2} draw_runs={:.2} sprite_rows={:.2} sprite_sorts={:.2} sprite_structural={:.2} swarm_rebuilds={:.2} swarm_rows={:.2} swarm_phase_rows={:.2}",
             self.frames,
             self.live_start,
             self.live_end,
@@ -172,6 +204,14 @@ impl ProbeReport {
             self.dpr,
             self.width,
             self.height,
+            self.render_ms,
+            self.draw_runs,
+            self.sprite_rows,
+            self.sprite_sorts,
+            self.sprite_structural,
+            self.swarm_rebuilds,
+            self.swarm_rows,
+            self.swarm_phase_rows,
         );
         if let Some(hash) = &self.state_hash {
             line.push_str(&format!(" state_hash={}", hash_text(hash)));
@@ -190,7 +230,7 @@ impl ProbeReport {
         }
         out.push_str("],\"timing\":{");
         out.push_str(&format!(
-            "\"frames\":{},\"live_start\":{},\"live_end\":{},\"frame_ms_p50\":{},\"frame_ms_p95\":{},\"frame_ms_mean\":{},\"script_frame_ms_p50\":{},\"script_frame_ms_p95\":{},\"script_frame_ms_mean\":{},\"ticks_per_frame\":{},\"per_tick_ms\":{},\"script_per_tick_ms\":{},\"zero_tick_frames\":{},\"settles\":{},\"dpr\":{},\"width\":{},\"height\":{}",
+            "\"frames\":{},\"live_start\":{},\"live_end\":{},\"frame_ms_p50\":{},\"frame_ms_p95\":{},\"frame_ms_mean\":{},\"script_frame_ms_p50\":{},\"script_frame_ms_p95\":{},\"script_frame_ms_mean\":{},\"ticks_per_frame\":{},\"per_tick_ms\":{},\"script_per_tick_ms\":{},\"zero_tick_frames\":{},\"settles\":{},\"dpr\":{},\"width\":{},\"height\":{},\"render_ms\":{},\"draw_runs\":{},\"sprite_rows\":{},\"sprite_sorts\":{},\"sprite_structural\":{},\"swarm_rebuilds\":{},\"swarm_rows\":{},\"swarm_phase_rows\":{}",
             self.frames,
             self.live_start,
             self.live_end,
@@ -208,6 +248,14 @@ impl ProbeReport {
             json_f64(self.dpr),
             self.width,
             self.height,
+            json_f64(self.render_ms),
+            json_f64(self.draw_runs),
+            json_f64(self.sprite_rows),
+            json_f64(self.sprite_sorts),
+            json_f64(self.sprite_structural),
+            json_f64(self.swarm_rebuilds),
+            json_f64(self.swarm_rows),
+            json_f64(self.swarm_phase_rows),
         ));
         out.push('}');
         if let Some(hash) = &self.state_hash {
@@ -236,7 +284,7 @@ fn json_string(value: &str) -> String {
 
 fn sample_json(sample: &Sample) -> String {
     format!(
-        "{{\"wall\":{},\"frame_ms\":{},\"script_frame_ms\":{},\"elapsed\":{},\"frames\":{},\"live\":{},\"visible\":{},\"sprites\":{},\"particles_alive\":{},\"structure\":{},\"entities\":{},\"calls\":{},\"allocs\":{}}}",
+        "{{\"wall\":{},\"frame_ms\":{},\"script_frame_ms\":{},\"elapsed\":{},\"frames\":{},\"live\":{},\"visible\":{},\"sprites\":{},\"particles_alive\":{},\"structure\":{},\"entities\":{},\"calls\":{},\"allocs\":{},\"render_ms\":{},\"draw_runs\":{},\"sprite_rows\":{},\"sprite_sorts\":{},\"sprite_structural\":{},\"swarm_rebuilds\":{},\"swarm_rows\":{},\"swarm_phase_rows\":{}}}",
         json_f64(sample.wall),
         json_f64(sample.frame_ms),
         json_f64(sample.script_frame_ms),
@@ -250,6 +298,14 @@ fn sample_json(sample: &Sample) -> String {
         json_f64(sample.entities),
         json_f64(sample.calls),
         json_f64(sample.allocs),
+        json_f64(sample.render_ms),
+        json_f64(sample.draw_runs),
+        json_f64(sample.sprite_rows),
+        json_f64(sample.sprite_sorts),
+        json_f64(sample.sprite_structural),
+        json_f64(sample.swarm_rebuilds),
+        json_f64(sample.swarm_rows),
+        json_f64(sample.swarm_phase_rows),
     )
 }
 
@@ -309,6 +365,14 @@ fn summarize(
         script_frame_ms_p50: 0.0,
         script_frame_ms_p95: 0.0,
         script_frame_ms_mean: 0.0,
+        render_ms: 0.0,
+        draw_runs: 0.0,
+        sprite_rows: 0.0,
+        sprite_sorts: 0.0,
+        sprite_structural: 0.0,
+        swarm_rebuilds: 0.0,
+        swarm_rows: 0.0,
+        swarm_phase_rows: 0.0,
         ticks_per_frame: 0.0,
         per_tick_ms: 0.0,
         script_per_tick_ms: 0.0,
@@ -337,6 +401,15 @@ fn summarize(
     report.script_frame_ms_p50 = percentile(&script_values, 50);
     report.script_frame_ms_p95 = percentile(&script_values, 95);
     report.script_frame_ms_mean = script_values.iter().sum::<f64>() / count;
+    let mean = |pick: fn(&Sample) -> f64| samples.iter().map(pick).sum::<f64>() / count;
+    report.render_ms = mean(|sample| sample.render_ms);
+    report.draw_runs = mean(|sample| sample.draw_runs);
+    report.sprite_rows = mean(|sample| sample.sprite_rows);
+    report.sprite_sorts = mean(|sample| sample.sprite_sorts);
+    report.sprite_structural = mean(|sample| sample.sprite_structural);
+    report.swarm_rebuilds = mean(|sample| sample.swarm_rebuilds);
+    report.swarm_rows = mean(|sample| sample.swarm_rows);
+    report.swarm_phase_rows = mean(|sample| sample.swarm_phase_rows);
     report.ticks_per_frame = total_ticks / total_frames as f64;
     if per_tick_count > 0 {
         report.per_tick_ms = per_tick_sum / per_tick_count as f64;
@@ -386,6 +459,14 @@ mod tests {
             swarm_beats: 0.0,
             swarm_candidate_tests: 0.0,
             swarm_dropped: 0.0,
+            render_ms: 0.0,
+            draw_runs: 0.0,
+            sprite_rows: 0.0,
+            sprite_sorts: 0.0,
+            sprite_structural: 0.0,
+            swarm_rebuilds: 0.0,
+            swarm_rows: 0.0,
+            swarm_phase_rows: 0.0,
             gpu: Default::default(),
         }
     }
@@ -405,6 +486,14 @@ mod tests {
             entities: 0.0,
             calls: 0.0,
             allocs: 0.0,
+            render_ms: 0.0,
+            draw_runs: 0.0,
+            sprite_rows: 0.0,
+            sprite_sorts: 0.0,
+            sprite_structural: 0.0,
+            swarm_rebuilds: 0.0,
+            swarm_rows: 0.0,
+            swarm_phase_rows: 0.0,
         }
     }
 
@@ -533,6 +622,74 @@ mod tests {
     }
 
     #[test]
+    fn report_carries_work_meter_keys_and_means() {
+        let step = f64::from(STEP);
+        let mut first = sample(1.0, 0.0, 10, 10.0, 2.0);
+        first.render_ms = 1.5;
+        first.draw_runs = 4.0;
+        first.sprite_rows = 100.0;
+        first.sprite_sorts = 1.0;
+        first.sprite_structural = 0.0;
+        first.swarm_rebuilds = 1.0;
+        first.swarm_rows = 50.0;
+        first.swarm_phase_rows = 9.0;
+        let mut second = sample(2.0, step, 10, 12.0, 3.0);
+        second.render_ms = 2.5;
+        second.draw_runs = 6.0;
+        second.sprite_rows = 110.0;
+        second.sprite_sorts = 2.0;
+        second.sprite_structural = 1.0;
+        second.swarm_rebuilds = 3.0;
+        second.swarm_rows = 70.0;
+        second.swarm_phase_rows = 5.0;
+        let probe = Probe {
+            options: options(300, 0, None),
+            start: Instant::now(),
+            samples: vec![first, second],
+            sampling: true,
+            settles: 0,
+        };
+        let (report, samples) = probe.finish(None, 1.0, (800, 600));
+        assert_eq!(report.render_ms, 2.0);
+        assert_eq!(report.draw_runs, 5.0);
+        assert_eq!(report.sprite_rows, 105.0);
+        assert_eq!(report.sprite_sorts, 1.5);
+        assert_eq!(report.sprite_structural, 0.5);
+        assert_eq!(report.swarm_rebuilds, 2.0);
+        assert_eq!(report.swarm_rows, 60.0);
+        assert_eq!(report.swarm_phase_rows, 7.0);
+        let keys = [
+            "render_ms",
+            "draw_runs",
+            "sprite_rows",
+            "sprite_sorts",
+            "sprite_structural",
+            "swarm_rebuilds",
+            "swarm_rows",
+            "swarm_phase_rows",
+        ];
+        let json = report.json(&samples);
+        assert!(json.contains("\"render_ms\":1.5"), "sample carries the key");
+        assert!(
+            json.contains("\"render_ms\":2.0"),
+            "timing carries the mean"
+        );
+        let timing = json
+            .split("\"timing\":{")
+            .nth(1)
+            .expect("the report has a timing object");
+        for key in keys {
+            assert!(timing.contains(&format!("\"{key}\":")), "{key}");
+        }
+        let line = report.timing_line();
+        for key in keys {
+            assert!(line.contains(&format!("{key}=")), "{key}");
+        }
+        assert!(line.contains("render_ms=2.00"));
+        assert!(line.contains("sprite_rows=105.00"));
+    }
+
+    #[test]
     fn report_json_shape_and_state_hash() {
         let step = f64::from(STEP);
         let samples = vec![
@@ -562,6 +719,14 @@ mod tests {
             "entities",
             "calls",
             "allocs",
+            "render_ms",
+            "draw_runs",
+            "sprite_rows",
+            "sprite_sorts",
+            "sprite_structural",
+            "swarm_rebuilds",
+            "swarm_rows",
+            "swarm_phase_rows",
         ];
         let mut cursor = 0;
         for key in keys {

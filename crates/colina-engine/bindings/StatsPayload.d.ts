@@ -58,4 +58,40 @@ swarm_candidate_tests: number,
 /**
  * Swarm events dropped since the last host frame.
  */
-swarm_dropped: number, gpu: GpuCounts, };
+swarm_dropped: number, 
+/**
+ * Host wall time inside the render call in the last host frame, in
+ * milliseconds; zero when the host clock does not advance.
+ */
+render_ms: number, 
+/**
+ * Sprite texture draw runs submitted by the last drawn frame (display
+ * data; not part of the world hash).
+ */
+draw_runs: number, 
+/**
+ * Sprite column-store rows after the latest refresh (display data; not
+ * part of the world hash).
+ */
+sprite_rows: number, 
+/**
+ * Column-store render-order sorts since the last host frame.
+ */
+sprite_sorts: number, 
+/**
+ * Structural column-store refreshes since the last host frame.
+ */
+sprite_structural: number, 
+/**
+ * Swarm tick rebuilds since the last host frame.
+ */
+swarm_rebuilds: number, 
+/**
+ * Row count of the latest swarm rebuild (display data; not part of the
+ * world hash).
+ */
+swarm_rows: number, 
+/**
+ * Swarm rows processed by the phase pass since the last host frame.
+ */
+swarm_phase_rows: number, gpu: GpuCounts, };

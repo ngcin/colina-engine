@@ -49,6 +49,11 @@ pub trait Services {
 pub trait View {
     fn size(&self) -> (u32, u32);
     fn visible_sprites(&self) -> u32;
+    /// Sprite texture draw runs submitted by the last drawn frame; zero for a
+    /// view that does not track runs.
+    fn draw_runs(&self) -> u32 {
+        0
+    }
     fn gpu_counts(&self) -> GpuCounts;
     fn upload_texture(
         &mut self,
@@ -314,6 +319,9 @@ pub struct Runtime {
     last_error: Option<String>,
     /// Last frame's sim+render time (ms, Date clock — for host UI and smoke assertions).
     last_frame_ms: f64,
+    /// Last frame's render call wall time (ms, Date clock; zero when the
+    /// clock does not advance).
+    render_ms: f64,
     /// `engine.emit` events drained from the engine after each frame, last 64.
     script_events: VecDeque<ScriptEvent>,
     /// Events the engine queue or this ring dropped since the last report/drain.
@@ -378,6 +386,7 @@ impl Runtime {
             frames: 0,
             last_error: None,
             last_frame_ms: 0.0,
+            render_ms: 0.0,
             script_events: VecDeque::new(),
             script_events_dropped: 0,
             save_requests: Vec::new(),
@@ -569,8 +578,10 @@ impl Runtime {
             ui,
             scale,
             last_frame_ms,
+            render_ms: frame_render_ms,
             script_metrics,
             swarm_metrics,
+            services,
             ..
         } = self;
         // The session's particles draw between the sprites and the world
@@ -578,6 +589,7 @@ impl Runtime {
         let particle_cols = fx.as_mut().map(|fx| fx.cols());
         let text_cols = text.cols();
         let ui_cols = if in_play { ui.cols() } else { None };
+        let render_started = services.now_ms();
         let rendered = sim.with_sprite_columns(|cols| {
             let scale_cols = scale.as_mut().map(|scale| {
                 scale.pack(&cols);
@@ -585,7 +597,8 @@ impl Runtime {
             });
             view.render(cols, overlay, particle_cols, text_cols, ui_cols, scale_cols)
         });
-        *last_frame_ms = self.services.now_ms() - t0;
+        *frame_render_ms = services.now_ms() - render_started;
+        *last_frame_ms = services.now_ms() - t0;
         *script_metrics = sim.take_script_metrics();
         *swarm_metrics = sim.engine.borrow_mut().take_swarm_meters();
         let rendered = match (rendered, text_error) {
@@ -803,8 +816,8 @@ impl Runtime {
     ///
     /// The script readings follow the active context: a play session reads
     /// its live VM; the authoring view reads the last sandbox validation,
-    /// because the document world runs no script. The per-frame meters are
-    /// zero while authoring.
+    /// because the document world runs no script. The per-frame sim meters
+    /// (script, swarm and column-store work) are zero while authoring.
     pub fn stats(&self, view: &dyn View) -> StatsPayload {
         let engine = self.sim.engine.borrow();
         let playing = self.parked.is_some();
@@ -863,6 +876,14 @@ impl Runtime {
             swarm_beats: swarm.beats as f64,
             swarm_candidate_tests: swarm.candidate_tests as f64,
             swarm_dropped: swarm.dropped as f64,
+            render_ms: self.render_ms,
+            draw_runs: view.draw_runs() as f64,
+            sprite_rows: metrics.sprite_rows as f64,
+            sprite_sorts: metrics.sprite_sorts as f64,
+            sprite_structural: metrics.sprite_structural as f64,
+            swarm_rebuilds: metrics.swarm_rebuilds as f64,
+            swarm_rows: metrics.swarm_rows as f64,
+            swarm_phase_rows: metrics.swarm_phase_rows as f64,
             gpu: view.gpu_counts(),
         };
         payload
@@ -2021,7 +2042,7 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use colina_asset::TextureFilterSetting;
@@ -2035,6 +2056,8 @@ mod tests {
 
     struct RecordingView {
         log: Rc<RefCell<Vec<&'static str>>>,
+        draw_runs: u32,
+        render_clock: Option<(Rc<Cell<f64>>, f64)>,
     }
 
     impl View for RecordingView {
@@ -2046,6 +2069,10 @@ mod tests {
         fn visible_sprites(&self) -> u32 {
             self.log.borrow_mut().push("visible_sprites");
             0
+        }
+
+        fn draw_runs(&self) -> u32 {
+            self.draw_runs
         }
 
         fn gpu_counts(&self) -> GpuCounts {
@@ -2094,32 +2121,46 @@ mod tests {
             _scale: Option<ScaleCols<'_>>,
         ) -> Result<(), String> {
             self.log.borrow_mut().push("render");
+            if let Some((clock, delta)) = &self.render_clock {
+                clock.set(clock.get() + delta);
+            }
             Ok(())
         }
     }
 
     struct RecordingServices {
-        now: f64,
+        now: Rc<Cell<f64>>,
         errors: RefCell<Vec<String>>,
     }
 
     impl RecordingServices {
         fn new(now: f64) -> Self {
             Self {
-                now,
+                now: Rc::new(Cell::new(now)),
                 errors: RefCell::new(Vec::new()),
             }
+        }
+
+        fn shared(now: f64) -> (Self, Rc<Cell<f64>>) {
+            let clock = Rc::new(Cell::new(now));
+            (
+                Self {
+                    now: Rc::clone(&clock),
+                    errors: RefCell::new(Vec::new()),
+                },
+                clock,
+            )
         }
     }
 
     impl Services for RecordingServices {
         fn now_ms(&self) -> f64 {
-            self.now
+            self.now.get()
         }
 
         fn sim_clock(&self) -> Box<dyn FnMut() -> f64> {
-            let now = self.now;
-            Box::new(move || now)
+            let now = Rc::clone(&self.now);
+            Box::new(move || now.get())
         }
 
         fn error(&self, line: &str) {
@@ -2132,6 +2173,8 @@ mod tests {
         let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
         let mut view = RecordingView {
             log: Rc::clone(&log),
+            draw_runs: 0,
+            render_clock: None,
         };
         let services = RecordingServices::new(1_000.0);
         let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
@@ -2188,6 +2231,8 @@ mod tests {
         let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
         let mut view = RecordingView {
             log: Rc::clone(&log),
+            draw_runs: 0,
+            render_clock: None,
         };
         let services = RecordingServices::new(1_000.0);
         let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
@@ -2273,5 +2318,60 @@ mod tests {
             size < render,
             "the surface is measured before the frame renders"
         );
+    }
+
+    #[test]
+    fn stats_report_render_ms_draw_runs_and_authoring_zero_meters() {
+        let (services, clock) = RecordingServices::shared(500.0);
+        let mut view = RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 4,
+            render_clock: Some((Rc::clone(&clock), 2.5)),
+        };
+        let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut |_, _| None,
+                },
+            )
+            .expect("the boot frame renders");
+        let stats = runtime.stats(&view);
+        assert_eq!(stats.render_ms, 2.5, "render_ms wraps the render call");
+        assert_eq!(stats.draw_runs, 4.0, "draw_runs comes from the view");
+        assert!(!stats.playing);
+        assert_eq!(stats.sprite_rows, 0.0);
+        assert_eq!(stats.sprite_sorts, 0.0);
+        assert_eq!(stats.sprite_structural, 0.0);
+        assert_eq!(stats.swarm_rebuilds, 0.0);
+        assert_eq!(stats.swarm_rows, 0.0);
+        assert_eq!(stats.swarm_phase_rows, 0.0);
+    }
+
+    #[test]
+    fn stats_render_ms_is_zero_when_the_clock_does_not_advance() {
+        let mut view = RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 2,
+            render_clock: None,
+        };
+        let services = RecordingServices::new(750.0);
+        let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut |_, _| None,
+                },
+            )
+            .expect("the boot frame renders");
+        let stats = runtime.stats(&view);
+        assert_eq!(stats.render_ms, 0.0);
+        assert_eq!(stats.draw_runs, 2.0);
     }
 }

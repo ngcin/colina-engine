@@ -433,6 +433,12 @@ impl Renderer {
         self.cull.len() as u32
     }
 
+    /// Sprite texture draw runs `(texture slot, first instance)` of the last
+    /// drawn frame. Zero before the first frame and for an empty frame.
+    pub fn draw_runs(&self) -> u32 {
+        self.runs.len() as u32
+    }
+
     /// Upload RGBA8 sRGB pixels into a texture slot. Slot 0 is the built-in
     /// white texture and cannot be replaced. A bad size or a short buffer is
     /// an error that leaves the previous texture in place.
@@ -873,8 +879,11 @@ impl Renderer {
             }
         } else {
             // An empty frame draws nothing: drop the previous frame's visible
-            // rows so `visible_sprites` reports zero, not stale data.
+            // rows and runs so `visible_sprites` and `draw_runs` report zero,
+            // not stale data.
             self.cull.clear();
+            self.runs.clear();
+            self.text_runs.clear();
         }
 
         // UI quads are packed into their own instance buffer: their rects are

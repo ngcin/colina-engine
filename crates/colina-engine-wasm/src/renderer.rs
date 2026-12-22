@@ -208,6 +208,11 @@ impl CanvasRenderer {
         self.renderer.visible_sprites()
     }
 
+    /// Sprite texture draw runs submitted by the last drawn frame.
+    pub fn draw_runs(&self) -> u32 {
+        self.renderer.draw_runs()
+    }
+
     /// Upload RGBA8 sRGB pixels into a texture slot; the asset loader calls
     /// this once per finished bake. Every rule (slot bounds, size, row stride)
     /// stays in the shared renderer.
@@ -328,6 +333,10 @@ impl View for CanvasRenderer {
 
     fn visible_sprites(&self) -> u32 {
         CanvasRenderer::visible_sprites(self)
+    }
+
+    fn draw_runs(&self) -> u32 {
+        CanvasRenderer::draw_runs(self)
     }
 
     fn gpu_counts(&self) -> GpuCounts {

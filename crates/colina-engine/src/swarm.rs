@@ -819,6 +819,22 @@ pub struct SwarmMeters {
     pub dropped: u64,
 }
 
+/// Swarm rebuild work meters for the host's statistics page.
+///
+/// `rebuilds` and `phase_rows` accumulate since the last
+/// [`EngineWorld::take_swarm_work_meters`]; `rows` is the latest rebuild's row
+/// count and survives a take. Display data only: never part of the state
+/// digest, a save or a play snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwarmWorkMeters {
+    /// `rebuild_tick` calls since the last take.
+    pub rebuilds: u64,
+    /// Row count of the latest rebuild.
+    pub rows: u32,
+    /// Rows processed by `run_phase` since the last take.
+    pub phase_rows: u64,
+}
+
 /// Per-team live member counts of the latest tick.
 ///
 /// Display data for the script `engine.swarm.stats()` reading: updated beside
@@ -1378,6 +1394,12 @@ pub struct SwarmScratch {
     teams: Vec<(u8, TeamSum)>,
     /// Per-team bounding boxes paired with `teams` during grid building.
     team_boxes: Vec<TeamBox>,
+    /// `rebuild_tick` calls since the last work-meter take (display only).
+    work_rebuilds: u64,
+    /// Row count of the latest rebuild (display only; survives a take).
+    work_rows: u32,
+    /// Rows processed by `run_phase` since the last work-meter take (display only).
+    work_phase_rows: u64,
 }
 
 impl SwarmScratch {
@@ -1808,9 +1830,12 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
         row_positions,
         teams,
         team_boxes,
+        work_rebuilds,
+        work_rows,
         ..
     } = scratch;
 
+    *work_rebuilds = (*work_rebuilds).saturating_add(1);
     collect_profiles(world, profiles);
 
     // Build this tick's live usable rows in canonical order. A member enters
@@ -1872,6 +1897,7 @@ fn rebuild_tick(world: &mut World, scratch: &mut SwarmScratch) -> TickSnapshot {
         serial_counts,
         row_buffer,
     );
+    *work_rows = u32::try_from(rows.len()).unwrap_or(u32::MAX);
 
     // Grids: small ticks skip the spatial grids and only accumulate the team
     // sums; larger ticks build flat chase grids plus the coarse separation
@@ -1945,6 +1971,7 @@ fn run_phase(
         chase_coords,
         separation_coords,
         teams,
+        work_phase_rows,
         ..
     } = scratch;
     let use_flat = snapshot.use_flat;
@@ -1963,6 +1990,7 @@ fn run_phase(
         if rows[i].serial % u64::from(BEAT_TICKS) != u64::from(phase) {
             continue;
         }
+        *work_phase_rows = (*work_phase_rows).saturating_add(1);
         let status = if rows[i].statuses > 0 {
             expire_status(world, &mut rows[i], tick)
         } else {
@@ -3505,6 +3533,24 @@ impl EngineWorld {
                 taken
             }
             None => SwarmMeters::default(),
+        }
+    }
+
+    /// Take the swarm rebuild work meters, resetting `rebuilds` and
+    /// `phase_rows`; `rows` keeps the latest rebuild's row count.
+    pub fn take_swarm_work_meters(&mut self) -> SwarmWorkMeters {
+        match self.world_mut().get_resource_mut::<SwarmScratch>() {
+            Some(mut scratch) => {
+                let taken = SwarmWorkMeters {
+                    rebuilds: scratch.work_rebuilds,
+                    rows: scratch.work_rows,
+                    phase_rows: scratch.work_phase_rows,
+                };
+                scratch.work_rebuilds = 0;
+                scratch.work_phase_rows = 0;
+                taken
+            }
+            None => SwarmWorkMeters::default(),
         }
     }
 }
@@ -6662,6 +6708,67 @@ mod tests {
                 unresolved: 2,
                 candidate_tests: 0,
                 dropped: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn take_swarm_work_meters_counts_rebuilds_rows_and_phase_rows() {
+        let mut world = EngineWorld::with_seed(3);
+        let profile = SwarmProfile {
+            speed: 0.0,
+            damage: 0.0,
+            reach: 0.0,
+            separation: 0.0,
+            ..SwarmProfile::DEFAULT
+        };
+        world.world_mut().spawn((OrderSerial(1), profile));
+        for (serial, team, x) in [(10u64, 0u8, 0.0f32), (11, 1, 10.0)] {
+            let local = LocalTransform::from_translation(Vec2::new(x, 0.0));
+            world.world_mut().spawn((
+                local,
+                GlobalTransform::from_local(local),
+                OrderSerial(serial),
+                Team(team),
+                SwarmMember {
+                    profile: 1,
+                    hp: 10.0,
+                    cooldown: 0,
+                },
+            ));
+        }
+        assert_eq!(world.take_swarm_work_meters(), SwarmWorkMeters::default());
+
+        // Tick 1 is phase 1: two rows rebuild, neither serial matches phase 1.
+        world.tick(1.0 / 60.0);
+        assert_eq!(
+            world.take_swarm_work_meters(),
+            SwarmWorkMeters {
+                rebuilds: 1,
+                rows: 2,
+                phase_rows: 0,
+            }
+        );
+        assert_eq!(
+            world.take_swarm_work_meters(),
+            SwarmWorkMeters {
+                rebuilds: 0,
+                rows: 2,
+                phase_rows: 0,
+            },
+            "the latest row count survives a take"
+        );
+
+        // Ticks 2..=4 rebuild each tick; tick 4 (phase 4) processes serial 10.
+        for _ in 0..3 {
+            world.tick(1.0 / 60.0);
+        }
+        assert_eq!(
+            world.take_swarm_work_meters(),
+            SwarmWorkMeters {
+                rebuilds: 3,
+                rows: 2,
+                phase_rows: 1,
             }
         );
     }

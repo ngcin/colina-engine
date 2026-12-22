@@ -137,6 +137,21 @@ pub enum Refresh {
     Structural(u64),
 }
 
+/// Column-store work meters for the host's statistics page.
+///
+/// `sorts` and `structural` accumulate since the last [`SpriteSoa::take_meters`];
+/// `rows` is the latest row count and survives a take. Display data only:
+/// never part of the state digest, a save or a play snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpriteMeters {
+    /// Latest row count of the column store.
+    pub rows: u32,
+    /// `sort_render_index` calls since the last take.
+    pub sorts: u64,
+    /// Structural refreshes since the last take.
+    pub structural: u64,
+}
+
 impl Refresh {
     pub fn generation(&self) -> u64 {
         match self {
@@ -233,6 +248,10 @@ pub struct SpriteSoa {
     lent: bool,
     /// Structural change not yet applied (waiting for the borrower's `rebuild`).
     rebuild_pending: bool,
+    /// `sort_render_index` calls since the last meter take (display only).
+    sorts: u64,
+    /// Structural refreshes since the last meter take (display only).
+    structural: u64,
 }
 
 impl SpriteSoa {
@@ -297,6 +316,7 @@ impl SpriteSoa {
             self.last_rev = rev;
             self.generation += 1;
             self.rebuild_pending = self.lent;
+            self.structural = self.structural.saturating_add(1);
         }
         if self.lent {
             if !self.rebuild_pending {
@@ -722,6 +742,7 @@ impl SpriteSoa {
     /// `render_index`, in draw order. Keys come from `RenderKey::for_row`; the
     /// stable sort keeps rows with equal keys in row order.
     fn sort_render_index(&mut self, mask: u32) {
+        self.sorts = self.sorts.saturating_add(1);
         let len = self.len();
         let mut visible: Vec<(u32, RenderKey)> = Vec::with_capacity(len);
         for row in 0..len {
@@ -821,6 +842,19 @@ impl SpriteSoa {
         self.y = y;
         self.lent = false;
         self.rebuild_pending = false;
+    }
+
+    /// Take the column-store work meters, resetting `sorts` and `structural`;
+    /// `rows` keeps the latest row count.
+    pub fn take_meters(&mut self) -> SpriteMeters {
+        let meters = SpriteMeters {
+            rows: u32::try_from(self.len()).unwrap_or(u32::MAX),
+            sorts: self.sorts,
+            structural: self.structural,
+        };
+        self.sorts = 0;
+        self.structural = 0;
+        meters
     }
 
     /// Visible rows in draw order (`Vec<u32>` of SoA row numbers); an empty
@@ -1305,5 +1339,50 @@ mod tests {
             assert!(snapshot_row(&fast, entities[index]).is_none());
             assert!(snapshot_row(&fast, order[index]).is_none());
         }
+    }
+
+    #[test]
+    fn sprite_meters_count_rows_sorts_and_structural_refreshes() {
+        let mut world = EngineWorld::new();
+        let _ = world.spawn_monster(0.0, 0.0);
+        let _ = world.spawn_monster(10.0, 0.0);
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        assert_eq!(
+            world.sprites_mut().take_meters(),
+            SpriteMeters {
+                rows: 2,
+                sorts: 1,
+                structural: 1,
+            }
+        );
+        assert_eq!(
+            world.sprites_mut().take_meters(),
+            SpriteMeters {
+                rows: 2,
+                sorts: 0,
+                structural: 0,
+            },
+            "the take resets counters and keeps the latest row count"
+        );
+        let _ = world.tick(1.0 / 60.0);
+        assert_eq!(
+            world.sprites_mut().take_meters(),
+            SpriteMeters {
+                rows: 2,
+                sorts: 1,
+                structural: 0,
+            },
+            "a steady tick sorts once without a structural refresh"
+        );
+        let _ = world.spawn_monster(20.0, 0.0);
+        assert!(matches!(world.refresh_sprites(), Refresh::Structural(_)));
+        assert_eq!(
+            world.sprites_mut().take_meters(),
+            SpriteMeters {
+                rows: 3,
+                sorts: 1,
+                structural: 1,
+            }
+        );
     }
 }
