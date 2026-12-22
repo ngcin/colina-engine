@@ -80,3 +80,49 @@ jobs:
           bash tools/redline_sort_key.sh
           bash tools/redline_sim_order.sh
           bash tools/redline_public_surface.sh
+
+  # Universal native runner for the desktop bundle. Default features, so the
+  # artifact is silent (the audio feature needs platform headers that are not
+  # worth provisioning here). The runner is Apple Silicon: it runs the arm64
+  # slice's package check, the x86_64 slice is only built. Signing stays local.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: build both slices
+        run: |
+          cargo build --release -p colina-runtime --target x86_64-apple-darwin
+          cargo build --release -p colina-runtime --target aarch64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/colina \
+            target/x86_64-apple-darwin/release/colina \
+            target/aarch64-apple-darwin/release/colina
+          lipo -info dist/colina
+      - name: check a minimal package
+        run: |
+          # The same fixture the runner's unit tests assemble: the boot scene,
+          # boot script and placeholder font under a desktop manifest.
+          mkdir -p /tmp/min-package
+          cp assets/scenes/boot.scene /tmp/min-package/scene.scene
+          cp assets/scripts/boot.js /tmp/min-package/boot.js
+          cp assets/fonts/colina-placeholder.ttf /tmp/min-package/font.ttf
+          cat > /tmp/min-package/build.cln <<'EOF'
+          {
+            "format": "colina",
+            "kind": "desktop",
+            "version": 1,
+            "project": {"name": "ci-check"},
+            "entryScene": {"file": "scene.scene"},
+            "script": {"file": "boot.js"},
+            "font": {"file": "font.ttf"}
+          }
+          EOF
+          dist/colina check /tmp/min-package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colina-macos-universal
+          path: dist/colina
