@@ -5,8 +5,9 @@
 #
 #   l0        fmt --check, clippy -D warnings on every target, the wasm32
 #             clippy for the host crate (its host and renderer modules exist
-#             only on that target), and the clippy of colina-audio's kira
-#             feature (its native sink exists only behind that feature)
+#             only on that target), and the clippy of colina-audio's and
+#             colina-runtime's kira features (their native audio paths exist
+#             only behind that feature)
 #   tests     cargo test --workspace, then colina-audio's kira feature
 #   redlines  every tools/redline_*.sh
 #   golden    tools/det-check.sh + tools/save-check.sh (native against the
@@ -30,6 +31,8 @@ group_l0() {
   cargo clippy --workspace --all-targets -- -D warnings || return 1
   # colina-audio's native output sink is a non-default feature.
   cargo clippy -p colina-audio --features kira --all-targets -- -D warnings || return 1
+  # The runner's kira branch compiles only with that feature on.
+  cargo clippy -p colina-runtime --features kira --all-targets -- -D warnings || return 1
   # host.rs and renderer.rs exist only on wasm32: a native lint never sees them.
   cargo clippy -p colina-engine-wasm --target wasm32-unknown-unknown -- -D warnings || return 1
 }

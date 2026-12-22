@@ -9,6 +9,12 @@ publish.workspace = true
 name = "colina"
 path = "src/main.rs"
 
+[features]
+default = []
+# Native audio output through colina-audio's kira sink. Non-default so Linux
+# hosts without alsa headers still compile the workspace.
+kira = ["colina-audio/kira"]
+
 [dependencies]
 colina-engine = { path = "../colina-engine" }
 colina-binding = { path = "../colina-binding" }

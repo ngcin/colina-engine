@@ -24,6 +24,7 @@ Run a built package in a 1280x720 window.
   --ticks N                         stop at tick N instead of --frames and report state_hash
   --out <file>                      write the per-frame samples and timing as JSON
   Escape                            closes the window
+  COLINA_AUDIO=off                  use the silent sink instead of the audio device
 
 Exit codes: 0 normal exit, 1 boot failed, 2 usage, 3 probe measured no frames.";
 

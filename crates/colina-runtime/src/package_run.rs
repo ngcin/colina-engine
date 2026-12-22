@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use colina_audio::SilentSink;
+#[cfg(feature = "kira")]
+use colina_audio::KiraSink;
+use colina_audio::{AudioSink, SilentSink};
 use colina_binding::app::{PrefWrite, SaveRequest, SaveSlotInfo};
 use colina_engine::{AssetGuid, EngineWorld, OverlayQuad};
 use colina_host::{parse_manifest, BuildManifest, FrameHooks, Runtime, View};
@@ -114,6 +116,23 @@ fn read_package_text(package_dir: &Path, file: &str) -> Result<String, String> {
 
 fn parse_guid(text: &str) -> Result<AssetGuid, String> {
     AssetGuid::parse(text).map_err(|error| format!("invalid asset GUID {text:?}: {error}"))
+}
+
+/// Pick the audio sink for this run: the silent sink when COLINA_AUDIO=off or
+/// when no output device is available, the kira sink otherwise in kira builds.
+fn audio_sink() -> Box<dyn AudioSink> {
+    if std::env::var("COLINA_AUDIO").ok().as_deref() == Some("off") {
+        eprintln!("audio: disabled by COLINA_AUDIO=off, using the silent sink");
+        return Box::new(SilentSink::new());
+    }
+    #[cfg(feature = "kira")]
+    match KiraSink::new() {
+        Ok(sink) => return Box::new(sink),
+        Err(reason) => {
+            eprintln!("audio: no output device, using the silent sink: {reason}");
+        }
+    }
+    Box::new(SilentSink::new())
 }
 
 /// One JSON report's `errors` array, one line each; a body that is not JSON
@@ -510,6 +529,9 @@ impl PackageApp {
     /// Common ending for probe completion or window close: print the timing
     /// line, write the JSON output when asked, and settle the exit code.
     fn finish(&mut self) -> u8 {
+        if let Some(runtime) = self.runtime.as_ref() {
+            eprintln!("audio: {}", runtime.audio_report());
+        }
         if let Some(probe) = self.probe.take() {
             if self.runtime.is_some() {
                 let wants_hash = probe.options().ticks.is_some();
@@ -580,10 +602,7 @@ impl ApplicationHandler for PackageApp {
                 return;
             }
         };
-        let mut runtime = Runtime::new(
-            Box::new(HostServices { start: self.start }),
-            Box::new(SilentSink::new()),
-        );
+        let mut runtime = Runtime::new(Box::new(HostServices { start: self.start }), audio_sink());
         runtime.set_ui_scale(window.scale_factor().min(MAX_SCALE_FACTOR));
         if let Err(error) = self.boot_steps(&mut runtime, &mut surface) {
             self.fail(event_loop, error);
