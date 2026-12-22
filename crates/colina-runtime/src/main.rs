@@ -1,9 +1,11 @@
 //! Native package runner: argument parsing, usage text and exit codes.
 
+mod audio_gate;
 mod input;
 mod package_run;
 mod probe;
 mod surface;
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

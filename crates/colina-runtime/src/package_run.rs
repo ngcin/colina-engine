@@ -18,15 +18,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::audio_gate::{GateHandle, GatedSink};
 use crate::input;
 use crate::probe::{Probe, ProbeOptions};
 use crate::surface::{HostServices, Surface};
+use crate::window::{capped_scale, safe_scale, surface_size};
 
 /// Logical window size.
 const WINDOW_W: f64 = 1280.0;
 const WINDOW_H: f64 = 720.0;
-/// The device pixel ratio cap for the panel layer.
-const MAX_SCALE_FACTOR: f64 = 2.0;
 /// A frame gap longer than this is a host suspend, not a slow frame.
 const SUSPEND_GAP_SECONDS: f64 = 1.0;
 /// The longest fixed step a frame hands the simulation.
@@ -227,6 +227,9 @@ pub fn run(package_dir: PathBuf, repl: Vec<String>, probe_options: Option<ProbeO
         modifiers: ModifiersState::empty(),
         ui_pressed: false,
         last_pointer: None,
+        occluded: false,
+        audio_gate: None,
+        scale: 1.0,
     };
     match event_loop.run_app(&mut app) {
         Ok(()) => app.finish(),
@@ -258,6 +261,14 @@ struct PackageApp {
     /// Last cursor position in physical surface pixels; button and wheel
     /// events carry no position of their own.
     last_pointer: Option<(f64, f64)>,
+    /// The window is completely hidden: no frames are taken until it is
+    /// visible again.
+    occluded: bool,
+    /// The runner's handle to the audio gate wrapping the runtime's sink.
+    audio_gate: Option<GateHandle>,
+    /// The window's scale factor as last seen; the logical size is measured
+    /// with it when the platform reports a new one.
+    scale: f64,
 }
 
 impl PackageApp {
@@ -436,12 +447,7 @@ impl PackageApp {
 
     /// The window's current scale factor, or 1 when there is no usable one.
     fn pointer_scale(&self) -> f64 {
-        let scale = self.window.map_or(1.0, |window| window.scale_factor());
-        if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        }
+        safe_scale(self.window.map_or(1.0, |window| window.scale_factor()))
     }
 
     /// Mirror a physical surface point into the script's world pointer: the
@@ -467,6 +473,7 @@ impl PackageApp {
     fn key_event(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
         if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
             if event.state == ElementState::Pressed {
+                self.drain_storage();
                 event_loop.exit();
             }
             return;
@@ -488,57 +495,102 @@ impl PackageApp {
         event_loop.exit();
     }
 
-    /// One redraw: advance and draw, drain script lines, service one save
-    /// request, merge prefs, sample the probe, schedule the next redraw.
-    /// Returns true when the probe finished sampling and the loop should exit.
-    fn redraw(&mut self) -> bool {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return false;
-        };
-        let Some(surface) = self.surface.as_mut() else {
-            return false;
-        };
+    /// Whether a redraw should take a frame: an occluded window waits until
+    /// it is visible again.
+    fn accepts_redraw(&self) -> bool {
+        !self.occluded
+    }
+
+    /// Compute this frame's clamped delta and settle a long suspend gap.
+    fn begin_frame(&mut self) -> f32 {
         let now = Instant::now();
         let gap = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
-        let dt = if gap > SUSPEND_GAP_SECONDS {
-            let _ = runtime.settle_suspended(gap);
+        if gap > SUSPEND_GAP_SECONDS {
+            if let Some(runtime) = self.runtime.as_mut() {
+                let _ = runtime.settle_suspended(gap);
+            }
             if let Some(probe) = self.probe.as_mut() {
                 probe.settle();
             }
             0.0
         } else {
             gap.min(MAX_FRAME_STEP) as f32
-        };
-        let mut overlay = |_: &EngineWorld, _: f32| -> Option<OverlayQuad> { None };
-        let _ = surface.acquire();
-        if let Err(error) = runtime.frame(
-            dt,
-            surface,
-            FrameHooks {
-                follow_script_camera: true,
-                overlay: &mut overlay,
-            },
-        ) {
-            eprintln!("frame failed: {error}");
         }
-        let mut probe_done = false;
-        if self.probe.is_some() {
-            let stats = runtime.stats(&*surface);
-            let dpr = self
-                .window
-                .map_or(1.0, |window| window.scale_factor().min(MAX_SCALE_FACTOR));
-            let size = surface.size();
-            if let Some(probe) = self.probe.as_mut() {
-                probe_done = probe.after_frame(&stats, dpr, size);
+    }
+
+    /// Draw one frame into `view`, drain script lines, service storage,
+    /// sample the probe and schedule the next redraw. Never runs while the
+    /// window is occluded. Returns true when the probe finished sampling.
+    fn redraw_view(&mut self, dt: f32, view: &mut dyn View) -> bool {
+        if !self.accepts_redraw() {
+            return false;
+        }
+        let probe_done = {
+            let Some(runtime) = self.runtime.as_mut() else {
+                return false;
+            };
+            let mut overlay = |_: &EngineWorld, _: f32| -> Option<OverlayQuad> { None };
+            if let Err(error) = runtime.frame(
+                dt,
+                view,
+                FrameHooks {
+                    follow_script_camera: true,
+                    overlay: &mut overlay,
+                },
+            ) {
+                eprintln!("frame failed: {error}");
             }
+            let mut probe_done = false;
+            if self.probe.is_some() {
+                let stats = runtime.stats(&*view);
+                let dpr = self
+                    .window
+                    .map_or(1.0, |window| capped_scale(window.scale_factor()));
+                let size = view.size();
+                if let Some(probe) = self.probe.as_mut() {
+                    probe_done = probe.after_frame(&stats, dpr, size);
+                }
+            }
+            for line in runtime.drain_logs() {
+                eprintln!("{line}");
+            }
+            for line in runtime.drain_warnings() {
+                eprintln!("{line}");
+            }
+            probe_done
+        };
+        self.service_storage();
+        if probe_done {
+            self.exit_code = 0;
+        } else if let Some(window) = self.window {
+            window.request_redraw();
         }
-        for line in runtime.drain_logs() {
-            eprintln!("{line}");
+        probe_done
+    }
+
+    /// One redraw: advance and draw, drain script lines, service one save
+    /// request, merge prefs, sample the probe, schedule the next redraw.
+    /// Returns true when the probe finished sampling and the loop should exit.
+    fn redraw(&mut self) -> bool {
+        if !self.accepts_redraw() || self.runtime.is_none() {
+            return false;
         }
-        for line in runtime.drain_warnings() {
-            eprintln!("{line}");
-        }
+        let Some(mut surface) = self.surface.take() else {
+            return false;
+        };
+        let dt = self.begin_frame();
+        let _ = surface.acquire();
+        let probe_done = self.redraw_view(dt, &mut surface);
+        self.surface = Some(surface);
+        probe_done
+    }
+
+    /// Service one queued save request and merge pending prefs writes.
+    fn service_storage(&mut self) {
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
         for request in runtime.take_save_requests() {
             self.save_queue.push_back(request);
         }
@@ -575,12 +627,21 @@ impl PackageApp {
             self.prefs_write_warned = true;
             eprintln!("prefs write failed: storage unavailable: no project name");
         }
-        if probe_done {
-            self.exit_code = 0;
-        } else if let Some(window) = self.window {
-            window.request_redraw();
+    }
+
+    /// Flush the save and prefs queues completely before the loop exits: each
+    /// `service_storage` call drains the prefs queue, so the loop ends once
+    /// the save queue is empty after a full pass.
+    fn drain_storage(&mut self) {
+        loop {
+            if self.runtime.is_none() {
+                break;
+            }
+            self.service_storage();
+            if self.save_queue.is_empty() {
+                break;
+            }
         }
-        probe_done
     }
 
     /// Common ending for probe completion or window close: print the timing
@@ -604,7 +665,7 @@ impl PackageApp {
                 };
                 let dpr = self
                     .window
-                    .map_or(1.0, |window| window.scale_factor().min(MAX_SCALE_FACTOR));
+                    .map_or(1.0, |window| capped_scale(window.scale_factor()));
                 let size = self
                     .surface
                     .as_ref()
@@ -659,8 +720,17 @@ impl ApplicationHandler for PackageApp {
                 return;
             }
         };
-        let mut runtime = Runtime::new(Box::new(HostServices { start: self.start }), audio_sink());
-        runtime.set_ui_scale(window.scale_factor().min(MAX_SCALE_FACTOR));
+        let scale = safe_scale(window.scale_factor());
+        self.scale = scale;
+        let logical = window.inner_size().to_logical::<f64>(scale);
+        let (width, height) = surface_size((logical.width, logical.height), scale);
+        surface.resize(width, height);
+        let gate = GateHandle::new(GatedSink::new(audio_sink()));
+        let mut runtime = Runtime::new(
+            Box::new(HostServices { start: self.start }),
+            Box::new(gate.clone()),
+        );
+        runtime.set_ui_scale(capped_scale(scale));
         if let Err(error) = self.boot_steps(&mut runtime, &mut surface) {
             self.fail(event_loop, error);
             return;
@@ -673,6 +743,7 @@ impl ApplicationHandler for PackageApp {
         self.window = Some(window);
         self.surface = Some(surface);
         self.runtime = Some(runtime);
+        self.audio_gate = Some(gate);
         self.last_frame = Instant::now();
         window.request_redraw();
     }
@@ -684,7 +755,10 @@ impl ApplicationHandler for PackageApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.drain_storage();
+                event_loop.exit();
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
@@ -764,16 +838,53 @@ impl ApplicationHandler for PackageApp {
                 }
             }
             WindowEvent::Resized(size) => {
+                let scale = self.pointer_scale();
+                let logical = size.to_logical::<f64>(scale);
+                let (width, height) = surface_size((logical.width, logical.height), scale);
                 if let Some(surface) = self.surface.as_mut() {
-                    surface.resize(size.width.max(1), size.height.max(1));
+                    surface.resize(width, height);
                 }
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                let new_scale = safe_scale(scale_factor);
+                // The logical size is measured with the scale the window had
+                // until now; the platform may have kept either size.
+                if let Some(window) = self.window {
+                    let logical = window.inner_size().to_logical::<f64>(self.scale);
+                    let requested = logical.to_physical::<u32>(new_scale);
+                    let _ = inner_size_writer.request_inner_size(requested);
+                    let (width, height) = surface_size((logical.width, logical.height), new_scale);
+                    if let Some(surface) = self.surface.as_mut() {
+                        surface.resize(width, height);
+                    }
+                }
                 if let Some(runtime) = self.runtime.as_mut() {
-                    runtime.set_ui_scale(scale_factor.min(MAX_SCALE_FACTOR));
+                    runtime.set_ui_scale(capped_scale(new_scale));
+                }
+                self.scale = new_scale;
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if occluded {
+                    if let Some(gate) = &self.audio_gate {
+                        gate.close();
+                    }
+                } else {
+                    if let Some(gate) = &self.audio_gate {
+                        gate.open();
+                    }
+                    if let Some(window) = self.window {
+                        window.request_redraw();
+                    }
                 }
             }
-            WindowEvent::RedrawRequested if self.redraw() => event_loop.exit(),
+            WindowEvent::RedrawRequested if self.redraw() => {
+                self.drain_storage();
+                event_loop.exit();
+            }
             _ => {}
         }
     }
@@ -781,8 +892,132 @@ impl ApplicationHandler for PackageApp {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use colina_asset::TextureFilterSetting;
+    use colina_engine::{
+        Camera2d, Fit, GpuCounts, ParticleCols, ScaleCols, SpriteCols, TextCols, UiCols,
+    };
+    use colina_host::Services;
+
     use super::*;
     use colina_binding::app::PrefValue;
+
+    struct TestServices;
+
+    impl Services for TestServices {
+        fn now_ms(&self) -> f64 {
+            0.0
+        }
+
+        fn sim_clock(&self) -> Box<dyn FnMut() -> f64> {
+            Box::new(|| 0.0)
+        }
+
+        fn error(&self, _line: &str) {}
+    }
+
+    struct RecordingView {
+        renders: Rc<RefCell<u32>>,
+    }
+
+    impl View for RecordingView {
+        fn size(&self) -> (u32, u32) {
+            (1280, 720)
+        }
+
+        fn visible_sprites(&self) -> u32 {
+            0
+        }
+
+        fn gpu_counts(&self) -> GpuCounts {
+            GpuCounts::default()
+        }
+
+        fn upload_texture(
+            &mut self,
+            _slot: u32,
+            _width: u32,
+            _height: u32,
+            _rgba: &[u8],
+            _filter: TextureFilterSetting,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn release_texture(&mut self, _slot: u32) {}
+
+        fn upload_text_atlas(
+            &mut self,
+            _page: u32,
+            _width: u32,
+            _height: u32,
+            _rgba: &[u8],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_camera(&mut self, _camera: Camera2d, _fit: Fit) {}
+
+        fn render(
+            &mut self,
+            _cols: SpriteCols<'_>,
+            _overlay: Option<OverlayQuad>,
+            _particles: Option<ParticleCols<'_>>,
+            _text: Option<TextCols<'_>>,
+            _ui: Option<UiCols<'_>>,
+            _scale: Option<ScaleCols<'_>>,
+        ) -> Result<(), String> {
+            *self.renders.borrow_mut() += 1;
+            Ok(())
+        }
+    }
+
+    fn test_manifest() -> BuildManifest {
+        let text = r#"{
+            "format": "colina",
+            "kind": "desktop",
+            "version": 1,
+            "project": {"name": "test"},
+            "entryScene": {"file": "scene.scene"},
+            "script": {"file": "script.js"},
+            "font": {"file": "font.ttf"}
+        }"#;
+        parse_manifest(text)
+            .expect("manifest parses")
+            .manifest
+            .expect("manifest validates")
+    }
+
+    fn test_app() -> PackageApp {
+        PackageApp {
+            package_dir: PathBuf::from("."),
+            manifest: test_manifest(),
+            repl: Vec::new(),
+            storage: MemoryStorage::new(),
+            saves_enabled: true,
+            start: Instant::now(),
+            window: None,
+            surface: None,
+            runtime: Some(Runtime::new(
+                Box::new(TestServices),
+                Box::new(SilentSink::new()),
+            )),
+            probe: None,
+            last_frame: Instant::now(),
+            save_queue: VecDeque::new(),
+            prefs_write_warned: false,
+            exit_code: 0,
+            started: false,
+            modifiers: ModifiersState::empty(),
+            ui_pressed: false,
+            last_pointer: None,
+            occluded: false,
+            audio_gate: None,
+            scale: 1.0,
+        }
+    }
 
     fn pref(key: &str, value: PrefValue) -> PrefWrite {
         PrefWrite {
@@ -868,5 +1103,40 @@ mod tests {
             .find(|row| row.key == "music")
             .expect("music row");
         assert_eq!(music.value, PrefValue::Bool(true));
+    }
+
+    #[test]
+    fn service_storage_processes_one_request_per_call_and_drain_flushes_the_rest() {
+        let mut app = test_app();
+        for slot in 1..=3 {
+            app.save_queue.push_back(SaveRequest::Store {
+                slot,
+                label: format!("slot {slot}"),
+                bytes: vec![slot as u8],
+            });
+        }
+        app.service_storage();
+        assert_eq!(app.storage.list().len(), 1, "one save request per frame");
+        app.drain_storage();
+        let slots: Vec<u32> = app.storage.list().iter().map(|row| row.slot).collect();
+        assert_eq!(slots, vec![1, 2, 3]);
+        assert_eq!(app.storage.read(3).expect("slot 3"), vec![3]);
+        assert!(app.save_queue.is_empty());
+    }
+
+    #[test]
+    fn an_occluded_app_takes_no_frames_until_visible() {
+        let mut app = test_app();
+        let renders = Rc::new(RefCell::new(0u32));
+        let mut view = RecordingView {
+            renders: Rc::clone(&renders),
+        };
+        app.occluded = true;
+        assert!(!app.redraw_view(1.0 / 60.0, &mut view));
+        assert_eq!(*renders.borrow(), 0, "an occluded window takes no frame");
+
+        app.occluded = false;
+        assert!(!app.redraw_view(1.0 / 60.0, &mut view));
+        assert_eq!(*renders.borrow(), 1, "a visible window draws one frame");
     }
 }
