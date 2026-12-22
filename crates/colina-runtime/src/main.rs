@@ -1,6 +1,7 @@
 //! Native package runner: argument parsing, usage text and exit codes.
 
 mod audio_gate;
+mod check;
 mod input;
 mod package_run;
 mod probe;
@@ -15,8 +16,9 @@ use crate::probe::ProbeOptions;
 
 const USAGE: &str = "\
 usage: colina run <package directory or build.cln> [--repl <file or script>]... [--user-dir <dir>] [--probe [--frames N] [--min-live N] [--ticks N] [--out <file>]]
+       colina check <package directory or build.cln>
 
-Run a built package in a 1280x720 window.
+Run a built package in a 1280x720 window, or check it without one.
   <package directory or build.cln>  package directory; a file path names its directory,
                                     and the manifest is always build.cln in that directory
   --repl <file or script>           evaluate a script file, or one script line, after the
@@ -32,7 +34,13 @@ Run a built package in a 1280x720 window.
   Escape                            closes the window
   COLINA_AUDIO=off                  use the silent sink instead of the audio device
 
-Exit codes: 0 normal exit, 1 boot failed, 2 usage, 3 probe measured no frames.";
+A bare launch inside a desktop bundle runs the package bundled with it; a bare
+launch elsewhere prints this usage.
+colina check verifies the manifest, font, asset index, textures, packs, clips,
+audio, entry scene and script without opening a window: it prints each problem
+on its own line and exits 1, or `check ok: <n> files` and exits 0.
+
+Exit codes: 0 normal exit, 1 boot failed or check failed, 2 usage, 3 probe measured no frames.";
 
 #[derive(Debug, PartialEq, Eq)]
 struct RunArgs {
@@ -66,17 +74,7 @@ fn parse_args(
     if package_arg.starts_with("--") {
         return Err(ArgError::Usage);
     }
-    let package_path = Path::new(package_arg);
-    let package_dir = if is_dir(package_path) {
-        package_path.to_path_buf()
-    } else if is_file(package_path) {
-        match package_path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        }
-    } else {
-        package_path.to_path_buf()
-    };
+    let package_dir = package_dir_of(Path::new(package_arg), is_dir, is_file);
     let mut repl = Vec::new();
     let mut user_dir = None;
     let mut probe_seen = false;
@@ -163,28 +161,123 @@ fn parse_unsigned(value: &str) -> Result<u64, ArgError> {
     value.parse::<u64>().map_err(|_| ArgError::Usage)
 }
 
+/// Resolve a package argument to its directory: a directory is itself, a file
+/// names its parent, and anything else is taken as a directory path.
+fn package_dir_of(
+    package_path: &Path,
+    is_dir: &dyn Fn(&Path) -> bool,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    if is_dir(package_path) {
+        package_path.to_path_buf()
+    } else if is_file(package_path) {
+        match package_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    } else {
+        package_path.to_path_buf()
+    }
+}
+
+/// Parse a `check` command line: exactly one package path.
+fn parse_check_args(
+    args: &[String],
+    is_dir: &dyn Fn(&Path) -> bool,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, ArgError> {
+    let mut iter = args.iter();
+    if iter.next().map(String::as_str) != Some("check") {
+        return Err(ArgError::Usage);
+    }
+    let Some(package_arg) = iter.next() else {
+        return Err(ArgError::Usage);
+    };
+    if package_arg.starts_with("--") || iter.next().is_some() {
+        return Err(ArgError::Usage);
+    }
+    Ok(package_dir_of(Path::new(package_arg), is_dir, is_file))
+}
+
+/// What a launch does before argument parsing.
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    /// A bare launch from a bundle's `Contents/MacOS`: run the embedded
+    /// package under `Contents/Resources/app`.
+    Bundle(PathBuf),
+    /// A command line with arguments: run or check as usual.
+    CommandLine,
+    /// A bare launch outside a bundle: print usage.
+    Usage,
+}
+
+/// Decide a launch from the executable path and arguments. No arguments —
+/// Finder's `-psn…` arguments count as none — runs the package bundled at
+/// `<exe>/../Resources/app` when the executable sits in `Contents/MacOS` and
+/// `build.cln` is there; every other bare launch prints usage.
+fn launch(exe: Option<&Path>, args: &[String], build_cln_exists: &dyn Fn(&Path) -> bool) -> Launch {
+    if args.iter().any(|arg| !arg.starts_with("-psn")) {
+        return Launch::CommandLine;
+    }
+    let Some(exe) = exe else {
+        return Launch::Usage;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return Launch::Usage;
+    };
+    if !exe_dir.ends_with(Path::new("Contents/MacOS")) {
+        return Launch::Usage;
+    }
+    let Some(contents) = exe_dir.parent() else {
+        return Launch::Usage;
+    };
+    let app_dir = contents.join("Resources").join("app");
+    if build_cln_exists(&app_dir.join("build.cln")) {
+        Launch::Bundle(app_dir)
+    } else {
+        Launch::Usage
+    }
+}
+
+fn usage_exit() -> ExitCode {
+    println!("{USAGE}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let parsed = parse_args(
-        &args,
-        &|path: &Path| path.is_dir(),
-        &|path: &Path| path.is_file(),
-        &|path: &Path| std::fs::read_to_string(path).map_err(|error| error.to_string()),
-    );
-    match parsed {
-        Ok(run) => ExitCode::from(package_run::run(
-            run.package_dir,
-            run.repl,
-            run.probe,
-            run.user_dir,
-        )),
-        Err(ArgError::Usage) => {
-            println!("{USAGE}");
-            ExitCode::from(2)
+    let exe = std::env::current_exe().ok();
+    let is_dir = |path: &Path| path.is_dir();
+    let is_file = |path: &Path| path.is_file();
+    match launch(exe.as_deref(), &args, &|path: &Path| path.is_file()) {
+        Launch::Bundle(package_dir) => {
+            ExitCode::from(package_run::run(package_dir, Vec::new(), None, None, false))
         }
-        Err(ArgError::Read(detail)) => {
-            eprintln!("boot failed: {detail}");
-            ExitCode::from(1)
+        Launch::Usage => usage_exit(),
+        Launch::CommandLine => {
+            if args.first().map(String::as_str) == Some("check") {
+                return match parse_check_args(&args, &is_dir, &is_file) {
+                    Ok(package_dir) => ExitCode::from(check::check(&package_dir)),
+                    Err(_) => usage_exit(),
+                };
+            }
+            let parsed = parse_args(&args, &is_dir, &is_file, &|path: &Path| {
+                std::fs::read_to_string(path).map_err(|error| error.to_string())
+            });
+            match parsed {
+                Ok(run) => ExitCode::from(package_run::run(
+                    run.package_dir,
+                    run.repl,
+                    run.probe,
+                    run.user_dir,
+                    true,
+                )),
+                Err(ArgError::Usage) => usage_exit(),
+                Err(ArgError::Read(detail)) => {
+                    eprintln!("boot failed: {detail}");
+                    ExitCode::from(1)
+                }
+            }
         }
     }
 }
@@ -465,5 +558,79 @@ mod tests {
         )
         .expect("a directory argument is valid");
         assert_eq!(parsed.package_dir, PathBuf::from("packages/demo"));
+    }
+
+    #[test]
+    fn check_takes_exactly_one_package_path() {
+        let is_dir = |path: &Path| path == Path::new("packages/demo");
+        let is_file = |path: &Path| path == Path::new("packages/demo/build.cln");
+        assert_eq!(
+            parse_check_args(&strings(&["check", "packages/demo"]), &is_dir, &is_file),
+            Ok(PathBuf::from("packages/demo"))
+        );
+        assert_eq!(
+            parse_check_args(
+                &strings(&["check", "packages/demo/build.cln"]),
+                &is_dir,
+                &is_file
+            ),
+            Ok(PathBuf::from("packages/demo"))
+        );
+        assert_eq!(
+            parse_check_args(&strings(&["check"]), &is_dir, &is_file),
+            Err(ArgError::Usage)
+        );
+        assert_eq!(
+            parse_check_args(
+                &strings(&["check", "packages/demo", "extra"]),
+                &is_dir,
+                &is_file
+            ),
+            Err(ArgError::Usage)
+        );
+        assert_eq!(
+            parse_check_args(&strings(&["check", "--flag"]), &is_dir, &is_file),
+            Err(ArgError::Usage)
+        );
+    }
+
+    #[test]
+    fn a_bare_bundle_launch_runs_the_embedded_package() {
+        let exe = Path::new("/Applications/colina.app/Contents/MacOS/colina");
+        let manifest = Path::new("/Applications/colina.app/Contents/Resources/app/build.cln");
+        let exists = |path: &Path| path == manifest;
+        let bundle = Launch::Bundle(PathBuf::from(
+            "/Applications/colina.app/Contents/Resources/app",
+        ));
+        assert_eq!(launch(Some(exe), &strings(&[]), &exists), bundle);
+        assert_eq!(
+            launch(Some(exe), &strings(&["-psn_0_12345"]), &exists),
+            bundle,
+            "Finder's -psn argument counts as no arguments"
+        );
+        assert_eq!(
+            launch(Some(exe), &strings(&["run"]), &exists),
+            Launch::CommandLine,
+            "arguments always take the command-line path"
+        );
+        assert_eq!(
+            launch(
+                Some(Path::new("/usr/local/bin/colina")),
+                &strings(&[]),
+                &exists
+            ),
+            Launch::Usage,
+            "a bare launch outside a bundle prints usage"
+        );
+        assert_eq!(
+            launch(Some(exe), &strings(&[]), &|_| false),
+            Launch::Usage,
+            "a bundle without build.cln prints usage"
+        );
+        assert_eq!(
+            launch(None, &strings(&[]), &exists),
+            Launch::Usage,
+            "an unknown executable path prints usage"
+        );
     }
 }

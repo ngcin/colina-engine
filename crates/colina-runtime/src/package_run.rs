@@ -74,20 +74,212 @@ fn audio_sink() -> Box<dyn AudioSink> {
 
 /// One JSON report's `errors` array, one line each; a body that is not JSON
 /// gets the fallback line.
-fn report_errors(report: &str, label: &str, failure: &str) {
+fn report_errors(report: &str, label: &str, failure: &str, emit: &mut dyn FnMut(String)) {
     match serde_json::from_str::<Value>(report) {
         Ok(value) => {
             if let Some(errors) = value.get("errors").and_then(Value::as_array) {
                 for line in errors {
                     match line.as_str() {
-                        Some(text) => eprintln!("{label}: {text}"),
-                        None => eprintln!("{label}: {line}"),
+                        Some(text) => emit(format!("{label}: {text}")),
+                        None => emit(format!("{label}: {line}")),
                     }
                 }
             }
         }
-        Err(error) => eprintln!("{failure}: {error}"),
+        Err(error) => emit(format!("{failure}: {error}")),
     }
+}
+
+/// What the non-window boot steps leave behind for the steps after them.
+pub(crate) struct Booted;
+
+/// Steps 1 and 3..9 of the boot sequence over the package files: the
+/// manifest, font, asset index, textures, packs, clips and sets, audio,
+/// entry scene and project script. An `Err` is one fatal boot line; the
+/// non-fatal lines are printed here as they are met.
+pub(crate) fn boot_package(
+    runtime: &mut Runtime,
+    view: &mut dyn View,
+    dir: &Path,
+) -> Result<Booted, String> {
+    boot_package_emit(runtime, view, dir, &mut |line| eprintln!("{line}"))
+}
+
+/// The same steps as [`boot_package`], with the non-fatal lines appended to
+/// `lines` instead of printed, so `check` can report every problem at once.
+pub(crate) fn boot_package_lines(
+    runtime: &mut Runtime,
+    view: &mut dyn View,
+    dir: &Path,
+    lines: &mut Vec<String>,
+) -> Result<Booted, String> {
+    boot_package_emit(runtime, view, dir, &mut |line| lines.push(line))
+}
+
+/// The shared boot steps with a line sink: [`boot_package`] prints each line
+/// as it is met, while [`boot_package_lines`] collects them.
+fn boot_package_emit(
+    runtime: &mut Runtime,
+    view: &mut dyn View,
+    dir: &Path,
+    emit: &mut dyn FnMut(String),
+) -> Result<Booted, String> {
+    // 1. The manifest, read from the package directory.
+    let manifest_path = dir.join("build.cln");
+    let manifest_text = std::fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("manifest read failed: {error}"))?;
+    let check = parse_manifest(&manifest_text)?;
+    if !check.fatal.is_empty() {
+        return Err(check.fatal.join("; "));
+    }
+    let Some(manifest) = check.manifest else {
+        return Err("manifest is missing".to_owned());
+    };
+
+    // 3. The font: labels wait for it, the package does not.
+    match read_package_bytes(dir, &manifest.font.file) {
+        Ok(bytes) => {
+            if let Err(error) = runtime.load_font(&bytes) {
+                emit(format!("font load failed: {error}"));
+            }
+        }
+        Err(error) => emit(format!("font load failed: {error}")),
+    }
+
+    // 4. The asset index.
+    let rows: Vec<Value> = manifest
+        .index
+        .iter()
+        .map(|row| json!({ "path": &row.key, "meta": &row.meta }))
+        .collect();
+    let report = runtime.rebuild_asset_index(&Value::Array(rows).to_string());
+    report_errors(&report, "asset index", "asset index failed", emit);
+
+    // 5. Textures, one file at a time.
+    for row in &manifest.textures {
+        let guid = match parse_guid(&row.guid) {
+            Ok(guid) => guid,
+            Err(error) => {
+                emit(format!("texture {}: {error}", row.key));
+                continue;
+            }
+        };
+        if let Err(error) = runtime.begin_texture_load(guid) {
+            emit(format!("texture {}: {error}", row.key));
+            continue;
+        }
+        let bytes = match read_package_bytes(dir, &row.file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let reason = format!("read failed: {error}");
+                let _ = runtime.fail_texture_load(guid, &reason);
+                emit(format!("texture {}: {reason}", row.key));
+                continue;
+            }
+        };
+        if let Err(error) = runtime.finish_texture_load(guid, &bytes, view) {
+            emit(format!("texture {}: {error}", row.key));
+        }
+    }
+
+    // 5. Packed atlases, one file at a time.
+    for row in &manifest.packs {
+        let guids: Vec<AssetGuid> = match row
+            .guids
+            .iter()
+            .map(|guid| parse_guid(guid))
+            .collect::<Result<Vec<AssetGuid>, String>>()
+        {
+            Ok(guids) => guids,
+            Err(error) => {
+                emit(format!("texture pack {}: {error}", row.file));
+                continue;
+            }
+        };
+        if let Err(error) = runtime.begin_texture_pack_load(guids.clone()) {
+            emit(format!("texture pack {}: {error}", row.file));
+            continue;
+        }
+        let bytes = match read_package_bytes(dir, &row.file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let reason = format!("read failed: {error}");
+                let _ = runtime.fail_texture_pack_load(guids, &reason);
+                emit(format!("texture pack {}: {reason}", row.file));
+                continue;
+            }
+        };
+        if let Err(error) = runtime.finish_texture_pack_load(guids, &bytes, view) {
+            emit(format!("texture pack {}: {error}", row.file));
+        }
+    }
+
+    // 6. Clips and animation sets.
+    let rows: Vec<Value> = manifest
+        .clips
+        .iter()
+        .map(|row| json!({ "path": &row.key, "guid": &row.guid, "text": &row.text }))
+        .collect();
+    let report = runtime.load_clips(&Value::Array(rows).to_string());
+    report_errors(&report, "clips", "clips failed", emit);
+    let rows: Vec<Value> = manifest
+        .sets
+        .iter()
+        .map(|row| json!({ "path": &row.key, "guid": &row.guid, "text": &row.text }))
+        .collect();
+    let report = runtime.load_sets(&Value::Array(rows).to_string());
+    report_errors(&report, "sets", "sets failed", emit);
+
+    // 7. The audio index, then one file per row.
+    let rows: Vec<Value> = manifest
+        .audio
+        .iter()
+        .map(|row| json!({ "guid": &row.guid, "path": &row.key }))
+        .collect();
+    let report = runtime.set_audio_index(&Value::Array(rows).to_string());
+    report_errors(&report, "audio index", "audio index failed", emit);
+    for row in &manifest.audio {
+        let bytes = match read_package_bytes(dir, &row.file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                emit(format!("audio {}: read failed: {error}", row.key));
+                continue;
+            }
+        };
+        if let Err(error) = runtime.load_audio(&row.guid, &bytes) {
+            emit(format!("audio {}: {error}", row.key));
+        }
+    }
+
+    // 8. The entry scene.
+    let text = read_package_text(dir, &manifest.entry_scene.file)
+        .map_err(|error| format!("entry scene read failed: {error}"))?;
+    match runtime.load_scene(&text) {
+        Err(body) => {
+            let error = error_field_or_text(&body);
+            return Err(format!("entry scene rejected: {error}"));
+        }
+        Ok(report) => {
+            let value: Value = serde_json::from_str(&report)
+                .map_err(|error| format!("entry scene failed: {error}"))?;
+            if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+                for line in warnings {
+                    if let Some(text) = line.as_str() {
+                        emit(format!("entry scene: {text}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. The project script.
+    let text = read_package_text(dir, &manifest.script.file)
+        .map_err(|error| format!("script read failed: {error}"))?;
+    runtime
+        .set_script(&text)
+        .map_err(|error| format!("script rejected: {error}"))?;
+
+    Ok(Booted)
 }
 
 /// The `error` field of a JSON failure body, or the whole body when it has no
@@ -105,12 +297,15 @@ fn error_field_or_text(body: &str) -> String {
 }
 
 /// Boot a package from its directory. `user_dir` overrides the platform user
-/// data root. Returns the process exit code.
+/// data root; `escape_closes` keeps Escape closing the window (true for a
+/// command-line run, false inside a desktop bundle where it reaches the
+/// script). Returns the process exit code.
 pub fn run(
     package_dir: PathBuf,
     repl: Vec<String>,
     probe_options: Option<ProbeOptions>,
     user_dir: Option<PathBuf>,
+    escape_closes: bool,
 ) -> u8 {
     let start = Instant::now();
     // 1. Manifest, before any window exists.
@@ -179,6 +374,7 @@ pub fn run(
         occluded: false,
         audio_gate: None,
         scale: 1.0,
+        escape_closes,
     };
     match event_loop.run_app(&mut app) {
         Ok(()) => app.finish(),
@@ -218,158 +414,16 @@ struct PackageApp {
     /// The window's scale factor as last seen; the logical size is measured
     /// with it when the platform reports a new one.
     scale: f64,
+    /// Escape closes the window in a command-line run; a bundle launch
+    /// forwards it to the script and leaves closing to the window button.
+    escape_closes: bool,
 }
 
 impl PackageApp {
     /// Steps 3..12 of the boot sequence, synchronous over the package files.
     /// An `Err` is one fatal boot line; non-fatal lines are printed here.
     fn boot_steps(&mut self, runtime: &mut Runtime, surface: &mut Surface) -> Result<(), String> {
-        // 3. The font: labels wait for it, the package does not.
-        match read_package_bytes(&self.package_dir, &self.manifest.font.file) {
-            Ok(bytes) => {
-                if let Err(error) = runtime.load_font(&bytes) {
-                    eprintln!("font load failed: {error}");
-                }
-            }
-            Err(error) => eprintln!("font load failed: {error}"),
-        }
-
-        // 4. The asset index.
-        let rows: Vec<Value> = self
-            .manifest
-            .index
-            .iter()
-            .map(|row| json!({ "path": &row.key, "meta": &row.meta }))
-            .collect();
-        let report = runtime.rebuild_asset_index(&Value::Array(rows).to_string());
-        report_errors(&report, "asset index", "asset index failed");
-
-        // 5. Textures, one file at a time.
-        for row in &self.manifest.textures {
-            let guid = match parse_guid(&row.guid) {
-                Ok(guid) => guid,
-                Err(error) => {
-                    eprintln!("texture {}: {error}", row.key);
-                    continue;
-                }
-            };
-            if let Err(error) = runtime.begin_texture_load(guid) {
-                eprintln!("texture {}: {error}", row.key);
-                continue;
-            }
-            let bytes = match read_package_bytes(&self.package_dir, &row.file) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let reason = format!("read failed: {error}");
-                    let _ = runtime.fail_texture_load(guid, &reason);
-                    eprintln!("texture {}: {reason}", row.key);
-                    continue;
-                }
-            };
-            if let Err(error) = runtime.finish_texture_load(guid, &bytes, surface) {
-                eprintln!("texture {}: {error}", row.key);
-            }
-        }
-
-        // 5. Packed atlases, one file at a time.
-        for row in &self.manifest.packs {
-            let guids: Vec<AssetGuid> = match row
-                .guids
-                .iter()
-                .map(|guid| parse_guid(guid))
-                .collect::<Result<Vec<AssetGuid>, String>>()
-            {
-                Ok(guids) => guids,
-                Err(error) => {
-                    eprintln!("texture pack {}: {error}", row.file);
-                    continue;
-                }
-            };
-            if let Err(error) = runtime.begin_texture_pack_load(guids.clone()) {
-                eprintln!("texture pack {}: {error}", row.file);
-                continue;
-            }
-            let bytes = match read_package_bytes(&self.package_dir, &row.file) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let reason = format!("read failed: {error}");
-                    let _ = runtime.fail_texture_pack_load(guids, &reason);
-                    eprintln!("texture pack {}: {reason}", row.file);
-                    continue;
-                }
-            };
-            if let Err(error) = runtime.finish_texture_pack_load(guids, &bytes, surface) {
-                eprintln!("texture pack {}: {error}", row.file);
-            }
-        }
-
-        // 6. Clips and animation sets.
-        let rows: Vec<Value> = self
-            .manifest
-            .clips
-            .iter()
-            .map(|row| json!({ "path": &row.key, "guid": &row.guid, "text": &row.text }))
-            .collect();
-        let report = runtime.load_clips(&Value::Array(rows).to_string());
-        report_errors(&report, "clips", "clips failed");
-        let rows: Vec<Value> = self
-            .manifest
-            .sets
-            .iter()
-            .map(|row| json!({ "path": &row.key, "guid": &row.guid, "text": &row.text }))
-            .collect();
-        let report = runtime.load_sets(&Value::Array(rows).to_string());
-        report_errors(&report, "sets", "sets failed");
-
-        // 7. The audio index, then one file per row.
-        let rows: Vec<Value> = self
-            .manifest
-            .audio
-            .iter()
-            .map(|row| json!({ "guid": &row.guid, "path": &row.key }))
-            .collect();
-        let report = runtime.set_audio_index(&Value::Array(rows).to_string());
-        report_errors(&report, "audio index", "audio index failed");
-        for row in &self.manifest.audio {
-            let bytes = match read_package_bytes(&self.package_dir, &row.file) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    eprintln!("audio {}: read failed: {error}", row.key);
-                    continue;
-                }
-            };
-            if let Err(error) = runtime.load_audio(&row.guid, &bytes) {
-                eprintln!("audio {}: {error}", row.key);
-            }
-        }
-
-        // 8. The entry scene.
-        let text = read_package_text(&self.package_dir, &self.manifest.entry_scene.file)
-            .map_err(|error| format!("entry scene read failed: {error}"))?;
-        match runtime.load_scene(&text) {
-            Err(body) => {
-                let error = error_field_or_text(&body);
-                return Err(format!("entry scene rejected: {error}"));
-            }
-            Ok(report) => {
-                let value: Value = serde_json::from_str(&report)
-                    .map_err(|error| format!("entry scene failed: {error}"))?;
-                if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
-                    for line in warnings {
-                        if let Some(text) = line.as_str() {
-                            eprintln!("entry scene: {text}");
-                        }
-                    }
-                }
-            }
-        }
-
-        // 9. The project script.
-        let text = read_package_text(&self.package_dir, &self.manifest.script.file)
-            .map_err(|error| format!("script read failed: {error}"))?;
-        runtime
-            .set_script(&text)
-            .map_err(|error| format!("script rejected: {error}"))?;
+        boot_package(runtime, surface, &self.package_dir)?;
 
         // 10. The save slot table.
         if self.saves_enabled {
@@ -417,10 +471,11 @@ impl PackageApp {
         }
     }
 
-    /// One physical key event: Escape keeps closing the window (not
-    /// forwarded); the rest follow the shared key rule.
+    /// One physical key event: in a command-line run Escape keeps closing the
+    /// window (not forwarded); a bundle launch forwards it to the script.
+    /// The rest follow the shared key rule.
     fn key_event(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
-        if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
+        if self.escape_closes && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
             if event.state == ElementState::Pressed {
                 self.drain_storage();
                 event_loop.exit();
@@ -966,6 +1021,7 @@ mod tests {
             occluded: false,
             audio_gate: None,
             scale: 1.0,
+            escape_closes: true,
         }
     }
 
