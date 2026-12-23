@@ -883,7 +883,7 @@ fn swarm_script_api_returns_shapes_and_logs_refusals() {
         world.api_swarm_lineage(script_id(profile)),
         Vec::<i64>::new()
     );
-    let (page_json, count) = world.api_swarm_events(-1);
+    let (page_json, count) = world.api_swarm_events(-1, None);
     let page: serde_json::Value = serde_json::from_str(&page_json).expect("events JSON");
     assert_eq!(count, 0);
     assert!(page["events"].as_array().expect("events").is_empty());
@@ -899,7 +899,7 @@ fn swarm_script_api_returns_shapes_and_logs_refusals() {
     assert_eq!(member_hp(&world, member), 3.0);
     let caster_tally = *world.world().get::<SwarmTally>(caster).expect("tracked");
     assert_eq!(caster_tally.damage[0], 1.0);
-    let (page_json, count) = world.api_swarm_events(-1);
+    let (page_json, count) = world.api_swarm_events(-1, None);
     let page: serde_json::Value = serde_json::from_str(&page_json).expect("events JSON");
     assert_eq!(count, 2);
     assert_eq!(page["events"].as_array().expect("events").len(), 2);

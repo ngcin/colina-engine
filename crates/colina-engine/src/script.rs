@@ -649,9 +649,11 @@ pub trait ScriptApi {
     /// a refusal answers an all-zero object with one `engine.swarm.densest:`
     /// log line.
     fn api_swarm_densest(&mut self, team: i64, radius: f64) -> String;
-    /// `engine.swarm.events(cursor) -> { events, next, dropped }`: JSON page
-    /// and its record count. A negative cursor means omitted.
-    fn api_swarm_events(&mut self, cursor: i64) -> (String, usize);
+    /// `engine.swarm.events(cursor, limit?) -> { events, next, dropped }`:
+    /// JSON page and its record count. A negative cursor means omitted; a
+    /// missing limit asks for the full 1,024-event page and any other limit
+    /// clamps into `1..=1,024`.
+    fn api_swarm_events(&mut self, cursor: i64, limit: Option<i64>) -> (String, usize);
     /// `engine.swarm.profile(id) -> object | null`: the thirteen profile
     /// fields as JSON, or `"null"` when the id is not a live profile node.
     fn api_swarm_profile(&mut self, id: i64) -> String;
@@ -1543,9 +1545,9 @@ impl ScriptApi for EngineWorld {
         }
     }
 
-    fn api_swarm_events(&mut self, cursor: i64) -> (String, usize) {
+    fn api_swarm_events(&mut self, cursor: i64, limit: Option<i64>) -> (String, usize) {
         let cursor = u64::try_from(cursor).ok();
-        let page = self.swarm_event_page(cursor);
+        let page = self.swarm_event_page_limited(cursor, limit);
         let events: Vec<serde_json::Value> = page
             .events
             .iter()

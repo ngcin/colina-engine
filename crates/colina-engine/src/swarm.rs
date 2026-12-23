@@ -643,6 +643,15 @@ pub struct SwarmEventPage {
     pub dropped: u64,
 }
 
+/// Clamp a script page limit into `1..=SWARM_EVENT_PAGE_SIZE`; `None` asks
+/// for the full page.
+pub fn clamp_event_limit(limit: Option<i64>) -> usize {
+    match limit {
+        None => SWARM_EVENT_PAGE_SIZE,
+        Some(limit) => limit.clamp(1, SWARM_EVENT_PAGE_SIZE as i64) as usize,
+    }
+}
+
 /// Script-facing ring of the latest [`SWARM_EVENT_CAPACITY`] swarm events.
 ///
 /// Sequence numbers start at 1 and increase per event; a full ring overwrites
@@ -676,9 +685,11 @@ impl SwarmEventLog {
     }
 
     /// One page of retained events and its cursor metadata; reads never
-    /// consume. Profile serials in the page resolve through one traversal of
-    /// the world's live profile nodes.
-    fn page(&self, world: &World, cursor: Option<u64>) -> SwarmEventPage {
+    /// consume. `limit` is clamped into `1..=SWARM_EVENT_PAGE_SIZE` and the
+    /// page stops there. Profile serials in the page resolve through one
+    /// traversal of the world's live profile nodes.
+    fn page(&self, world: &World, cursor: Option<u64>, limit: usize) -> SwarmEventPage {
+        let limit = limit.clamp(1, SWARM_EVENT_PAGE_SIZE);
         if self.entries.is_empty() {
             return SwarmEventPage {
                 events: Vec::new(),
@@ -701,7 +712,7 @@ impl SwarmEventLog {
             }
             selected.push((sequence, event));
             last_sequence = Some(sequence);
-            if selected.len() == SWARM_EVENT_PAGE_SIZE {
+            if selected.len() == limit {
                 break;
             }
         }
@@ -3401,9 +3412,23 @@ impl EngineWorld {
     /// retained event) with at most 1,024 records. Reading never consumes and
     /// the page resolves every profile serial with one world traversal.
     pub fn swarm_event_page(&self, cursor: Option<u64>) -> SwarmEventPage {
+        self.swarm_event_page_limited(cursor, None)
+    }
+
+    /// One page of the script event ring from `cursor` (omitted = the oldest
+    /// retained event) with at most `limit` records; the limit clamps into
+    /// `1..=1,024`, and `None` asks for the full 1,024-record page. Reading
+    /// never consumes and the page resolves every profile serial with one
+    /// world traversal.
+    pub fn swarm_event_page_limited(
+        &self,
+        cursor: Option<u64>,
+        limit: Option<i64>,
+    ) -> SwarmEventPage {
+        let limit = clamp_event_limit(limit);
         let world = self.world();
         match world.get_resource::<SwarmEventLog>() {
-            Some(log) => log.page(world, cursor),
+            Some(log) => log.page(world, cursor, limit),
             None => SwarmEventPage {
                 events: Vec::new(),
                 next: cursor.unwrap_or(1),
@@ -6677,6 +6702,99 @@ mod tests {
         assert_eq!(drained[0].amount, 0.0);
         assert_eq!(drained[SWARM_EVENT_CAPACITY - 1].amount, 8191.0);
         assert_eq!(events.drain(), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn swarm_event_log_page_limit_truncates_and_clamps() {
+        let world = EngineWorld::with_seed(1);
+        let mut log = SwarmEventLog::default();
+        for index in 0..5u32 {
+            log.push(SwarmEvent {
+                kind: SwarmEventKind::Damage,
+                x: index as f32,
+                y: 0.0,
+                amount: 1.0,
+                team: 0,
+                profile: 1,
+            });
+        }
+        let full = log.page(world.world(), None, SWARM_EVENT_PAGE_SIZE);
+        assert_eq!(full.events.len(), 5);
+        assert_eq!(full.next, 6);
+        assert_eq!(full.dropped, 0);
+
+        let limited = log.page(world.world(), None, clamp_event_limit(Some(2)));
+        assert_eq!(limited.events.len(), 2);
+        assert_eq!(limited.events[0].x, 0.0);
+        assert_eq!(limited.events[1].x, 1.0);
+        assert_eq!(limited.next, 3, "next points at the truncation point");
+        assert_eq!(limited.dropped, 0);
+
+        assert_eq!(clamp_event_limit(None), SWARM_EVENT_PAGE_SIZE);
+        assert_eq!(clamp_event_limit(Some(0)), 1);
+        assert_eq!(clamp_event_limit(Some(-4)), 1);
+        assert_eq!(clamp_event_limit(Some(1)), 1);
+        assert_eq!(
+            clamp_event_limit(Some(SWARM_EVENT_PAGE_SIZE as i64)),
+            SWARM_EVENT_PAGE_SIZE
+        );
+        assert_eq!(clamp_event_limit(Some(10_000)), SWARM_EVENT_PAGE_SIZE);
+        let clamped_low = log.page(world.world(), None, clamp_event_limit(Some(0)));
+        assert_eq!(clamped_low.events.len(), 1);
+        assert_eq!(clamped_low.next, 2);
+        let clamped_high = log.page(world.world(), None, clamp_event_limit(Some(10_000)));
+        assert_eq!(clamped_high.events.len(), 5);
+        assert_eq!(clamped_high.next, 6);
+
+        let mut log = SwarmEventLog::default();
+        for index in 0..(SWARM_EVENT_CAPACITY + 8) {
+            log.push(SwarmEvent {
+                kind: SwarmEventKind::Damage,
+                x: index as f32,
+                y: 0.0,
+                amount: 1.0,
+                team: 0,
+                profile: 1,
+            });
+        }
+        let dropped = log.page(world.world(), Some(1), 4);
+        assert_eq!(dropped.events.len(), 4);
+        assert_eq!(dropped.dropped, 8, "dropped stays the overwritten prefix");
+        assert_eq!(dropped.next, 13);
+        assert_eq!(dropped.events[0].x, 8.0);
+        let no_drop = log.page(world.world(), Some(10), 3);
+        assert_eq!(no_drop.events.len(), 3);
+        assert_eq!(no_drop.dropped, 0);
+        assert_eq!(no_drop.next, 13);
+    }
+
+    #[test]
+    fn swarm_event_page_limited_none_matches_the_full_page() {
+        let mut world = EngineWorld::with_seed(1);
+        for index in 0..3u32 {
+            queue_swarm_event(
+                world.world_mut(),
+                SwarmEvent {
+                    kind: SwarmEventKind::Damage,
+                    x: index as f32,
+                    y: 0.0,
+                    amount: 1.0,
+                    team: 0,
+                    profile: 1,
+                },
+            );
+        }
+        let full = world.swarm_event_page(None);
+        assert_eq!(full.events.len(), 3);
+        assert_eq!(
+            world.swarm_event_page_limited(None, None),
+            full,
+            "an omitted limit asks for the full page"
+        );
+        let limited = world.swarm_event_page_limited(None, Some(2));
+        assert_eq!(limited.events.len(), 2);
+        assert_eq!(limited.next, 3);
+        assert_eq!(limited.dropped, full.dropped);
     }
 
     #[test]

@@ -1020,12 +1020,15 @@ const SWARM_SHIM: &str = r#"{
         if (typeof radius !== "number") throw new Error("engine.swarm.densest: radius must be a number");
         return JSON.parse(densestSwarm(team, radius));
     };
-    swarm.events = (cursor) => {
+    swarm.events = (cursor, limit) => {
         let value = cursor;
         if (value === undefined) value = -1;
         else if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
             throw new Error("engine.swarm.events: cursor must be a non-negative safe integer");
-        return JSON.parse(eventsSwarm(value)[0]);
+        if (limit !== undefined &&
+            (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1))
+            throw new Error("engine.swarm.events: limit must be a positive safe integer");
+        return JSON.parse(limit === undefined ? eventsSwarm(value)[0] : eventsSwarm(value, limit)[0]);
     };
     swarm.profile = (id) => {
         if (typeof id !== "number") throw new Error("engine.swarm.profile: id must be a number");
@@ -1283,9 +1286,9 @@ impl<'js> IntoJs<'js> for JsSwarmProfileStats {
     }
 }
 
-/// `engine.swarm.events(cursor)`: the page JSON text paired with its record
-/// count, so the native charges one step per returned event and the shim
-/// parses the page without touching the count.
+/// `engine.swarm.events(cursor, limit?)`: the page JSON text paired with its
+/// record count, so the native charges one step per returned event and the
+/// shim parses the page without touching the count.
 struct JsSwarmEvents {
     json: String,
     count: usize,
@@ -2804,12 +2807,24 @@ impl QuickJsVm {
                 let counters = Rc::clone(&self.counters);
                 let f = Function::new(
                     ctx.clone(),
-                    move |ctx: Ctx<'_>, cursor: f64| -> Result<JsSwarmEvents, JsError> {
+                    move |ctx: Ctx<'_>, cursor: f64, limit: Opt<f64>| -> Result<
+                        JsSwarmEvents,
+                        JsError,
+                    > {
                         steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
                         let cursor =
                             swarm_integer(&ctx, cursor, "engine.swarm.events", "cursor")?;
+                        let limit = match limit.0 {
+                            Some(limit) => Some(swarm_integer(
+                                &ctx,
+                                limit,
+                                "engine.swarm.events",
+                                "limit",
+                            )?),
+                            None => None,
+                        };
                         counters.entity_call();
-                        let (json, count) = api.borrow_mut().api_swarm_events(cursor);
+                        let (json, count) = api.borrow_mut().api_swarm_events(cursor, limit);
                         steps.set(steps.get().saturating_add(count as u64));
                         Ok(JsSwarmEvents { json, count })
                     },

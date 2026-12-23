@@ -288,6 +288,68 @@ fn wrong_argument_types_throw_english_errors() {
 }
 
 #[test]
+fn event_limit_truncates_the_page_and_rejects_bad_limits() {
+    let mut sim = AppSim::resume(
+        world(),
+        r#"
+globalThis.grunt = engine.find("Grunt");
+engine.swarm.spawn(grunt, 0, 1, 0, 0);
+for (let i = 0; i < 5; i++) engine.swarm.hit({ team: 0 }, { damage: 1 });
+function update(dt) {}
+"#,
+    );
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const p = engine.swarm.events(1, 2); \
+             return p.events.length === 2 && p.next === 3 && p.dropped === 0 && \
+               p.events[0].kind === 'damage' && p.events[0].profile === grunt ? 1 : 0; })()"
+        )
+        .expect("a limited page answers"),
+        1.0
+    );
+    assert_eq!(
+        sim.eval_script_f64(
+            "(() => { const a = engine.swarm.events(1); const b = engine.swarm.events(1, 1024); \
+             return a.events.length === 5 && a.next === 6 && \
+               JSON.stringify(a) === JSON.stringify(b) ? 1 : 0; })()"
+        )
+        .expect("the omitted limit keeps the full page"),
+        1.0
+    );
+    for (snippet, needle) in [
+        (
+            "engine.swarm.events(1, 0)",
+            "engine.swarm.events: limit must be a positive safe integer",
+        ),
+        (
+            "engine.swarm.events(1, -1)",
+            "engine.swarm.events: limit must be a positive safe integer",
+        ),
+        (
+            "engine.swarm.events(1, 1.5)",
+            "engine.swarm.events: limit must be a positive safe integer",
+        ),
+        (
+            "engine.swarm.events(1, '2')",
+            "engine.swarm.events: limit must be a positive safe integer",
+        ),
+        (
+            "engine.swarm.events('1', 2)",
+            "engine.swarm.events: cursor must be a non-negative safe integer",
+        ),
+    ] {
+        let error = sim.eval_script(snippet).expect_err(snippet);
+        assert!(error.contains(needle), "{snippet}: {error}");
+    }
+    assert_eq!(
+        sim.script_error_count(),
+        0,
+        "REPL type errors must not count toward the fuse"
+    );
+}
+
+#[test]
 fn refused_values_answer_false_with_one_log_line_and_leave_the_world_alone() {
     let mut sim = sim();
     sim.eval_script("globalThis.hero = engine.spawn('player', 0, 0);")
