@@ -674,7 +674,14 @@ impl PackageApp {
                     .surface
                     .as_ref()
                     .map_or((0, 0), |surface| surface.size());
+                let timed_out = probe.timed_out();
                 let (report, samples) = probe.finish(state_hash, dpr, size);
+                if timed_out {
+                    eprintln!(
+                        "probe timed out after {} sampled frames before reaching the target",
+                        samples.len()
+                    );
+                }
                 if samples.is_empty() {
                     println!("NATIVE TIMING: no frames measured");
                     self.exit_code = 3;

@@ -6,7 +6,7 @@ use std::time::Instant;
 use colina_binding::STEP;
 use colina_engine::StatsPayload;
 
-/// How long the probe waits for `min_live` before ending with no samples.
+/// How long the probe may run from process start before it ends, sampled or not.
 const MIN_LIVE_TIMEOUT_SECONDS: f64 = 180.0;
 
 /// Probe command-line options.
@@ -101,6 +101,7 @@ pub struct Probe {
     samples: Vec<Sample>,
     sampling: bool,
     settles: u64,
+    timed_out: bool,
 }
 
 impl Probe {
@@ -111,6 +112,7 @@ impl Probe {
             samples: Vec::new(),
             sampling: false,
             settles: 0,
+            timed_out: false,
         }
     }
 
@@ -118,14 +120,20 @@ impl Probe {
         &self.options
     }
 
+    /// True when sampling ended on the timeout before reaching the target.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
     /// Record one frame after `Runtime::frame`. Returns true when sampling is
     /// done and the frame loop should stop.
     pub fn after_frame(&mut self, stats: &StatsPayload, _dpr: f64, _size: (u32, u32)) -> bool {
+        if self.start.elapsed().as_secs_f64() >= MIN_LIVE_TIMEOUT_SECONDS {
+            self.timed_out = true;
+            return true;
+        }
         if !self.sampling {
             if stats.swarm_live < self.options.min_live {
-                if self.start.elapsed().as_secs_f64() >= MIN_LIVE_TIMEOUT_SECONDS {
-                    return true;
-                }
                 return false;
             }
             self.sampling = true;
@@ -421,6 +429,8 @@ fn summarize(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn stats(
@@ -526,6 +536,7 @@ mod tests {
             samples,
             sampling: true,
             settles: 2,
+            timed_out: false,
         };
         let (report, samples) = probe.finish(None, 2.0, (1280, 720));
         assert_eq!(report.frames, 5);
@@ -555,6 +566,7 @@ mod tests {
             samples: vec![sample(1.0, 0.0, 7, 12.0, 1.0)],
             sampling: true,
             settles: 0,
+            timed_out: false,
         };
         let (report, _) = probe.finish(None, 1.0, (100, 200));
         assert_eq!(report.frames, 1);
@@ -622,6 +634,35 @@ mod tests {
     }
 
     #[test]
+    fn after_frame_times_out_after_sampling_started() {
+        let mut probe = Probe::new(
+            options(300, 100, None),
+            Instant::now() - Duration::from_secs(181),
+        );
+        probe.sampling = true;
+        assert!(probe.after_frame(&stats(99, STEP * 2.0, 3.0, 5.0, 1.0), 1.0, (10, 10)));
+        assert!(probe.timed_out());
+        assert!(probe.samples.is_empty());
+    }
+
+    #[test]
+    fn after_frame_keeps_sampling_below_min_live_within_timeout() {
+        let mut probe = Probe::new(options(300, 100, None), Instant::now());
+        probe.sampling = true;
+        assert!(!probe.after_frame(&stats(99, STEP * 2.0, 3.0, 5.0, 1.0), 1.0, (10, 10)));
+        assert!(!probe.timed_out());
+        assert!(probe.samples.is_empty());
+    }
+
+    #[test]
+    fn after_frame_target_is_not_flagged_as_timeout() {
+        let mut probe = probe(options(2, 0, None));
+        assert!(!probe.after_frame(&stats(5, STEP, 1.0, 10.0, 1.0), 1.0, (10, 10)));
+        assert!(probe.after_frame(&stats(5, STEP * 2.0, 2.0, 10.0, 10.0), 1.0, (10, 10)));
+        assert!(!probe.timed_out());
+    }
+
+    #[test]
     fn report_carries_work_meter_keys_and_means() {
         let step = f64::from(STEP);
         let mut first = sample(1.0, 0.0, 10, 10.0, 2.0);
@@ -648,6 +689,7 @@ mod tests {
             samples: vec![first, second],
             sampling: true,
             settles: 0,
+            timed_out: false,
         };
         let (report, samples) = probe.finish(None, 1.0, (800, 600));
         assert_eq!(report.render_ms, 2.0);
@@ -702,6 +744,7 @@ mod tests {
             samples: samples.clone(),
             sampling: true,
             settles: 0,
+            timed_out: false,
         };
         let (report, samples) = probe.finish(None, 1.0, (800, 600));
         let json = report.json(&samples);
@@ -750,6 +793,7 @@ mod tests {
             samples,
             sampling: true,
             settles: 0,
+            timed_out: false,
         };
         let (report, samples) = probe.finish(Some(Ok("abc123".to_owned())), 1.0, (800, 600));
         let json = report.json(&samples);
@@ -763,6 +807,7 @@ mod tests {
             samples: Vec::new(),
             sampling: true,
             settles: 0,
+            timed_out: false,
         };
         let (report, _) = probe.finish(Some(Err("no state".to_owned())), 1.0, (800, 600));
         assert!(report.timing_line().ends_with(" state_hash=error:no state"));
