@@ -979,7 +979,9 @@ impl Runtime {
     ///
     /// The host's prefs table (the last one installed through
     /// [`Runtime::set_prefs_table`]) is put in place before the session
-    /// script's top level runs.
+    /// script's top level runs. The host's save slot table (the last one
+    /// installed through [`Runtime::set_save_slots`]) is installed into the
+    /// session before any script callback runs.
     ///
     /// Returns the session world's audited entity count and the
     /// ten-thousand-entity warning with the readings taken on entry when the
@@ -1061,6 +1063,9 @@ impl Runtime {
             sim: std::mem::replace(&mut self.sim, session),
             camera,
         });
+        // The host's slot table rides into the new session like the prefs
+        // table, so the first callback already reads `engine.save.list`.
+        self.sim.set_save_slots(&self.save_slots);
         // Recorded only once the session stands: a refused entry leaves the
         // host in the authoring state it was in, preview flag included.
         self.ui_preview = preview;
@@ -2373,5 +2378,75 @@ mod tests {
         let stats = runtime.stats(&view);
         assert_eq!(stats.render_ms, 0.0);
         assert_eq!(stats.draw_runs, 2.0);
+    }
+
+    const SLOT_LISTING_SCRIPT: &str = "\
+const S = engine.state.declare({ listed: -1 });
+function init() {
+    S.listed = engine.save.list().length;
+}";
+
+    fn init_slot_listing(runtime: &mut Runtime, view: &RecordingView) -> f64 {
+        runtime
+            .set_script(SLOT_LISTING_SCRIPT)
+            .expect("the session script validates");
+        runtime
+            .start_session(false, view)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        runtime.call_script("init");
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.script_report()).expect("the report is JSON");
+        let listed = report["state"]["fields"]
+            .as_array()
+            .expect("the state fields are an array")
+            .iter()
+            .find(|field| field["name"] == "listed")
+            .and_then(|field| field["value"].as_f64())
+            .expect("init wrote the declared state field");
+        runtime.drain_logs();
+        listed
+    }
+
+    #[test]
+    fn start_session_installs_the_host_save_slots_for_init() {
+        let view = RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 0,
+            render_clock: None,
+        };
+        let services = RecordingServices::new(1_000.0);
+        let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
+        runtime.set_save_slots(vec![
+            SaveSlotInfo {
+                slot: 2,
+                label: "two".to_owned(),
+            },
+            SaveSlotInfo {
+                slot: 1,
+                label: "one".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            init_slot_listing(&mut runtime, &view),
+            2.0,
+            "init() reads both rows the host cached before the session started"
+        );
+    }
+
+    #[test]
+    fn start_session_without_host_save_slots_lists_none_for_init() {
+        let view = RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 0,
+            render_clock: None,
+        };
+        let services = RecordingServices::new(1_000.0);
+        let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
+        assert_eq!(
+            init_slot_listing(&mut runtime, &view),
+            0.0,
+            "a host that never pushed slots starts the session with an empty table"
+        );
     }
 }
