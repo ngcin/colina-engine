@@ -561,15 +561,20 @@ const CAMERA_SHIM: &str = r#"{
 /// the drawn world is `null`, and an unknown node answers `{ x: 0, y: 0 }`.
 const INPUT_SHIM: &str = r#"{
     const input = engine.input;
-    const down = input._down, pointer = input._pointer;
+    const down = input._down, pointer = input._pointer, screenPointer = input._screenPointer;
     delete input._down;
     delete input._pointer;
+    delete input._screenPointer;
     input.down = (code) => {
         if (typeof code !== "string") throw new Error("engine.input.down: code must be a string");
         return code.length > 32 ? false : down(code);
     };
     input.pointer = () => {
         const p = pointer();
+        return p === undefined ? null : p;
+    };
+    input.screenPointer = () => {
+        const p = screenPointer();
         return p === undefined ? null : p;
     };
     const find = engine._find, velocity = engine._velocity;
@@ -2272,10 +2277,11 @@ impl QuickJsVm {
             }
             table.set("camera", camera)?;
 
-            // `engine.input.*`: key state and the pointer's world point. Both
-            // read host data; neither enters the simulation digest. Like the
-            // camera, they are charged (the old CameraScript rule is overturned:
-            // the poll bounds calls coarsely, never the cost of one call).
+            // `engine.input.*`: key state and the pointer's world and screen
+            // points. All read host data; none enters the simulation digest.
+            // Like the camera, they are charged (the old CameraScript rule is
+            // overturned: the poll bounds calls coarsely, never the cost of one
+            // call).
             let input = Object::new(ctx.clone())?;
             {
                 let api = Rc::clone(&api);
@@ -2300,6 +2306,19 @@ impl QuickJsVm {
                         .map(|(x, y)| vec![f64::from(x), f64::from(y)])
                 })?;
                 input.set("_pointer", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move || -> Option<Vec<f64>> {
+                    // Native reads are charged too: a loop over natives must be
+                    // cut by the step budget, not only by the next poll.
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow()
+                        .api_input_screen_pointer()
+                        .map(|(x, y)| vec![f64::from(x), f64::from(y)])
+                })?;
+                input.set("_screenPointer", f)?;
             }
             table.set("input", input)?;
 

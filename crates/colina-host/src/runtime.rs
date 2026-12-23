@@ -2019,19 +2019,31 @@ impl Runtime {
         self.sim.engine.borrow_mut().clear_keys();
     }
 
-    /// Set the pointer's world position for the running script; a non-finite
-    /// point is ignored.
-    pub fn set_pointer_world(&mut self, x: f64, y: f64) {
-        if !x.is_finite() || !y.is_finite() {
-            return;
+    /// Set the pointer from a surface pixel through the last valid camera:
+    /// the world point under it and its screen position in the design
+    /// viewport are installed together. A non-finite point, a letterbox bar
+    /// or a point outside the cover frame clears both.
+    pub fn set_pointer(&mut self, x: f32, y: f32, surface_width: f32, surface_height: f32) {
+        let point = Vec2::new(x, y);
+        let surface = Vec2::new(surface_width, surface_height);
+        let world = self.camera.screen_to_world(point, surface);
+        let screen = self
+            .camera
+            .current()
+            .and_then(|(camera, fit)| camera.screen_to_viewport(point, surface, fit));
+        match (world, screen) {
+            (Some(world), Some(screen)) if world.is_finite() && screen.is_finite() => {
+                self.sim
+                    .engine
+                    .borrow_mut()
+                    .set_pointer(world.x, world.y, screen.x, screen.y);
+            }
+            _ => self.clear_pointer(),
         }
-        self.sim
-            .engine
-            .borrow_mut()
-            .set_pointer_world(x as f32, y as f32);
     }
 
-    /// The pointer left the drawn world (canvas edge, letterbox bar).
+    /// The pointer left the drawn world (canvas edge, letterbox bar, cover
+    /// crop); the world and screen positions are cleared together.
     pub fn clear_pointer(&mut self) {
         self.sim.engine.borrow_mut().clear_pointer();
     }
@@ -2448,5 +2460,33 @@ function init() {
             0.0,
             "a host that never pushed slots starts the session with an empty table"
         );
+    }
+
+    #[test]
+    fn set_pointer_installs_both_points_and_clears_in_the_letterbox() {
+        let mut view = RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 0,
+            render_clock: None,
+        };
+        let services = RecordingServices::new(1_000.0);
+        let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
+        runtime.set_camera(100.0, 200.0, 2.0, 0.0, 1280.0, 720.0, 0, &mut view);
+        // 1000x1000 is taller than the 16:9 view: the drawn rect is
+        // letterboxed at the top and bottom.
+        runtime.set_pointer(750.0, 500.0, 1000.0, 1000.0);
+        {
+            let engine = runtime.sim().engine.borrow();
+            let input = engine.world().resource::<colina_engine::InputState>();
+            assert_eq!(input.pointer(), Some(Vec2::new(260.0, 200.0)));
+            assert_eq!(input.screen_pointer(), Some(Vec2::new(960.0, 360.0)));
+        }
+        runtime.set_pointer(500.0, 100.0, 1000.0, 1000.0);
+        {
+            let engine = runtime.sim().engine.borrow();
+            let input = engine.world().resource::<colina_engine::InputState>();
+            assert_eq!(input.pointer(), None);
+            assert_eq!(input.screen_pointer(), None);
+        }
     }
 }

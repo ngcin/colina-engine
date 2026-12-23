@@ -453,9 +453,10 @@ impl PackageApp {
         safe_scale(self.window.map_or(1.0, |window| window.scale_factor()))
     }
 
-    /// Mirror a physical surface point into the script's world pointer: the
-    /// world point when it resolves to finite coordinates, else clear it.
-    fn forward_pointer_world(&mut self, x: f64, y: f64) {
+    /// Mirror a physical surface point into the script's pointer: the world
+    /// and screen points when it resolves to finite coordinates, else clear
+    /// both.
+    fn forward_pointer(&mut self, x: f64, y: f64) {
         let Some(surface) = self.surface.as_ref() else {
             return;
         };
@@ -465,7 +466,7 @@ impl PackageApp {
         };
         match runtime.screen_to_world(x as f32, y as f32, width as f32, height as f32) {
             Some(point) if point.x.is_finite() && point.y.is_finite() => {
-                runtime.set_pointer_world(point.x as f64, point.y as f64);
+                runtime.set_pointer(x as f32, y as f32, width as f32, height as f32);
             }
             _ => runtime.clear_pointer(),
         }
@@ -789,7 +790,7 @@ impl ApplicationHandler for PackageApp {
                 if let Some(runtime) = self.runtime.as_mut() {
                     runtime.ui_pointer_move(x / scale, y / scale);
                 }
-                self.forward_pointer_world(x, y);
+                self.forward_pointer(x, y);
             }
             WindowEvent::CursorLeft { .. } => {
                 let ui_pressed = self.ui_pressed;
@@ -809,7 +810,7 @@ impl ApplicationHandler for PackageApp {
                     let scale = self.pointer_scale();
                     match state {
                         ElementState::Pressed => {
-                            self.forward_pointer_world(x, y);
+                            self.forward_pointer(x, y);
                             let taken = self.runtime.as_mut().is_some_and(|runtime| {
                                 runtime.ui_pointer_down(x / scale, y / scale)
                             });

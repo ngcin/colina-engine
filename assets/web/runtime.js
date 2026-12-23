@@ -1582,29 +1582,32 @@ export async function boot(options) {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
 
-  /** Mirror the pointer's world point into the script's input state. The
-   *  surface point is a backing-store pixel; a point in a letterbox bar
-   *  clears it. */
-  const forwardPointerWorld = (clientX, clientY) => {
+  /** Mirror the pointer's world and screen positions into the script's input
+   *  state. The surface point is a backing-store pixel; a point in a letterbox
+   *  bar clears both. */
+  const forwardPointer = (clientX, clientY) => {
+    let point = null;
     let world = null;
     try {
       const rect = canvas.getBoundingClientRect();
-      world = host.screen_to_world(
-        (clientX - rect.left) * dpr,
-        (clientY - rect.top) * dpr,
-        canvas.width,
-        canvas.height,
-      );
+      point = {
+        x: (clientX - rect.left) * dpr,
+        y: (clientY - rect.top) * dpr,
+        width: canvas.width,
+        height: canvas.height,
+      };
+      world = host.screen_to_world(point.x, point.y, point.width, point.height);
     } catch {
       world = null;
     }
     if (
+      point !== null &&
       Array.isArray(world) &&
       world.length >= 2 &&
       Number.isFinite(world[0]) &&
       Number.isFinite(world[1])
     ) {
-      host.set_pointer_world(world[0], world[1]);
+      host.set_pointer(point.x, point.y, point.width, point.height);
     } else {
       host.clear_pointer();
     }
@@ -1614,7 +1617,7 @@ export async function boot(options) {
 
   const onPointerDown = (event) => {
     if (event.button !== 0) return;
-    forwardPointerWorld(event.clientX, event.clientY);
+    forwardPointer(event.clientX, event.clientY);
     const point = uiPoint(event);
     let taken = false;
     try {
@@ -1639,7 +1642,7 @@ export async function boot(options) {
     } catch (error) {
       reporter.error(`pointer move failed: ${messageOf(error)}`);
     }
-    forwardPointerWorld(event.clientX, event.clientY);
+    forwardPointer(event.clientX, event.clientY);
   };
 
   const onPointerUp = (event) => {

@@ -171,16 +171,30 @@ impl Camera2d {
     /// Surface pixel -> world. `None` for an invalid camera/surface, and for
     /// a point in the letterbox bars of [`Fit::Contain`].
     pub fn screen_to_world(&self, point: Vec2, surface: Vec2, fit: Fit) -> Option<Vec2> {
+        Some(self.unrotate(self.turned_point(point, surface, fit)?))
+    }
+
+    /// Surface pixel -> design-viewport position: top-left origin, logical
+    /// pixels at zoom 1, with the camera's zoom and rotation removed. `None`
+    /// for an invalid camera/surface, and for a point in the letterbox bars of
+    /// [`Fit::Contain`] or outside the surface.
+    pub fn screen_to_viewport(&self, point: Vec2, surface: Vec2, fit: Fit) -> Option<Vec2> {
+        let turned = self.turned_point(point, surface, fit)?;
+        Some(self.viewport * 0.5 + (turned - self.center) * self.zoom)
+    }
+
+    /// The surface point in the framing's turned world frame, shared by the
+    /// world and viewport inverses.
+    fn turned_point(&self, point: Vec2, surface: Vec2, fit: Fit) -> Option<Vec2> {
         if !point.is_finite() {
             return None;
         }
         let framing = self.framing(surface, fit)?;
         let (fx, fy) = fraction(point, framing.surface)?;
-        let turned = Vec2::new(
+        Some(Vec2::new(
             framing.world.x + fx * framing.world.w,
             framing.world.y + fy * framing.world.h,
-        );
-        Some(self.unrotate(turned))
+        ))
     }
 
     /// World -> surface pixel. `None` for an invalid camera/surface, and for
@@ -290,5 +304,90 @@ fn fraction(point: Vec2, rect: Rect) -> Option<(f32, f32)> {
         Some((fx, fy))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEWPORT: Vec2 = Vec2::new(1280.0, 720.0);
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-3
+    }
+
+    #[test]
+    fn screen_to_viewport_contain_hits_and_rejects_the_bars() {
+        let camera = Camera2d::new(Vec2::new(100.0, 200.0), 2.0, 0.0, VIEWPORT);
+        let surface = Vec2::new(1000.0, 1000.0);
+        let world = camera
+            .screen_to_world(Vec2::new(750.0, 500.0), surface, Fit::Contain)
+            .unwrap();
+        assert!(close(world.x, 260.0), "world x: {}", world.x);
+        assert!(close(world.y, 200.0), "world y: {}", world.y);
+        let screen = camera
+            .screen_to_viewport(Vec2::new(750.0, 500.0), surface, Fit::Contain)
+            .unwrap();
+        assert!(close(screen.x, 960.0), "screen x: {}", screen.x);
+        assert!(close(screen.y, 360.0), "screen y: {}", screen.y);
+        assert!(
+            camera
+                .screen_to_viewport(Vec2::new(500.0, 100.0), surface, Fit::Contain)
+                .is_none(),
+            "a point in the top letterbox bar has no viewport position"
+        );
+        assert!(
+            camera
+                .screen_to_viewport(Vec2::new(f32::NAN, 500.0), surface, Fit::Contain)
+                .is_none(),
+            "a non-finite point has no viewport position"
+        );
+    }
+
+    #[test]
+    fn screen_to_viewport_cover_crops_the_world_frame() {
+        let camera = Camera2d::new(Vec2::new(640.0, 360.0), 1.0, 0.0, VIEWPORT);
+        let surface = Vec2::new(1000.0, 1000.0);
+        // A square surface covers with a 720x720 world frame: the contain bar
+        // at the top is a real point now, and the surface corners map to the
+        // frame edges.
+        let hit = camera
+            .screen_to_viewport(Vec2::new(500.0, 100.0), surface, Fit::Cover)
+            .expect("cover accepts a point the contain bar would reject");
+        assert!(close(hit.x, 640.0), "screen x: {}", hit.x);
+        assert!(close(hit.y, 72.0), "screen y: {}", hit.y);
+        let corner = camera
+            .screen_to_viewport(Vec2::new(0.0, 0.0), surface, Fit::Cover)
+            .unwrap();
+        assert!(close(corner.x, 280.0), "corner x: {}", corner.x);
+        assert!(close(corner.y, 0.0), "corner y: {}", corner.y);
+        assert!(
+            camera
+                .screen_to_viewport(Vec2::new(1200.0, 500.0), surface, Fit::Cover)
+                .is_none(),
+            "a point beyond the surface has no viewport position"
+        );
+    }
+
+    #[test]
+    fn screen_to_viewport_zoom_two_scales_world_deltas() {
+        let camera = Camera2d::new(Vec2::new(100.0, 200.0), 2.0, 0.0, VIEWPORT);
+        let surface = Vec2::new(1280.0, 720.0);
+        let centre = camera
+            .screen_to_viewport(Vec2::new(640.0, 360.0), surface, Fit::Contain)
+            .unwrap();
+        assert!(close(centre.x, 640.0));
+        assert!(close(centre.y, 360.0));
+        let shifted = camera
+            .screen_to_viewport(Vec2::new(740.0, 360.0), surface, Fit::Contain)
+            .unwrap();
+        assert!(close(shifted.x, 740.0), "screen x: {}", shifted.x);
+        assert!(close(shifted.y, 360.0), "screen y: {}", shifted.y);
+        let world = camera
+            .screen_to_world(Vec2::new(740.0, 360.0), surface, Fit::Contain)
+            .unwrap();
+        assert!(close(world.x, 150.0), "world x: {}", world.x);
+        assert!(close(world.y, 200.0), "world y: {}", world.y);
     }
 }

@@ -16,12 +16,14 @@ const SCENE: &str = r#"{
 const SCRIPT: &str = r#"
 let hero = 0;
 let last = null;
+let lastScreen = null;
 function update(dt) {
   if (hero === 0) hero = engine.find("Hero");
   const right = engine.input.down("KeyD") ? 1 : 0;
   const left = engine.input.down("KeyA") ? 1 : 0;
   engine.velocity([hero], [(right - left) * 60], [0]);
   last = engine.input.pointer();
+  lastScreen = engine.input.screenPointer();
 }
 "#;
 
@@ -92,15 +94,48 @@ fn keys_move_the_authored_hero_and_releasing_stops_it() {
 }
 
 #[test]
-fn pointer_reaches_the_script_and_clears() {
+fn pointer_reaches_the_script_with_both_points_and_clears() {
     let mut sim = sim();
-    sim.engine.borrow_mut().set_pointer_world(12.5, -3.0);
+    sim.engine
+        .borrow_mut()
+        .set_pointer(12.5, -3.0, 640.0, 360.0);
     sim.tick(STEP);
     assert_eq!(sim.eval_script_f64("last[0]").unwrap(), 12.5);
     assert_eq!(sim.eval_script_f64("last[1]").unwrap(), -3.0);
+    assert_eq!(sim.eval_script_f64("lastScreen[0]").unwrap(), 640.0);
+    assert_eq!(sim.eval_script_f64("lastScreen[1]").unwrap(), 360.0);
+    assert_eq!(
+        sim.eval_script_f64("engine.input.screenPointer() === null ? 1 : 0")
+            .unwrap(),
+        0.0
+    );
     sim.engine.borrow_mut().clear_pointer();
     sim.tick(STEP);
     assert_eq!(sim.eval_script_f64("last === null ? 1 : 0").unwrap(), 1.0);
+    assert_eq!(
+        sim.eval_script_f64("lastScreen === null ? 1 : 0").unwrap(),
+        1.0
+    );
+}
+
+#[test]
+fn pointer_refuses_non_finite_without_writing_half() {
+    let mut sim = sim();
+    assert!(sim
+        .engine
+        .borrow_mut()
+        .set_pointer(12.5, -3.0, 640.0, 360.0));
+    sim.tick(STEP);
+    assert!(!sim.engine.borrow_mut().set_pointer(f32::NAN, 0.0, 1.0, 2.0));
+    assert!(!sim
+        .engine
+        .borrow_mut()
+        .set_pointer(0.0, 0.0, f32::INFINITY, 2.0));
+    sim.tick(STEP);
+    assert_eq!(sim.eval_script_f64("last[0]").unwrap(), 12.5);
+    assert_eq!(sim.eval_script_f64("last[1]").unwrap(), -3.0);
+    assert_eq!(sim.eval_script_f64("lastScreen[0]").unwrap(), 640.0);
+    assert_eq!(sim.eval_script_f64("lastScreen[1]").unwrap(), 360.0);
 }
 
 #[test]

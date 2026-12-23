@@ -1172,8 +1172,13 @@ impl EngineHost {
         self.runtime.clear_keys();
     }
 
-    pub fn set_pointer_world(&mut self, x: f64, y: f64) {
-        self.runtime.set_pointer_world(x, y);
+    pub fn set_pointer(&mut self, x: f64, y: f64, surface_width: f64, surface_height: f64) {
+        self.runtime.set_pointer(
+            x as f32,
+            y as f32,
+            surface_width as f32,
+            surface_height as f32,
+        );
     }
 
     pub fn clear_pointer(&mut self) {

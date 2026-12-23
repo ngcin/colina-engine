@@ -1,5 +1,5 @@
-//! Host input for scripts: the physical keys held and the pointer's world
-//! position.
+//! Host input for scripts: the physical keys held and the pointer's world and
+//! screen positions.
 //!
 //! Input is host data, not simulation state: it never enters the state digest,
 //! a play snapshot or a save. A script reads it through `engine.input.*`; a
@@ -28,11 +28,12 @@ pub const MAX_KEY_BYTES: usize = 32;
 /// Most entities one `engine.velocity` call may write.
 pub const MAX_VELOCITY_BATCH: usize = 1024;
 
-/// Physical keys held and the pointer's world position.
+/// Physical keys held and the pointer's world and screen positions.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct InputState {
     keys: BTreeSet<String>,
     pointer: Option<Vec2>,
+    screen: Option<Vec2>,
 }
 
 impl InputState {
@@ -60,18 +61,24 @@ impl InputState {
         self.keys.clear();
     }
 
-    /// Set the pointer's world position; a non-finite point is refused.
-    pub fn set_pointer(&mut self, x: f32, y: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() {
+    /// Set the pointer's world and screen positions together; either point
+    /// with a non-finite coordinate is refused and leaves both alone.
+    pub fn set_pointer(&mut self, x: f32, y: f32, screen_x: f32, screen_y: f32) -> bool {
+        if ![x, y, screen_x, screen_y]
+            .iter()
+            .all(|value| value.is_finite())
+        {
             return false;
         }
         self.pointer = Some(Vec2::new(x, y));
+        self.screen = Some(Vec2::new(screen_x, screen_y));
         true
     }
 
     /// The pointer left the canvas (or entered a letterbox bar).
     pub fn clear_pointer(&mut self) {
         self.pointer = None;
+        self.screen = None;
     }
 
     /// Release keys and forget the pointer.
@@ -88,6 +95,12 @@ impl InputState {
     /// The pointer's world position, or `None` outside the drawn world.
     pub fn pointer(&self) -> Option<Vec2> {
         self.pointer
+    }
+
+    /// The pointer's screen position in the design viewport, or `None`
+    /// outside the drawn world.
+    pub fn screen_pointer(&self) -> Option<Vec2> {
+        self.screen
     }
 
     /// Keys currently held, in stable order.
@@ -114,11 +127,18 @@ impl EngineWorld {
         self.world_mut().resource_mut::<InputState>().clear_keys();
     }
 
-    /// Host entry for a pointer move: the world position under the pointer.
-    pub fn set_pointer_world(&mut self, x: f32, y: f32) -> bool {
+    /// Host entry for a pointer move: the world position under the pointer
+    /// and its screen position in the design viewport.
+    pub fn set_pointer(
+        &mut self,
+        world_x: f32,
+        world_y: f32,
+        screen_x: f32,
+        screen_y: f32,
+    ) -> bool {
         self.world_mut()
             .resource_mut::<InputState>()
-            .set_pointer(x, y)
+            .set_pointer(world_x, world_y, screen_x, screen_y)
     }
 
     /// Host entry for the pointer leaving the drawn world.
@@ -266,15 +286,24 @@ mod tests {
     }
 
     #[test]
-    fn pointer_refuses_non_finite() {
+    fn pointer_refuses_non_finite_without_a_partial_write() {
         let mut input = InputState::default();
-        assert!(!input.set_pointer(f32::NAN, 0.0));
-        assert!(!input.set_pointer(0.0, f32::INFINITY));
+        assert!(!input.set_pointer(f32::NAN, 0.0, 1.0, 2.0));
+        assert!(!input.set_pointer(0.0, f32::INFINITY, 1.0, 2.0));
+        assert!(!input.set_pointer(0.0, 0.0, f32::NAN, 2.0));
+        assert!(!input.set_pointer(0.0, 0.0, 1.0, f32::INFINITY));
         assert_eq!(input.pointer(), None);
-        assert!(input.set_pointer(3.5, -2.0));
+        assert_eq!(input.screen_pointer(), None);
+        assert!(input.set_pointer(3.5, -2.0, 640.0, 360.0));
         assert_eq!(input.pointer(), Some(Vec2::new(3.5, -2.0)));
+        assert_eq!(input.screen_pointer(), Some(Vec2::new(640.0, 360.0)));
+        // A refused write leaves both points as they were.
+        assert!(!input.set_pointer(9.0, 9.0, f32::INFINITY, 360.0));
+        assert_eq!(input.pointer(), Some(Vec2::new(3.5, -2.0)));
+        assert_eq!(input.screen_pointer(), Some(Vec2::new(640.0, 360.0)));
         input.clear_pointer();
         assert_eq!(input.pointer(), None);
+        assert_eq!(input.screen_pointer(), None);
     }
 
     #[test]

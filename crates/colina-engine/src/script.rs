@@ -547,6 +547,9 @@ pub trait ScriptApi {
     fn api_input_down(&self, code: &str) -> bool;
     /// `engine.input.pointer() -> [x, y] | null`: the pointer's world point.
     fn api_input_pointer(&self) -> Option<(f32, f32)>;
+    /// `engine.input.screenPointer() -> [x, y] | null`: the pointer's screen
+    /// position in the design viewport.
+    fn api_input_screen_pointer(&self) -> Option<(f32, f32)>;
     /// `engine.find(name) -> id`: the first authored node with that name, `0`
     /// when none is live.
     fn api_find(&mut self, name: &str) -> i64;
@@ -1132,6 +1135,13 @@ impl ScriptApi for EngineWorld {
         self.world()
             .resource::<InputState>()
             .pointer()
+            .map(|p| (p.x, p.y))
+    }
+
+    fn api_input_screen_pointer(&self) -> Option<(f32, f32)> {
+        self.world()
+            .resource::<InputState>()
+            .screen_pointer()
             .map(|p| (p.x, p.y))
     }
 
