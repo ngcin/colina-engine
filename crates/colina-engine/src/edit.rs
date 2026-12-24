@@ -15,9 +15,9 @@ use serde_json::Map;
 
 use crate::component::{ComponentDescriptor, ComponentError, ComponentRegistry, FieldValue};
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
-use crate::pick::resolve_handle;
+use crate::pick::{resolve_handle, resolve_handle_in};
 use crate::scene::{PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, SceneNode};
-use crate::scene_runtime::{self, SceneLoadReport, SceneNodeMeta};
+use crate::scene_runtime::{self, SceneAsset, SceneLoadReport, SceneNodeMeta};
 use crate::soa::StructureRev;
 use crate::transform::{propagate_transforms, reparent_preserving_world};
 use crate::world::LocalIdAllocator;
@@ -189,8 +189,11 @@ pub fn spawn_node(
     }
     let order = next_root_order(world);
     let file = single_root_scene(&node, order);
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0);
     let resolved = file
-        .resolve(AssetGuid::nil(), prefabs)
+        .resolve(scene_asset, prefabs)
         .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
 
     // The allocator resource is taken out so scene spawning can borrow the
@@ -207,6 +210,78 @@ pub fn spawn_node(
         nodes: spawned.by_local_id.len(),
         warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
     })
+}
+
+/// Spawn a clean runtime instance of the prefab `guid` at local position
+/// `(x, y)`.
+///
+/// The prefab root's local translation is overridden to `(x, y)` while its
+/// rotation and scale stay the prefab's. The expanded entities keep their
+/// transforms and order serials but carry no [`SceneNodeMeta`]: they have no
+/// scene row, no local handle and never enter a scene export. A non-finite
+/// position or a GUID missing from `prefabs` is refused before the world
+/// changes.
+pub fn spawn_prefab(
+    world: &mut World,
+    prefabs: &PrefabLibrary,
+    guid: AssetGuid,
+    x: f32,
+    y: f32,
+) -> Result<Entity, EditError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(EditError::Write(format!(
+            "prefab spawn position ({x}, {y}) must be finite"
+        )));
+    }
+    let Some(prefab_file) = prefabs.get(guid) else {
+        return Err(EditError::Write(format!("prefab {guid} is not loaded")));
+    };
+    let name = prefab_file
+        .nodes
+        .iter()
+        .find(|node| node.parent.is_none())
+        .map(|node| node.name.clone())
+        .unwrap_or_default();
+    let mut file = SceneFile::new(SceneKind::Scene);
+    file.next_local_id = 2;
+    let mut components = Map::new();
+    components.insert(
+        "Transform".to_owned(),
+        serde_json::json!({ "translation": [x, y] }),
+    );
+    file.nodes.push(SceneNode {
+        id: 1,
+        parent: None,
+        order: 0,
+        name,
+        visible: true,
+        locked: false,
+        components,
+        prefab: Some(PrefabRef {
+            guid,
+            overrides: Vec::new(),
+            extra: Map::new(),
+        }),
+        extra: Map::new(),
+    });
+    let resolved = file
+        .resolve(AssetGuid::nil(), prefabs)
+        .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+    let mut serials = world
+        .get_resource_mut::<OrderSerialAllocator>()
+        .map(|mut allocator| std::mem::take(&mut *allocator))
+        .unwrap_or_default();
+    let spawned = scene_runtime::spawn_resolved_scene(world, &resolved, &mut serials);
+    world.insert_resource(serials);
+    let generated: Vec<Entity> = spawned.by_local_id.values().copied().collect();
+    for entity in generated {
+        world.entity_mut(entity).remove::<SceneNodeMeta>();
+    }
+    spawned
+        .roots
+        .first()
+        .copied()
+        .ok_or_else(|| EditError::Write("prefab spawn produced no root node".to_owned()))
 }
 
 /// Move one authoring node under `parent` (`None` is a root) at `index` among
@@ -228,6 +303,11 @@ pub fn move_node(
             "move_node needs an authoring scene node".to_owned(),
         ));
     }
+    if crate::scene_runtime::is_prefab_internal(world, node) {
+        return Err(EditError::Write(
+            "prefab node structure is read-only; open the prefab asset".to_owned(),
+        ));
+    }
     let parent_entity = match parent {
         Some(parent_handle) => {
             let entity = resolve_handle(world, parent_handle)
@@ -235,6 +315,11 @@ pub fn move_node(
             let meta = world.get::<SceneNodeMeta>(entity).ok_or_else(|| {
                 EditError::Write("move_node parent must be an authoring scene node".to_owned())
             })?;
+            if crate::scene_runtime::is_prefab_internal(world, entity) {
+                return Err(EditError::Write(
+                    "prefab node structure is read-only; open the prefab asset".to_owned(),
+                ));
+            }
             if meta.locked {
                 return Err(EditError::Write("move_node parent is locked".to_owned()));
             }
@@ -302,8 +387,15 @@ pub fn move_node(
 }
 
 /// Despawn one live node entity; its descendants go with it.
+///
+/// Prefab-internal nodes are refused: the prefab asset owns their structure.
 pub fn despawn_node(world: &mut World, handle: EntityHandle) -> Result<(), EditError> {
     let entity = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+    if crate::scene_runtime::is_prefab_internal(world, entity) {
+        return Err(EditError::Write(
+            "prefab node structure is read-only; open the prefab asset".to_owned(),
+        ));
+    }
     world
         .get_entity_mut(entity)
         .map_err(|_| EditError::NoLiveEntity(handle))?
@@ -457,53 +549,95 @@ pub(crate) fn node_subtree(world: &World, root: Entity) -> Vec<Entity> {
     out
 }
 
-/// Duplicate one live node and its descendants under the same parent, mapping
-/// the subtree to `root_id..root_id + len` in depth-first order.
+/// Duplicate one live scene row and its scene-declared descendants under the
+/// same parent, mapping the rows to `root_id..root_id + n` in depth-first
+/// order. Returns the load report and the newly allocated row ids.
 ///
-/// The copy carries the known authoring components, name and eye/lock flags;
-/// prefab references are not re-expanded (the resolved values are copied).
-/// Every target id must be free: a collision refuses the whole call and leaves
-/// the world untouched.
+/// The source root must be a scene-declared row (`meta.source_asset ==
+/// scene asset`); prefab-internal nodes are never copied. A plain row copies
+/// its canonical components; an instance row (`meta.instance_of == Some(G)`)
+/// is written as an instance row with the current difference against
+/// `prefabs` and the source row's base components, so the copy expands from
+/// the library instead of flattening. Every target id must be free: a
+/// collision refuses the whole call and leaves the world untouched.
 pub fn duplicate_node(
     world: &mut World,
     registry: &ComponentRegistry,
     handle: EntityHandle,
     root_id: u32,
-) -> Result<SceneLoadReport, EditError> {
+    prefabs: &PrefabLibrary,
+    source_nodes: &BTreeMap<u32, SceneNode>,
+) -> Result<(SceneLoadReport, Vec<u32>), EditError> {
     let source = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
-    let entities = node_subtree(world, source);
-    let count = u32::try_from(entities.len())
-        .map_err(|_| EditError::Write("duplicate subtree is too large".to_owned()))?;
-    if count == 0 || root_id == 0 {
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0);
+    let Some(source_meta) = world.get::<SceneNodeMeta>(source) else {
+        return Err(EditError::Write("duplicate needs scene nodes".to_owned()));
+    };
+    if source_meta.source_asset != scene_asset {
+        return Err(EditError::Write(
+            "cannot duplicate a prefab-internal node".to_owned(),
+        ));
+    }
+    if root_id == 0 {
         return Err(EditError::Write(format!(
             "duplicate needs a non-zero node id, got {root_id}"
         )));
+    }
+
+    // Scene-declared rows in depth-first order; prefab-internal subtrees are
+    // not entered.
+    let mut rows_src: Vec<Entity> = Vec::new();
+    let mut stack = vec![source];
+    while let Some(entity) = stack.pop() {
+        rows_src.push(entity);
+        let children: Vec<Entity> = world
+            .get::<Children>(entity)
+            .map(|children| children.to_vec())
+            .unwrap_or_default();
+        for child in children.into_iter().rev() {
+            if world
+                .get::<SceneNodeMeta>(child)
+                .is_some_and(|meta| meta.source_asset == scene_asset)
+            {
+                stack.push(child);
+            }
+        }
+    }
+    let count = u32::try_from(rows_src.len())
+        .map_err(|_| EditError::Write("duplicate subtree is too large".to_owned()))?;
+    if count == 0 {
+        return Err(EditError::Write("duplicate subtree is empty".to_owned()));
     }
     let last = root_id
         .checked_add(count - 1)
         .ok_or_else(|| EditError::Write("node id range overflows".to_owned()))?;
     for id in root_id..=last {
-        if resolve_handle(world, EntityHandle::Local(id)).is_some() {
+        if resolve_handle_in(world, scene_asset, EntityHandle::Local(id)).is_some() {
             return Err(EditError::NodeIdInUse(id));
         }
     }
 
-    let parent = world.get::<ChildOf>(source).map(ChildOf::parent);
-    let root_order = next_child_order(world, parent);
-    let mut ids: BTreeMap<Entity, u32> = BTreeMap::new();
-    for (index, entity) in entities.iter().enumerate() {
-        ids.insert(*entity, root_id + index as u32);
-    }
+    let live_parent = world.get::<ChildOf>(source).map(ChildOf::parent);
+    let root_order = next_child_order(world, live_parent);
+    let ids: BTreeMap<Entity, u32> = rows_src
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (*entity, root_id + index as u32))
+        .collect();
 
     let mut file = SceneFile::new(SceneKind::Scene);
     file.next_local_id = last.saturating_add(1);
-    for (index, entity) in entities.iter().enumerate() {
-        let entity_ref = world
-            .get_entity(*entity)
-            .map_err(|_| EditError::Write("duplicate subtree changed under the edit".to_owned()))?;
-        let meta = entity_ref
-            .get::<SceneNodeMeta>()
-            .ok_or_else(|| EditError::Write("duplicate needs scene nodes".to_owned()))?;
+    for (index, &entity) in rows_src.iter().enumerate() {
+        let Ok(entity_ref) = world.get_entity(entity) else {
+            return Err(EditError::Write(
+                "duplicate subtree changed under the edit".to_owned(),
+            ));
+        };
+        let Some(meta) = entity_ref.get::<SceneNodeMeta>() else {
+            return Err(EditError::Write("duplicate needs scene nodes".to_owned()));
+        };
         let id = root_id + index as u32;
         let parent = if index == 0 {
             // The live parent is not part of the copied file; the spawn below
@@ -514,26 +648,61 @@ pub fn duplicate_node(
                 .get::<ChildOf>()
                 .and_then(|parent| ids.get(&parent.parent()).copied())
         };
-        file.nodes.push(SceneNode {
-            id,
-            parent,
-            order: if index == 0 { root_order } else { meta.order },
-            name: meta.name.clone(),
-            visible: meta.visible,
-            locked: meta.locked,
-            components: crate::scene_export::canonical_components(world, registry, &entity_ref),
-            prefab: None,
-            extra: Map::new(),
-        });
+        let order = if index == 0 { root_order } else { meta.order };
+        let source_row = source_nodes.get(&meta.source_id);
+        let row_extra = source_row.map(|row| row.extra.clone()).unwrap_or_default();
+        let row = if let Some(guid) = meta.instance_of {
+            let base_components = source_row
+                .map(|row| row.components.clone())
+                .unwrap_or_default();
+            let overrides = crate::scene_export::compute_instance_overrides(
+                world,
+                registry,
+                prefabs,
+                entity,
+                guid,
+                &base_components,
+            );
+            let prefab_extra = source_row
+                .and_then(|row| row.prefab.as_ref())
+                .map(|prefab| prefab.extra.clone())
+                .unwrap_or_default();
+            SceneNode {
+                id,
+                parent,
+                order,
+                name: meta.name.clone(),
+                visible: meta.visible,
+                locked: meta.locked,
+                components: base_components,
+                prefab: Some(PrefabRef {
+                    guid,
+                    overrides,
+                    extra: prefab_extra,
+                }),
+                extra: row_extra,
+            }
+        } else {
+            SceneNode {
+                id,
+                parent,
+                order,
+                name: meta.name.clone(),
+                visible: meta.visible,
+                locked: meta.locked,
+                components: crate::scene_export::canonical_components(world, registry, &entity_ref),
+                prefab: None,
+                extra: row_extra,
+            }
+        };
+        file.nodes.push(row);
     }
     file.validate()
         .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
-
-    // Same borrow pattern as `spawn_node`: the allocator is taken out so scene
-    // spawning can borrow the world mutably.
     let resolved = file
-        .resolve(AssetGuid::nil(), &PrefabLibrary::new())
+        .resolve(scene_asset, prefabs)
         .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+
     let mut serials = world
         .get_resource_mut::<OrderSerialAllocator>()
         .map(|mut allocator| std::mem::take(&mut *allocator))
@@ -542,9 +711,10 @@ pub fn duplicate_node(
     world.insert_resource(serials);
     observe_local_id(world, last.saturating_add(1));
 
-    if let Some(parent) = parent {
+    if let Some(parent) = live_parent {
         if world.get_entity(parent).is_ok() {
-            if let Some(root) = resolve_handle(world, EntityHandle::Local(root_id)) {
+            if let Some(root) = resolve_handle_in(world, scene_asset, EntityHandle::Local(root_id))
+            {
                 world.entity_mut(root).insert(ChildOf(parent));
                 refresh_node_visibility(world, root);
             }
@@ -554,10 +724,14 @@ pub fn duplicate_node(
     // until the new parent chain is propagated.
     propagate_transforms(world);
 
-    Ok(SceneLoadReport {
-        nodes: spawned.by_local_id.len(),
-        warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
-    })
+    let new_ids: Vec<u32> = (root_id..=last).collect();
+    Ok((
+        SceneLoadReport {
+            nodes: spawned.by_local_id.len(),
+            warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
+        },
+        new_ids,
+    ))
 }
 
 /// Next sibling order under `parent` (or among roots when `parent` is `None`).

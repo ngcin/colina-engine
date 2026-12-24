@@ -25,8 +25,8 @@ use crate::ordering::RenderOrder;
 use crate::pick::{resolve_handle, resolve_handle_in};
 use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
-use crate::scene::{PrefabLibrary, ResolvedScene, SceneError, SceneFile, SceneKind};
-use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
+use crate::scene::{PrefabLibrary, PrefabStore, ResolvedScene, SceneError, SceneFile, SceneKind};
+use crate::scene_runtime::{SceneAsset, SceneLoadReport, SceneNodeMeta};
 use crate::script::{ScriptApi, ScriptEvent, ScriptEvents, ScriptLog, ScriptWarnings};
 use crate::script_state::ScriptState;
 use crate::sim::*;
@@ -238,6 +238,7 @@ impl EngineWorld {
         app.init_resource::<SwarmStatusDefs>();
         app.init_resource::<OrderSerialAllocator>();
         app.init_resource::<LocalIdAllocator>();
+        app.insert_resource(SceneAsset(AssetGuid::nil()));
         app.insert_resource(SimRng { seed });
         app.init_resource::<SimTick>();
         {
@@ -411,6 +412,7 @@ impl EngineWorld {
         // included; a failed load never replaces the previous source.
         self.scene_source = Some(file);
         self.scene_asset = scene_guid;
+        self.world_mut().insert_resource(SceneAsset(scene_guid));
         self.deleted.clear();
         Ok(SceneLoadReport {
             nodes: spawned.by_local_id.len(),
@@ -428,9 +430,10 @@ impl EngineWorld {
         file: SceneFile,
         seed: u64,
         mask: u32,
+        prefabs: &PrefabLibrary,
     ) -> Result<(Self, SceneLoadReport), SceneError> {
         let mut world = Self::with_seed(seed);
-        let report = world.spawn_scene_document(file, AssetGuid::nil(), &PrefabLibrary::new())?;
+        let report = world.spawn_scene_document(file, AssetGuid::nil(), prefabs)?;
         // The mask follows the spawn, the order a host load has always used;
         // it is read at column refresh and picking, not during the spawn.
         world.set_layer_mask(mask);
@@ -454,6 +457,23 @@ impl EngineWorld {
         )
     }
 
+    /// [`Self::export_scene_file`] plus the export's English warnings (a
+    /// prefab instance whose GUID is missing from the world's [`PrefabStore`]
+    /// keeps its source overrides and reports one warning).
+    pub fn export_scene_file_with_warnings(
+        &self,
+        registry: &ComponentRegistry,
+    ) -> Result<(SceneFile, Vec<String>), SceneError> {
+        let deleted: BTreeSet<u32> = self.deleted.keys().copied().collect();
+        crate::scene_export::export_scene_file_with_report(
+            self.world(),
+            registry,
+            self.scene_source.as_ref(),
+            self.scene_asset,
+            &deleted,
+        )
+    }
+
     /// Authoring text of the current world: the document it was loaded from
     /// (an empty scene when it never loaded one) with live edits applied.
     /// Pretty JSON plus one trailing newline.
@@ -462,9 +482,19 @@ impl EngineWorld {
     /// when the host commits the written text through [`Self::commit_scene_text`].
     /// A failed write therefore leaves the previous base and undo intact.
     pub fn export_scene_text(&self, registry: &ComponentRegistry) -> Result<String, SceneError> {
-        let mut text = self.export_scene_file(registry)?.to_json_string_pretty()?;
+        self.export_scene_text_with_warnings(registry)
+            .map(|(text, _warnings)| text)
+    }
+
+    /// [`Self::export_scene_text`] plus the export's English warnings.
+    pub fn export_scene_text_with_warnings(
+        &self,
+        registry: &ComponentRegistry,
+    ) -> Result<(String, Vec<String>), SceneError> {
+        let (file, warnings) = self.export_scene_file_with_warnings(registry)?;
+        let mut text = file.to_json_string_pretty()?;
         text.push('\n');
-        Ok(text)
+        Ok((text, warnings))
     }
 
     /// Make one exported document the new export base: the file the user just
@@ -646,6 +676,7 @@ impl EngineWorld {
     pub(crate) fn set_scene_source(&mut self, source: Option<SceneFile>, asset: AssetGuid) {
         self.scene_source = source;
         self.scene_asset = asset;
+        self.world_mut().insert_resource(SceneAsset(asset));
     }
 
     /// Next generated node id; the host uses it for one spawn's `local:` handle.
@@ -745,21 +776,51 @@ impl EngineWorld {
         outcome
     }
 
-    /// Duplicate one live node subtree under the same parent; the copy occupies
-    /// `root_id..root_id + nodes` in depth-first order.
+    /// Duplicate one live scene row and its scene-declared descendants under
+    /// the same parent; the copy takes `root_id..root_id + rows` and returns
+    /// the fresh ids.
+    ///
+    /// A prefab instance row is copied as an instance row carrying the current
+    /// difference against its prefab library; internal prefab nodes are never
+    /// copied into the scene rows.
     pub fn duplicate_node(
         &mut self,
         registry: &ComponentRegistry,
         handle: EntityHandle,
         root_id: u32,
     ) -> Result<SceneLoadReport, EditError> {
-        let outcome = crate::edit::duplicate_node(self.world_mut(), registry, handle, root_id);
-        if let Ok(report) = &outcome {
-            for offset in 0..report.nodes as u32 {
-                self.deleted.remove(&root_id.saturating_add(offset));
+        let source_nodes: BTreeMap<u32, crate::scene::SceneNode> = self
+            .scene_source
+            .as_ref()
+            .map(|file| {
+                file.nodes
+                    .iter()
+                    .map(|node| (node.id, node.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let library = self
+            .world()
+            .get_resource::<PrefabStore>()
+            .map(|store| std::sync::Arc::clone(&store.library))
+            .unwrap_or_else(|| std::sync::Arc::new(PrefabLibrary::new()));
+        let outcome = crate::edit::duplicate_node(
+            self.world_mut(),
+            registry,
+            handle,
+            root_id,
+            &library,
+            &source_nodes,
+        );
+        match outcome {
+            Ok((report, new_ids)) => {
+                for id in &new_ids {
+                    self.deleted.remove(id);
+                }
+                Ok(report)
             }
+            Err(error) => Err(error),
         }
-        outcome
     }
 
     /// Source rows in one live node subtree with the placement they hold now:
@@ -1255,8 +1316,9 @@ mod tests {
     fn a_world_from_a_document_carries_its_seed_and_mask() {
         let document =
             SceneFile::from_json_str(crate::boot_scene::BOOT_SCENE).expect("the boot scene parses");
-        let (world, report) = EngineWorld::from_scene_document(document, 7, 0x1)
-            .expect("the boot document assembles");
+        let (world, report) =
+            EngineWorld::from_scene_document(document, 7, 0x1, &PrefabLibrary::new())
+                .expect("the boot document assembles");
         assert_eq!(report.nodes, 122, "61 roots plus one Hitbox child each");
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(world.seed(), 7);

@@ -493,6 +493,7 @@ fn builtin_reads_match_their_field_tables() {
             visible: true,
             locked: false,
             hidden: false,
+            instance_of: None,
         })
         .id();
 
@@ -1264,6 +1265,7 @@ fn adding_a_sprite_texture_supplies_the_default_team() {
                 visible: true,
                 locked: false,
                 hidden: false,
+                instance_of: None,
             })
             .id();
         if let Some(team) = initial_team {
@@ -1483,6 +1485,7 @@ fn write_rejects_a_read_only_or_unknown_leaf_without_touching_the_world() {
                 visible: true,
                 locked: false,
                 hidden: false,
+                instance_of: None,
             },
         ))
         .id();

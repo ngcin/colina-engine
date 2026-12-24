@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use colina_engine::{
     empty_table_digest, script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget,
-    ClipTable, EngineWorld, Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest,
-    StateHashError, TableStore, TextureSlots, UiCommand, UiEdit, UiHover, UiOp, UiPointerKind,
-    UiScroll, DEFAULT_SEED,
+    ClipTable, EngineWorld, PrefabStore, Refresh, ScriptApi, SpriteCols, SpriteKeyTable,
+    StateDigest, StateHashError, TableStore, TextureSlots, UiCommand, UiEdit, UiHover, UiOp,
+    UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -829,7 +829,7 @@ impl AppSim {
                 return;
             }
         };
-        let (keys, textures, clips, sets, tables) = {
+        let (keys, textures, clips, sets, tables, prefabs) = {
             let old = self.engine.borrow();
             let world = old.world();
             (
@@ -838,6 +838,7 @@ impl AppSim {
                 world.get_resource::<ClipTable>().cloned(),
                 world.get_resource::<AnimSetTable>().cloned(),
                 world.get_resource::<TableStore>().cloned(),
+                world.get_resource::<PrefabStore>().cloned(),
             )
         };
         let mut loaded = loaded;
@@ -846,6 +847,11 @@ impl AppSim {
         // the swap; both are installed before the loaded top level runs.
         if let Some(tables) = tables {
             loaded.world_mut().insert_resource(tables);
+        }
+        // The loaded world keeps the session's prefab snapshot so
+        // `engine.prefab.spawn` still resolves the project's prefab paths.
+        if let Some(prefabs) = prefabs {
+            loaded.world_mut().insert_resource(prefabs);
         }
         loaded.copy_table_miss_log_from(&self.engine.borrow());
         if let Some(keys) = keys {
@@ -1836,6 +1842,73 @@ mod tests {
         assert!(
             sim.deliver_save_bytes(1, &matching),
             "the matching table digest is accepted after the refusal"
+        );
+    }
+
+    #[test]
+    fn a_loaded_save_keeps_the_prefab_store_and_prefab_spawn() {
+        use colina_engine::scene::{PrefabLibrary, PrefabStore};
+        use colina_engine::{pack_save, AssetGuid, SceneFile, SceneKind};
+
+        let src = r#"
+            const id = engine.prefab.spawn("prefabs/turret.prefab", 10, 20);
+            engine.log("spawned " + (id !== 0)); // libm-exempt: a script call, not a math call
+        "#;
+        let guid = AssetGuid::from_u128(0x018f_0000_0000_7000_8000_0000_0000_0101);
+        let mut prefab = SceneFile::new(SceneKind::Prefab);
+        let root = prefab.add_root("Turret");
+        prefab
+            .set_component(
+                root,
+                "Transform",
+                serde_json::json!({ "translation": [0.0, 0.0] }),
+            )
+            .expect("prefab transform");
+        let mut library = PrefabLibrary::new();
+        library.insert(guid, prefab).expect("prefab registers");
+        let library = Arc::new(library);
+        let mut world = EngineWorld::new();
+        world.world_mut().insert_resource(PrefabStore {
+            library: Arc::clone(&library),
+            paths: [("prefabs/turret.prefab".to_owned(), guid)]
+                .into_iter()
+                .collect(),
+        });
+        let body = world.save_body().expect("the world saves");
+        let saved = pack_save(&body, script_digest(src), None).expect("the save packs");
+        let mut sim = AppSim::resume(world, src);
+        assert_eq!(
+            sim.drain_script_log(),
+            vec!["spawned true".to_owned()],
+            "the prefab spawn works before the load"
+        );
+        let pending_before = sim.engine.borrow().entity_count();
+        assert!(sim.deliver_save_bytes(1, &saved), "the save delivers");
+        sim.tick(STEP);
+        let logs = sim.drain_script_log();
+        assert!(
+            logs.iter().any(|line| line == "spawned true"),
+            "prefab.spawn runs on the loaded world: {logs:?}"
+        );
+        assert_eq!(
+            sim.last_script_error(),
+            None,
+            "the prefab spawn ran cleanly"
+        );
+        let engine = sim.engine.borrow();
+        let store = engine
+            .world()
+            .get_resource::<PrefabStore>()
+            .expect("the loaded world keeps the prefab store");
+        assert_eq!(store.library.get(guid), library.get(guid));
+        assert_eq!(
+            store.paths.get("prefabs/turret.prefab"),
+            Some(&guid),
+            "the path table survives the load"
+        );
+        assert!(
+            engine.entity_count() > 0,
+            "the loaded world spawned the prefab after the swap (before the load: {pending_before})"
         );
     }
 }

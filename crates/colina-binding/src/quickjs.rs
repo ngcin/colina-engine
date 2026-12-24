@@ -1133,6 +1133,23 @@ const DATA_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.prefab.spawn(path, x, y)`: the public wrapper over the spawn
+/// native. Argument types are English throws; non-finite coordinates pass
+/// the type check and are refused by the engine with one log line and `0`.
+const PREFAB_SHIM: &str = r#"{
+    const prefab = engine.prefab;
+    const spawnNative = prefab._spawn;
+    delete prefab._spawn;
+    prefab.spawn = (path, x, y) => {
+        if (typeof path !== "string") throw new Error("engine.prefab.spawn: path must be a string");
+        if (typeof x !== "number" || typeof y !== "number") {
+            throw new Error("engine.prefab.spawn: x and y must be numbers");
+        }
+        return spawnNative(path, x, y);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -3076,6 +3093,30 @@ impl QuickJsVm {
             }
             table.set("data", data)?;
 
+            // `engine.prefab.spawn(path, x, y)`: one spawn native; the shim
+            // owns the public table and its argument type checks.
+            let prefab = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let counters = Rc::clone(&self.counters);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |path: String, x: f64, y: f64| -> i64 {
+                        let (id, nodes) = api
+                            .borrow_mut()
+                            .api_prefab_spawn(&path, x as f32, y as f32);
+                        steps.set(
+                            steps.get() + STRUCTURAL_CALL_STEPS + u64::from(nodes),
+                        );
+                        counters.entity_call();
+                        id
+                    },
+                )?;
+                prefab.set("_spawn", f)?;
+            }
+            table.set("prefab", prefab)?;
+
             ctx.globals().set("engine", table.clone())?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
@@ -3094,6 +3135,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(USER_SHIM)?;
             ctx.eval::<(), _>(SWARM_SHIM)?;
             ctx.eval::<(), _>(DATA_SHIM)?;
+            ctx.eval::<(), _>(PREFAB_SHIM)?;
             // Every shim has built its table: an unbound string member names
             // itself in a TypeError at the call site, while existing members
             // and symbol lookups pass through to the table unchanged.

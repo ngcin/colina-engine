@@ -52,6 +52,38 @@ pub struct SceneNodeMeta {
     /// Effective eye state: the node is hidden itself or an ancestor is.
     /// Rendering and picking read this; the simulation never does.
     pub hidden: bool,
+    /// Prefab GUID when this node is an expanded instance root or a
+    /// placeholder standing in for a missing prefab instance.
+    pub instance_of: Option<AssetGuid>,
+}
+
+/// The asset GUID of the scene document the live world was loaded from
+/// (the nil GUID before any document loads). Kept in sync with
+/// `EngineWorld::scene_asset` so handle resolution can tell scene rows from
+/// prefab-internal nodes.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneAsset(pub AssetGuid);
+
+/// Whether `entity` is a prefab-internal node: it carries [`SceneNodeMeta`]
+/// declared by an asset other than the open scene's asset. Such nodes are
+/// read-only structure in the scene editor; edits target the prefab asset.
+pub fn is_prefab_internal(world: &World, entity: Entity) -> bool {
+    let Some(meta) = world.get::<SceneNodeMeta>(entity) else {
+        return false;
+    };
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0);
+    meta.source_asset != scene_asset
+}
+
+/// Whether `entity` is a prefab-internal node or an instance root: its
+/// component set is fixed by the prefab and must be opened in the asset.
+pub fn is_prefab_component_locked(world: &World, entity: Entity) -> bool {
+    is_prefab_internal(world, entity)
+        || world
+            .get::<SceneNodeMeta>(entity)
+            .is_some_and(|meta| meta.instance_of.is_some())
 }
 
 /// Result of spawning one resolved scene.
@@ -122,6 +154,7 @@ pub fn spawn_resolved_scene(
             visible: node.visible,
             locked: node.locked,
             hidden,
+            instance_of: node.instance_of,
         });
         if let Some(team) = bundle.team {
             entity.insert(team);
@@ -847,7 +880,7 @@ fn empty_leaves(_bundle: &NodeBundle) -> ComponentLeaves {
 /// JSON form of one leaf value. An `f32` is printed through its own shortest
 /// round-trip text and parsed back as `f64`, so `0.2f32` serializes as `0.2`,
 /// never as the widened `0.20000000298023224`.
-fn json_value(value: &FieldValue) -> Value {
+pub(crate) fn json_value(value: &FieldValue) -> Value {
     match value {
         FieldValue::F32(number) if number.is_finite() => number
             .to_string()
@@ -870,6 +903,133 @@ fn json_value(value: &FieldValue) -> Value {
 
 /// Live leaves keyed by leaf path, used to fill sibling slots of a vector.
 type LeafMap = BTreeMap<&'static str, FieldValue>;
+
+/// Write one property override into an authoring component map.
+///
+/// The write lands in a clone of the component slot and only replaces the
+/// slot on success, so a refused field leaves `components` untouched. Unknown
+/// components, fields absent from the component's loaded leaves and values of
+/// the wrong shape or range are refused with English text.
+pub fn apply_property_override(
+    components: &mut Map<String, Value>,
+    component: &str,
+    field: &str,
+    value: &Value,
+) -> Result<(), String> {
+    if component == USER_FIELDS_ID {
+        let segments: Vec<&str> = field.split('.').collect();
+        if segments.len() != 2 || segments.iter().any(|segment| segment.is_empty()) {
+            return Err(format!(
+                "UserFields field {field:?} must be <schema>.<field>"
+            ));
+        }
+        if !valid_user_override_value(value) {
+            return Err(format!(
+                "UserFields field {field:?} has an invalid value: {value}"
+            ));
+        }
+        let Some(Value::Object(schemas)) = components.get_mut(USER_FIELDS_ID) else {
+            return Err("the node has no UserFields object to write into".to_owned());
+        };
+        let Some(Value::Object(fields)) = schemas.get_mut(segments[0]) else {
+            return Err(format!(
+                "UserFields schema {:?} is not declared on this node",
+                segments[0]
+            ));
+        };
+        fields.insert(segments[1].to_owned(), value.clone());
+        return Ok(());
+    }
+
+    let Some(spec) = component_spec(component) else {
+        return Err(format!("unknown component {component:?}"));
+    };
+    let loaded = load_node_state(components, 0);
+    let Some(LoadedState::Parsed(leaves)) = loaded.state(component) else {
+        return Err(format!(
+            "component {component:?} has no parsed leaves to override"
+        ));
+    };
+    let Some((_, reference)) = leaves.iter().find(|(path, _)| *path == field) else {
+        return Err(format!("component {component:?} has no field {field:?}"));
+    };
+    let parsed = parse_override_field_value(reference, value, component, field)?;
+    let reference_leaves: LeafMap = leaves
+        .iter()
+        .map(|(path, leaf)| (*path, leaf.clone()))
+        .collect();
+    let mut work = components
+        .get(component)
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    if !(spec.write_leaf)(&mut work, field, &parsed, &reference_leaves) {
+        return Err(format!(
+            "component {component:?} cannot take field {field:?}"
+        ));
+    }
+    components.insert(component.to_owned(), work);
+    Ok(())
+}
+
+/// A user-component override value: bool, finite number or bounded string.
+fn valid_user_override_value(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+        Value::String(text) => text.len() <= crate::user::MAX_USER_STRING_BYTES,
+        _ => false,
+    }
+}
+
+/// Parse `value` into the same [`FieldValue`] variant as `reference`.
+fn parse_override_field_value(
+    reference: &FieldValue,
+    value: &Value,
+    component: &str,
+    field: &str,
+) -> Result<FieldValue, String> {
+    let invalid = || format!("{component}.{field} has an invalid value: {value}");
+    match reference {
+        FieldValue::F32(_) => {
+            let number = value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(invalid)?;
+            let narrowed = number as f32;
+            if !narrowed.is_finite() {
+                return Err(invalid());
+            }
+            Ok(FieldValue::F32(narrowed))
+        }
+        FieldValue::F64(_) => {
+            let number = value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(invalid)?;
+            Ok(FieldValue::F64(number))
+        }
+        FieldValue::U8(_) => {
+            let number = value.as_u64().ok_or_else(invalid)?;
+            let narrowed = u8::try_from(number).map_err(|_| invalid())?;
+            Ok(FieldValue::U8(narrowed))
+        }
+        FieldValue::I16(_) => {
+            let number = value.as_i64().ok_or_else(invalid)?;
+            let narrowed = i16::try_from(number).map_err(|_| invalid())?;
+            Ok(FieldValue::I16(narrowed))
+        }
+        FieldValue::I32(_) => {
+            let number = value.as_i64().ok_or_else(invalid)?;
+            let narrowed = i32::try_from(number).map_err(|_| invalid())?;
+            Ok(FieldValue::I32(narrowed))
+        }
+        FieldValue::Bool(_) => value.as_bool().map(FieldValue::Bool).ok_or_else(invalid),
+        FieldValue::String(_) => value
+            .as_str()
+            .map(|text| FieldValue::String(text.to_owned()))
+            .ok_or_else(invalid),
+    }
+}
 
 /// Authoring pair from the live leaves of the same vector; missing axes fall
 /// back to `null`, which the loader reports as malformed instead of panicking.

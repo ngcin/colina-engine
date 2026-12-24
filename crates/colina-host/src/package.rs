@@ -69,6 +69,7 @@ pub struct BuildManifest {
     pub packs: Vec<PackRow>,
     pub clips: Vec<TextRow>,
     pub tables: Vec<TextRow>,
+    pub prefabs: Vec<TextRow>,
     pub sets: Vec<TextRow>,
     pub audio: Vec<GuidFileRow>,
 }
@@ -198,6 +199,7 @@ pub fn validate_manifest(raw: &Value) -> ManifestCheck {
         packs: rows(root.get("packs"), "packs", &mut errors, pack_row),
         clips: rows(root.get("clips"), "clips", &mut errors, text_row),
         tables: rows(root.get("tables"), "tables", &mut errors, text_row),
+        prefabs: rows(root.get("prefabs"), "prefabs", &mut errors, text_row),
         sets: rows(root.get("sets"), "sets", &mut errors, text_row),
         audio: rows(root.get("audio"), "audio", &mut errors, guid_file_row),
     };

@@ -3049,6 +3049,7 @@ impl EngineWorld {
                 visible: false,
                 locked: true,
                 hidden: true,
+                instance_of: None,
             },
             resolved,
             SwarmVariant { base: base_serial },

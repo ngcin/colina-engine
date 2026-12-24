@@ -1764,6 +1764,7 @@ impl EntityParts {
                 visible: meta.visible,
                 locked: meta.locked,
                 hidden: meta.hidden,
+                instance_of: None,
             });
         }
         if let Some(texture) = &self.texture {
@@ -2130,6 +2131,7 @@ mod tests {
                 visible: false,
                 locked: true,
                 hidden: false,
+                instance_of: None,
             },
         ));
         world

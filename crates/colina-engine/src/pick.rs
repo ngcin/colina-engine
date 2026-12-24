@@ -16,7 +16,7 @@ use crate::components::*;
 use crate::identity::{AssetGuid, EntityHandle, EntityId, OrderSerial};
 use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
 use crate::ordering::{RenderKey, RenderOrder};
-use crate::scene_runtime::SceneNodeMeta;
+use crate::scene_runtime::{SceneAsset, SceneNodeMeta};
 use crate::transform::{self, GlobalTransform, LocalTransform};
 
 /// The world-space quad of one sprite, in the shape a host overlay draws with:
@@ -157,12 +157,17 @@ pub fn entity_kind(world: &World, entity: Entity) -> &'static str {
 }
 
 /// Authoring handle of one live entity: a node declared by the open scene
-/// answers with its file-local id, a generated entity with its generational
-/// id. Node tables, entity snapshots and per-entity digests share this rule.
+/// answers with its file-local id, a prefab-internal node or generated entity
+/// with its generational id (prefab nodes carry their prefab's GUID, not the
+/// scene asset). Node tables, entity snapshots and per-entity digests share
+/// this rule.
 pub fn handle_of(world: &World, entity: Entity) -> EntityHandle {
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0);
     match world.get::<SceneNodeMeta>(entity) {
-        Some(meta) => EntityHandle::Local(meta.source_id),
-        None => EntityHandle::Runtime(EntityId::from_entity(entity)),
+        Some(meta) if meta.source_asset == scene_asset => EntityHandle::Local(meta.source_id),
+        Some(_) | None => EntityHandle::Runtime(EntityId::from_entity(entity)),
     }
 }
 
@@ -281,6 +286,14 @@ pub fn resolve_handle_in(world: &World, asset: AssetGuid, handle: EntityHandle) 
 fn resolve_local(world: &World, handle: EntityHandle, asset: Option<AssetGuid>) -> Option<Entity> {
     match handle {
         EntityHandle::Local(source_id) => {
+            // A caller without a file context resolves against the open scene
+            // asset when the world carries one; an internal prefab node holds
+            // its prefab's GUID and is never mistaken for a scene row.
+            let filter = asset.or_else(|| {
+                world
+                    .get_resource::<SceneAsset>()
+                    .map(|scene_asset| scene_asset.0)
+            });
             let mut matched: Option<Entity> = None;
             // `World::query` needs `&mut World`; the read-only constructor keeps
             // the signature immutable.
@@ -289,7 +302,7 @@ fn resolve_local(world: &World, handle: EntityHandle, asset: Option<AssetGuid>) 
                     if meta.source_id != source_id {
                         continue;
                     }
-                    if asset.is_some_and(|asset| meta.source_asset != asset) {
+                    if filter.is_some_and(|asset| meta.source_asset != asset) {
                         continue;
                     }
                     if matched.is_some() {

@@ -117,12 +117,10 @@ fn turret_prefab() -> SceneFile {
         .expect("mount transform");
     prefab.node_mut(mount).expect("mount node exists").prefab = Some(prefab_ref(
         BARREL_GUID,
-        vec![property_override(
-            1,
-            "Transform",
-            "scale",
-            json!([0.625, 0.625]),
-        )],
+        vec![
+            property_override(1, "Transform", "scale.x", json!(0.625)),
+            property_override(1, "Transform", "scale.y", json!(0.625)),
+        ],
     ));
     prefab
 }
@@ -162,12 +160,10 @@ fn demo_scene() -> SceneFile {
         // Scene-level override beats the turret prefab's nested
         // `BarrelMount -> barrel Transform.scale = [0.625, 0.625]` for this
         // instance only.
-        vec![property_override(
-            2,
-            "Transform",
-            "scale",
-            json!([0.5, 0.5]),
-        )],
+        vec![
+            property_override(2, "Transform", "scale.x", json!(0.5)),
+            property_override(2, "Transform", "scale.y", json!(0.5)),
+        ],
     ));
     scene
 }

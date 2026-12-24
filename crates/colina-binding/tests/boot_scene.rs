@@ -13,7 +13,7 @@ use colina_engine::components::Velocity;
 use colina_engine::inspect::node_rows;
 use colina_engine::layers::LAYER_MASK_ALL;
 use colina_engine::pick::{resolve_handle, snapshot};
-use colina_engine::scene::SceneFile;
+use colina_engine::scene::{PrefabLibrary, SceneFile};
 use colina_engine::{EngineWorld, EntityHandle, BOOT_SCENE, DEFAULT_SEED};
 
 /// One sprite's fingerprint. The document spells `boot.js`'s 24 x 24 / 14 x 14
@@ -75,8 +75,13 @@ fn scripted_world() -> AppSim {
 /// preset, whose authoring world is the document with no script context.
 fn documented_world() -> AppSim {
     let document = SceneFile::from_json_str(BOOT_SCENE).expect("the built-in boot scene parses");
-    let (world, _report) = EngineWorld::from_scene_document(document, DEFAULT_SEED, LAYER_MASK_ALL)
-        .expect("the built-in boot scene loads");
+    let (world, _report) = EngineWorld::from_scene_document(
+        document,
+        DEFAULT_SEED,
+        LAYER_MASK_ALL,
+        &PrefabLibrary::new(),
+    )
+    .expect("the built-in boot scene loads");
     AppSim::resume(world, BOOT_JS)
 }
 

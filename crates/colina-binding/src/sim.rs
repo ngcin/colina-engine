@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use colina_engine::{
-    state_hash, EngineWorld, OrderSerial, SceneFile, ScriptState, StateKind, StateValue,
-    SwarmTally, SwarmTeamLive, DEFAULT_SEED,
+    state_hash, EngineWorld, OrderSerial, PrefabLibrary, SceneFile, ScriptState, StateKind,
+    StateValue, SwarmTally, SwarmTeamLive, DEFAULT_SEED,
 };
 
 use crate::app::{AppSim, STEP};
@@ -853,8 +853,9 @@ impl SimSession {
         }
         let file = SceneFile::from_json_str(scene_json)
             .map_err(|err| SimError::Input(format!("scene parse failed: {err}")))?;
-        let (world, report) = EngineWorld::from_scene_document(file, config.seed, u32::MAX)
-            .map_err(|err| SimError::Input(format!("scene assembly failed: {err}")))?;
+        let (world, report) =
+            EngineWorld::from_scene_document(file, config.seed, u32::MAX, &PrefabLibrary::new())
+                .map_err(|err| SimError::Input(format!("scene assembly failed: {err}")))?;
         let scene_warnings = report.warnings.len() as u64;
         let mut sim = AppSim::resume(world, script_src);
         if !sim.script_available() {

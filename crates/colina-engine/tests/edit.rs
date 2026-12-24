@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use colina_engine::component::{
     ComponentCategory, ComponentDescriptor, ComponentRegistry, FieldKind, FieldSchema, FieldValue,
 };
-use colina_engine::pick::{resolve_handle, resolve_handle_in};
+use colina_engine::pick::{handle_of, resolve_handle, resolve_handle_in};
 use colina_engine::scene::{
     PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, MAX_RESOLVED_NODES,
 };
@@ -775,10 +775,12 @@ fn spawn_node_expands_a_registered_prefab() {
         "the prefab root components land on the instance"
     );
 
-    let child = EntityHandle::Local(2);
+    let child_entity = resolve_handle_in(world.world(), prefab_guid, EntityHandle::Local(2))
+        .expect("the prefab-declared child keeps its prefab source id");
+    let child = handle_of(world.world(), child_entity);
     assert!(
-        resolve_handle(world.world(), child).is_some(),
-        "the prefab-declared child keeps its prefab source id"
+        matches!(child, EntityHandle::Runtime(_)),
+        "a prefab-internal child gets an entity handle, got {child:?}"
     );
     assert_eq!(
         leaf(&world, &registry, child, "Transform", "translation.y"),
@@ -787,7 +789,7 @@ fn spawn_node_expands_a_registered_prefab() {
     let rows = inspect::node_rows(world.world());
     let child_row = rows
         .iter()
-        .find(|row| row.handle == "local:2")
+        .find(|row| row.handle == child.to_text())
         .expect("the child is in the table");
     assert_eq!(child_row.parent.as_deref(), Some("local:3"));
 }
@@ -942,10 +944,26 @@ fn a_single_prefab_instance_keeps_its_internal_handle_live() {
             &library,
         )
         .expect("the prefab instance spawns");
-    let handle = EntityHandle::Local(2);
-    let entity = resolve_handle(world.world(), handle).expect("the only instance's child is live");
+    let local = EntityHandle::Local(2);
+    let entity =
+        resolve_handle_in(world.world(), prefab_guid, local).expect("the instance's child is live");
+    let handle = handle_of(world.world(), entity);
+    assert!(
+        matches!(handle, EntityHandle::Runtime(_)),
+        "a prefab-internal node answers its entity handle, got {handle:?}"
+    );
     assert_eq!(
-        colina_engine::pick::resolve_handle_in(world.world(), prefab_guid, handle),
+        resolve_handle(world.world(), handle),
+        Some(entity),
+        "the entity handle resolves the child"
+    );
+    assert_eq!(
+        resolve_handle(world.world(), local),
+        None,
+        "the prefab-local id is not a scene row handle"
+    );
+    assert_eq!(
+        resolve_handle_in(world.world(), prefab_guid, local),
         Some(entity),
         "the asset-aware lookup names the same child"
     );
@@ -1433,14 +1451,11 @@ fn restore_expands_a_prefab_instance_from_the_library() {
         .restore_node(EntityHandle::Local(3), &library)
         .expect("the instance restores");
     assert_eq!(report.nodes, 2, "the prefab root and its child come back");
+    let child_entity = resolve_handle_in(world.world(), prefab_guid, EntityHandle::Local(2))
+        .expect("the restored instance holds the prefab child, not a placeholder");
+    let child = handle_of(world.world(), child_entity);
     assert_eq!(
-        f32_leaf(
-            &world,
-            &registry,
-            EntityHandle::Local(2),
-            "Transform",
-            "translation.x"
-        ),
+        f32_leaf(&world, &registry, child, "Transform", "translation.x"),
         3.0,
         "the restored instance holds the prefab child, not a placeholder"
     );
@@ -1472,8 +1487,16 @@ fn restore_of_a_scene_row_ignores_a_prefab_child_with_the_same_id() {
         .despawn_node(EntityHandle::Runtime(EntityId::from_entity(entity)))
         .expect("the scene row despawns");
     assert!(
-        resolve_handle(world.world(), EntityHandle::Local(2)).is_some(),
-        "the prefab child still holds id 2"
+        resolve_handle_in(world.world(), prefab_guid, EntityHandle::Local(2)).is_some(),
+        "the prefab child still holds prefab-local id 2"
+    );
+    assert!(
+        handle_of(
+            world.world(),
+            resolve_handle_in(world.world(), prefab_guid, EntityHandle::Local(2))
+                .expect("the prefab child is live")
+        ) != EntityHandle::Local(2),
+        "the prefab child no longer answers the scene row's local handle"
     );
     world
         .restore_node(EntityHandle::Local(2), &library)

@@ -11,7 +11,8 @@
 
 use colina_binding::AppSim;
 use colina_engine::{
-    ComponentRegistry, EngineWorld, SceneFile, ScriptState, SpriteKeyTable, TableStore, BOOT_SCENE,
+    ComponentRegistry, EngineWorld, PrefabLibrary, PrefabStore, SceneFile, ScriptState,
+    SpriteKeyTable, TableStore, BOOT_SCENE,
 };
 
 use crate::ui_state::UiState;
@@ -86,13 +87,15 @@ pub fn check(engine: EngineWorld, src: &str) -> ScriptCheck {
 
 /// Validate `src` against the document `world` exports. The authoring world is
 /// only read (an export walks the ECS and the source document); the sandbox
-/// world is assembled from that export, receives the host table snapshot
-/// before the script top level runs, and is dropped before this returns.
+/// world is assembled from that export with `prefabs`, receives the host table
+/// snapshot and the authoring world's [`PrefabStore`] before the script top
+/// level runs, and is dropped before this returns.
 pub fn check_world(
     world: &EngineWorld,
     registry: &ComponentRegistry,
     src: &str,
     tables: &TableStore,
+    prefabs: &PrefabLibrary,
 ) -> ScriptCheck {
     let document = match world.export_scene_file(registry) {
         Ok(document) => document,
@@ -100,9 +103,13 @@ pub fn check_world(
             return ScriptCheck::failed(format!("the authoring world does not export: {error}"))
         }
     };
-    match EngineWorld::from_scene_document(document, world.seed(), world.layer_mask()) {
+    let author_store = world.world().get_resource::<PrefabStore>().cloned();
+    match EngineWorld::from_scene_document(document, world.seed(), world.layer_mask(), prefabs) {
         Ok((mut sandbox, _report)) => {
             sandbox.world_mut().insert_resource(tables.clone());
+            if let Some(store) = author_store {
+                sandbox.world_mut().insert_resource(store);
+            }
             check(sandbox, src)
         }
         Err(error) => ScriptCheck::failed(format!("the sandbox world does not assemble: {error}")),
@@ -121,49 +128,123 @@ pub fn adopt(check: ScriptCheck, held: &ScriptCheck) -> (ScriptCheck, Option<Str
 }
 
 /// The world one play session runs: export the authoring document, assemble a
-/// fresh world from it at the author's seed and visibility mask, and install
-/// the sprite key table before any script runs (the session script's top
-/// level may spawn sprites). Only document nodes enter the session: entities
-/// the authoring world generated at runtime have no row to export.
+/// fresh world from it at the author's seed and visibility mask with
+/// `prefabs`, and install the sprite key table before any script runs (the
+/// session script's top level may spawn sprites). Only document nodes enter
+/// the session: entities the authoring world generated at runtime have no row
+/// to export.
 ///
-/// The caller resumes the returned world with the script source; texture
-/// slots and the clip table are installed after that, the same order a world
-/// swap has always used.
+/// The export computes its prefab-instance differences against the authoring
+/// world's [`PrefabStore`] library while the new world resolves against
+/// `prefabs` — the host library snapshot taken at session entry. The returned
+/// warnings are the export's warnings followed by the assembly report's.
+///
+/// The caller resumes the returned world with the script source; the prefab
+/// and table snapshots, texture slots and the clip table are installed around
+/// that, the same order a world swap has always used.
 pub fn session_world(
     author: &EngineWorld,
     registry: &ComponentRegistry,
     sprite_keys: SpriteKeyTable,
-) -> Result<EngineWorld, String> {
-    let document = author
-        .export_scene_file(registry)
+    prefabs: &PrefabLibrary,
+) -> Result<(EngineWorld, Vec<String>), String> {
+    let (document, mut warnings) = author
+        .export_scene_file_with_warnings(registry)
         .map_err(|error| format!("the authoring world does not export: {error}"))?;
-    let (mut world, _report) =
-        EngineWorld::from_scene_document(document, author.seed(), author.layer_mask())
+    let (mut world, report) =
+        EngineWorld::from_scene_document(document, author.seed(), author.layer_mask(), prefabs)
             .map_err(|error| format!("the session world does not assemble: {error}"))?;
+    warnings.extend(report.warnings);
     world.world_mut().insert_resource(sprite_keys);
-    Ok(world)
+    Ok((world, warnings))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use colina_binding::SCRIPT_FUSE_THRESHOLD;
     use colina_engine::{entity_hashes, state_hash, DEFAULT_SEED};
 
     const ALL_VISIBLE: u32 = u32::MAX;
 
+    fn prefab_guid() -> colina_engine::AssetGuid {
+        colina_engine::AssetGuid::from_u128(0x018f_0000_0000_7000_8000_0000_0000_00f1)
+    }
+
+    fn turret_prefab(root_x: f32) -> SceneFile {
+        let mut prefab = SceneFile::new(colina_engine::SceneKind::Prefab);
+        let root = prefab.add_root("Turret");
+        prefab
+            .set_component(
+                root,
+                "Transform",
+                serde_json::json!({ "translation": [root_x, 0.0] }),
+            )
+            .expect("root transform");
+        let child = prefab.add_child(root, "Barrel");
+        prefab
+            .set_component(
+                child,
+                "Transform",
+                serde_json::json!({ "translation": [10.0, 0.0] }),
+            )
+            .expect("child transform");
+        prefab
+    }
+
+    fn instance_scene(guid: colina_engine::AssetGuid) -> SceneFile {
+        let mut scene = SceneFile::new(colina_engine::SceneKind::Scene);
+        let row = scene.add_root("Instance");
+        scene.node_mut(row).expect("row exists").prefab = Some(colina_engine::PrefabRef {
+            guid,
+            overrides: Vec::new(),
+            extra: serde_json::Map::new(),
+        });
+        scene
+    }
+
+    fn library_with(guid: colina_engine::AssetGuid, file: SceneFile) -> PrefabLibrary {
+        let mut library = PrefabLibrary::new();
+        library.insert(guid, file).expect("prefab registers");
+        library
+    }
+
+    fn prefab_store(
+        library: Arc<PrefabLibrary>,
+        paths: &[(&str, colina_engine::AssetGuid)],
+    ) -> PrefabStore {
+        PrefabStore {
+            library,
+            paths: paths
+                .iter()
+                .map(|(path, guid)| ((*path).to_owned(), *guid))
+                .collect(),
+        }
+    }
+
     fn boot_world() -> EngineWorld {
-        let (world, report) =
-            EngineWorld::from_scene_document(boot_document(), DEFAULT_SEED, ALL_VISIBLE)
-                .expect("the boot document loads");
+        let (world, report) = EngineWorld::from_scene_document(
+            boot_document(),
+            DEFAULT_SEED,
+            ALL_VISIBLE,
+            &PrefabLibrary::new(),
+        )
+        .expect("the boot document loads");
         assert_eq!(report.nodes, 122, "61 roots plus one Hitbox child each");
         world
     }
 
     #[test]
     fn a_world_from_the_document_carries_its_seed_and_mask() {
-        let (world, report) = EngineWorld::from_scene_document(boot_document(), DEFAULT_SEED, 0x1)
-            .expect("assembles");
+        let (world, report) = EngineWorld::from_scene_document(
+            boot_document(),
+            DEFAULT_SEED,
+            0x1,
+            &PrefabLibrary::new(),
+        )
+        .expect("assembles");
         assert_eq!(report.nodes, 122);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(world.layer_mask(), 0x1, "the given mask is installed");
@@ -176,9 +257,13 @@ mod tests {
         let document = world
             .export_scene_file(&ComponentRegistry::with_builtins())
             .expect("the boot world exports");
-        let (rebuilt, report) =
-            EngineWorld::from_scene_document(document, world.seed(), world.layer_mask())
-                .expect("the export reloads");
+        let (rebuilt, report) = EngineWorld::from_scene_document(
+            document,
+            world.seed(),
+            world.layer_mask(),
+            &PrefabLibrary::new(),
+        )
+        .expect("the export reloads");
         assert_eq!(report.nodes, 122);
         assert_eq!(
             entity_hashes(world.world()).expect("hashes the source world"),
@@ -205,6 +290,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             src,
             &TableStore::default(),
+            &PrefabLibrary::new(),
         );
         assert!(check.available, "the sandbox VM comes up");
         assert_eq!(check.error, None, "{:?}", check.error);
@@ -235,6 +321,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             r#"throw new Error("sandbox boom");"#,
             &TableStore::default(),
+            &PrefabLibrary::new(),
         );
         assert!(check.available);
         let error = check.error.expect("the throw is kept as red text");
@@ -252,6 +339,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             "while (true) {}",
             &TableStore::default(),
+            &PrefabLibrary::new(),
         );
         assert!(check.available, "the runtime came up; the script ran away");
         assert!(check.error.is_some(), "the cut is reported");
@@ -270,6 +358,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             r##"engine.ui.panel(0, { bgg: "#FFFFFF" });"##,
             &TableStore::default(),
+            &PrefabLibrary::new(),
         );
         assert_eq!(check.error, None, "{:?}", check.error);
         assert!(
@@ -287,6 +376,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             "var ok = 1;",
             &TableStore::default(),
+            &PrefabLibrary::new(),
         );
         assert!(check.available);
         assert_eq!(check.error, None);
@@ -312,7 +402,13 @@ mod tests {
             if (demo === null || demo.rows.length !== 2) throw new Error("table not loaded");
             const state = engine.state.declare({ rows: demo.rows.length });
         "#;
-        let check = check_world(&world, &ComponentRegistry::with_builtins(), src, &tables);
+        let check = check_world(
+            &world,
+            &ComponentRegistry::with_builtins(),
+            src,
+            &tables,
+            &PrefabLibrary::new(),
+        );
         assert!(check.available);
         assert_eq!(check.error, None, "{:?}", check.error);
         let state = check.state.expect("the top level declared state");
@@ -327,9 +423,146 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             missing,
             &TableStore::default(),
+            &PrefabLibrary::new(),
         );
         assert!(check.available);
         assert_eq!(check.error, None, "{:?}", check.error);
+    }
+
+    #[test]
+    fn session_world_resolves_with_the_given_library_but_diffs_against_the_author_store() {
+        use colina_engine::pick::resolve_handle_in;
+        use colina_engine::{EntityHandle, LocalTransform};
+
+        let registry = ComponentRegistry::with_builtins();
+        let guid = prefab_guid();
+        let old_lib = Arc::new(library_with(guid, turret_prefab(0.0)));
+        let new_lib = Arc::new(library_with(guid, turret_prefab(5.0)));
+        let (mut author, report) = EngineWorld::from_scene_document(
+            instance_scene(guid),
+            DEFAULT_SEED,
+            ALL_VISIBLE,
+            &old_lib,
+        )
+        .expect("author scene loads");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        author
+            .world_mut()
+            .insert_resource(prefab_store(Arc::clone(&old_lib), &[]));
+
+        let (session, warnings) =
+            session_world(&author, &registry, SpriteKeyTable::new(), &new_lib)
+                .expect("session assembles");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let root = resolve_handle_in(
+            session.world(),
+            colina_engine::AssetGuid::nil(),
+            EntityHandle::Local(1),
+        )
+        .expect("instance root");
+        assert_eq!(
+            session
+                .world()
+                .get::<LocalTransform>(root)
+                .expect("root local")
+                .translation
+                .x,
+            5.0,
+            "the session resolves with the given library"
+        );
+        let author_root = resolve_handle_in(
+            author.world(),
+            colina_engine::AssetGuid::nil(),
+            EntityHandle::Local(1),
+        )
+        .expect("author instance root");
+        assert_eq!(
+            author
+                .world()
+                .get::<LocalTransform>(author_root)
+                .expect("author root local")
+                .translation
+                .x,
+            0.0,
+            "the authoring world keeps its snapshot"
+        );
+    }
+
+    #[test]
+    fn session_world_merges_export_and_resolve_warnings() {
+        use colina_engine::pick::resolve_handle_in;
+        use colina_engine::{AssetGuid, EntityHandle};
+
+        let registry = ComponentRegistry::with_builtins();
+        let guid = prefab_guid();
+        let (mut author, _report) = EngineWorld::from_scene_document(
+            instance_scene(guid),
+            DEFAULT_SEED,
+            ALL_VISIBLE,
+            &PrefabLibrary::new(),
+        )
+        .expect("a missing prefab still loads as a placeholder");
+        author
+            .world_mut()
+            .insert_resource(prefab_store(Arc::new(PrefabLibrary::new()), &[]));
+
+        let (session, warnings) = session_world(
+            &author,
+            &registry,
+            SpriteKeyTable::new(),
+            &PrefabLibrary::new(),
+        )
+        .expect("session assembles");
+        let guid_text = guid.to_string();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("not loaded in the scene library") && w.contains(&guid_text)),
+            "export warnings are reported: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("is missing") && w.contains(&guid_text)),
+            "resolve warnings are reported: {warnings:?}"
+        );
+        assert!(
+            resolve_handle_in(session.world(), AssetGuid::nil(), EntityHandle::Local(1)).is_some(),
+            "the placeholder root still loads"
+        );
+    }
+
+    #[test]
+    fn the_sandbox_resolves_and_spawns_from_the_author_prefab_store() {
+        use colina_engine::StateValue;
+
+        let registry = ComponentRegistry::with_builtins();
+        let guid = prefab_guid();
+        let library = Arc::new(library_with(guid, turret_prefab(0.0)));
+        let (mut author, _report) = EngineWorld::from_scene_document(
+            instance_scene(guid),
+            DEFAULT_SEED,
+            ALL_VISIBLE,
+            &library,
+        )
+        .expect("author scene loads");
+        author.world_mut().insert_resource(prefab_store(
+            Arc::clone(&library),
+            &[("prefabs/turret.prefab", guid)],
+        ));
+        let src = r#"
+            const id = engine.prefab.spawn("prefabs/turret.prefab", 30, 40);
+            engine.state.declare({ spawned: id !== 0 });
+        "#;
+        let check = check_world(&author, &registry, src, &TableStore::default(), &library);
+        assert!(check.available, "the sandbox VM comes up");
+        assert_eq!(check.error, None, "{:?}", check.error);
+        let state = check.state.expect("the top level declared state");
+        assert_eq!(
+            state.read("spawned").expect("declared"),
+            &StateValue::Bool(true),
+            "the sandbox spawns through the author world's prefab store"
+        );
     }
 
     #[test]
@@ -365,13 +598,16 @@ mod tests {
     #[test]
     fn a_session_world_starts_at_tick_zero_and_keeps_the_author_seed_and_mask() {
         let (author, _report) =
-            EngineWorld::from_scene_document(boot_document(), 4242, 0x5).expect("assembles");
-        let session = session_world(
+            EngineWorld::from_scene_document(boot_document(), 4242, 0x5, &PrefabLibrary::new())
+                .expect("assembles");
+        let (session, warnings) = session_world(
             &author,
             &ComponentRegistry::with_builtins(),
             SpriteKeyTable::new(),
+            &PrefabLibrary::new(),
         )
         .expect("a session assembles from the document");
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(session.sim_tick().tick, 0, "every session starts at tick 0");
         assert_eq!(session.sim_tick().epoch, 0);
         assert_eq!(session.elapsed(), 0.0, "no time has run before the resume");
@@ -389,9 +625,13 @@ mod tests {
 
     #[test]
     fn a_session_world_holds_only_document_nodes_with_the_same_hashes() {
-        let (mut author, _report) =
-            EngineWorld::from_scene_document(boot_document(), DEFAULT_SEED, ALL_VISIBLE)
-                .expect("assembles");
+        let (mut author, _report) = EngineWorld::from_scene_document(
+            boot_document(),
+            DEFAULT_SEED,
+            ALL_VISIBLE,
+            &PrefabLibrary::new(),
+        )
+        .expect("assembles");
         let author_nodes = local_hashes(&author).len();
         let entities_before = author.entity_count();
         author.spawn_monster(1.0, 2.0);
@@ -407,12 +647,14 @@ mod tests {
             "the runtime entity is visible in the authoring hashes"
         );
 
-        let session = session_world(
+        let (session, warnings) = session_world(
             &author,
             &ComponentRegistry::with_builtins(),
             SpriteKeyTable::new(),
+            &PrefabLibrary::new(),
         )
         .expect("a session assembles from the document");
+        assert!(warnings.is_empty(), "{warnings:?}");
         let session_hashes = entity_hashes(session.world()).expect("the session world hashes");
         assert!(
             session_hashes
@@ -424,6 +666,8 @@ mod tests {
             .into_iter()
             .filter(|row| row.handle.starts_with("local:"))
             .collect();
+        // A prefab-internal node would answer `entity:<bits>` and be
+        // world-local; only scene rows (`local:`) compare row-for-row here.
         assert_eq!(
             session_hashes, author_local,
             "every document node keeps its digest into the session"
@@ -443,9 +687,13 @@ mod tests {
         use colina_engine::EntityHandle;
 
         let registry = ComponentRegistry::with_builtins();
-        let (mut author, _report) =
-            EngineWorld::from_scene_document(boot_document(), DEFAULT_SEED, ALL_VISIBLE)
-                .expect("assembles");
+        let (mut author, _report) = EngineWorld::from_scene_document(
+            boot_document(),
+            DEFAULT_SEED,
+            ALL_VISIBLE,
+            &PrefabLibrary::new(),
+        )
+        .expect("assembles");
         let player = EntityHandle::parse("local:1").expect("the player handle parses");
         let monster = EntityHandle::parse("local:3").expect("a monster handle parses");
         author
@@ -455,8 +703,13 @@ mod tests {
             .despawn_node(monster)
             .expect("the monster is deleted");
 
-        let session = session_world(&author, &registry, SpriteKeyTable::new())
-            .expect("a session assembles from the edited document");
+        let (session, _warnings) = session_world(
+            &author,
+            &registry,
+            SpriteKeyTable::new(),
+            &PrefabLibrary::new(),
+        )
+        .expect("a session assembles from the edited document");
 
         let entity = resolve_handle(session.world(), player).expect("the player is in the session");
         let snap = snapshot(session.world(), entity).expect("the player snapshots");

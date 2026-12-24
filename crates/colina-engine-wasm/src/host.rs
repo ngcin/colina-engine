@@ -16,6 +16,7 @@
 //! shape cross as JSON text, like the scene load report.
 
 use bevy_ecs::entity::Entity;
+use bevy_ecs::prelude::World;
 use colina_asset::{
     bake_pack_from, bake_texture, new_guid, write_meta, AssetMeta, PackMemberInput,
     TextureFilterSetting,
@@ -23,13 +24,16 @@ use colina_asset::{
 use colina_engine::components::Team;
 use colina_engine::identity::{EntityHandle, EntityId};
 use colina_engine::inspect;
+use colina_engine::pick::resolve_handle;
 use colina_engine::play::{
     play_enter_json, play_exit_json, play_failure_json, reconcile_play_exit, PlayFailure,
 };
-use colina_engine::scene::PrefabLibrary;
+use colina_engine::scene::{PrefabLibrary, PrefabStore};
+use colina_engine::transform::propagate_transforms;
 use colina_engine::{
-    engine_10k, engine_anim, entity_hashes, AssetGuid, EditError, EngineWorld, EntitySnapshot,
-    NewNode, OverlayQuad, SnapshotPayload, SpriteTexture, StructureRev,
+    engine_10k, engine_anim, entity_hashes, is_prefab_component_locked, is_prefab_internal,
+    AssetGuid, EditError, EngineWorld, EntitySnapshot, LocalTransform, NewNode, OverlayQuad,
+    SceneAsset, SceneNodeMeta, ScriptApi, SnapshotPayload, SpriteTexture, StructureRev,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -302,6 +306,114 @@ fn parse_guids(guids: &[String]) -> Result<Vec<AssetGuid>, JsValue> {
     guids.iter().map(|guid| parse_guid(guid)).collect()
 }
 
+/// Refusal shared by every authoring call that would change prefab-owned
+/// structure or components in the open scene.
+const PREFAB_STRUCTURE_READ_ONLY: &str =
+    "prefab node structure is read-only; open the prefab asset";
+
+fn prefab_refusal() -> JsValue {
+    JsValue::from_str(PREFAB_STRUCTURE_READ_ONLY)
+}
+
+/// Whether `handle` resolves to a live prefab-internal node in `world`.
+fn handle_is_prefab_internal(world: &World, handle: EntityHandle) -> bool {
+    resolve_handle(world, handle).is_some_and(|entity| is_prefab_internal(world, entity))
+}
+
+/// Whether `handle` resolves to a live entity whose component set the prefab
+/// owns (an internal node or an instance root).
+fn handle_is_prefab_component_locked(world: &World, handle: EntityHandle) -> bool {
+    resolve_handle(world, handle).is_some_and(|entity| is_prefab_component_locked(world, entity))
+}
+
+/// The prefab node behind `entity`: the prefab root for an instance row or
+/// the declaring node for a prefab-internal node.
+fn prefab_baseline_components(
+    world: &World,
+    entity: Entity,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let meta = world.get::<SceneNodeMeta>(entity)?;
+    let store = world.get_resource::<PrefabStore>()?;
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0);
+    let node = if meta.source_asset == scene_asset {
+        let guid = meta.instance_of?;
+        store
+            .library
+            .get(guid)?
+            .nodes
+            .iter()
+            .find(|node| node.parent.is_none())?
+    } else {
+        store
+            .library
+            .get(meta.source_asset)?
+            .nodes
+            .iter()
+            .find(|node| node.id == meta.source_id)?
+    };
+    Some(node.components.clone())
+}
+
+/// Whether the node's prefab baseline already declares `schema.field` in a
+/// well-formed `UserFields` block; only existing leaves may be written on an
+/// instance.
+fn prefab_baseline_allows_user_field(
+    world: &World,
+    entity: Entity,
+    schema: &str,
+    field: &str,
+) -> bool {
+    use colina_engine::user::{
+        MAX_ENTITY_SCHEMAS, MAX_USER_FIELDS, MAX_USER_NAME_BYTES, MAX_USER_STRING_BYTES,
+    };
+
+    let Some(components) = prefab_baseline_components(world, entity) else {
+        return false;
+    };
+    let Some(schemas) = components
+        .get("UserFields")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    if schemas.len() > MAX_ENTITY_SCHEMAS {
+        return false;
+    }
+    let valid_name = |name: &str| !name.is_empty() && name.len() <= MAX_USER_NAME_BYTES;
+    let mut found = false;
+    for (schema_key, fields) in schemas {
+        if !valid_name(schema_key) {
+            return false;
+        }
+        let Some(fields) = fields.as_object() else {
+            return false;
+        };
+        if fields.len() > MAX_USER_FIELDS {
+            return false;
+        }
+        for (field_key, value) in fields {
+            if !valid_name(field_key) {
+                return false;
+            }
+            let valid_value = match value {
+                serde_json::Value::Bool(_) => true,
+                serde_json::Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+                serde_json::Value::String(text) => text.len() <= MAX_USER_STRING_BYTES,
+                _ => false,
+            };
+            if !valid_value {
+                return false;
+            }
+            if schema_key == schema && field_key == field {
+                found = true;
+            }
+        }
+    }
+    found
+}
+
 /// Reduce a JS value to the shapes a field write can carry; every other JS
 /// value keeps a short label so the rejection text names what arrived.
 fn leaf_input(value: &JsValue) -> LeafInput {
@@ -510,6 +622,16 @@ impl EngineHost {
         self.runtime
             .require_authoring("set_component_field")
             .map_err(|error| JsValue::from_str(&error))?;
+        if component == "SceneNode" {
+            let blocked = {
+                let engine = self.runtime.sim().engine.borrow();
+                handle_from_args(local_id, entity_id)
+                    .is_some_and(|handle| handle_is_prefab_internal(engine.world(), handle))
+            };
+            if blocked {
+                return Err(prefab_refusal());
+            }
+        }
         self.write_component_field(local_id, entity_id, component, field, value)
     }
 
@@ -530,6 +652,17 @@ impl EngineHost {
             .require_authoring("set_user_field")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
+        let blocked = {
+            let engine = self.runtime.sim().engine.borrow();
+            let world = engine.world();
+            resolve_handle(world, handle).is_some_and(|entity| {
+                is_prefab_component_locked(world, entity)
+                    && !prefab_baseline_allows_user_field(world, entity, schema, field)
+            })
+        };
+        if blocked {
+            return Err(prefab_refusal());
+        }
         let value =
             to_user_value(leaf_input(value)).map_err(|message| JsValue::from_str(&message))?;
         let outcome = self
@@ -558,6 +691,12 @@ impl EngineHost {
             .require_authoring("set_user_block")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
+        {
+            let engine = self.runtime.sim().engine.borrow();
+            if handle_is_prefab_component_locked(engine.world(), handle) {
+                return Err(prefab_refusal());
+            }
+        }
         let outcome = {
             let mut engine = self.runtime.sim().engine.borrow_mut();
             crate::user_block::set_user_block(&mut engine, handle, schema, json)
@@ -579,6 +718,12 @@ impl EngineHost {
             .require_authoring("remove_user_block")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
+        {
+            let engine = self.runtime.sim().engine.borrow();
+            if handle_is_prefab_component_locked(engine.world(), handle) {
+                return Err(prefab_refusal());
+            }
+        }
         let outcome = {
             let mut engine = self.runtime.sim().engine.borrow_mut();
             crate::user_block::remove_user_block(&mut engine, handle, schema)
@@ -667,6 +812,12 @@ impl EngineHost {
             .require_authoring("add_component")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
+        {
+            let engine = self.runtime.sim().engine.borrow();
+            if handle_is_prefab_component_locked(engine.world(), handle) {
+                return Err(prefab_refusal());
+            }
+        }
         let outcome = {
             let (sim, registry) = self.runtime.parts_mut();
             sim.engine
@@ -687,6 +838,12 @@ impl EngineHost {
             .require_authoring("remove_component")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
+        {
+            let engine = self.runtime.sim().engine.borrow();
+            if handle_is_prefab_component_locked(engine.world(), handle) {
+                return Err(prefab_refusal());
+            }
+        }
         let outcome = {
             let (sim, registry) = self.runtime.parts_mut();
             sim.engine
@@ -697,7 +854,8 @@ impl EngineHost {
     }
 
     /// Spawn one generated root node; the handle is its `local:<id>` id and a
-    /// prefab expands against an empty library, same as a scene load.
+    /// prefab expands against the authoring world's library (the host library
+    /// when the world has no `PrefabStore`), same as a scene load.
     pub fn spawn_node(&mut self, id: u32, name: &str) -> Result<(), JsValue> {
         self.runtime
             .require_authoring("spawn_node")
@@ -707,18 +865,97 @@ impl EngineHost {
             name: name.to_owned(),
             prefab: None,
         };
+        let library = self.authoring_prefab_library();
         let outcome = self
             .runtime
             .sim()
             .engine
             .borrow_mut()
-            .spawn_node(node, &PrefabLibrary::new())
+            .spawn_node(node, &library)
             .map(|_| ());
+        self.after_edit(outcome)
+    }
+
+    /// Spawn one prefab instance as a new scene row: `local_id` is the new
+    /// row's id and `name` its hierarchy name; the instance expands from the
+    /// authoring world's library and its root lands at local `(x, y)`. A
+    /// `local_id` already in use is refused; idempotency is the journal
+    /// reconciler's job before it calls this.
+    pub fn spawn_prefab_node(
+        &mut self,
+        local_id: u32,
+        name: &str,
+        guid: &str,
+        x: f32,
+        y: f32,
+    ) -> Result<(), JsValue> {
+        self.runtime
+            .require_authoring("spawn_prefab_node")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let prefab_guid = parse_guid(guid)?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(JsValue::from_str(
+                "spawn_prefab_node: position must be finite",
+            ));
+        }
+        if local_id == 0 {
+            return Err(JsValue::from_str(
+                "spawn_prefab_node: node id must be non-zero",
+            ));
+        }
+        let library = self.authoring_prefab_library();
+        if library.get(prefab_guid).is_none() {
+            return Err(JsValue::from_str(
+                "prefab is not loaded in this scene's library; reopen the scene",
+            ));
+        }
+        let outcome = {
+            let mut engine = self.runtime.sim().engine.borrow_mut();
+            let outcome = engine
+                .spawn_node(
+                    NewNode {
+                        id: local_id,
+                        name: name.to_owned(),
+                        prefab: Some(prefab_guid),
+                    },
+                    &library,
+                )
+                .map(|_| ());
+            match outcome {
+                Ok(()) => {
+                    let handle = EntityHandle::Local(local_id);
+                    let placed = resolve_handle(engine.world(), handle)
+                        .ok_or_else(|| {
+                            EditError::Write(
+                                "spawn_prefab_node: the spawned root is missing".to_owned(),
+                            )
+                        })
+                        .and_then(|entity| {
+                            let mut local = engine
+                                .world_mut()
+                                .get_mut::<LocalTransform>(entity)
+                                .ok_or_else(|| {
+                                    EditError::Write(
+                                        "spawn_prefab_node: the spawned root has no transform"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            local.translation = Vec2::new(x, y);
+                            propagate_transforms(engine.world_mut());
+                            Ok(())
+                        });
+                    placed
+                }
+                Err(error) => Err(error),
+            }
+        };
         self.after_edit(outcome)
     }
 
     /// Despawn one live node; its descendants go with it. A selected entity
     /// that disappears is cleared by the next frame's selection-gone check.
+    /// Prefab-internal nodes are refused: the prefab asset owns their
+    /// structure.
     pub fn despawn_node(
         &mut self,
         local_id: Option<u32>,
@@ -728,13 +965,21 @@ impl EngineHost {
             .require_authoring("despawn_node")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
-        let outcome = self.runtime.sim().engine.borrow_mut().despawn_node(handle);
+        let outcome = {
+            let mut engine = self.runtime.sim().engine.borrow_mut();
+            if handle_is_prefab_internal(engine.world(), handle) {
+                Err(EditError::Write(PREFAB_STRUCTURE_READ_ONLY.to_owned()))
+            } else {
+                engine.despawn_node(handle)
+            }
+        };
         self.after_edit(outcome)
     }
 
     /// Duplicate one live node subtree under the same parent. `root_id` is the
     /// first `local:` id of the copy; the editor takes it from `next_node_id`
     /// once and records it in the journal, so undo/redo reproduces the ids.
+    /// The copy expands through the authoring world's prefab library.
     pub fn duplicate_node(
         &mut self,
         local_id: Option<u32>,
@@ -757,7 +1002,8 @@ impl EngineHost {
 
     /// Move one authored node under `parent` (`None` is a root) at `index`
     /// among its new siblings, keeping its world transform. Refused while a
-    /// play session runs.
+    /// play session runs. A prefab-internal node or parent is refused: the
+    /// prefab asset owns that structure.
     pub fn move_node(
         &mut self,
         local_id: Option<u32>,
@@ -771,17 +1017,23 @@ impl EngineHost {
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
         let parent = optional_handle(parent_local_id, parent_entity_id)?;
-        let outcome = self
-            .runtime
-            .sim()
-            .engine
-            .borrow_mut()
-            .move_node(handle, parent, index);
+        let outcome = {
+            let mut engine = self.runtime.sim().engine.borrow_mut();
+            let blocked = handle_is_prefab_internal(engine.world(), handle)
+                || parent.is_some_and(|parent| handle_is_prefab_internal(engine.world(), parent));
+            if blocked {
+                Err(EditError::Write(PREFAB_STRUCTURE_READ_ONLY.to_owned()))
+            } else {
+                engine.move_node(handle, parent, index)
+            }
+        };
         self.after_edit(outcome)
     }
 
     /// Re-spawn one authoring node the document deleted, from the export base.
-    /// The id must still exist in the source document.
+    /// The id must still exist in the source document; a deleted instance row
+    /// expands again from the authoring world's prefab library (the host
+    /// library when the world has no `PrefabStore`).
     pub fn restore_node(
         &mut self,
         local_id: Option<u32>,
@@ -791,14 +1043,29 @@ impl EngineHost {
             .require_authoring("restore_node")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
+        let library = self.authoring_prefab_library();
         let outcome = self
             .runtime
             .sim()
             .engine
             .borrow_mut()
-            .restore_node(handle, &PrefabLibrary::new())
+            .restore_node(handle, &library)
             .map(|_| ());
         self.after_edit(outcome)
+    }
+
+    /// The prefab library the authoring world resolves against: its
+    /// [`PrefabStore`] snapshot, falling back to the host's loaded library
+    /// when the world has no store resource.
+    fn authoring_prefab_library(&self) -> std::sync::Arc<PrefabLibrary> {
+        let from_world = {
+            let engine = self.runtime.sim().engine.borrow();
+            engine
+                .world()
+                .get_resource::<PrefabStore>()
+                .map(|store| std::sync::Arc::clone(&store.library))
+        };
+        from_world.unwrap_or_else(|| self.runtime.prefab_library_snapshot())
     }
 
     /// Next generated node id; a spawn's `local:` handle comes from here.
@@ -854,6 +1121,13 @@ impl EngineHost {
         colina_asset::new_guid().to_string()
     }
 
+    /// A fresh prefab `.meta` text: format/version, a new UUID v7 and the
+    /// `prefab` kind (identity only). The editor writes it beside a `.prefab`
+    /// that has no sidecar.
+    pub fn new_prefab_meta(&self) -> String {
+        write_meta(&AssetMeta::prefab(new_guid()))
+    }
+
     /// A fresh texture `.meta` text: format/version, a new UUID v7, the
     /// `texture` kind and default importer settings. The editor writes it
     /// beside a source image that has no sidecar yet.
@@ -907,6 +1181,10 @@ impl EngineHost {
 
     pub fn load_tables(&mut self, entries_json: &str) -> String {
         self.runtime.load_tables(entries_json)
+    }
+
+    pub fn load_prefabs(&mut self, entries_json: &str) -> String {
+        self.runtime.load_prefabs(entries_json)
     }
 
     pub fn set_report(&self) -> String {
@@ -1430,20 +1708,30 @@ impl EngineHost {
     /// The current world as scene-file text (pretty JSON plus a trailing
     /// newline): the document it was loaded from with every authoring edit
     /// written back, or an empty document for a world that never loaded one.
-    /// The export is pure; the editor commits it through `commit_scene_save`
-    /// only after the file write succeeds. A failure is its English text;
-    /// document content never throws. Refused while a play session runs (the
-    /// session world is not the document).
+    /// Export warnings (an instance whose prefab is not in the scene library)
+    /// go to the script log one line each. The export is pure; the editor
+    /// commits it through `commit_scene_save` only after the file write
+    /// succeeds. A failure is its English text; document content never
+    /// throws. Refused while a play session runs (the session world is not
+    /// the document).
     pub fn save_scene(&self) -> Result<String, JsValue> {
         self.runtime
             .require_authoring("save_scene")
             .map_err(|error| JsValue::from_str(&error))?;
-        self.runtime
+        let (text, warnings) = self
+            .runtime
             .sim()
             .engine
             .borrow()
-            .export_scene_text(self.runtime.registry())
-            .map_err(|error| JsValue::from_str(&error.to_string()))
+            .export_scene_text_with_warnings(self.runtime.registry())
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        if !warnings.is_empty() {
+            let mut engine = self.runtime.sim().engine.borrow_mut();
+            for warning in &warnings {
+                engine.api_log(warning);
+            }
+        }
+        Ok(text)
     }
 
     /// Commit one exported document as the new export base. The editor calls

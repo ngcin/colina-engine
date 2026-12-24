@@ -76,7 +76,7 @@ pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
     ENGINE_10K_CHECKPOINTS, ENGINE_10K_MONSTERS, ENGINE_ANIM_CHECKPOINTS, ENGINE_ANIM_ENTITIES,
 };
-pub use edit::{EditError, NewNode};
+pub use edit::{spawn_prefab, EditError, NewNode};
 pub use fx::{
     validate_burst, FxBurst, FxBurstOptions, FxCommands, ParticleCols, FX_BURST_CAPACITY,
     FX_DEFAULT_COUNT, FX_DEFAULT_LIFE, FX_DEFAULT_SIZE, FX_DEFAULT_SPEED, FX_MAX_COUNT,
@@ -107,11 +107,17 @@ pub use save::{
 };
 pub use scale::{QuadCols, ScaleCols, SwarmBar, SwarmBarScratch};
 pub use scene::{
-    PrefabLibrary, PrefabRef, PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile,
-    SceneKind, SceneNode, SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
+    prefab_library, PrefabEntryStatus, PrefabLibrary, PrefabLibraryEntry, PrefabRef, PrefabStore,
+    PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile, SceneKind, SceneNode,
+    SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
 };
-pub use scene_export::{export_scene_file, export_scene_file_with_deleted};
-pub use scene_runtime::{SceneLoadReport, SceneNodeMeta, SpawnedScene};
+pub use scene_export::{
+    compute_instance_overrides, export_scene_file, export_scene_file_with_deleted,
+};
+pub use scene_runtime::{
+    apply_property_override, is_prefab_component_locked, is_prefab_internal, SceneAsset,
+    SceneLoadReport, SceneNodeMeta, SpawnedScene,
+};
 pub use script::{
     ScriptApi, ScriptEvent, ScriptEvents, SpriteFlashTable, SwarmProfileStats, SwarmStats,
     MAX_SPRITE_FLASH_SECONDS,

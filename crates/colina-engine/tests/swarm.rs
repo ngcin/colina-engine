@@ -1755,6 +1755,7 @@ fn spawn_swarm_variant_copies_profile_presentation_scale_and_is_idempotent() {
             visible: false,
             locked: true,
             hidden: true,
+            instance_of: None,
         })
     );
     let dressed: DressedVariant = (

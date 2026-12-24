@@ -391,6 +391,11 @@ impl SpriteFlashTable {
 pub trait ScriptApi {
     /// `engine.spawn(kind, x, y) -> id`
     fn api_spawn(&mut self, kind: &str, x: f32, y: f32) -> i64;
+    /// `engine.prefab.spawn(path, x, y) -> id`: spawn a clean runtime instance
+    /// of the prefab at the world's `PrefabStore` path entry, at local
+    /// `(x, y)`. Refusals answer `0` and log one `engine.prefab.spawn:` line;
+    /// the second tuple element is the number of entities spawned.
+    fn api_prefab_spawn(&mut self, path: &str, x: f32, y: f32) -> (i64, u32);
     /// `engine.spawn_sprite(path, region, x, y) -> id`: generate one static
     /// sprite from a project-relative texture path and a region name. A
     /// refused path, region or position answers `0` and logs one
@@ -678,6 +683,24 @@ pub(crate) fn script_entity(id: i64) -> Option<Entity> {
     Entity::try_from_bits(id as u64)
 }
 
+/// Longest caller-supplied path echoed back in one log line, in bytes; a
+/// longer one is cut at a UTF-8 character boundary and ends with `...`.
+const MAX_ECHOED_PATH_BYTES: usize = 256;
+
+/// One caller-supplied path as a log line may echo it: unchanged up to
+/// [`MAX_ECHOED_PATH_BYTES`] bytes, otherwise cut at a UTF-8 character
+/// boundary and ended with `...` within the same bound.
+fn echoed_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.len() <= MAX_ECHOED_PATH_BYTES {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut end = MAX_ECHOED_PATH_BYTES - 3;
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}...", &path[..end]))
+}
+
 impl ScriptApi for EngineWorld {
     fn api_spawn(&mut self, kind: &str, x: f32, y: f32) -> i64 {
         if !x.is_finite() || !y.is_finite() {
@@ -688,9 +711,41 @@ impl ScriptApi for EngineWorld {
         }
         let entity = match kind {
             "player" => self.spawn_player(x, y),
-            _ => self.spawn_monster(x, y),
+            "monster" => self.spawn_monster(x, y),
+            _ => {
+                self.api_log(&format!("engine.spawn: unknown kind {kind}"));
+                return 0;
+            }
         };
         entity.to_bits() as i64
+    }
+
+    fn api_prefab_spawn(&mut self, path: &str, x: f32, y: f32) -> (i64, u32) {
+        let resolved = self
+            .world()
+            .get_resource::<crate::scene::PrefabStore>()
+            .and_then(|store| {
+                let guid = store.paths.get(path).copied()?;
+                Some((std::sync::Arc::clone(&store.library), guid))
+            });
+        let Some((library, guid)) = resolved else {
+            self.api_log(&format!(
+                "engine.prefab.spawn: prefab {} is not loaded",
+                echoed_path(path)
+            ));
+            return (0, 0);
+        };
+        let before = self.entity_count();
+        match crate::edit::spawn_prefab(self.world_mut(), &library, guid, x, y) {
+            Ok(entity) => {
+                let spawned = self.entity_count().saturating_sub(before) as u32;
+                (entity.to_bits() as i64, spawned)
+            }
+            Err(reason) => {
+                self.api_log(&format!("engine.prefab.spawn: {reason}"));
+                (0, 0)
+            }
+        }
     }
 
     fn api_spawn_sprite(&mut self, path: &str, region: &str, x: f32, y: f32) -> i64 {

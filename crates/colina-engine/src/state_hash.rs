@@ -71,8 +71,8 @@ impl std::fmt::Display for StateDigest {
 /// which entity drifted without depending on raw entity numbers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityHash {
-    /// Canonical handle text: `local:<id>` for an authoring node,
-    /// `entity:<bits>` for a generated entity.
+    /// Canonical handle text: `local:<id>` for a scene-declared node,
+    /// `entity:<bits>` for a generated entity or a prefab-internal node.
     pub handle: String,
     /// 32 lowercase hex digits.
     pub hash: String,
@@ -719,10 +719,13 @@ pub fn state_hash(world: &World) -> Result<StateDigest, StateHashError> {
 
 /// One row per audited entity, sorted by `(handle, hash)`.
 ///
-/// Each entity runs the component table on its own fresh hasher, so rows stay
-/// comparable across worlds whose raw entity numbers differ. The coverage
-/// audit is the same one [`state_hash`] applies: a component outside the table
-/// is reported here too, never dropped silently.
+/// Each entity runs the component table on its own fresh hasher, so scene rows
+/// stay comparable across worlds whose raw entity numbers differ. Prefab
+/// internal nodes answer `entity:<bits>` handles, so their rows are only
+/// comparable within the same authoring world, not row-for-row between an
+/// authoring world and a session world. The coverage audit is the same one
+/// [`state_hash`] applies: a component outside the table is reported here too,
+/// never dropped silently.
 pub fn entity_hashes(world: &World) -> Result<Vec<EntityHash>, StateHashError> {
     let entities = audited_entities(world);
     let mut seen = BTreeSet::new();

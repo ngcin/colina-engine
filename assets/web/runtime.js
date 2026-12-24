@@ -196,6 +196,11 @@ export function validateManifest(raw) {
       if (typeof row.text !== 'string') return null;
       return { key: row.key, guid: row.guid, text: row.text };
     }),
+    prefabs: rows(raw.prefabs, 'prefabs', errors, (row) => {
+      if (!isRecord(row) || !isNonEmptyString(row.key) || !isNonEmptyString(row.guid)) return null;
+      if (typeof row.text !== 'string') return null;
+      return { key: row.key, guid: row.guid, text: row.text };
+    }),
     sets: rows(raw.sets, 'sets', errors, (row) => {
       if (!isRecord(row) || !isNonEmptyString(row.key) || !isNonEmptyString(row.guid)) return null;
       if (typeof row.text !== 'string') return null;
@@ -1410,6 +1415,17 @@ export async function boot(options) {
     }
   } catch (error) {
     reporter.error(`tables failed: ${messageOf(error)}`);
+  }
+  try {
+    const text = host.load_prefabs(
+      JSON.stringify(build.prefabs.map((row) => ({ path: row.key, guid: row.guid, text: row.text }))),
+    );
+    const report = JSON.parse(text);
+    if (Array.isArray(report?.errors)) {
+      for (const line of report.errors) reporter.error(`prefabs: ${line}`);
+    }
+  } catch (error) {
+    reporter.error(`prefabs failed: ${messageOf(error)}`);
   }
   try {
     const text = host.load_sets(

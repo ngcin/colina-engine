@@ -21,7 +21,10 @@ use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::{UserFields, UserValue};
 use crate::identity::{AssetGuid, EntityHandle};
 use crate::pick::resolve_handle_in;
-use crate::scene::{SceneError, SceneFile, SceneKind, SceneNode};
+use crate::scene::{
+    PrefabLibrary, PrefabRef, PrefabStore, PropertyOverride, ResolvedNode, SceneError, SceneFile,
+    SceneKind, SceneNode,
+};
 use crate::scene_runtime::{self, LoadedState, SceneNodeMeta, USER_FIELDS_ID};
 use crate::user::UserFieldEntries;
 use crate::world::LocalIdAllocator;
@@ -55,6 +58,28 @@ pub fn export_scene_file_with_deleted(
     asset: AssetGuid,
     deleted: &BTreeSet<u32>,
 ) -> Result<SceneFile, SceneError> {
+    export_scene_file_with_report(world, registry, source, asset, deleted)
+        .map(|(file, _warnings)| file)
+}
+
+/// One new authoring row the export appends: the live entity, its id and its
+/// authoring order.
+struct NewNodeRow {
+    id: u32,
+    order: u32,
+    entity: Entity,
+}
+
+/// The shared export implementation plus the English warnings it produces
+/// (a prefab instance whose GUID is not in the world's [`PrefabStore`] keeps
+/// its source overrides and reports one warning instead of rewriting them).
+pub(crate) fn export_scene_file_with_report(
+    world: &World,
+    registry: &ComponentRegistry,
+    source: Option<&SceneFile>,
+    asset: AssetGuid,
+    deleted: &BTreeSet<u32>,
+) -> Result<(SceneFile, Vec<String>), SceneError> {
     let mut file = source
         .cloned()
         .unwrap_or_else(|| SceneFile::new(SceneKind::Scene));
@@ -62,14 +87,64 @@ pub fn export_scene_file_with_deleted(
         file.nodes.retain(|node| !deleted.contains(&node.id));
     }
     let source_ids: BTreeSet<u32> = file.nodes.iter().map(|node| node.id).collect();
-    let new_nodes: Vec<(u32, u32)> = collect_new_nodes(world, asset, &source_ids)
+    let new_nodes: Vec<NewNodeRow> = collect_new_nodes(world, asset, &source_ids)
         .into_iter()
-        .filter(|(_, id)| !deleted.contains(id))
+        .filter(|row| !deleted.contains(&row.id))
         .collect();
-    let new_ids: BTreeSet<u32> = new_nodes.iter().map(|(_, id)| *id).collect();
+    let new_ids: BTreeSet<u32> = new_nodes.iter().map(|row| row.id).collect();
     let exported_ids: BTreeSet<u32> = source_ids.iter().chain(new_ids.iter()).copied().collect();
+    let mut warnings = Vec::new();
 
     for node in &mut file.nodes {
+        if node.prefab.is_some() {
+            let Some(entity) = resolve_handle_in(world, asset, EntityHandle::Local(node.id)) else {
+                continue;
+            };
+            let Ok(entity_ref) = world.get_entity(entity) else {
+                continue;
+            };
+            let Some(meta) = entity_ref.get::<SceneNodeMeta>() else {
+                warnings.push(format!(
+                    "node {}: prefab instance root carries no scene node metadata; overrides kept as written",
+                    node.id
+                ));
+                continue;
+            };
+            node.name.clone_from(&meta.name);
+            node.visible = meta.visible;
+            node.locked = meta.locked;
+            node.order = meta.order;
+            node.parent =
+                exported_parent(world, entity, &entity_ref, asset, &exported_ids, node.id);
+            let prefab_guid = node
+                .prefab
+                .as_ref()
+                .map(|prefab| prefab.guid)
+                .unwrap_or_else(AssetGuid::nil);
+            let store = world.get_resource::<PrefabStore>();
+            match store {
+                Some(store) if store.library.get(prefab_guid).is_some() => {
+                    let computed = compute_instance_overrides(
+                        world,
+                        registry,
+                        &store.library,
+                        entity,
+                        prefab_guid,
+                        &node.components,
+                    );
+                    if let Some(prefab_ref) = node.prefab.as_mut() {
+                        prefab_ref.overrides = merge_overrides(&prefab_ref.overrides, computed);
+                    }
+                }
+                _ => {
+                    warnings.push(format!(
+                        "node {}: prefab {} is not loaded in the scene library; overrides kept as written",
+                        node.id, prefab_guid
+                    ));
+                }
+            }
+            continue;
+        }
         // A node whose entity is gone (despawned or never spawned) keeps its
         // whole row: the exporter only rewrites live values.
         let Some(entity) = resolve_handle_in(world, asset, EntityHandle::Local(node.id)) else {
@@ -94,28 +169,74 @@ pub fn export_scene_file_with_deleted(
         export_user_fields(&entity_ref, &loaded, &mut node.components);
     }
 
-    for (_, id) in new_nodes {
-        let Some(entity) = resolve_handle_in(world, asset, EntityHandle::Local(id)) else {
-            continue;
-        };
-        let Ok(entity_ref) = world.get_entity(entity) else {
+    for row in new_nodes {
+        let Ok(entity_ref) = world.get_entity(row.entity) else {
             continue;
         };
         let Some(meta) = entity_ref.get::<SceneNodeMeta>() else {
             continue;
         };
-        let parent = exported_parent(world, entity, &entity_ref, asset, &exported_ids, id);
-        file.nodes.push(SceneNode {
-            id,
-            parent,
-            order: meta.order,
-            name: meta.name.clone(),
-            visible: meta.visible,
-            locked: meta.locked,
-            components: canonical_components(world, registry, &entity_ref),
-            prefab: None,
-            extra: Map::new(),
-        });
+        let parent = exported_parent(world, row.entity, &entity_ref, asset, &exported_ids, row.id);
+        if let Some(guid) = meta.instance_of {
+            let store = world.get_resource::<PrefabStore>();
+            let (prefab, warning) = match store {
+                Some(store) if store.library.get(guid).is_some() => {
+                    let overrides = compute_instance_overrides(
+                        world,
+                        registry,
+                        &store.library,
+                        row.entity,
+                        guid,
+                        &Map::new(),
+                    );
+                    (
+                        PrefabRef {
+                            guid,
+                            overrides,
+                            extra: Map::new(),
+                        },
+                        None,
+                    )
+                }
+                _ => (
+                    PrefabRef {
+                        guid,
+                        overrides: Vec::new(),
+                        extra: Map::new(),
+                    },
+                    Some(format!(
+                        "node {}: prefab {} is not loaded in the scene library; overrides left empty",
+                        row.id, guid
+                    )),
+                ),
+            };
+            if let Some(warning) = warning {
+                warnings.push(warning);
+            }
+            file.nodes.push(SceneNode {
+                id: row.id,
+                parent,
+                order: meta.order,
+                name: meta.name.clone(),
+                visible: meta.visible,
+                locked: meta.locked,
+                components: Map::new(),
+                prefab: Some(prefab),
+                extra: Map::new(),
+            });
+        } else {
+            file.nodes.push(SceneNode {
+                id: row.id,
+                parent,
+                order: meta.order,
+                name: meta.name.clone(),
+                visible: meta.visible,
+                locked: meta.locked,
+                components: canonical_components(world, registry, &entity_ref),
+                prefab: None,
+                extra: Map::new(),
+            });
+        }
     }
 
     let max_id = file.nodes.iter().map(|node| node.id).max().unwrap_or(0);
@@ -135,7 +256,7 @@ pub fn export_scene_file_with_deleted(
             return Err(first);
         }
     }
-    Ok(file)
+    Ok((file, warnings))
 }
 
 /// Source id of `entity`'s live parent when that parent is an exported row of
@@ -163,36 +284,351 @@ fn exported_parent(
     Some(meta.source_id)
 }
 
-/// Ids of live nodes `asset` declares that the source does not, paired with
-/// their authoring order for the append sort. Runtime-only entities (no
+/// New rows `asset` declares that the source does not, paired with their live
+/// entity and authoring order for the append sort. Runtime-only entities (no
 /// [`SceneNodeMeta`]) are not authoring nodes, and a prefab-internal node
 /// carries the prefab file's guid, so neither ever appears.
 fn collect_new_nodes(
     world: &World,
     asset: AssetGuid,
     source_ids: &BTreeSet<u32>,
-) -> Vec<(u32, u32)> {
-    let mut ids = BTreeSet::new();
+) -> Vec<NewNodeRow> {
+    let mut ids: BTreeMap<u32, Option<Entity>> = BTreeMap::new();
     if let Some(query) = QueryState::<(Entity, &SceneNodeMeta)>::try_new(world) {
-        for (_, meta) in query.iter_manual(world) {
+        for (entity, meta) in query.iter_manual(world) {
             if meta.source_asset == asset && !source_ids.contains(&meta.source_id) {
-                ids.insert(meta.source_id);
+                ids.entry(meta.source_id)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(entity));
             }
         }
     }
 
-    let mut nodes: Vec<(u32, u32)> = ids
+    let mut nodes: Vec<NewNodeRow> = ids
         .into_iter()
-        .map(|id| {
-            let order = resolve_handle_in(world, asset, EntityHandle::Local(id))
-                .and_then(|entity| world.get::<SceneNodeMeta>(entity))
+        .filter_map(|(id, entity)| {
+            // Two live entities claiming one source id are ambiguous: an
+            // arbitrary pick would export the wrong node, so the id is skipped.
+            let entity = entity?;
+            let order = world
+                .get::<SceneNodeMeta>(entity)
                 .map(|meta| meta.order)
                 .unwrap_or(0);
-            (order, id)
+            Some(NewNodeRow { id, order, entity })
         })
         .collect();
-    nodes.sort_unstable();
+    nodes.sort_unstable_by_key(|row| (row.order, row.id));
     nodes
+}
+
+/// Difference between one prefab instance's live leaves and the prefab's
+/// defaults for the instance's own node set.
+///
+/// The baseline is the prefab expanded through its single-root wrapper with
+/// `base_row_components` overlaid on the root. Only nodes the prefab declares
+/// (`source_asset == guid`), reachable without crossing a nested instance root,
+/// are candidates; root leaves whose component key appears in
+/// `base_row_components` are skipped because the source row locks them. A GUID
+/// missing from `library` answers an empty difference.
+pub fn compute_instance_overrides(
+    world: &World,
+    registry: &ComponentRegistry,
+    library: &PrefabLibrary,
+    root: Entity,
+    guid: AssetGuid,
+    base_row_components: &Map<String, Value>,
+) -> Vec<PropertyOverride> {
+    let Some(prefab_file) = library.get(guid) else {
+        return Vec::new();
+    };
+    let Some(root_meta) = world.get::<SceneNodeMeta>(root) else {
+        return Vec::new();
+    };
+    let Some(prefab_root_id) = prefab_file
+        .nodes
+        .iter()
+        .find(|node| node.parent.is_none())
+        .map(|node| node.id)
+    else {
+        return Vec::new();
+    };
+
+    let mut live: BTreeMap<u32, Entity> = BTreeMap::new();
+    live.insert(prefab_root_id, root);
+    collect_instance_candidates(world, root, guid, &mut live);
+
+    let wrapper_id = root_meta.source_id;
+    let mut wrapper = SceneFile::new(SceneKind::Scene);
+    wrapper.next_local_id = wrapper_id.saturating_add(1);
+    wrapper.nodes.push(SceneNode {
+        id: wrapper_id,
+        parent: None,
+        order: 0,
+        name: root_meta.name.clone(),
+        visible: true,
+        locked: false,
+        components: base_row_components.clone(),
+        prefab: Some(PrefabRef {
+            guid,
+            overrides: Vec::new(),
+            extra: Map::new(),
+        }),
+        extra: Map::new(),
+    });
+    let Ok(resolved) = wrapper.resolve(AssetGuid::nil(), library) else {
+        return Vec::new();
+    };
+    let Some(&root_local_id) = resolved.roots.first() else {
+        return Vec::new();
+    };
+    let mut baseline: BTreeMap<u32, &ResolvedNode> = BTreeMap::new();
+    for node in &resolved.nodes {
+        if node.local_id == root_local_id {
+            baseline.insert(prefab_root_id, node);
+        } else if node.source_asset == guid {
+            baseline.insert(node.source_id, node);
+        }
+    }
+
+    let mut overrides = Vec::new();
+    let empty_user_fields = UserFieldEntries::new();
+    for (&node_key, base_node) in &baseline {
+        let Some(&entity) = live.get(&node_key) else {
+            continue;
+        };
+        let Ok(entity_ref) = world.get_entity(entity) else {
+            continue;
+        };
+        let is_root = node_key == prefab_root_id;
+        let loaded = scene_runtime::load_node_state(&base_node.components, base_node.source_id);
+        for spec in scene_runtime::component_specs() {
+            if is_root && base_row_components.contains_key(spec.id) {
+                continue;
+            }
+            let Some(LoadedState::Parsed(leaves)) = loaded.state(spec.id) else {
+                continue;
+            };
+            let Some(descriptor) = registry.get(spec.id) else {
+                continue;
+            };
+            let Some(raw) = (descriptor.read)(world, &entity_ref) else {
+                continue;
+            };
+            let live_leaves = writable_leaves(registry, spec.id, raw);
+            for (path, base_value) in leaves {
+                if registry.leaf_kind(spec.id, path).is_err() {
+                    continue;
+                }
+                let Some(live_value) = live_leaves.get(path) else {
+                    continue;
+                };
+                if leaf_values_equal(live_value, base_value) {
+                    continue;
+                }
+                overrides.push(PropertyOverride {
+                    node: node_key,
+                    component: spec.id.to_owned(),
+                    field: (*path).to_owned(),
+                    value: scene_runtime::json_value(live_value),
+                    extra: Map::new(),
+                });
+            }
+        }
+        if is_root && base_row_components.contains_key(USER_FIELDS_ID) {
+            continue;
+        }
+        let Some(base_fields) = loaded.user_fields() else {
+            continue;
+        };
+        let live_fields = entity_ref
+            .get::<UserFields>()
+            .map(|fields| &fields.entries)
+            .unwrap_or(&empty_user_fields);
+        for (schema, fields) in base_fields {
+            let schema_key: &str = schema.as_ref();
+            if schema_key.contains('.') {
+                continue;
+            }
+            for (field, base_value) in fields {
+                let field_key: &str = field.as_ref();
+                if field_key.contains('.') {
+                    continue;
+                }
+                let Some(live_value) = live_fields
+                    .get(schema_key)
+                    .and_then(|entry| entry.get(field_key))
+                else {
+                    continue;
+                };
+                if user_values_equal(live_value, base_value) {
+                    continue;
+                }
+                overrides.push(PropertyOverride {
+                    node: node_key,
+                    component: USER_FIELDS_ID.to_owned(),
+                    field: format!("{schema}.{field}"),
+                    value: user_value_json(live_value),
+                    extra: Map::new(),
+                });
+            }
+        }
+    }
+    overrides.sort_by(|a, b| {
+        (a.node, a.component.as_str(), a.field.as_str()).cmp(&(
+            b.node,
+            b.component.as_str(),
+            b.field.as_str(),
+        ))
+    });
+    overrides
+}
+
+/// Collect `root`'s eligible prefab-internal descendants into `out` keyed by
+/// their prefab-file source id: nodes declared by `guid` whose ancestor path
+/// up to `root` (exclusive) crosses no nested instance root.
+fn collect_instance_candidates(
+    world: &World,
+    root: Entity,
+    guid: AssetGuid,
+    out: &mut BTreeMap<u32, Entity>,
+) {
+    let mut stack: Vec<Entity> = Vec::new();
+    if let Some(children) = world.get::<Children>(root) {
+        stack.extend(children.iter().rev());
+    }
+    while let Some(entity) = stack.pop() {
+        if let Some(children) = world.get::<Children>(entity) {
+            stack.extend(children.iter().rev());
+        }
+        let Some(meta) = world.get::<SceneNodeMeta>(entity) else {
+            continue;
+        };
+        if meta.source_asset != guid {
+            continue;
+        }
+        let mut current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        let mut seen = BTreeSet::new();
+        let mut blocked = false;
+        while let Some(ancestor) = current {
+            if ancestor == root {
+                break;
+            }
+            if !seen.insert(ancestor) {
+                break;
+            }
+            if world
+                .get::<SceneNodeMeta>(ancestor)
+                .is_some_and(|meta| meta.instance_of.is_some())
+            {
+                blocked = true;
+                break;
+            }
+            current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+        }
+        if !blocked {
+            out.insert(meta.source_id, entity);
+        }
+    }
+}
+
+/// Merge a freshly computed difference into the source row's existing
+/// overrides in place.
+///
+/// An existing list with no duplicate keys, the same key set as `computed`
+/// and equal values keeps its exact order and `extra` maps. Otherwise items
+/// still present keep their position and `extra` (only a changed `value`
+/// moves), vanished items drop, and new keys append in sorted order.
+fn merge_overrides(
+    existing: &[PropertyOverride],
+    computed: Vec<PropertyOverride>,
+) -> Vec<PropertyOverride> {
+    let computed_map: BTreeMap<(u32, &str, &str), &PropertyOverride> = computed
+        .iter()
+        .map(|item| {
+            (
+                (item.node, item.component.as_str(), item.field.as_str()),
+                item,
+            )
+        })
+        .collect();
+    let mut existing_keys = BTreeSet::new();
+    let mut duplicate = false;
+    for item in existing {
+        if !existing_keys.insert((item.node, item.component.as_str(), item.field.as_str())) {
+            duplicate = true;
+        }
+    }
+    let same_keys = !duplicate
+        && existing_keys.len() == computed_map.len()
+        && existing_keys
+            .iter()
+            .all(|key| computed_map.contains_key(key));
+    if same_keys
+        && existing.iter().all(|item| {
+            let key = (item.node, item.component.as_str(), item.field.as_str());
+            computed_map
+                .get(&key)
+                .is_some_and(|computed_item| json_values_equal(&item.value, &computed_item.value))
+        })
+    {
+        return existing.to_vec();
+    }
+
+    let mut merged = Vec::with_capacity(computed.len());
+    let mut kept = BTreeSet::new();
+    for item in existing {
+        let key = (item.node, item.component.as_str(), item.field.as_str());
+        let Some(computed_item) = computed_map.get(&key) else {
+            continue;
+        };
+        if !kept.insert(key) {
+            continue;
+        }
+        let mut next = item.clone();
+        if !json_values_equal(&item.value, &computed_item.value) {
+            next.value = computed_item.value.clone();
+        }
+        merged.push(next);
+    }
+    let mut added: Vec<&PropertyOverride> = computed
+        .iter()
+        .filter(|item| {
+            !existing_keys.contains(&(item.node, item.component.as_str(), item.field.as_str()))
+        })
+        .collect();
+    added.sort_by(|a, b| {
+        (a.node, a.component.as_str(), a.field.as_str()).cmp(&(
+            b.node,
+            b.component.as_str(),
+            b.field.as_str(),
+        ))
+    });
+    merged.extend(added.into_iter().cloned());
+    merged
+}
+
+/// Leaf comparison: floats compare their bit patterns so an untouched
+/// load/export round trip never invents a difference.
+fn leaf_values_equal(a: &FieldValue, b: &FieldValue) -> bool {
+    match (a, b) {
+        (FieldValue::F32(left), FieldValue::F32(right)) => left.to_bits() == right.to_bits(),
+        (FieldValue::F64(left), FieldValue::F64(right)) => left.to_bits() == right.to_bits(),
+        _ => a == b,
+    }
+}
+
+fn user_values_equal(a: &UserValue, b: &UserValue) -> bool {
+    match (a, b) {
+        (UserValue::Number(left), UserValue::Number(right)) => left.to_bits() == right.to_bits(),
+        _ => a == b,
+    }
+}
+
+fn json_values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(left), Value::Number(right)) => left.as_f64() == right.as_f64(),
+        _ => a == b,
+    }
 }
 
 /// Rewrite one node's component map from the live entity.

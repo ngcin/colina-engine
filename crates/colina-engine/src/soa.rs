@@ -1345,6 +1345,7 @@ mod tests {
             visible: !hidden,
             locked: false,
             hidden,
+            instance_of: None,
         };
         world
             .world_mut()

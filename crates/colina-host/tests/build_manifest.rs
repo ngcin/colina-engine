@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use colina_host::{
-    is_safe_file_ref, parse_manifest, validate_manifest, BuildManifest, ManifestKind,
+    is_safe_file_ref, parse_manifest, validate_manifest, BuildManifest, ManifestKind, TextRow,
 };
 use serde_json::Value;
 
@@ -172,6 +172,62 @@ fn fixtures_match_expected_native_and_web_structure() {
             other => panic!("case {name}: unknown side {other}"),
         }
     }
+}
+
+#[test]
+fn prefab_rows_validate_like_text_rows_and_missing_is_empty() {
+    let raw = serde_json::json!({
+        "format": "colina",
+        "kind": "web",
+        "version": 1,
+        "project": {"name": "prefabs"},
+        "entryScene": {"file": "main.scene"},
+        "script": {"file": "game.js"},
+        "font": {"file": "font.otf"},
+        "prefabs": [
+            {"key": "prefabs/good.prefab", "guid": "g-good", "text": "{\"format\":\"colina\"}"},
+            {"key": "prefabs/bad.prefab", "guid": "g-bad", "text": 42},
+            {"key": "prefabs/no-guid.prefab", "text": "{}"}
+        ]
+    });
+    let check = validate_manifest(&raw);
+    assert!(check.fatal.is_empty(), "{:?}", check.fatal);
+    let manifest = check.manifest.expect("the manifest validates");
+    assert_eq!(
+        manifest.prefabs,
+        vec![TextRow {
+            key: "prefabs/good.prefab".to_owned(),
+            guid: "g-good".to_owned(),
+            text: "{\"format\":\"colina\"}".to_owned(),
+        }]
+    );
+    assert_eq!(check.errors.len(), 2, "{:?}", check.errors);
+    assert!(
+        check.errors[0].contains("manifest prefabs[1]"),
+        "{:?}",
+        check.errors
+    );
+    assert!(
+        check.errors[1].contains("manifest prefabs[2]"),
+        "{:?}",
+        check.errors
+    );
+
+    let mut missing = raw.clone();
+    missing
+        .as_object_mut()
+        .expect("manifest object")
+        .remove("prefabs");
+    let check = validate_manifest(&missing);
+    assert!(check.errors.is_empty(), "{:?}", check.errors);
+    assert!(
+        check
+            .manifest
+            .expect("an old manifest validates")
+            .prefabs
+            .is_empty(),
+        "missing prefabs is an empty list, not an error"
+    );
 }
 
 #[test]

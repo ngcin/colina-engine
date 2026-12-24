@@ -3,7 +3,8 @@
 //! `View` is the surface a frame draws into and `Services` holds the platform
 //! calls the runtime makes; each host shell implements both.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use colina_asset::{TableEntry, TableLibrary, TextureFilterSetting, TextureLibrary};
 use colina_audio::AudioSink;
@@ -16,8 +17,9 @@ use colina_engine::component::ComponentRegistry;
 use colina_engine::layers::LAYER_MASK_ALL;
 use colina_engine::play::{enter_warnings, play_failure_json, PlayEnter, PlayFailure};
 use colina_engine::{
-    entity_hashes, inspect, AssetGuid, Camera2d, CameraTarget, EngineWorld, EntityHash, Fit,
-    GpuCounts, OverlayQuad, ParticleCols, ScaleCols, SceneFile, ScriptApi, ScriptEvent, SpriteCols,
+    entity_hashes, inspect, prefab_library, AssetGuid, Camera2d, CameraTarget, EngineWorld,
+    EntityHash, Fit, GpuCounts, OverlayQuad, ParticleCols, PrefabEntryStatus, PrefabLibrary,
+    PrefabLibraryEntry, PrefabStore, ScaleCols, SceneFile, ScriptApi, ScriptEvent, SpriteCols,
     SpriteFlashTable, StatsPayload, SwarmMeters, TextCols, TextureBinding, TextureSlots, UiCols,
     UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
@@ -268,6 +270,37 @@ struct TablesPayloadRow {
 const INVALID_LOAD_TABLES_REPORT: &str =
     r#"{"tables":[],"errors":["load_tables: invalid entries payload"]}"#;
 
+/// One row of the `load_prefabs` payload: the project-relative path, the
+/// sidecar GUID and the `.prefab` file text. Unknown keys are ignored.
+#[derive(Deserialize)]
+struct PrefabsPayloadRow {
+    path: String,
+    guid: String,
+    text: String,
+}
+
+/// One row of a `load_prefabs` report.
+#[derive(Serialize)]
+struct PrefabReportRow {
+    path: String,
+    guid: String,
+    ok: bool,
+    error: Option<String>,
+}
+
+/// What `load_prefabs` answers: every entry in path order and the problems of
+/// the refused ones.
+#[derive(Serialize)]
+struct PrefabsReport {
+    prefabs: Vec<PrefabReportRow>,
+    errors: Vec<String>,
+}
+
+/// The answer a `load_prefabs` call gives when its outer payload cannot be
+/// read; the kept library stays as it was.
+const INVALID_LOAD_PREFABS_REPORT: &str =
+    r#"{"prefabs":[],"errors":["load_prefabs: invalid entries payload"]}"#;
+
 /// The shared runtime state and the methods one frame drives.
 pub struct Runtime {
     sim: AppSim,
@@ -305,6 +338,14 @@ pub struct Runtime {
     /// level runs, and `load_tables` replaces this library without touching a
     /// running session.
     tables: TableLibrary,
+    /// The prefabs the host loaded; host-owned like the tables. A world
+    /// snapshot receives a [`PrefabStore`] over this library when it is built,
+    /// and `load_prefabs` replaces this library without touching a running
+    /// session or a live authoring world.
+    prefabs: Arc<PrefabLibrary>,
+    /// Project-relative path to GUID of the prefabs that entered the library
+    /// on the last `load_prefabs` call (`ok` entries only).
+    prefab_paths: BTreeMap<String, AssetGuid>,
     /// Fonts, labels and the glyph page: display data, host-owned like the
     /// selection, never part of a world.
     text: TextState,
@@ -376,12 +417,19 @@ impl Runtime {
         // The authoring world is the boot document with no script context. The
         // boot script is validated in a sandbox like a project script; the host
         // never evaluates it on the world it shows.
-        let (engine, _report) = EngineWorld::from_scene_document(
+        let prefabs = Arc::new(PrefabLibrary::new());
+        let prefab_paths = BTreeMap::new();
+        let (mut engine, _report) = EngineWorld::from_scene_document(
             session::boot_document(),
             DEFAULT_SEED,
             LAYER_MASK_ALL,
+            &prefabs,
         )
         .expect("the built-in boot scene loads");
+        engine.world_mut().insert_resource(PrefabStore {
+            library: Arc::clone(&prefabs),
+            paths: prefab_paths.clone(),
+        });
         let mut runtime = Runtime {
             sim: AppSim::without_script(engine),
             script: ScriptSource::Boot,
@@ -394,6 +442,8 @@ impl Runtime {
             textures: TextureLibrary::new(),
             clips: ClipState::default(),
             tables: TableLibrary::new(),
+            prefabs,
+            prefab_paths,
             text: TextState::new(),
             ui: UiState::new(),
             flashes: SpriteFlashTable::default(),
@@ -816,7 +866,14 @@ impl Runtime {
     fn validate_script(&self, src: &str) -> ScriptCheck {
         let engine = self.sim.engine.borrow();
         let tables = self.tables.snapshot();
-        session::check_world(&engine, &self.registry, src, &tables)
+        // The sandbox resolves against the authoring world's prefab snapshot
+        // and receives the same [`PrefabStore`] before its script runs.
+        let prefabs = engine
+            .world()
+            .get_resource::<PrefabStore>()
+            .map(|store| Arc::clone(&store.library))
+            .unwrap_or_else(|| Arc::clone(&self.prefabs));
+        session::check_world(&engine, &self.registry, src, &tables, &prefabs)
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -1044,23 +1101,32 @@ impl Runtime {
         // The session world is assembled from the exported document, not
         // copied from the authoring world: only document nodes enter, and its
         // script top level runs on a world that was never edited in place.
-        let mut world = match session::session_world(
+        let session_lib = Arc::clone(&self.prefabs);
+        let (mut world, session_warnings) = match session::session_world(
             &self.sim.engine.borrow(),
             &self.registry,
             self.clips.sprite_keys(),
+            &session_lib,
         ) {
-            Ok(world) => world,
+            Ok(result) => result,
             Err(error) => return Err(PlayFailure { ok: false, error }),
         };
         // The session script's top level reads the table snapshot the host
         // holds now; a later `load_tables` replaces the host library only.
         world.world_mut().insert_resource(self.tables.snapshot());
+        // The session's prefab snapshot is fixed at entry too; a later
+        // `load_prefabs` never reaches this session's store.
+        world.world_mut().insert_resource(PrefabStore {
+            library: Arc::clone(&session_lib),
+            paths: self.prefab_paths.clone(),
+        });
         // The audited count describes the world the session runs, the same
         // metric the entry digests use; an entity the authoring world
         // generated at runtime has no document row and is not in it.
         let entities = entity_hashes(world.world()).map_or(entry.len(), |hashes| hashes.len());
         let swarm_members = world.swarm_member_count();
-        let warnings = enter_warnings(entities, swarm_members);
+        let mut warnings = enter_warnings(entities, swarm_members);
+        warnings.extend(session_warnings);
         let gpu = view.gpu_counts();
         let textures = self.textures.bound_count();
         let text_atlas = self.text.has_page();
@@ -1237,11 +1303,11 @@ impl Runtime {
         self.sim.settle_suspended(seconds)
     }
 
-    /// Replace the authoring world with the nodes of one scene file (prefabs
-    /// resolve against an empty library, so a prefab node loads as an empty
-    /// node with a warning). The new world is built first and swapped in only
-    /// when the file loads; on failure the current world is untouched. The
-    /// visibility mask carries over to the new world.
+    /// Replace the authoring world with the nodes of one scene file (prefab
+    /// instances resolve against the host's loaded library). The new world is
+    /// built first and swapped in only when the file loads; on failure the
+    /// current world is untouched. The visibility mask carries over to the new
+    /// world.
     ///
     /// The new world is a document: no script is evaluated on it. An open
     /// project script stays the current source and is re-validated in a
@@ -1268,10 +1334,15 @@ impl Runtime {
             Ok(file) => file,
             Err(err) => return Err(inspect::load_error_json(&err)),
         };
-        let (engine, mut report) = match EngineWorld::from_scene_document(file, seed, mask) {
-            Ok(assembled) => assembled,
-            Err(err) => return Err(inspect::load_error_json(&err)),
-        };
+        let (mut engine, mut report) =
+            match EngineWorld::from_scene_document(file, seed, mask, &self.prefabs) {
+                Ok(assembled) => assembled,
+                Err(err) => return Err(inspect::load_error_json(&err)),
+            };
+        engine.world_mut().insert_resource(PrefabStore {
+            library: Arc::clone(&self.prefabs),
+            paths: self.prefab_paths.clone(),
+        });
         // The load succeeded: the old document is gone, and the new one never
         // runs a script.
         self.sim = AppSim::without_script(engine);
@@ -1309,9 +1380,17 @@ impl Runtime {
     pub fn reset_scene(&mut self) -> Result<(), String> {
         self.require_authoring("reset_scene")?;
         let mask = self.sim.engine.borrow().layer_mask();
-        let (engine, _report) =
-            EngineWorld::from_scene_document(session::boot_document(), DEFAULT_SEED, mask)
-                .map_err(|error| format!("the boot scene does not load: {error}"))?;
+        let (mut engine, _report) = EngineWorld::from_scene_document(
+            session::boot_document(),
+            DEFAULT_SEED,
+            mask,
+            &self.prefabs,
+        )
+        .map_err(|error| format!("the boot scene does not load: {error}"))?;
+        engine.world_mut().insert_resource(PrefabStore {
+            library: Arc::clone(&self.prefabs),
+            paths: self.prefab_paths.clone(),
+        });
         self.sim = AppSim::without_script(engine);
         self.script = ScriptSource::Boot;
         self.ui.reset();
@@ -1646,6 +1725,77 @@ impl Runtime {
         });
         self.tables.load(entries);
         self.tables.report()
+    }
+
+    /// Load every prefab of the project at once: a JSON array of
+    /// `{path, guid, text}` rows (the project-relative path, the sidecar GUID
+    /// text and the raw `.prefab` text; other keys are ignored).
+    ///
+    /// The host library is rebuilt from exactly this list: every valid entry
+    /// enters, a path or GUID problem only refuses that row, and a row whose
+    /// `guid` is not a GUID is refused on its own with a nil GUID status.
+    /// Returns `{"prefabs":[{path,guid,ok,error}],"errors":[...]}`. A payload
+    /// that is not a JSON array of rows carrying all three string fields is
+    /// refused whole and the previous library stays. The running world's
+    /// [`PrefabStore`] is never modified: the next scene load, session or
+    /// sandbox validation takes the new library. Never throws.
+    pub fn load_prefabs(&mut self, entries_json: &str) -> String {
+        let rows: Vec<PrefabsPayloadRow> = match serde_json::from_str(entries_json) {
+            Ok(rows) => rows,
+            Err(_) => return INVALID_LOAD_PREFABS_REPORT.to_owned(),
+        };
+        let mut entries = Vec::new();
+        let mut rejected: Vec<PrefabEntryStatus> = Vec::new();
+        for row in rows {
+            match AssetGuid::parse(&row.guid) {
+                Ok(guid) => entries.push(PrefabLibraryEntry {
+                    path: row.path,
+                    guid,
+                    text: row.text,
+                }),
+                Err(error) => rejected.push(PrefabEntryStatus {
+                    path: row.path,
+                    guid: AssetGuid::nil(),
+                    ok: false,
+                    error: Some(format!("invalid GUID {}: {error}", row.guid)),
+                }),
+            }
+        }
+        let (library, mut statuses) = prefab_library(&entries);
+        statuses.extend(rejected);
+        statuses.sort_by(|a, b| a.path.cmp(&b.path));
+        let report = PrefabsReport {
+            prefabs: statuses
+                .iter()
+                .map(|status| PrefabReportRow {
+                    path: status.path.clone(),
+                    guid: status.guid.to_string(),
+                    ok: status.ok,
+                    error: status.error.clone(),
+                })
+                .collect(),
+            errors: statuses
+                .iter()
+                .filter(|status| !status.ok)
+                .filter_map(|status| status.error.clone())
+                .collect(),
+        };
+        self.prefab_paths = statuses
+            .iter()
+            .filter(|status| status.ok)
+            .map(|status| (status.path.clone(), status.guid))
+            .collect();
+        self.prefabs = Arc::new(library);
+        serde_json::to_string(&report).unwrap_or_else(|_| {
+            r#"{"prefabs":[],"errors":["prefab report failed to serialize"]}"#.to_owned()
+        })
+    }
+
+    /// The prefab library snapshot the host holds now. An authoring world
+    /// without a [`PrefabStore`] resource falls back to this library when the
+    /// host expands a restored or spawned instance node.
+    pub fn prefab_library_snapshot(&self) -> Arc<PrefabLibrary> {
+        Arc::clone(&self.prefabs)
     }
 
     /// Mark one asset as loading. The host application owns the IO: it calls
@@ -2644,6 +2794,330 @@ function update(dt) {}
             runtime.drain_logs(),
             vec!["rows 3".to_owned()],
             "the next session reads the new library"
+        );
+    }
+
+    const PREFAB_RUNTIME_GUID: &str = "0189a000-0000-7000-8000-000000000031";
+    const MISSING_PREFAB_GUID: &str = "0189a000-0000-7000-8000-000000000032";
+
+    fn prefab_text(name: &str, root_x: f32) -> String {
+        serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "prefab",
+            "next_local_id": 2,
+            "nodes": [{
+                "id": 1,
+                "parent": null,
+                "order": 0,
+                "name": name,
+                "components": { "Transform": { "translation": [root_x, 0.0] } }
+            }]
+        })
+        .to_string()
+    }
+
+    fn prefab_payload(rows: &[(&str, &str, String)]) -> String {
+        serde_json::json!(rows
+            .iter()
+            .map(|(path, guid, text)| serde_json::json!({
+                "path": path,
+                "guid": guid,
+                "text": text
+            }))
+            .collect::<Vec<_>>())
+        .to_string()
+    }
+
+    fn instance_scene_json(guid: &str) -> String {
+        serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "scene",
+            "next_local_id": 2,
+            "nodes": [{
+                "id": 1,
+                "parent": null,
+                "order": 0,
+                "name": "Instance",
+                "components": {},
+                "prefab": { "guid": guid, "overrides": [] }
+            }]
+        })
+        .to_string()
+    }
+
+    fn runtime_test_view() -> RecordingView {
+        RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 0,
+            render_clock: None,
+        }
+    }
+
+    #[test]
+    fn load_prefabs_validates_rows_and_keeps_the_old_library_on_bad_payloads() {
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let guid = AssetGuid::parse(PREFAB_RUNTIME_GUID).expect("guid parses");
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.load_prefabs(&prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 0.0),
+            )])))
+            .expect("report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]));
+        assert_eq!(report["prefabs"][0]["ok"], serde_json::json!(true));
+        assert_eq!(
+            report["prefabs"][0]["guid"],
+            serde_json::json!(PREFAB_RUNTIME_GUID)
+        );
+        assert!(runtime.prefab_library_snapshot().get(guid).is_some());
+        assert_eq!(
+            runtime.prefab_paths.get("prefabs/turret.prefab"),
+            Some(&guid)
+        );
+
+        let live_store_before = runtime
+            .sim()
+            .engine
+            .borrow()
+            .world()
+            .get_resource::<PrefabStore>()
+            .map(|store| (store.library.len(), store.paths.len()));
+        for bad in [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            r#"[{"path":"prefabs/turret.prefab","guid":"x"}]"#.to_owned(),
+            r#"[{"path":"prefabs/turret.prefab","text":"x"}]"#.to_owned(),
+            r#"[{"guid":"x","text":"x"}]"#.to_owned(),
+            r#"[{"path":7,"guid":"x","text":"x"}]"#.to_owned(),
+            r#"[{"path":"p","guid":7,"text":"x"}]"#.to_owned(),
+            r#"[{"path":"p","guid":"x","text":7}]"#.to_owned(),
+            r#"[42]"#.to_owned(),
+        ] {
+            assert_eq!(
+                runtime.load_prefabs(&bad),
+                r#"{"prefabs":[],"errors":["load_prefabs: invalid entries payload"]}"#,
+                "{bad}"
+            );
+            assert!(
+                runtime.prefab_library_snapshot().get(guid).is_some(),
+                "the old library stays after {bad}"
+            );
+        }
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<PrefabStore>()
+                .map(|store| (store.library.len(), store.paths.len())),
+            live_store_before,
+            "load_prefabs never touches the live world's store"
+        );
+
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.load_prefabs(&prefab_payload(&[
+                (
+                    "prefabs/zz.prefab",
+                    PREFAB_RUNTIME_GUID,
+                    prefab_text("Turret", 4.0),
+                ),
+                ("prefabs/bad.prefab", "not-a-guid", "{ not json".to_owned()),
+            ])))
+            .expect("report is JSON");
+        let rows = report["prefabs"].as_array().expect("prefab rows");
+        assert_eq!(rows.len(), 2, "{report}");
+        assert_eq!(rows[0]["path"], serde_json::json!("prefabs/bad.prefab"));
+        assert_eq!(rows[0]["ok"], serde_json::json!(false));
+        assert_eq!(
+            rows[0]["guid"],
+            serde_json::json!(AssetGuid::nil().to_string())
+        );
+        assert!(
+            rows[0]["error"]
+                .as_str()
+                .expect("error")
+                .starts_with("invalid GUID not-a-guid:"),
+            "{report}"
+        );
+        assert_eq!(rows[1]["path"], serde_json::json!("prefabs/zz.prefab"));
+        assert_eq!(rows[1]["ok"], serde_json::json!(true));
+        assert_eq!(report["errors"].as_array().map(Vec::len), Some(1));
+        assert!(!runtime.prefab_paths.contains_key("prefabs/bad.prefab"));
+        assert_eq!(runtime.prefab_paths.get("prefabs/zz.prefab"), Some(&guid));
+        let translation_x = runtime
+            .prefab_library_snapshot()
+            .get(guid)
+            .and_then(|file| file.nodes.first())
+            .and_then(|node| node.components.get("Transform"))
+            .and_then(|transform| transform.get("translation"))
+            .and_then(|translation| translation.get(0))
+            .and_then(serde_json::Value::as_f64);
+        assert_eq!(translation_x, Some(4.0), "the new default replaced the old");
+    }
+
+    #[test]
+    fn start_session_resolves_with_the_host_library_while_the_author_world_keeps_its_snapshot() {
+        use colina_engine::pick::resolve_handle_in;
+        use colina_engine::{EntityHandle, LocalTransform};
+
+        let mut view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        runtime.load_prefabs(&prefab_payload(&[(
+            "prefabs/turret.prefab",
+            PREFAB_RUNTIME_GUID,
+            prefab_text("Turret", 0.0),
+        )]));
+        let report: serde_json::Value = serde_json::from_str(
+            &runtime
+                .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
+                .expect("scene loads"),
+        )
+        .expect("report is JSON");
+        assert_eq!(report["ok"], serde_json::json!(true), "{report}");
+        assert_eq!(report["warnings"], serde_json::json!([]));
+        // load_prefabs replaces the host library only: the authoring snapshot
+        // still holds the old default.
+        runtime.load_prefabs(&prefab_payload(&[(
+            "prefabs/turret.prefab",
+            PREFAB_RUNTIME_GUID,
+            prefab_text("Turret", 5.0),
+        )]));
+        {
+            let engine = runtime.sim().engine.borrow();
+            let root = resolve_handle_in(engine.world(), AssetGuid::nil(), EntityHandle::Local(1))
+                .expect("author root");
+            assert_eq!(
+                engine
+                    .world()
+                    .get::<LocalTransform>(root)
+                    .expect("author local")
+                    .translation
+                    .x,
+                0.0,
+                "the authoring world keeps its snapshot"
+            );
+        }
+
+        let (enter, _readings) = runtime
+            .start_session(false, &view)
+            .map_err(|failure| failure.error)
+            .expect("session starts");
+        assert!(enter.warnings.is_empty(), "{:?}", enter.warnings);
+        let (root_x, spawn) = {
+            let mut engine = runtime.sim().engine.borrow_mut();
+            let root = resolve_handle_in(engine.world(), AssetGuid::nil(), EntityHandle::Local(1))
+                .expect("session root");
+            let root_x = engine
+                .world()
+                .get::<LocalTransform>(root)
+                .expect("session local")
+                .translation
+                .x;
+            let spawn = engine.api_prefab_spawn("prefabs/turret.prefab", 30.0, 40.0);
+            (root_x, spawn)
+        };
+        assert_eq!(
+            root_x, 5.0,
+            "the session resolves with the host's new library while the difference uses the author snapshot"
+        );
+        assert_ne!(spawn.0, 0);
+        assert_eq!(spawn.1, 1, "one prefab root spawned");
+
+        // A mid-session load_prefabs never reaches the running session's store.
+        runtime.load_prefabs(&prefab_payload(&[(
+            "prefabs/turret.prefab",
+            PREFAB_RUNTIME_GUID,
+            prefab_text("Turret", 9.0),
+        )]));
+        let (second_spawn_ok, session_root_x) = {
+            let mut engine = runtime.sim().engine.borrow_mut();
+            let spawn = engine.api_prefab_spawn("prefabs/turret.prefab", 0.0, 0.0);
+            let _ = engine.drain_script_log();
+            let root = resolve_handle_in(engine.world(), AssetGuid::nil(), EntityHandle::Local(1))
+                .expect("session root");
+            let root_x = engine
+                .world()
+                .get::<LocalTransform>(root)
+                .expect("session local")
+                .translation
+                .x;
+            (spawn.0, root_x)
+        };
+        assert_ne!(second_spawn_ok, 0, "the session keeps its path table");
+        assert_eq!(
+            session_root_x, 5.0,
+            "load_prefabs never edits the live session store"
+        );
+
+        runtime
+            .end_session(&mut view)
+            .map_err(|failure| failure.error)
+            .expect("session ends");
+        let (enter, _readings) = runtime
+            .start_session(false, &view)
+            .map_err(|failure| failure.error)
+            .expect("the next session starts");
+        assert!(enter.warnings.is_empty(), "{:?}", enter.warnings);
+        let next_root_x = {
+            let engine = runtime.sim().engine.borrow();
+            let root = resolve_handle_in(engine.world(), AssetGuid::nil(), EntityHandle::Local(1))
+                .expect("next session root");
+            engine
+                .world()
+                .get::<LocalTransform>(root)
+                .expect("next session local")
+                .translation
+                .x
+        };
+        assert_eq!(
+            next_root_x, 9.0,
+            "the next session reads the new host library"
+        );
+    }
+
+    #[test]
+    fn start_session_merges_export_and_resolve_warnings_into_play_enter() {
+        let view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let report: serde_json::Value = serde_json::from_str(
+            &runtime
+                .load_scene(&instance_scene_json(MISSING_PREFAB_GUID))
+                .expect("scene loads with a placeholder"),
+        )
+        .expect("report is JSON");
+        assert_eq!(report["ok"], serde_json::json!(true), "{report}");
+        let (enter, _readings) = runtime
+            .start_session(false, &view)
+            .map_err(|failure| failure.error)
+            .expect("session starts");
+        assert!(
+            enter
+                .warnings
+                .iter()
+                .any(|line| line.contains("is missing") && line.contains(MISSING_PREFAB_GUID)),
+            "the resolve warning reaches PlayEnter: {:?}",
+            enter.warnings
+        );
+        assert!(
+            enter.warnings.iter().any(|line| {
+                line.contains("not loaded in the scene library")
+                    && line.contains(MISSING_PREFAB_GUID)
+            }),
+            "the export warning reaches PlayEnter: {:?}",
+            enter.warnings
         );
     }
 

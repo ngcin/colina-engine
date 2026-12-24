@@ -214,7 +214,7 @@ fn boot_package_emit(
         }
     }
 
-    // 6. Clips, tables and animation sets.
+    // 6. Clips, tables, prefabs and animation sets.
     let rows: Vec<Value> = manifest
         .clips
         .iter()
@@ -229,6 +229,13 @@ fn boot_package_emit(
         .collect();
     let report = runtime.load_tables(&Value::Array(rows).to_string());
     report_errors(&report, "tables", "tables failed", emit);
+    let rows: Vec<Value> = manifest
+        .prefabs
+        .iter()
+        .map(|row| json!({ "path": &row.key, "guid": &row.guid, "text": &row.text }))
+        .collect();
+    let report = runtime.load_prefabs(&Value::Array(rows).to_string());
+    report_errors(&report, "prefabs", "prefabs failed", emit);
     let rows: Vec<Value> = manifest
         .sets
         .iter()
@@ -1224,6 +1231,133 @@ mod tests {
         assert!(
             problems[0].starts_with("tables: "),
             "the broken table is one problem line: {problems:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_package_prefab_and_a_missing_prefab_reference_are_check_problems() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        const PREFAB_GUID: &str = "0189a000-0000-7000-8000-000000000041";
+        const MISSING_GUID: &str = "0189a000-0000-7000-8000-000000000042";
+        let dir = std::env::temp_dir().join(format!(
+            "colina-boot-prefabs-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp package");
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let scene_with_prefab = |guid: &str| {
+            serde_json::json!({
+                "format": "colina",
+                "version": 1,
+                "kind": "scene",
+                "next_local_id": 2,
+                "nodes": [{
+                    "id": 1,
+                    "parent": null,
+                    "order": 0,
+                    "name": "Instance",
+                    "components": {},
+                    "prefab": { "guid": guid, "overrides": [] }
+                }]
+            })
+            .to_string()
+        };
+        write_package_file(
+            &dir,
+            "boot.js",
+            &std::fs::read(assets.join("scripts/boot.js")).expect("boot script fixture"),
+        );
+        write_package_file(
+            &dir,
+            "font.ttf",
+            &std::fs::read(assets.join("fonts/colina-placeholder.ttf")).expect("font fixture"),
+        );
+        let base = r#"{
+            "format": "colina",
+            "kind": "desktop",
+            "version": 1,
+            "project": {"name": "boot-prefabs"},
+            "entryScene": {"file": "scene.scene"},
+            "script": {"file": "boot.js"},
+            "font": {"file": "font.ttf"}
+        }"#;
+        write_package_file(&dir, "build.cln", base.as_bytes());
+        write_package_file(
+            &dir,
+            "scene.scene",
+            scene_with_prefab(MISSING_GUID).as_bytes(),
+        );
+        let problems = crate::check::check_package(&dir)
+            .expect_err("an instance whose prefab is missing fails the check");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("entry scene: ") && problems[0].contains(MISSING_GUID),
+            "the missing prefab is one entry scene problem: {problems:?}"
+        );
+
+        let prefab = serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "prefab",
+            "next_local_id": 2,
+            "nodes": [{
+                "id": 1,
+                "parent": null,
+                "order": 0,
+                "name": "Turret",
+                "components": { "Transform": { "translation": [0.0, 0.0] } }
+            }]
+        })
+        .to_string();
+        let manifest_with_prefab = |text: &str| {
+            serde_json::json!({
+                "format": "colina",
+                "kind": "desktop",
+                "version": 1,
+                "project": {"name": "boot-prefabs"},
+                "entryScene": {"file": "scene.scene"},
+                "script": {"file": "boot.js"},
+                "font": {"file": "font.ttf"},
+                "prefabs": [{
+                    "key": "prefabs/turret.prefab",
+                    "guid": PREFAB_GUID,
+                    "text": text
+                }]
+            })
+            .to_string()
+        };
+        write_package_file(&dir, "build.cln", manifest_with_prefab(&prefab).as_bytes());
+        write_package_file(
+            &dir,
+            "scene.scene",
+            scene_with_prefab(PREFAB_GUID).as_bytes(),
+        );
+        assert_eq!(
+            crate::check::check_package(&dir),
+            Ok(4),
+            "a package prefab loads before the entry scene resolves it"
+        );
+
+        let broken_prefab = prefab.replace("\"kind\":\"prefab\"", "\"kind\":\"scene\"");
+        assert_ne!(broken_prefab, prefab);
+        write_package_file(
+            &dir,
+            "build.cln",
+            manifest_with_prefab(&broken_prefab).as_bytes(),
+        );
+        let problems =
+            crate::check::check_package(&dir).expect_err("a bad prefab row fails the check");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].starts_with("prefabs: ") && problems[0].contains("prefabs/turret.prefab"),
+            "the broken prefab is one problem line: {problems:?}"
+        );
+        assert!(
+            problems[1].starts_with("entry scene: ") && problems[1].contains(PREFAB_GUID),
+            "the refused prefab leaves its entry scene instance missing: {problems:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

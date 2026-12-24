@@ -10,7 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
+use bevy_ecs::prelude::Resource;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -400,6 +402,128 @@ impl PrefabLibrary {
     }
 }
 
+/// One prefab a host hands to [`prefab_library`]: the project-relative path,
+/// the sidecar GUID it is stored under and the `.prefab` file text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefabLibraryEntry {
+    pub path: String,
+    pub guid: AssetGuid,
+    pub text: String,
+}
+
+/// What [`prefab_library`] did with one entry; `ok` is false with an English
+/// reason when the entry was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefabEntryStatus {
+    pub path: String,
+    pub guid: AssetGuid,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Longest prefab path accepted from a host, in bytes.
+const MAX_PREFAB_PATH_BYTES: usize = 1024;
+
+/// Whether `path` is a safe project-relative prefab path: non-empty, within
+/// the byte bound, forward slashes only, no `..` segment and not absolute.
+fn valid_prefab_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err(format!("prefab path {path:?} is empty"));
+    }
+    if path.len() > MAX_PREFAB_PATH_BYTES {
+        return Err(format!(
+            "prefab path {path:?} is {} bytes (limit {MAX_PREFAB_PATH_BYTES})",
+            path.len()
+        ));
+    }
+    if path.contains('\\') {
+        return Err(format!("prefab path {path:?} contains a backslash"));
+    }
+    if path.starts_with('/') {
+        return Err(format!("prefab path {path:?} must be project-relative"));
+    }
+    if path.split('/').any(|segment| segment == "..") {
+        return Err(format!("prefab path {path:?} contains a `..` segment"));
+    }
+    Ok(())
+}
+
+/// Build a prefab library from host entries and report each entry's outcome.
+///
+/// Entries are processed in stable `path` order. An invalid path or nil GUID,
+/// a duplicate path or GUID (the later entry is refused, never replacing the
+/// first) and a file that fails to parse, expand or validate are refused in
+/// isolation: every other entry still enters the library.
+pub fn prefab_library(entries: &[PrefabLibraryEntry]) -> (PrefabLibrary, Vec<PrefabEntryStatus>) {
+    let mut order: Vec<&PrefabLibraryEntry> = entries.iter().collect();
+    order.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut library = PrefabLibrary::new();
+    let mut statuses = Vec::with_capacity(order.len());
+    let mut seen_paths: BTreeMap<&str, AssetGuid> = BTreeMap::new();
+    let mut seen_guids: BTreeMap<AssetGuid, &str> = BTreeMap::new();
+
+    for entry in order {
+        let mut status = PrefabEntryStatus {
+            path: entry.path.clone(),
+            guid: entry.guid,
+            ok: false,
+            error: None,
+        };
+        if let Err(reason) = valid_prefab_path(&entry.path) {
+            status.error = Some(reason);
+            statuses.push(status);
+            continue;
+        }
+        if entry.guid == AssetGuid::nil() {
+            status.error = Some(format!("prefab path {:?} has a nil GUID", entry.path));
+            statuses.push(status);
+            continue;
+        }
+        if let Some(first) = seen_paths.get(entry.path.as_str()) {
+            status.error = Some(format!(
+                "prefab path {:?} conflicts with the earlier entry for GUID {first}",
+                entry.path
+            ));
+            statuses.push(status);
+            continue;
+        }
+        if let Some(first_path) = seen_guids.get(&entry.guid) {
+            status.error = Some(format!(
+                "prefab path {:?} has GUID {} already loaded from {first_path:?}",
+                entry.path, entry.guid
+            ));
+            statuses.push(status);
+            continue;
+        }
+        let outcome =
+            SceneFile::from_json_str(&entry.text).and_then(|file| library.insert(entry.guid, file));
+        match outcome {
+            Ok(()) => {
+                status.ok = true;
+                // Only an entry that entered the library claims its path and
+                // GUID; a refused entry must not block a later valid one.
+                seen_paths.insert(entry.path.as_str(), entry.guid);
+                seen_guids.insert(entry.guid, entry.path.as_str());
+            }
+            Err(error) => {
+                status.error = Some(format!("prefab path {:?}: {error}", entry.path));
+            }
+        }
+        statuses.push(status);
+    }
+
+    (library, statuses)
+}
+
+/// World resource binding a world snapshot to the prefab library it resolves
+/// against and the path -> GUID table runtime spawns look paths up in.
+#[derive(Resource, Clone)]
+pub struct PrefabStore {
+    pub library: Arc<PrefabLibrary>,
+    pub paths: BTreeMap<String, AssetGuid>,
+}
+
 /// One fully expanded node after prefab resolution.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedNode {
@@ -418,6 +542,9 @@ pub struct ResolvedNode {
     pub components: Map<String, Value>,
     /// Prefab instance chain from the scene down to this node (empty = scene-owned).
     pub prefab_path: Vec<AssetGuid>,
+    /// Prefab GUID when this node is an expanded instance root or a
+    /// placeholder standing in for a missing prefab instance.
+    pub instance_of: Option<AssetGuid>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -843,6 +970,7 @@ impl Resolver<'_> {
             locked: node.locked,
             components: node.components.clone(),
             prefab_path: chain.to_vec(),
+            instance_of: None,
         });
         self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
         Ok(local_id)
@@ -893,6 +1021,7 @@ impl Resolver<'_> {
             locked: node.locked,
             components: node.components.clone(),
             prefab_path: chain.to_vec(),
+            instance_of: node.prefab.as_ref().map(|prefab| prefab.guid),
         });
         Ok(local_id)
     }
@@ -978,14 +1107,17 @@ impl Resolver<'_> {
         }
 
         for property in &prefab_ref.overrides {
-            let mut applied = None;
-            if let Some(&local_id) = source_map.get(&property.node) {
-                if let Some(resolved) = self.node_mut(local_id) {
-                    if let Some(component) = resolved.components.get_mut(&property.component) {
-                        applied = Some(set_field_path(component, &property.field, &property.value));
-                    }
-                }
-            }
+            let applied = source_map
+                .get(&property.node)
+                .and_then(|&local_id| self.node_mut(local_id))
+                .map(|resolved| {
+                    crate::scene_runtime::apply_property_override(
+                        &mut resolved.components,
+                        &property.component,
+                        &property.field,
+                        &property.value,
+                    )
+                });
             match applied {
                 Some(Ok(())) => {}
                 // Unknown target node/component or a bad path: warn and skip
@@ -1009,6 +1141,7 @@ impl Resolver<'_> {
             root.parent = parent;
             root.order = node.order;
             root.prefab_path = nested_chain;
+            root.instance_of = Some(target);
         }
 
         // Children declared on the instance node live in the current file, so
@@ -1031,56 +1164,4 @@ fn merge_objects(target: &mut Map<String, Value>, source: &Map<String, Value>) {
             }
         }
     }
-}
-
-/// Write `value` at a dotted field path. Object segments are keys; array
-/// segments are `x`/`y`/`z` sugar (indices 0/1/2). Missing array slots are
-/// padded with `null`; anything else that cannot be descended reports an error
-/// instead of panicking.
-fn set_field_path(target: &mut Value, path: &str, value: &Value) -> Result<(), String> {
-    let segments: Vec<&str> = path.split('.').collect();
-    if segments.iter().any(|segment| segment.is_empty()) {
-        return Err(format!("field path \"{path}\" has an empty segment"));
-    }
-
-    let mut current = target;
-    for (position, segment) in segments.iter().enumerate() {
-        let last = position + 1 == segments.len();
-        match current {
-            Value::Object(map) => {
-                if last {
-                    map.insert((*segment).to_owned(), value.clone());
-                    return Ok(());
-                }
-                current = map.entry((*segment).to_owned()).or_insert(Value::Null);
-            }
-            Value::Array(items) => {
-                let index = match *segment {
-                    "x" => 0,
-                    "y" => 1,
-                    "z" => 2,
-                    _ => {
-                        return Err(format!(
-                            "field path \"{path}\": array segment \"{segment}\" is not x/y/z"
-                        ))
-                    }
-                };
-                if items.len() <= index {
-                    items.resize(index + 1, Value::Null);
-                }
-                if last {
-                    items[index] = value.clone();
-                    return Ok(());
-                }
-                current = &mut items[index];
-            }
-            _ => {
-                return Err(format!(
-                    "field path \"{path}\": cannot descend into a scalar at \"{segment}\""
-                ))
-            }
-        }
-    }
-
-    Err(format!("field path \"{path}\" is empty"))
 }

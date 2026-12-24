@@ -1126,13 +1126,26 @@ fn a_new_node_under_a_prefab_internal_parent_exports_as_a_root() {
             &PrefabLibrary::new(),
         )
         .expect("the new root spawns");
-    world
+    let err = world
         .move_node(
             EntityHandle::Local(4),
             Some(EntityHandle::Runtime(EntityId::from_entity(prefab_parent))),
             0,
         )
-        .expect("the new node moves under the prefab child");
+        .expect_err("a prefab-internal parent is read-only");
+    assert!(
+        err.to_string()
+            .contains("prefab node structure is read-only; open the prefab asset"),
+        "unexpected refusal: {err}"
+    );
+    // A legacy world can still hold such a link; the export treats the
+    // prefab-internal parent as outside this file.
+    let node4 = resolve_handle_in(world.world(), AssetGuid::nil(), EntityHandle::Local(4))
+        .expect("the new node is live");
+    world
+        .world_mut()
+        .entity_mut(node4)
+        .insert(ChildOf(prefab_parent));
 
     let exported = world
         .export_scene_file(&registry)
@@ -1142,5 +1155,5 @@ fn a_new_node_under_a_prefab_internal_parent_exports_as_a_root() {
         row.parent, None,
         "a prefab-internal parent is not a row of this file"
     );
-    assert_eq!(row.order, 0);
+    assert_eq!(row.order, 2, "the generated root keeps its root order");
 }
