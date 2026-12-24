@@ -1646,6 +1646,19 @@ export async function boot(options) {
   };
 
   let uiPressed = false;
+  let worldPressed = false;
+
+  /** Release the script's `Mouse0` if a world press is held; a panel press
+   *  never sets it, so its release belongs to the panel layer. */
+  const releaseWorldMouse = () => {
+    if (!worldPressed) return;
+    worldPressed = false;
+    try {
+      host.set_key('Mouse0', false);
+    } catch (error) {
+      reporter.error(`mouse up failed: ${messageOf(error)}`);
+    }
+  };
 
   const onPointerDown = (event) => {
     if (event.button !== 0) return;
@@ -1657,7 +1670,15 @@ export async function boot(options) {
     } catch (error) {
       reporter.error(`pointer down failed: ${messageOf(error)}`);
     }
-    if (!taken) return;
+    if (!taken) {
+      worldPressed = true;
+      try {
+        host.set_key('Mouse0', true);
+      } catch (error) {
+        reporter.error(`mouse down failed: ${messageOf(error)}`);
+      }
+      return;
+    }
     uiPressed = true;
     try {
       canvas.setPointerCapture(event.pointerId);
@@ -1678,6 +1699,7 @@ export async function boot(options) {
   };
 
   const onPointerUp = (event) => {
+    if (event.button === 0) releaseWorldMouse();
     if (!uiPressed) return;
     uiPressed = false;
     const point = uiPoint(event);
@@ -1694,6 +1716,7 @@ export async function boot(options) {
   };
 
   const onPointerCancel = (event) => {
+    releaseWorldMouse();
     if (uiPressed) {
       uiPressed = false;
       try {
@@ -1715,6 +1738,7 @@ export async function boot(options) {
   };
 
   const onPointerLeave = () => {
+    releaseWorldMouse();
     if (!uiPressed) {
       try {
         host.ui_pointer_leave();
@@ -1728,6 +1752,8 @@ export async function boot(options) {
       // the host is down; nothing to clear
     }
   };
+
+  const onLostPointerCapture = () => releaseWorldMouse();
 
   const onWheel = (event) => {
     const point = uiPoint(event);
@@ -1777,6 +1803,7 @@ export async function boot(options) {
   };
 
   const clearKeys = () => {
+    worldPressed = false;
     try {
       host.clear_keys();
     } catch {
@@ -1832,6 +1859,7 @@ export async function boot(options) {
   canvas.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('pointercancel', onPointerCancel);
   canvas.addEventListener('pointerleave', onPointerLeave);
+  canvas.addEventListener('lostpointercapture', onLostPointerCapture);
   canvas.addEventListener('wheel', onWheel, { passive: false });
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
@@ -1904,6 +1932,7 @@ export async function boot(options) {
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('lostpointercapture', onLostPointerCapture);
       canvas.removeEventListener('wheel', onWheel);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
