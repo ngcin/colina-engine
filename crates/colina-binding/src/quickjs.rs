@@ -24,8 +24,9 @@ use colina_engine::{
 use rquickjs::{
     allocator::{Allocator, RustAllocator},
     prelude::{Opt, Rest},
+    proxy::{ProxyHandler, ProxyProperty, ProxyReceiver, ProxyTarget},
     Array, Coerced, Context, Ctx, Error as JsError, Exception, FromJs, Function, IntoJs, Object,
-    Result as JsResult, Runtime, Type, Value,
+    Proxy, Result as JsResult, Runtime, Type, Value,
 };
 
 use crate::app::{
@@ -3033,7 +3034,7 @@ impl QuickJsVm {
             }
             table.set("user", user)?;
 
-            ctx.globals().set("engine", table)?;
+            ctx.globals().set("engine", table.clone())?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
             ctx.eval::<(), _>(UI_SHIM)?;
@@ -3050,6 +3051,27 @@ impl QuickJsVm {
             ctx.eval::<(), _>(COLLISION_SHIM)?;
             ctx.eval::<(), _>(USER_SHIM)?;
             ctx.eval::<(), _>(SWARM_SHIM)?;
+            // Every shim has built its table: an unbound string member names
+            // itself in a TypeError at the call site, while existing members
+            // and symbol lookups pass through to the table unchanged.
+            let handler = ProxyHandler::new(ctx.clone())?.with_getter(
+                |target: ProxyTarget<'_>,
+                 property: ProxyProperty<'_>,
+                 _receiver: ProxyReceiver<'_>|
+                 -> JsResult<Value<'_>> {
+                    let key = property.0.clone();
+                    if !property.is_symbol() && !target.0.contains_key(key.clone())? {
+                        let name = property.to_string()?;
+                        return Err(Exception::throw_type(
+                            target.0.ctx(),
+                            &format!("engine.{name} is not a function"),
+                        ));
+                    }
+                    target.0.get::<_, Value>(key)
+                },
+            )?;
+            let engine = Proxy::new(ctx.clone(), table, handler)?;
+            ctx.globals().set("engine", engine)?;
             Ok(())
         })
     }
@@ -3450,9 +3472,22 @@ fn describe_exception(js: &Ctx<'_>) -> String {
     let described = js.eval::<String, _>(
         r#"(() => { const e = globalThis.__colina_exc;
             try {
-                return (e && e.message !== undefined)
-                    ? `${e.name ?? "Error"}: ${e.message}`
-                    : String(e);
+                if (!(e && e.message !== undefined)) return String(e);
+                const head = `${e.name ?? "Error"}: ${e.message}`;
+                let stack;
+                try { stack = e.stack; } catch { return head; }
+                if (typeof stack !== "string") return head;
+                const frames = stack.split("\n").map((line) => line.trim())
+                    .filter((line) => line.length > 0);
+                if (frames.length === 0) return head;
+                let frame = frames[0];
+                const at = /^at\s+(.*)$/.exec(frame);
+                if (at !== null) frame = at[1];
+                const open = frame.lastIndexOf("(");
+                if (open >= 0 && frame.endsWith(")")) frame = frame.slice(open + 1, -1);
+                const loc = /^(.*):(\d+):(\d+)$/.exec(frame);
+                if (loc === null) return head;
+                return `${head} at ${loc[1]}:${loc[2]}:${loc[3]}\n` + frames.slice(0, 8).join("\n");
             } catch {
                 try { return String(e); } catch { return "<exception not printable>"; }
             } })()"#,
@@ -3732,5 +3767,69 @@ mod tests {
                 "{snippet} must not queue a burst"
             );
         }
+    }
+
+    #[test]
+    fn describe_exception_appends_location_and_first_eight_frames() {
+        let mut sim = AppSim::boot("function update(dt) {}");
+        let source = [
+            "function f0() { throw new Error('boom'); }",
+            "function f1() { f0(); }",
+            "function f2() { f1(); }",
+            "function f3() { f2(); }",
+            "function f4() { f3(); }",
+            "function f5() { f4(); }",
+            "function f6() { f5(); }",
+            "function f7() { f6(); }",
+            "function f8() { f7(); }",
+            "function f9() { f8(); }",
+            "f9();",
+        ]
+        .join("\n");
+        let error = sim
+            .eval_script(&source)
+            .expect_err("the throw must surface");
+        let lines: Vec<&str> = error.lines().collect();
+        assert_eq!(lines.len(), 9, "head plus eight frames, got: {error}");
+        assert!(
+            lines[0].starts_with("Error: boom at eval_script:1:"),
+            "{error}"
+        );
+        assert!(lines[1].starts_with("at f0 (eval_script:1:"), "{error}");
+        assert!(lines[8].starts_with("at f7 (eval_script:8:"), "{error}");
+    }
+
+    #[test]
+    fn describe_exception_keeps_plain_text_without_location() {
+        let mut sim = AppSim::boot("function update(dt) {}");
+        let missing_stack = sim
+            .eval_script("throw { name: 'Error', message: 'plain' };")
+            .expect_err("the throw must surface");
+        assert_eq!(missing_stack, "Error: plain");
+        let unparseable = sim
+            .eval_script("const e = new Error('plain'); e.stack = 'not a frame'; throw e;")
+            .expect_err("the throw must surface");
+        assert_eq!(unparseable, "Error: plain");
+    }
+
+    #[test]
+    fn missing_engine_binding_names_member_and_call_site() {
+        let mut sim = AppSim::boot("function update(dt) {}");
+        let error = sim
+            .eval_script("engine.foo()")
+            .expect_err("a missing binding must surface");
+        assert!(
+            error.contains("TypeError: engine.foo is not a function"),
+            "{error}"
+        );
+        assert!(error.contains("at eval_script:1:"), "{error}");
+        let existing = sim
+            .eval_script_f64("typeof engine.spawn === 'function' ? 1 : 0")
+            .expect("an existing member passes through");
+        assert_eq!(existing, 1.0);
+        let symbol = sim
+            .eval_script_f64("typeof engine[Symbol.iterator] === 'undefined' ? 1 : 0")
+            .expect("a symbol lookup passes through");
+        assert_eq!(symbol, 1.0);
     }
 }

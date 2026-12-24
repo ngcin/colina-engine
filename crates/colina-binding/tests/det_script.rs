@@ -766,8 +766,24 @@ fn date_is_disabled_and_its_guard_cannot_be_restored() {
     let construct_error = sim
         .eval_script("new Date()")
         .expect_err("the REPL must surface the disabled Date constructor");
+    assert!(
+        now_error.contains(" at eval_script:"),
+        "the now error must carry a location, got: {now_error}"
+    );
+    assert!(
+        construct_error.contains(" at eval_script:"),
+        "the construct error must carry a location, got: {construct_error}"
+    );
+    let now_message = now_error
+        .split(" at eval_script:")
+        .next()
+        .expect("the now error has a message");
+    let construct_message = construct_error
+        .split(" at eval_script:")
+        .next()
+        .expect("the construct error has a message");
     assert_eq!(
-        now_error, construct_error,
+        now_message, construct_message,
         "Date.now() and new Date() must throw the same message"
     );
 
