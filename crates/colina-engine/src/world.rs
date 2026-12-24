@@ -4,7 +4,7 @@
 //! spawning (`world.spawn_scene`) has the asset stack it expects. No renderer,
 //! no windower: this crate compiles for wasm / CI / host builds alike.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy_app::prelude::*;
 use bevy_asset::AssetPlugin;
@@ -160,6 +160,16 @@ fn install_sim_schedule(app: &mut App) -> Result<SimOrderReport, SimOrderViolati
     report
 }
 
+/// Placement of one source row when it was despawned, kept so an undo can put
+/// it back under the live structure it had then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tombstone {
+    order: u32,
+    /// Source id of the live parent when that parent was a row declared by the
+    /// open scene file; `None` for a root (or a non-scene parent).
+    live_parent: Option<u32>,
+}
+
 pub struct EngineWorld {
     app: App,
     sprites: SpriteSoa,
@@ -170,9 +180,10 @@ pub struct EngineWorld {
     /// carries its prefab's guid instead, so a tombstone matches on both the id
     /// and this asset.
     scene_asset: AssetGuid,
-    /// Source-node ids despawned by an authoring edit: exported documents drop
-    /// their rows until `restore_node` clears them.
-    deleted: BTreeSet<u32>,
+    /// Source-node ids despawned by an authoring edit, with the placement they
+    /// held then: exported documents drop their rows until `restore_node`
+    /// clears them.
+    deleted: BTreeMap<u32, Tombstone>,
 }
 
 impl Default for EngineWorld {
@@ -254,7 +265,7 @@ impl EngineWorld {
             sim_order,
             scene_source: None,
             scene_asset: AssetGuid::nil(),
-            deleted: BTreeSet::new(),
+            deleted: BTreeMap::new(),
         }
     }
 
@@ -427,12 +438,13 @@ impl EngineWorld {
     /// the same export, without the JSON text round trip. Pure; the source
     /// and its tombstones move only through [`commit_scene_text`](Self::commit_scene_text).
     pub fn export_scene_file(&self, registry: &ComponentRegistry) -> Result<SceneFile, SceneError> {
+        let deleted: BTreeSet<u32> = self.deleted.keys().copied().collect();
         crate::scene_export::export_scene_file_with_deleted(
             self.world(),
             registry,
             self.scene_source.as_ref(),
             self.scene_asset,
-            &self.deleted,
+            &deleted,
         )
     }
 
@@ -465,6 +477,10 @@ impl EngineWorld {
     /// must exist in the source document and be free in the live world.
     /// `prefabs` expands the rows' prefab references; a missing target degrades
     /// to a placeholder like a scene load does.
+    ///
+    /// Source rows still live (for example a child moved out before the parent
+    /// was deleted) are left untouched; a tombstoned node moved in under the
+    /// restored parent in its live lifetime comes back under it.
     pub fn restore_node(
         &mut self,
         handle: EntityHandle,
@@ -487,28 +503,71 @@ impl EngineWorld {
             ))));
         }
 
-        // The restored subtree keeps the source rows as they were; the root
-        // becomes a root row in the temporary file and is reattached to its
-        // live parent after spawning. Only rows the open file declares count:
-        // a prefab-internal node that shares an id must not block the restore.
-        let ids = source_subtree_ids(source, root_id);
-        for id in &ids {
-            if resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(*id)).is_some()
-            {
-                return Err(EditError::NodeIdInUse(*id));
+        // Source rows that vanished come back; live ones (moved-out children)
+        // stay exactly where they are. A tombstoned row whose recorded live
+        // parent is coming back joins the restore even outside the source
+        // subtree, so a moved-in child returns under its parent.
+        let mut restore_ids: BTreeSet<u32> = source_subtree_ids(source, root_id)
+            .into_iter()
+            .filter(|id| {
+                *id == root_id
+                    || resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(*id))
+                        .is_none()
+            })
+            .collect();
+        loop {
+            let mut added = false;
+            for (&id, tombstone) in &self.deleted {
+                if restore_ids.contains(&id) || source.node(id).is_none() {
+                    continue;
+                }
+                if resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(id))
+                    .is_some()
+                {
+                    continue;
+                }
+                if tombstone
+                    .live_parent
+                    .is_some_and(|parent| restore_ids.contains(&parent))
+                {
+                    restore_ids.insert(id);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
             }
         }
-        let parent_id = source.node(root_id).and_then(|node| node.parent);
+
+        let root_parent_id = match self.deleted.get(&root_id) {
+            Some(tombstone) => tombstone.live_parent,
+            None => source.node(root_id).and_then(|node| node.parent),
+        };
         let mut file = SceneFile::new(SceneKind::Scene);
-        let max_id = ids.iter().copied().max().unwrap_or(root_id);
+        let max_id = restore_ids.iter().next_back().copied().unwrap_or(root_id);
         file.next_local_id = self.next_node_id().max(max_id.saturating_add(1));
-        for id in &ids {
+        let mut desired_orders: Vec<(u32, u32)> = Vec::with_capacity(restore_ids.len());
+        for &id in &restore_ids {
             let mut row = source
-                .node(*id)
+                .node(id)
                 .cloned()
                 .ok_or_else(|| EditError::Scene(SceneError::Json(format!("node {id} vanished"))))?;
-            if *id == root_id {
+            let tombstone = self.deleted.get(&id).copied();
+            let desired = tombstone
+                .map(|tombstone| tombstone.order)
+                .unwrap_or(row.order);
+            desired_orders.push((id, desired));
+            row.order = desired;
+            if id == root_id {
                 row.parent = None;
+            } else {
+                let live_parent = tombstone
+                    .and_then(|tombstone| tombstone.live_parent)
+                    .filter(|parent| *parent != id && restore_ids.contains(parent));
+                let source_parent = row
+                    .parent
+                    .filter(|parent| *parent != id && restore_ids.contains(parent));
+                row.parent = live_parent.or(source_parent);
             }
             file.nodes.push(row);
         }
@@ -521,7 +580,7 @@ impl EngineWorld {
         let spawned = self.spawn_resolved_scene(&resolved);
         self.observe_local_id(max_id.saturating_add(1));
 
-        if let Some(parent_id) = parent_id {
+        if let Some(parent_id) = root_parent_id {
             // The restored subtree was spawned from the scene document, so its
             // rows are the ones this file declares, not a colliding prefab node.
             let parent = resolve_handle_in(
@@ -536,11 +595,21 @@ impl EngineWorld {
                 crate::edit::refresh_node_visibility(self.world_mut(), root);
             }
         }
+
+        let placed: Vec<(Entity, u32, u32)> = desired_orders
+            .iter()
+            .filter_map(|&(id, desired)| {
+                let entity =
+                    resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(id))?;
+                Some((entity, id, desired))
+            })
+            .collect();
+        place_restored_orders(self.world_mut(), &placed);
         // The subtree spawned as a root; reattaching it to the live parent
         // must recompute every descendant's global transform.
         propagate_transforms(self.world_mut());
-        for id in &ids {
-            self.deleted.remove(id);
+        for &(id, _) in &desired_orders {
+            self.deleted.remove(&id);
         }
 
         Ok(SceneLoadReport {
@@ -647,13 +716,25 @@ impl EngineWorld {
         outcome
     }
 
-    /// Despawn one live node and its descendants; source rows are tombstoned so
-    /// the next export drops them.
+    /// Move one authored node under `parent` (`None` is a root) at `index`
+    /// among its new siblings, keeping the node's world transform.
+    pub fn move_node(
+        &mut self,
+        handle: EntityHandle,
+        parent: Option<EntityHandle>,
+        index: u32,
+    ) -> Result<(), EditError> {
+        crate::edit::move_node(self.world_mut(), handle, parent, index)
+    }
+
+    /// Despawn one live node and its descendants; source rows are tombstoned
+    /// with their live placement so the next export drops them and an undo can
+    /// put them back where they were.
     pub fn despawn_node(&mut self, handle: EntityHandle) -> Result<(), EditError> {
-        let ids = self.subtree_source_ids(handle);
+        let records = self.subtree_tombstones(handle);
         let outcome = crate::edit::despawn_node(self.world_mut(), handle);
         if outcome.is_ok() {
-            self.deleted.extend(ids);
+            self.deleted.extend(records);
         }
         outcome
     }
@@ -675,24 +756,42 @@ impl EngineWorld {
         outcome
     }
 
-    /// Source ids of one live node subtree: only ids the export base declares
-    /// are tombstone material (a prefab-expanded child has no row of its own).
-    fn subtree_source_ids(&self, handle: EntityHandle) -> Vec<u32> {
+    /// Source rows in one live node subtree with the placement they hold now:
+    /// only ids the export base declares are tombstone material (a
+    /// prefab-expanded child has no row of its own), and a parent outside the
+    /// scene rows records no live parent.
+    fn subtree_tombstones(&self, handle: EntityHandle) -> Vec<(u32, Tombstone)> {
         let Some(root) = resolve_handle(self.world(), handle) else {
+            return Vec::new();
+        };
+        let Some(source) = self.scene_source.as_ref() else {
             return Vec::new();
         };
         crate::edit::node_subtree(self.world(), root)
             .into_iter()
-            .filter_map(|entity| self.world().get::<SceneNodeMeta>(entity))
-            // A prefab-expanded child carries the prefab file's id and guid;
-            // only a row the scene itself declares owns a row here, so a
-            // colliding id must not tombstone the unrelated scene row.
-            .filter(|meta| meta.source_asset == self.scene_asset)
-            .map(|meta| meta.source_id)
-            .filter(|id| {
-                self.scene_source
-                    .as_ref()
-                    .is_some_and(|source| source.node(*id).is_some())
+            .filter_map(|entity| {
+                let meta = self.world().get::<SceneNodeMeta>(entity)?;
+                if meta.source_asset != self.scene_asset || source.node(meta.source_id).is_none() {
+                    return None;
+                }
+                let live_parent = self
+                    .world()
+                    .get::<ChildOf>(entity)
+                    .map(ChildOf::parent)
+                    .filter(|parent| *parent != entity)
+                    .and_then(|parent| self.world().get::<SceneNodeMeta>(parent))
+                    .filter(|parent| {
+                        parent.source_asset == self.scene_asset
+                            && source.node(parent.source_id).is_some()
+                    })
+                    .map(|parent| parent.source_id);
+                Some((
+                    meta.source_id,
+                    Tombstone {
+                        order: meta.order,
+                        live_parent,
+                    },
+                ))
             })
             .collect()
     }
@@ -1022,6 +1121,54 @@ impl EngineWorld {
             return;
         }
         self.world_mut().entity_mut(entity).despawn();
+    }
+}
+
+/// Place freshly restored siblings at their recorded orders, grouped by live
+/// parent. Siblings sort by `(desired order, source id, entity bits)` and are
+/// placed last-first so equal desired orders keep that sequence. When a desired
+/// order is already held by a live sibling, the colliding and later siblings
+/// shift up by one, preserving their relative order; gaps elsewhere stay.
+fn place_restored_orders(world: &mut World, restored: &[(Entity, u32, u32)]) {
+    let mut groups: BTreeMap<Option<Entity>, Vec<(u32, u32, Entity)>> = BTreeMap::new();
+    for &(entity, source_id, desired) in restored {
+        let parent = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        groups
+            .entry(parent)
+            .or_default()
+            .push((desired, source_id, entity));
+    }
+    for (parent, mut siblings) in groups {
+        siblings.sort_unstable_by_key(|&(desired, source_id, entity)| {
+            (desired, source_id, entity.to_bits())
+        });
+        let live_siblings = crate::edit::sibling_entities(world, parent);
+        for index in (0..siblings.len()).rev() {
+            let (desired, _source_id, entity) = siblings[index];
+            let pending: Vec<Entity> = siblings[..index].iter().map(|&(_, _, e)| e).collect();
+            let settled: Vec<Entity> = live_siblings
+                .iter()
+                .copied()
+                .filter(|other| *other != entity && !pending.contains(other))
+                .collect();
+            let collision = settled.iter().any(|other| {
+                world
+                    .get::<SceneNodeMeta>(*other)
+                    .is_some_and(|meta| meta.order == desired)
+            });
+            if collision {
+                for other in &settled {
+                    if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(*other) {
+                        if meta.order >= desired {
+                            meta.order = meta.order.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(entity) {
+                meta.order = desired;
+            }
+        }
     }
 }
 

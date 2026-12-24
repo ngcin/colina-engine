@@ -7,19 +7,19 @@
 //! nothing here panics on data-driven input. Column stores stay with the
 //! presentation layer, which refreshes after an edit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use bevy_ecs::prelude::*;
 use serde_json::Map;
 
 use crate::component::{ComponentDescriptor, ComponentError, ComponentRegistry, FieldValue};
-use crate::identity::{AssetGuid, EntityHandle, OrderSerialAllocator};
+use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::pick::resolve_handle;
 use crate::scene::{PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, SceneNode};
 use crate::scene_runtime::{self, SceneLoadReport, SceneNodeMeta};
 use crate::soa::StructureRev;
-use crate::transform::propagate_transforms;
+use crate::transform::{propagate_transforms, reparent_preserving_world};
 use crate::world::LocalIdAllocator;
 
 /// One generated root node. `id` comes from the host's node-id high-water mark
@@ -209,6 +209,98 @@ pub fn spawn_node(
     })
 }
 
+/// Move one authoring node under `parent` (`None` is a root) at `index` among
+/// its new siblings, keeping the node's world transform.
+///
+/// Both affected sibling groups are renumbered densely from zero, the moved
+/// subtree's effective visibility is refreshed and the structure version
+/// advances once. Runtime parents, locked parents, the node itself or one of
+/// its descendants, and an index past the target's children are refused.
+pub fn move_node(
+    world: &mut World,
+    handle: EntityHandle,
+    parent: Option<EntityHandle>,
+    index: u32,
+) -> Result<(), EditError> {
+    let node = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+    if world.get::<SceneNodeMeta>(node).is_none() {
+        return Err(EditError::Write(
+            "move_node needs an authoring scene node".to_owned(),
+        ));
+    }
+    let parent_entity = match parent {
+        Some(parent_handle) => {
+            let entity = resolve_handle(world, parent_handle)
+                .ok_or(EditError::NoLiveEntity(parent_handle))?;
+            let meta = world.get::<SceneNodeMeta>(entity).ok_or_else(|| {
+                EditError::Write("move_node parent must be an authoring scene node".to_owned())
+            })?;
+            if meta.locked {
+                return Err(EditError::Write("move_node parent is locked".to_owned()));
+            }
+            Some(entity)
+        }
+        None => None,
+    };
+    if let Some(parent_entity) = parent_entity {
+        let mut current = Some(parent_entity);
+        let mut seen = BTreeSet::new();
+        while let Some(entity) = current {
+            if entity == node {
+                return Err(EditError::Write(
+                    "move_node cannot parent a node under itself or its descendant".to_owned(),
+                ));
+            }
+            if !seen.insert(entity) {
+                break;
+            }
+            current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        }
+    }
+
+    let old_parent = world.get::<ChildOf>(node).map(ChildOf::parent);
+    let mut new_siblings = sibling_entities(world, parent_entity);
+    new_siblings.retain(|sibling| *sibling != node);
+    let index_usize = usize::try_from(index).map_err(|_| {
+        EditError::Write(format!(
+            "move_node index {index} is past the target's {} children",
+            new_siblings.len()
+        ))
+    })?;
+    if index_usize > new_siblings.len() {
+        return Err(EditError::Write(format!(
+            "move_node index {index} is past the target's {} children",
+            new_siblings.len()
+        )));
+    }
+    let old_siblings = (old_parent != parent_entity).then(|| {
+        let mut siblings = sibling_entities(world, old_parent);
+        siblings.retain(|sibling| *sibling != node);
+        siblings
+    });
+
+    reparent_preserving_world(world, node, parent_entity)
+        .map_err(|error| EditError::Write(error.to_string()))?;
+
+    if let Some(old_siblings) = old_siblings {
+        for (order, sibling) in old_siblings.into_iter().enumerate() {
+            if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(sibling) {
+                meta.order = u32::try_from(order).unwrap_or(u32::MAX);
+            }
+        }
+    }
+    new_siblings.insert(index_usize, node);
+    for (order, sibling) in new_siblings.into_iter().enumerate() {
+        if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(sibling) {
+            meta.order = u32::try_from(order).unwrap_or(u32::MAX);
+        }
+    }
+    refresh_node_visibility(world, node);
+    bump_structure(world);
+    propagate_transforms(world);
+    Ok(())
+}
+
 /// Despawn one live node entity; its descendants go with it.
 pub fn despawn_node(world: &mut World, handle: EntityHandle) -> Result<(), EditError> {
     let entity = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
@@ -314,6 +406,39 @@ fn refresh_node_visibility_at(world: &mut World, entity: Entity) {
     for child in children {
         refresh_node_visibility_at(world, child);
     }
+}
+
+/// Authoring siblings under `parent` (`None` for roots), sorted by authoring
+/// order, then creation serial, then entity bits.
+pub(crate) fn sibling_entities(world: &World, parent: Option<Entity>) -> Vec<Entity> {
+    let mut siblings: Vec<(u32, u64, u64, Entity)> = Vec::new();
+    if let Some(query) = QueryState::<(
+        Entity,
+        &SceneNodeMeta,
+        Option<&ChildOf>,
+        Option<&OrderSerial>,
+    )>::try_new(world)
+    {
+        for (entity, meta, child_of, serial) in query.iter_manual(world) {
+            let matches = match parent {
+                Some(parent) => child_of.map(ChildOf::parent) == Some(parent),
+                None => child_of.is_none(),
+            };
+            if matches {
+                siblings.push((
+                    meta.order,
+                    serial.map(|serial| serial.0).unwrap_or(u64::MAX),
+                    entity.to_bits(),
+                    entity,
+                ));
+            }
+        }
+    }
+    siblings.sort_unstable();
+    siblings
+        .into_iter()
+        .map(|(_, _, _, entity)| entity)
+        .collect()
 }
 
 /// The authoring subtree of `root` in depth-first order (root first, siblings

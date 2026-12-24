@@ -1748,3 +1748,375 @@ fn a_bad_commit_keeps_the_old_export_base() {
         .restore_node(EntityHandle::Local(2), &PrefabLibrary::new())
         .expect("the old base still declares the row");
 }
+
+const STRUCTURE_SCENE: &str = r#"{
+  "format":"colina","version":1,"kind":"scene","next_local_id":7,
+  "nodes":[
+    {"id":1,"parent":null,"order":0,"name":"Root","components":{"Transform":{"translation":[10,0],"scale":[2,1]}}},
+    {"id":2,"parent":1,"order":2,"name":"A","components":{"Transform":{"translation":[5,3]}}},
+    {"id":3,"parent":1,"order":5,"name":"B","components":{"Transform":{"translation":[-2,4]}}},
+    {"id":4,"parent":null,"order":4,"name":"Other","components":{"Transform":{"translation":[100,50],"rotation":0.25}}},
+    {"id":5,"parent":4,"order":3,"name":"C","components":{"Transform":{"translation":[8,-1]}}},
+    {"id":6,"parent":null,"order":1,"name":"Third","components":{"Transform":{"translation":[-20,10]}}}
+  ]
+}"#;
+
+fn structure_world() -> EngineWorld {
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(STRUCTURE_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the structure scene loads");
+    world
+}
+
+const SIBLING_SCENE: &str = r#"{
+  "format":"colina","version":1,"kind":"scene","next_local_id":5,
+  "nodes":[
+    {"id":1,"parent":null,"order":0,"name":"Parent","components":{}},
+    {"id":2,"parent":1,"order":0,"name":"A","components":{}},
+    {"id":3,"parent":1,"order":1,"name":"B","components":{}},
+    {"id":4,"parent":1,"order":2,"name":"C","components":{}}
+  ]
+}"#;
+
+fn sibling_world() -> EngineWorld {
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(SIBLING_SCENE, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the sibling scene loads");
+    world
+}
+
+fn child_order(world: &EngineWorld) -> Vec<(String, u32)> {
+    inspect::node_rows(world.world())
+        .into_iter()
+        .filter(|row| row.parent.as_deref() == Some("local:1"))
+        .map(|row| (row.handle, row.order))
+        .collect()
+}
+
+#[test]
+fn move_node_refuses_invalid_targets_and_keeps_the_world() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let arena = EntityHandle::Local(2);
+    let turret = EntityHandle::Local(5);
+    let runtime_entity = world
+        .world_mut()
+        .spawn(colina_engine::OrderSerial(9999))
+        .id();
+    let runtime = EntityHandle::Runtime(EntityId::from_entity(runtime_entity));
+
+    let before = view(&world, &registry);
+    assert_eq!(
+        world.move_node(turret, Some(EntityHandle::Local(999)), 0),
+        Err(EditError::NoLiveEntity(EntityHandle::Local(999)))
+    );
+    assert!(matches!(
+        world.move_node(turret, Some(runtime), 0),
+        Err(EditError::Write(_))
+    ));
+    assert!(matches!(
+        world.move_node(runtime, None, 0),
+        Err(EditError::Write(_))
+    ));
+    assert!(matches!(
+        world.move_node(arena, Some(arena), 0),
+        Err(EditError::Write(_))
+    ));
+    assert!(matches!(
+        world.move_node(arena, Some(turret), 0),
+        Err(EditError::Write(_))
+    ));
+    // Arena has three children: excluding the moved turret leaves two, so
+    // index 3 is past the target's count.
+    let past = world
+        .move_node(turret, Some(arena), 3)
+        .expect_err("past the target child count");
+    assert!(past.to_string().contains("index 3"), "{past}");
+    assert_eq!(
+        view(&world, &registry),
+        before,
+        "a refused move leaves the world untouched"
+    );
+
+    world
+        .set_field(
+            &registry,
+            arena,
+            "SceneNode",
+            "locked",
+            FieldValue::Bool(true),
+        )
+        .expect("the parent locks");
+    let locked = view(&world, &registry);
+    let err = world
+        .move_node(turret, Some(arena), 0)
+        .expect_err("a locked parent refuses");
+    assert!(err.to_string().contains("locked"), "{err}");
+    assert_eq!(
+        view(&world, &registry),
+        locked,
+        "a locked-parent refusal changes nothing"
+    );
+
+    world
+        .set_field(
+            &registry,
+            arena,
+            "SceneNode",
+            "locked",
+            FieldValue::Bool(false),
+        )
+        .expect("the parent unlocks");
+    world
+        .move_node(turret, Some(arena), 2)
+        .expect("index at the target count is allowed");
+}
+
+#[test]
+fn move_node_renumbers_siblings_densely_and_keeps_the_world_position() {
+    let mut world = structure_world();
+    let a = EntityHandle::Local(2);
+    let before = global_position(&world, a);
+    world
+        .move_node(a, Some(EntityHandle::Local(4)), 1)
+        .expect("A moves under Other at index 1");
+    let after = global_position(&world, a);
+    assert!(
+        (after.0 - before.0).abs() < 0.01 && (after.1 - before.1).abs() < 0.01,
+        "the world position stays: {after:?} vs {before:?}"
+    );
+
+    let rows = inspect::node_rows(world.world());
+    let row_of = |handle: &str| {
+        rows.iter()
+            .find(|row| row.handle == handle)
+            .expect("the row is present")
+    };
+    assert_eq!(row_of("local:2").parent.as_deref(), Some("local:4"));
+    assert_eq!(row_of("local:3").order, 0, "the old parent densifies");
+    assert_eq!(row_of("local:5").order, 0, "the new parent densifies");
+    assert_eq!(row_of("local:2").order, 1);
+
+    let before_back = global_position(&world, a);
+    world
+        .move_node(a, Some(EntityHandle::Local(1)), 0)
+        .expect("A moves back to Root at index 0");
+    let after_back = global_position(&world, a);
+    assert!(
+        (after_back.0 - before_back.0).abs() < 0.01 && (after_back.1 - before_back.1).abs() < 0.01,
+        "the reordered position stays: {after_back:?} vs {before_back:?}"
+    );
+    let children: Vec<(String, u32)> = inspect::node_rows(world.world())
+        .into_iter()
+        .filter(|row| row.parent.as_deref() == Some("local:1"))
+        .map(|row| (row.handle, row.order))
+        .collect();
+    assert_eq!(
+        children,
+        vec![("local:2".to_owned(), 0), ("local:3".to_owned(), 1)],
+        "both siblings are renumbered densely from zero"
+    );
+}
+
+#[test]
+fn restore_brings_back_a_moved_in_child_and_clears_its_tombstone() {
+    let registry = ComponentRegistry::with_builtins();
+    let scene = r#"{
+      "format":"colina","version":1,"kind":"scene","next_local_id":4,
+      "nodes":[
+        {"id":1,"parent":null,"order":0,"name":"Parent","components":{}},
+        {"id":2,"parent":1,"order":0,"name":"Child","components":{}},
+        {"id":3,"parent":null,"order":1,"name":"MovedIn","components":{}}
+      ]
+    }"#;
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(scene, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the scene loads");
+    world
+        .move_node(EntityHandle::Local(3), Some(EntityHandle::Local(1)), 1)
+        .expect("node 3 moves under parent 1");
+    assert_eq!(
+        inspect::node_rows(world.world())
+            .into_iter()
+            .find(|row| row.handle == "local:3")
+            .and_then(|row| row.parent),
+        Some("local:1".to_owned())
+    );
+
+    world
+        .despawn_node(EntityHandle::Local(1))
+        .expect("the parent subtree despawns");
+    assert!(resolve_handle(world.world(), EntityHandle::Local(3)).is_none());
+    let report = world
+        .restore_node(EntityHandle::Local(1), &PrefabLibrary::new())
+        .expect("the parent subtree restores");
+    assert_eq!(report.nodes, 3, "the moved-in child comes back too");
+    let children: Vec<String> = inspect::node_rows(world.world())
+        .into_iter()
+        .filter(|row| row.parent.as_deref() == Some("local:1"))
+        .map(|row| row.handle)
+        .collect();
+    assert_eq!(children, vec!["local:2", "local:3"]);
+
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    let restored = file.node(3).expect("the moved-in row's tombstone cleared");
+    assert_eq!(restored.parent, Some(1));
+    assert_eq!(restored.order, 1);
+    assert_eq!(file.node(2).expect("child row").order, 0);
+}
+
+#[test]
+fn restore_leaves_a_moved_out_live_child_alone() {
+    let registry = ComponentRegistry::with_builtins();
+    let scene = r#"{
+      "format":"colina","version":1,"kind":"scene","next_local_id":4,
+      "nodes":[
+        {"id":1,"parent":null,"order":0,"name":"Parent","components":{"Transform":{"translation":[10,0]}}},
+        {"id":2,"parent":1,"order":0,"name":"MovedOut","components":{"Transform":{"translation":[3,4]}}},
+        {"id":3,"parent":1,"order":1,"name":"Stays","components":{"Transform":{"translation":[5,0]}}}
+      ]
+    }"#;
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(scene, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the scene loads");
+    world
+        .move_node(EntityHandle::Local(2), None, 0)
+        .expect("the child moves out to the root group");
+    let moved_out =
+        resolve_handle(world.world(), EntityHandle::Local(2)).expect("the moved-out child is live");
+    let position = global_position(&world, EntityHandle::Local(2));
+    world
+        .despawn_node(EntityHandle::Local(1))
+        .expect("the parent subtree despawns");
+
+    world
+        .restore_node(EntityHandle::Local(1), &PrefabLibrary::new())
+        .expect("the parent subtree restores");
+    assert_eq!(
+        resolve_handle(world.world(), EntityHandle::Local(2)),
+        Some(moved_out),
+        "the moved-out child stays the same live entity"
+    );
+    let after = global_position(&world, EntityHandle::Local(2));
+    assert!(
+        (after.0 - position.0).abs() < 1e-4 && (after.1 - position.1).abs() < 1e-4,
+        "the moved-out child keeps its transform: {after:?} vs {position:?}"
+    );
+    let rows = inspect::node_rows(world.world());
+    let row_of = |handle: &str| {
+        rows.iter()
+            .find(|row| row.handle == handle)
+            .expect("the row is present")
+    };
+    assert_eq!(row_of("local:2").parent, None);
+    assert_eq!(row_of("local:2").order, 0);
+    assert_eq!(row_of("local:1").parent, None);
+    assert_eq!(row_of("local:1").order, 1);
+    assert_eq!(row_of("local:3").parent.as_deref(), Some("local:1"));
+    assert_eq!(row_of("local:3").order, 0);
+
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the export succeeds");
+    let file = SceneFile::from_json_str(&text).expect("the export parses");
+    assert_eq!(file.nodes.len(), 3, "the moved-out row is not duplicated");
+    assert_eq!(file.node(2).expect("row 2").parent, None);
+    assert_eq!(file.node(3).expect("row 3").parent, Some(1));
+}
+
+#[test]
+fn restore_delivers_multi_deleted_siblings_in_any_order() {
+    let restore = |order: &[u32]| {
+        let mut world = sibling_world();
+        for id in [2u32, 3] {
+            world
+                .despawn_node(EntityHandle::Local(id))
+                .expect("the sibling despawns");
+        }
+        for &id in order {
+            world
+                .restore_node(EntityHandle::Local(id), &PrefabLibrary::new())
+                .expect("the sibling restores");
+        }
+        child_order(&world)
+            .into_iter()
+            .map(|(handle, _)| handle)
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<String> = ["local:2", "local:3", "local:4"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(restore(&[3, 2]), expected);
+    assert_eq!(restore(&[2, 3]), expected);
+
+    let mut world = sibling_world();
+    for id in [2u32, 3, 4] {
+        world
+            .despawn_node(EntityHandle::Local(id))
+            .expect("the sibling despawns");
+    }
+    for id in [4u32, 2, 3] {
+        world
+            .restore_node(EntityHandle::Local(id), &PrefabLibrary::new())
+            .expect("the sibling restores");
+    }
+    let handles: Vec<String> = child_order(&world)
+        .into_iter()
+        .map(|(handle, _)| handle)
+        .collect();
+    assert_eq!(handles, expected);
+}
+
+#[test]
+fn restore_shifts_colliding_siblings_and_survives_save_and_reload() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sibling_world();
+    world
+        .despawn_node(EntityHandle::Local(2))
+        .expect("A despawns with order 0 recorded");
+    world
+        .move_node(EntityHandle::Local(4), Some(EntityHandle::Local(1)), 0)
+        .expect("C moves ahead of B");
+    assert_eq!(
+        child_order(&world),
+        vec![("local:4".to_owned(), 0), ("local:3".to_owned(), 1)]
+    );
+
+    world
+        .restore_node(EntityHandle::Local(2), &PrefabLibrary::new())
+        .expect("A restores at its recorded order");
+    assert_eq!(
+        child_order(&world),
+        vec![
+            ("local:2".to_owned(), 0),
+            ("local:4".to_owned(), 1),
+            ("local:3".to_owned(), 2),
+        ],
+        "the colliding and later siblings shift up by one"
+    );
+
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the export succeeds");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the saved scene reloads");
+    assert_eq!(
+        child_order(&reloaded),
+        vec![
+            ("local:2".to_owned(), 0),
+            ("local:4".to_owned(), 1),
+            ("local:3".to_owned(), 2),
+        ],
+        "the shifted order survives save and reload"
+    );
+}

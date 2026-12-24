@@ -62,10 +62,16 @@ pub fn export_scene_file_with_deleted(
         file.nodes.retain(|node| !deleted.contains(&node.id));
     }
     let source_ids: BTreeSet<u32> = file.nodes.iter().map(|node| node.id).collect();
+    let new_nodes: Vec<(u32, u32)> = collect_new_nodes(world, asset, &source_ids)
+        .into_iter()
+        .filter(|(_, id)| !deleted.contains(id))
+        .collect();
+    let new_ids: BTreeSet<u32> = new_nodes.iter().map(|(_, id)| *id).collect();
+    let exported_ids: BTreeSet<u32> = source_ids.iter().chain(new_ids.iter()).copied().collect();
 
     for node in &mut file.nodes {
         // A node whose entity is gone (despawned or never spawned) keeps its
-        // whole row: the exporter only rewrites component leaves.
+        // whole row: the exporter only rewrites live values.
         let Some(entity) = resolve_handle_in(world, asset, EntityHandle::Local(node.id)) else {
             continue;
         };
@@ -73,19 +79,21 @@ pub fn export_scene_file_with_deleted(
             continue;
         };
         if let Some(meta) = entity_ref.get::<SceneNodeMeta>() {
-            // Name and the two authoring flags have a live write plane, so the
-            // row follows them the same way component leaves do.
+            // Name, the two authoring flags, parent and sibling order have a
+            // live write plane, so the row follows them the same way component
+            // leaves do.
             node.name.clone_from(&meta.name);
             node.visible = meta.visible;
             node.locked = meta.locked;
+            node.order = meta.order;
+            node.parent =
+                exported_parent(world, entity, &entity_ref, asset, &exported_ids, node.id);
         }
         let loaded = scene_runtime::load_node_state(&node.components, node.id);
         export_components(world, registry, &entity_ref, &loaded, &mut node.components);
         export_user_fields(&entity_ref, &loaded, &mut node.components);
     }
 
-    let new_nodes = collect_new_nodes(world, asset, &source_ids);
-    let new_ids: BTreeSet<u32> = new_nodes.iter().map(|(_, id)| *id).collect();
     for (_, id) in new_nodes {
         let Some(entity) = resolve_handle_in(world, asset, EntityHandle::Local(id)) else {
             continue;
@@ -96,15 +104,7 @@ pub fn export_scene_file_with_deleted(
         let Some(meta) = entity_ref.get::<SceneNodeMeta>() else {
             continue;
         };
-        // A parent that will not exist in the exported file (a runtime entity
-        // or a self-link) degrades to a root, so the result stays valid.
-        let parent = entity_ref
-            .get::<ChildOf>()
-            .map(ChildOf::parent)
-            .and_then(|parent| world.get::<SceneNodeMeta>(parent))
-            .map(|meta| meta.source_id)
-            .filter(|parent| *parent != id)
-            .filter(|parent| source_ids.contains(parent) || new_ids.contains(parent));
+        let parent = exported_parent(world, entity, &entity_ref, asset, &exported_ids, id);
         file.nodes.push(SceneNode {
             id,
             parent,
@@ -136,6 +136,31 @@ pub fn export_scene_file_with_deleted(
         }
     }
     Ok(file)
+}
+
+/// Source id of `entity`'s live parent when that parent is an exported row of
+/// `asset`; anything else (a runtime entity, a prefab-internal node, a
+/// self-link or a parent that will not be in the document) degrades to a root.
+fn exported_parent(
+    world: &World,
+    entity: Entity,
+    entity_ref: &EntityRef,
+    asset: AssetGuid,
+    exported_ids: &BTreeSet<u32>,
+    self_id: u32,
+) -> Option<u32> {
+    let parent = entity_ref.get::<ChildOf>()?.parent();
+    if parent == entity {
+        return None;
+    }
+    let meta = world.get::<SceneNodeMeta>(parent)?;
+    if meta.source_asset != asset
+        || meta.source_id == self_id
+        || !exported_ids.contains(&meta.source_id)
+    {
+        return None;
+    }
+    Some(meta.source_id)
 }
 
 /// Ids of live nodes `asset` declares that the source does not, paired with

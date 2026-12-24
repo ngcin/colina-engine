@@ -9,11 +9,11 @@ use bevy_ecs::prelude::*;
 use serde_json::{json, Map, Value};
 
 use colina_engine::component::{ComponentRegistry, FieldValue};
-use colina_engine::pick::resolve_handle;
-use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind, SceneNode};
+use colina_engine::pick::{resolve_handle, resolve_handle_in};
+use colina_engine::scene::{PrefabLibrary, PrefabRef, SceneFile, SceneKind, SceneNode};
 use colina_engine::{
-    export_scene_file, AssetGuid, EngineWorld, EntityHandle, LocalIdAllocator, LocalTransform,
-    NewNode, SceneError, UserFields, UserValue,
+    export_scene_file, AssetGuid, EngineWorld, EntityHandle, EntityId, LocalIdAllocator,
+    LocalTransform, NewNode, SceneError, UserFields, UserValue,
 };
 
 const FIXTURE: &str = include_str!("fixtures/scene_roundtrip.scene");
@@ -1009,4 +1009,138 @@ fn a_new_node_writes_its_user_block_canonically() {
             .entries["alpha"]["beta"],
         UserValue::Number(12.0)
     );
+}
+
+#[test]
+fn untouched_scene_with_gaps_and_duplicate_orders_exports_byte_for_byte() {
+    let registry = registry();
+    let mut source = SceneFile::new(SceneKind::Scene);
+    let a = source.add_root("A");
+    let b = source.add_root("B");
+    let c = source.add_root("C");
+    let a1 = source.add_child(a, "A1");
+    let a2 = source.add_child(a, "A2");
+    source.node_mut(a).expect("row a").order = 5;
+    source.node_mut(b).expect("row b").order = 5;
+    source.node_mut(c).expect("row c").order = 17;
+    source.node_mut(a1).expect("row a1").order = 3;
+    source.node_mut(a2).expect("row a2").order = 3;
+    let text = format!(
+        "{}\n",
+        source
+            .to_json_string_pretty()
+            .expect("the source serializes")
+    );
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the source scene loads");
+    assert_eq!(
+        world
+            .export_scene_text(&registry)
+            .expect("the export succeeds"),
+        text,
+        "parent and order stay verbatim while nothing moved"
+    );
+}
+
+#[test]
+fn move_node_export_reloads_with_the_same_parent_and_order() {
+    let registry = registry();
+    let mut world = load_fixture();
+    world
+        .move_node(EntityHandle::Local(5), Some(EntityHandle::Local(6)), 0)
+        .expect("the backdrop moves under the ghost");
+
+    let exported = export(&world, &registry);
+    assert_eq!(node(&exported, 5).parent, Some(6));
+    assert_eq!(node(&exported, 5).order, 0);
+    assert_eq!(node(&exported, 1).order, 0);
+    assert_eq!(node(&exported, 6).order, 1);
+    assert_eq!(node(&exported, 8).order, 2);
+
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the export text succeeds");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &PrefabLibrary::new())
+        .expect("the exported scene reloads");
+    let rows = colina_engine::inspect::node_rows(reloaded.world());
+    let row = |handle: &str| {
+        rows.iter()
+            .find(|row| row.handle == handle)
+            .unwrap_or_else(|| panic!("{handle} is in the reloaded table"))
+    };
+    assert_eq!(row("local:5").parent.as_deref(), Some("local:6"));
+    assert_eq!(row("local:5").order, 0);
+    assert_eq!(row("local:6").order, 1);
+    assert_eq!(row("local:6").children, 1);
+    assert_eq!(row("local:1").order, 0);
+    assert_eq!(row("local:1").children, 1);
+    assert_eq!(row("local:2").parent.as_deref(), Some("local:1"));
+    assert_eq!(row("local:2").order, 0);
+    assert_eq!(row("local:8").order, 2);
+    assert_eq!(row("local:8").children, 0);
+}
+
+#[test]
+fn a_new_node_under_a_prefab_internal_parent_exports_as_a_root() {
+    let registry = registry();
+    let prefab_guid = AssetGuid::parse("018f0000-0000-7000-8000-0000000000aa")
+        .expect("the fixed prefab guid parses");
+    let mut prefab = SceneFile::new(SceneKind::Prefab);
+    let root = prefab.add_root("PrefabRoot");
+    let child = prefab.add_child(root, "PrefabChild");
+    assert_eq!((root, child), (1, 2));
+    let mut library = PrefabLibrary::new();
+    library
+        .insert(prefab_guid, prefab)
+        .expect("the prefab registers");
+
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    let instance = scene.add_root("Instance");
+    scene.node_mut(instance).expect("instance row").prefab = Some(PrefabRef {
+        guid: prefab_guid,
+        overrides: Vec::new(),
+        extra: Map::new(),
+    });
+    let scene_row = scene.add_root("SceneRow");
+    assert_eq!((instance, scene_row), (1, 2));
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_document(scene, AssetGuid::nil(), &library)
+        .expect("the scene loads");
+
+    // The prefab child declares source id 2, which collides with the scene
+    // row id 2; the asset-aware lookup finds the prefab child behind it.
+    let prefab_parent = resolve_handle_in(world.world(), prefab_guid, EntityHandle::Local(2))
+        .expect("the prefab child is live");
+    world
+        .spawn_node(
+            NewNode {
+                id: 4,
+                name: "New".to_owned(),
+                prefab: None,
+            },
+            &PrefabLibrary::new(),
+        )
+        .expect("the new root spawns");
+    world
+        .move_node(
+            EntityHandle::Local(4),
+            Some(EntityHandle::Runtime(EntityId::from_entity(prefab_parent))),
+            0,
+        )
+        .expect("the new node moves under the prefab child");
+
+    let exported = world
+        .export_scene_file(&registry)
+        .expect("the export succeeds");
+    let row = node(&exported, 4);
+    assert_eq!(
+        row.parent, None,
+        "a prefab-internal parent is not a row of this file"
+    );
+    assert_eq!(row.order, 0);
 }

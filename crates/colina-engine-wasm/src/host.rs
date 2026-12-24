@@ -279,6 +279,18 @@ fn required_handle(local_id: Option<u32>, entity_id: Option<u64>) -> Result<Enti
     })
 }
 
+/// Optional handle argument: both slots `None` is a root (`Ok(None)`), exactly
+/// one slot names the handle, and setting both slots is refused.
+fn optional_handle(
+    local_id: Option<u32>,
+    entity_id: Option<u64>,
+) -> Result<Option<EntityHandle>, JsValue> {
+    match (local_id, entity_id) {
+        (None, None) => Ok(None),
+        _ => required_handle(local_id, entity_id).map(Some),
+    }
+}
+
 /// Parse a GUID string from the JS side with English error text.
 fn parse_guid(text: &str) -> Result<AssetGuid, JsValue> {
     AssetGuid::parse(text)
@@ -740,6 +752,31 @@ impl EngineHost {
                 .duplicate_node(registry, handle, root_id)
                 .map(|_| ())
         };
+        self.after_edit(outcome)
+    }
+
+    /// Move one authored node under `parent` (`None` is a root) at `index`
+    /// among its new siblings, keeping its world transform. Refused while a
+    /// play session runs.
+    pub fn move_node(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        parent_local_id: Option<u32>,
+        parent_entity_id: Option<u64>,
+        index: u32,
+    ) -> Result<(), JsValue> {
+        self.runtime
+            .require_authoring("move_node")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let handle = required_handle(local_id, entity_id)?;
+        let parent = optional_handle(parent_local_id, parent_entity_id)?;
+        let outcome = self
+            .runtime
+            .sim()
+            .engine
+            .borrow_mut()
+            .move_node(handle, parent, index);
         self.after_edit(outcome)
     }
 
