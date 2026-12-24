@@ -22,6 +22,10 @@
   "clips": [
     { "key": "anims/run.clip", "guid": "0189a000-0000-7000-8000-000000000003", "text": "{\"format\":\"colina\"}" }
   ],
+  "tables": [
+    { "key": "data/demo.asset", "guid": "0189a000-0000-7000-8000-000000000008", "text": "{\"format\":\"colina\",\"kind\":\"table\",\"version\":1,\"columns\":[],\"rows\":[]}" },
+    { "key": "data/bad.asset", "guid": "0189a000-0000-7000-8000-000000000009", "text": 42 }
+  ],
   "sets": [
     { "key": "anims/run.ani", "guid": "0189a000-0000-7000-8000-000000000004", "text": "{\"format\":\"colina\"}" },
     { "key": "anims/bad.ani", "guid": "0189a000-0000-7000-8000-000000000007", "text": 42 }

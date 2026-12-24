@@ -1109,6 +1109,30 @@ const PREFS_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.data.table(path)`: the public wrapper over the one data native.
+/// The shim checks the path type as an English throw, answers `null` for a
+/// table the session does not hold, and deep-freezes the object parsed from
+/// the pre-serialized entry so script code cannot mutate the session's table.
+const DATA_SHIM: &str = r#"{
+    const data = engine.data;
+    const tableNative = data._table;
+    delete data._table;
+    const freezeDeep = (value) => {
+        if (value !== null && typeof value === "object") {
+            for (const key of Object.keys(value)) freezeDeep(value[key]);
+            Object.freeze(value);
+        }
+        return value;
+    };
+    data.table = (path) => {
+        if (typeof path !== "string") throw new Error("engine.data.table: path must be a string");
+        const text = tableNative(path);
+        if (text === "null") return null;
+        return freezeDeep(JSON.parse(text));
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -3034,6 +3058,24 @@ impl QuickJsVm {
             }
             table.set("user", user)?;
 
+            // `engine.data.*`: one lookup native. The shim below owns the
+            // public table and checks the path type; the native charges the
+            // structural step budget plus the returned text in 16-byte units.
+            let data = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |path: String| -> String {
+                    let result = api.borrow_mut().api_data_table(&path);
+                    steps.set(
+                        steps.get() + STRUCTURAL_CALL_STEPS + (result.len() as u64) / 16,
+                    );
+                    result
+                })?;
+                data.set("_table", f)?;
+            }
+            table.set("data", data)?;
+
             ctx.globals().set("engine", table.clone())?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
@@ -3051,6 +3093,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(COLLISION_SHIM)?;
             ctx.eval::<(), _>(USER_SHIM)?;
             ctx.eval::<(), _>(SWARM_SHIM)?;
+            ctx.eval::<(), _>(DATA_SHIM)?;
             // Every shim has built its table: an unbound string member names
             // itself in a TypeError at the call site, while existing members
             // and symbol lookups pass through to the table unchanged.
@@ -3146,7 +3189,8 @@ impl QuickJsVm {
                                 return Ok(false);
                             }
                         };
-                        let bytes = match pack_save(&body, script_digest(&src)) {
+                        let table_digest = api.borrow().table_snapshot_digest();
+                        let bytes = match pack_save(&body, script_digest(&src), table_digest) {
                             Ok(bytes) => bytes,
                             Err(err) => {
                                 api.borrow_mut().api_log(&format!("engine.save.store: {err}"));

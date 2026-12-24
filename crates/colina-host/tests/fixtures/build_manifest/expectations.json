@@ -6,14 +6,14 @@
       "web": {
         "ok": true,
         "errors": [],
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 1, "sets": 1, "audio": 1 },
         "project": "demo",
         "kind": "web"
       },
       "native": {
         "ok": true,
         "errors": 0,
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 1, "sets": 1, "audio": 1 },
         "kind": "web"
       }
     },
@@ -27,7 +27,7 @@
       "native": {
         "ok": true,
         "errors": 0,
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "kind": "desktop"
       }
     },
@@ -41,7 +41,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -54,7 +54,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -67,7 +67,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -80,7 +80,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -93,7 +93,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -106,7 +106,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -119,7 +119,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -132,7 +132,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -145,7 +145,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -158,7 +158,7 @@
       "native": {
         "ok": false,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 }
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 }
       }
     },
     {
@@ -169,14 +169,14 @@
         "errors": [
           "manifest project.name: missing or not a string, saves are disabled for this page"
         ],
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "project": null,
         "kind": "web"
       },
       "native": {
         "ok": true,
         "errors": 1,
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "kind": "web"
       }
     },
@@ -188,14 +188,14 @@
         "errors": [
           "manifest project.name: missing or not a string, saves are disabled for this page"
         ],
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "project": null,
         "kind": "web"
       },
       "native": {
         "ok": true,
         "errors": 1,
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "kind": "web"
       }
     },
@@ -208,17 +208,18 @@
           "manifest index[1]: skipped, malformed row",
           "manifest textures[1]: skipped, malformed row",
           "manifest packs[1]: skipped, malformed row",
+          "manifest tables[1]: skipped, malformed row",
           "manifest sets[1]: skipped, malformed row",
           "manifest audio[1]: skipped, malformed row"
         ],
-        "kept": { "index": 1, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 1, "textures": 1, "packs": 1, "clips": 1, "tables": 1, "sets": 1, "audio": 1 },
         "project": "demo",
         "kind": "web"
       },
       "native": {
         "ok": true,
-        "errors": 5,
-        "kept": { "index": 1, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "errors": 6,
+        "kept": { "index": 1, "textures": 1, "packs": 1, "clips": 1, "tables": 1, "sets": 1, "audio": 1 },
         "kind": "web"
       }
     },
@@ -228,14 +229,14 @@
       "web": {
         "ok": true,
         "errors": [],
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 },
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 },
         "project": "demo",
         "kind": "web"
       },
       "native": {
         "ok": true,
         "errors": 0,
-        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "sets": 0, "audio": 0 },
+        "kept": { "index": 0, "textures": 0, "packs": 0, "clips": 0, "tables": 0, "sets": 0, "audio": 0 },
         "kind": "web"
       }
     },
@@ -248,14 +249,14 @@
           "manifest textures[0]: skipped, malformed row",
           "manifest textures[1]: skipped, malformed row"
         ],
-        "kept": { "index": 2, "textures": 0, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 0, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "project": "demo",
         "kind": "web"
       },
       "native": {
         "ok": true,
         "errors": 2,
-        "kept": { "index": 2, "textures": 0, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 0, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "kind": "web"
       }
     },
@@ -265,14 +266,14 @@
       "web": {
         "ok": true,
         "errors": [],
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "project": "demo",
         "kind": "web"
       },
       "native": {
         "ok": true,
         "errors": 0,
-        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "sets": 1, "audio": 1 },
+        "kept": { "index": 2, "textures": 1, "packs": 1, "clips": 1, "tables": 0, "sets": 1, "audio": 1 },
         "kind": "web"
       }
     }

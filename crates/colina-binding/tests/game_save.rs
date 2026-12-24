@@ -93,7 +93,7 @@ fn packed_save(src: &str, ticks: u32) -> Vec<u8> {
     }
     assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
     let body = sim.engine.borrow().save_body().expect("the world saves");
-    pack_save(&body, script_digest(src)).expect("the save packs")
+    pack_save(&body, script_digest(src), None).expect("the save packs")
 }
 
 /// Live entities carrying the `pickup` schema, read through the positions id

@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use colina_asset::{TextureFilterSetting, TextureLibrary};
+use colina_asset::{TableEntry, TableLibrary, TextureFilterSetting, TextureLibrary};
 use colina_audio::AudioSink;
 use colina_binding::app::{
     valid_prefs_key, PrefValue, PrefWrite, SaveRequest, SaveSlotInfo, MAX_PREFS_ENTRIES,
@@ -255,6 +255,19 @@ pub struct TextReport {
     pub errors: Vec<String>,
 }
 
+/// One row of the `load_tables` payload: the project-relative path and the
+/// raw table file text. Unknown keys are ignored.
+#[derive(Deserialize)]
+struct TablesPayloadRow {
+    path: String,
+    text: String,
+}
+
+/// The answer a `load_tables` call gives when its outer payload cannot be
+/// read; the kept library stays as it was.
+const INVALID_LOAD_TABLES_REPORT: &str =
+    r#"{"tables":[],"errors":["load_tables: invalid entries payload"]}"#;
+
 /// The shared runtime state and the methods one frame drives.
 pub struct Runtime {
     sim: AppSim,
@@ -287,6 +300,11 @@ pub struct Runtime {
     /// read; host-owned like the textures, so it survives play sessions and
     /// world swaps and never enters a world body.
     clips: ClipState,
+    /// The data tables the host loaded; host-owned like the clips. A session
+    /// receives a [`colina_engine::TableStore`] snapshot before its script top
+    /// level runs, and `load_tables` replaces this library without touching a
+    /// running session.
+    tables: TableLibrary,
     /// Fonts, labels and the glyph page: display data, host-owned like the
     /// selection, never part of a world.
     text: TextState,
@@ -375,6 +393,7 @@ impl Runtime {
             camera: CameraState::new(),
             textures: TextureLibrary::new(),
             clips: ClipState::default(),
+            tables: TableLibrary::new(),
             text: TextState::new(),
             ui: UiState::new(),
             flashes: SpriteFlashTable::default(),
@@ -796,7 +815,8 @@ impl Runtime {
     /// is only read; the sandbox and its VM are dropped before this returns.
     fn validate_script(&self, src: &str) -> ScriptCheck {
         let engine = self.sim.engine.borrow();
-        session::check_world(&engine, &self.registry, src)
+        let tables = self.tables.snapshot();
+        session::check_world(&engine, &self.registry, src, &tables)
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -1024,7 +1044,7 @@ impl Runtime {
         // The session world is assembled from the exported document, not
         // copied from the authoring world: only document nodes enter, and its
         // script top level runs on a world that was never edited in place.
-        let world = match session::session_world(
+        let mut world = match session::session_world(
             &self.sim.engine.borrow(),
             &self.registry,
             self.clips.sprite_keys(),
@@ -1032,6 +1052,9 @@ impl Runtime {
             Ok(world) => world,
             Err(error) => return Err(PlayFailure { ok: false, error }),
         };
+        // The session script's top level reads the table snapshot the host
+        // holds now; a later `load_tables` replaces the host library only.
+        world.world_mut().insert_resource(self.tables.snapshot());
         // The audited count describes the world the session runs, the same
         // metric the entry digests use; an entity the authoring world
         // generated at runtime has no document row and is not in it.
@@ -1601,6 +1624,28 @@ impl Runtime {
     /// How every loaded set stands, in the shape of a `load_sets` answer.
     pub fn set_report(&self) -> String {
         self.clips.set_report()
+    }
+
+    /// Load every data table of the project at once: a JSON array of
+    /// `{path, text}` rows (the project-relative path and the raw file text;
+    /// other keys are ignored). The library is rebuilt from exactly this list,
+    /// and the last load's report is returned as
+    /// `{"tables":[{path,ok,rows,error}],"errors":[...]}`. A payload that is
+    /// not a JSON array of rows carrying both string fields is refused whole:
+    /// one English error line back and the previous library stays. The
+    /// running world's `TableStore` is never modified; the next session or
+    /// sandbox validation takes a fresh snapshot. Never throws.
+    pub fn load_tables(&mut self, entries_json: &str) -> String {
+        let rows: Vec<TablesPayloadRow> = match serde_json::from_str(entries_json) {
+            Ok(rows) => rows,
+            Err(_) => return INVALID_LOAD_TABLES_REPORT.to_owned(),
+        };
+        let entries = rows.into_iter().map(|row| TableEntry {
+            path: row.path,
+            text: row.text,
+        });
+        self.tables.load(entries);
+        self.tables.report()
     }
 
     /// Mark one asset as loading. The host application owns the IO: it calls
@@ -2459,6 +2504,146 @@ function init() {
             init_slot_listing(&mut runtime, &view),
             0.0,
             "a host that never pushed slots starts the session with an empty table"
+        );
+    }
+
+    const TABLE_ROW_SCRIPT: &str = r#"
+const demo = engine.data.table("data/demo.asset");
+engine.log("rows " + (demo === null ? -1 : demo.rows.length)); // libm-exempt: a script call, not a math call
+function update(dt) {}
+"#;
+
+    const TABLE_TWO_ROWS: &str = r#"{"format":"colina","kind":"table","version":1,"columns":[{"name":"cost","type":"number"}],"rows":[{"id":"arrow","cost":50},{"id":"cannon","cost":120}]}"#;
+    const TABLE_THREE_ROWS: &str = r#"{"format":"colina","kind":"table","version":1,"columns":[{"name":"cost","type":"number"}],"rows":[{"id":"arrow","cost":50},{"id":"cannon","cost":120},{"id":"ice","cost":200}]}"#;
+
+    fn table_payload(rows: &[(&str, &str)]) -> String {
+        serde_json::json!(rows
+            .iter()
+            .map(|(path, text)| serde_json::json!({ "path": path, "text": text }))
+            .collect::<Vec<_>>())
+        .to_string()
+    }
+
+    #[test]
+    fn start_session_installs_the_host_table_snapshot_for_the_top_level() {
+        let view = RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 0,
+            render_clock: None,
+        };
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let report: serde_json::Value = serde_json::from_str(
+            &runtime.load_tables(&table_payload(&[("data/demo.asset", TABLE_TWO_ROWS)])),
+        )
+        .expect("the load report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]));
+        assert_eq!(report["tables"][0]["ok"], serde_json::json!(true));
+        assert_eq!(report["tables"][0]["rows"], serde_json::json!(2));
+        runtime
+            .set_script(TABLE_ROW_SCRIPT)
+            .expect("the sandbox reads the table snapshot");
+        runtime
+            .start_session(false, &view)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        let logs = runtime.drain_logs();
+        assert_eq!(
+            logs,
+            vec!["rows 2".to_owned()],
+            "the top-level read hits the snapshot: {logs:?}"
+        );
+        assert_eq!(runtime.sim().script_error_count(), 0);
+    }
+
+    #[test]
+    fn load_tables_keeps_the_old_library_on_bad_payload_and_leaves_a_live_session_alone() {
+        let mut view = RecordingView {
+            log: Rc::new(RefCell::new(Vec::new())),
+            draw_runs: 0,
+            render_clock: None,
+        };
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let report: serde_json::Value = serde_json::from_str(
+            &runtime.load_tables(&table_payload(&[("data/demo.asset", TABLE_TWO_ROWS)])),
+        )
+        .expect("the load report is JSON");
+        assert_eq!(report["tables"][0]["rows"], serde_json::json!(2));
+        runtime
+            .set_script(TABLE_ROW_SCRIPT)
+            .expect("the script validates");
+        runtime
+            .start_session(false, &view)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        assert_eq!(runtime.drain_logs(), vec!["rows 2".to_owned()]);
+
+        for bad in [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            r#"{"path":"data/demo.asset","text":"x"}"#.to_owned(),
+            r#"[{"path":"data/demo.asset"}]"#.to_owned(),
+            r#"[{"path":7,"text":"x"}]"#.to_owned(),
+            r#"[{"path":"data/demo.asset","text":7}]"#.to_owned(),
+            r#"[42]"#.to_owned(),
+        ] {
+            assert_eq!(
+                runtime.load_tables(&bad),
+                r#"{"tables":[],"errors":["load_tables: invalid entries payload"]}"#,
+                "{bad}"
+            );
+        }
+        runtime
+            .eval(r#"engine.log("live " + engine.data.table("data/demo.asset").rows.length); /* libm-exempt: a script call, not a math call */"#)
+            .expect("the session evaluates");
+        assert_eq!(
+            runtime.drain_logs(),
+            vec!["live 2".to_owned()],
+            "a bad payload leaves the live session alone"
+        );
+
+        // The bad payloads left the host library as it was: a fresh session
+        // still starts on the two-row table.
+        runtime
+            .end_session(&mut view)
+            .unwrap_or_else(|failure| panic!("the session ends: {}", failure.error));
+        runtime
+            .start_session(false, &view)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        assert_eq!(runtime.drain_logs(), vec!["rows 2".to_owned()]);
+
+        // A valid load replaces the host library, not the live session's
+        // snapshot; the next session reads the new library.
+        let report: serde_json::Value = serde_json::from_str(
+            &runtime.load_tables(&table_payload(&[("data/demo.asset", TABLE_THREE_ROWS)])),
+        )
+        .expect("the load report is JSON");
+        assert_eq!(report["tables"][0]["rows"], serde_json::json!(3));
+        runtime
+            .eval(r#"engine.log("live " + engine.data.table("data/demo.asset").rows.length); /* libm-exempt: a script call, not a math call */"#)
+            .expect("the session evaluates");
+        assert_eq!(
+            runtime.drain_logs(),
+            vec!["live 2".to_owned()],
+            "load_tables never touches the live session"
+        );
+        runtime
+            .end_session(&mut view)
+            .unwrap_or_else(|failure| panic!("the session ends: {}", failure.error));
+        runtime
+            .start_session(false, &view)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        assert_eq!(
+            runtime.drain_logs(),
+            vec!["rows 3".to_owned()],
+            "the next session reads the new library"
         );
     }
 

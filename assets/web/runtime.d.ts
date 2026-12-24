@@ -36,8 +36,8 @@ export interface ManifestPackRow {
   file: string;
 }
 
-/** A clip or animation set: the inline text of the small file, keyed by the
- *  project-relative path the script uses. */
+/** A clip, animation set or data table: the inline text of the small file,
+ *  keyed by the project-relative path the script uses. */
 export interface ManifestTextRow {
   key: string;
   guid: string;
@@ -61,6 +61,7 @@ export interface BuildManifest {
   textures: ManifestTextureRow[];
   packs: ManifestPackRow[];
   clips: ManifestTextRow[];
+  tables: ManifestTextRow[];
   sets: ManifestTextRow[];
   audio: ManifestAudioRow[];
 }

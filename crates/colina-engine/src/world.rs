@@ -17,6 +17,7 @@ use crate::anim::{animate, ClipTable};
 use crate::assets::{SpriteKeyTable, SpriteTexture};
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::*;
+use crate::data::TableStore;
 use crate::edit::{EditError, NewNode};
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::layers::{layer_mask_of, layer_visible, LayerMask, VisibilityLayer};
@@ -36,6 +37,7 @@ use crate::soa::{
     bump_structure_on_add, bump_structure_on_remove, BindingsDirty, SpriteSoa, StructureDelta,
     StructureRev,
 };
+use crate::state_hash::StateDigest;
 use crate::swarm::{
     swarm, SwarmEventLog, SwarmEvents, SwarmMeters, SwarmProfileLives, SwarmScratch,
     SwarmStatusDefs, SwarmTeamLive,
@@ -184,6 +186,9 @@ pub struct EngineWorld {
     /// held then: exported documents drop their rows until `restore_node`
     /// clears them.
     deleted: BTreeMap<u32, Tombstone>,
+    /// Table paths whose missing-table log line was already written in this
+    /// session. Ordinary bookkeeping, not ECS state: never hashed or saved.
+    pub(crate) table_miss_logged: BTreeSet<String>,
 }
 
 impl Default for EngineWorld {
@@ -266,6 +271,7 @@ impl EngineWorld {
             scene_source: None,
             scene_asset: AssetGuid::nil(),
             deleted: BTreeMap::new(),
+            table_miss_logged: BTreeSet::new(),
         }
     }
 
@@ -1017,6 +1023,22 @@ impl EngineWorld {
             .unwrap_or_default()
     }
 
+    /// Digest of the tables a save of this world pins: `Some` only when the
+    /// world carries a non-empty [`TableStore`], `None` when it carries none
+    /// or an empty one.
+    pub fn table_snapshot_digest(&self) -> Option<StateDigest> {
+        self.world()
+            .get_resource::<TableStore>()
+            .filter(|store| !store.is_empty())
+            .map(|store| store.digest)
+    }
+
+    /// Copy the per-session missing-table log set from another world, so a
+    /// loaded world keeps answering one red line per missing path.
+    pub fn copy_table_miss_log_from(&mut self, other: &EngineWorld) {
+        self.table_miss_logged = other.table_miss_logged.clone();
+    }
+
     /// Take the host events `engine.emit` queued since the last drain, oldest
     /// first, plus the number dropped since then. Display/host data: never
     /// part of the simulation digest or a snapshot.
@@ -1424,5 +1446,47 @@ mod tests {
         );
         assert!(log[0].contains("NaN"), "{}", log[0]);
         assert!(log[1].contains("inf"), "{}", log[1]);
+    }
+
+    #[test]
+    fn table_snapshot_digest_reflects_only_a_non_empty_store() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use crate::data::{table_entries_digest, TableStore};
+
+        let mut world = EngineWorld::new();
+        assert_eq!(world.table_snapshot_digest(), None, "no store is no digest");
+        world.world_mut().insert_resource(TableStore::default());
+        assert_eq!(
+            world.table_snapshot_digest(),
+            None,
+            "an empty store is no digest"
+        );
+
+        let digest = table_entries_digest(std::iter::once(("data/a.asset", "raw")));
+        let mut entries = BTreeMap::new();
+        entries.insert("data/a.asset".to_owned(), Arc::from("{}"));
+        world
+            .world_mut()
+            .insert_resource(TableStore::new(entries, digest));
+        assert_eq!(world.table_snapshot_digest(), Some(digest));
+    }
+
+    #[test]
+    fn copy_table_miss_log_from_keeps_old_misses_quiet() {
+        let mut old = EngineWorld::new();
+        assert_eq!(old.api_data_table("data/missing.asset"), "null");
+        assert_eq!(old.drain_script_log().len(), 1);
+
+        let mut loaded = EngineWorld::new();
+        loaded.copy_table_miss_log_from(&old);
+        assert_eq!(loaded.api_data_table("data/missing.asset"), "null");
+        assert!(
+            loaded.drain_script_log().is_empty(),
+            "a copied miss does not log twice"
+        );
+        assert_eq!(loaded.api_data_table("data/new.asset"), "null");
+        assert_eq!(loaded.drain_script_log().len(), 1);
     }
 }

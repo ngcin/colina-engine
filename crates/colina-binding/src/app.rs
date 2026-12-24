@@ -7,9 +7,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use colina_engine::{
-    script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget, ClipTable, EngineWorld,
-    Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TextureSlots,
-    UiCommand, UiEdit, UiHover, UiOp, UiPointerKind, UiScroll, DEFAULT_SEED,
+    empty_table_digest, script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget,
+    ClipTable, EngineWorld, Refresh, ScriptApi, SpriteCols, SpriteKeyTable, StateDigest,
+    StateHashError, TableStore, TextureSlots, UiCommand, UiEdit, UiHover, UiOp, UiPointerKind,
+    UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -737,13 +738,14 @@ impl AppSim {
     }
 
     /// Hand the host's bytes for `slot` to the binding: decode the container
-    /// and compare its script digest with the running script source. Only a
-    /// clean pair is parked for the next tick; anything else is red text and
-    /// leaves the world exactly as it is. A second delivery while one already
-    /// waits is refused (`false`), never silently replaced. A UI preview
-    /// session refuses every delivery before unpacking: its context must not
-    /// be swapped for one without the preview flag. That refusal is a host
-    /// call, so it does not count toward [`AppSim::save_refusals`].
+    /// and compare its script digest with the running script source, then its
+    /// table digest with the world's loaded table snapshot. Only a clean pair
+    /// is parked for the next tick; anything else is red text and leaves the
+    /// world exactly as it is. A second delivery while one already waits is
+    /// refused (`false`), never silently replaced. A UI preview session
+    /// refuses every delivery before unpacking: its context must not be
+    /// swapped for one without the preview flag. That refusal is a host call,
+    /// so it does not count toward [`AppSim::save_refusals`].
     pub fn deliver_save_bytes(&mut self, slot: u32, bytes: &[u8]) -> bool {
         if self.save.borrow().ui_preview {
             self.log_save("save load failed: a UI preview session does not load saves");
@@ -770,6 +772,15 @@ impl AppSim {
         };
         if container.script != script_digest(&src) {
             self.log_save("save load failed: script digest mismatch");
+            return false;
+        }
+        let current = self
+            .engine
+            .borrow()
+            .table_snapshot_digest()
+            .unwrap_or_else(empty_table_digest);
+        if container.tables.unwrap_or_else(empty_table_digest) != current {
+            self.log_save("save load failed: table digest mismatch");
             return false;
         }
         self.save.borrow_mut().pending_deliver = Some((slot, bytes.to_vec()));
@@ -818,7 +829,7 @@ impl AppSim {
                 return;
             }
         };
-        let (keys, textures, clips, sets) = {
+        let (keys, textures, clips, sets, tables) = {
             let old = self.engine.borrow();
             let world = old.world();
             (
@@ -826,9 +837,17 @@ impl AppSim {
                 world.get_resource::<TextureSlots>().cloned(),
                 world.get_resource::<ClipTable>().cloned(),
                 world.get_resource::<AnimSetTable>().cloned(),
+                world.get_resource::<TableStore>().cloned(),
             )
         };
         let mut loaded = loaded;
+        // The loaded world reads the table snapshot this session ran with,
+        // and its missing-table log set keeps one red line per path across
+        // the swap; both are installed before the loaded top level runs.
+        if let Some(tables) = tables {
+            loaded.world_mut().insert_resource(tables);
+        }
+        loaded.copy_table_miss_log_from(&self.engine.borrow());
         if let Some(keys) = keys {
             loaded.world_mut().insert_resource(keys);
         }
@@ -1776,6 +1795,47 @@ mod tests {
         assert_eq!(
             drawn.center.x, 100.0,
             "a tick without a target holds the camera still instead of replaying"
+        );
+    }
+
+    #[test]
+    fn a_table_digest_mismatch_refuses_delivery_and_parks_nothing() {
+        use colina_engine::{pack_save, table_entries_digest, TableStore};
+
+        let src = "function update(dt) {}";
+        let mut world = EngineWorld::new();
+        let mut entries = BTreeMap::new();
+        entries.insert("data/demo.asset".to_owned(), Arc::from("{}"));
+        let digest_a = table_entries_digest(std::iter::once(("data/demo.asset", "a")));
+        world
+            .world_mut()
+            .insert_resource(TableStore::new(entries, digest_a));
+        let body = world.save_body().expect("the world saves");
+        let digest_b = table_entries_digest(std::iter::once(("data/demo.asset", "b")));
+        let mismatch = pack_save(&body, script_digest(src), Some(digest_b)).expect("packs");
+        let before = state_hash(world.world()).expect("the world hashes");
+        let mut sim = AppSim::resume(world, src);
+        assert!(
+            !sim.deliver_save_bytes(1, &mismatch),
+            "a table digest mismatch is refused"
+        );
+        assert!(
+            sim.save.borrow().pending_deliver.is_none(),
+            "a refused delivery parks nothing"
+        );
+        assert_eq!(
+            state_hash(sim.engine.borrow().world()).expect("the world hashes"),
+            before,
+            "the refused delivery leaves the world untouched"
+        );
+        assert_eq!(
+            sim.drain_script_log(),
+            vec!["save load failed: table digest mismatch".to_owned()]
+        );
+        let matching = pack_save(&body, script_digest(src), Some(digest_a)).expect("packs");
+        assert!(
+            sim.deliver_save_bytes(1, &matching),
+            "the matching table digest is accepted after the refusal"
         );
     }
 }

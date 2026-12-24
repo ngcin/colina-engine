@@ -14,6 +14,7 @@ pub mod collision;
 pub mod color;
 pub mod component;
 pub mod components;
+pub mod data;
 pub mod det;
 pub mod edit;
 pub mod fx;
@@ -67,6 +68,10 @@ pub use components::{
     Collider, ColliderShape, EntityKind, OverlayQuad, SpriteColor, SwarmMember, SwarmProfile,
     SwarmStatus, SwarmStatusSlot, SwarmTally, SwarmVariant, UserFields, UserValue, WorldWrap,
 };
+pub use data::{
+    empty_table_digest, table_entries_digest, DataColumn, DataColumnType, DataRow, DataTable,
+    DataValue, TableStore, TABLE_FORMAT, TABLE_VERSION,
+};
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
     ENGINE_10K_CHECKPOINTS, ENGINE_10K_MONSTERS, ENGINE_ANIM_CHECKPOINTS, ENGINE_ANIM_ENTITIES,
@@ -97,8 +102,8 @@ pub use rng::{
 };
 pub use save::{
     pack_save, script_digest, unpack_save, SaveContainer, SaveError, MAX_SAVE_BODY_BYTES,
-    MAX_SAVE_ENTITIES, SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, WORLD_SAVE_BLOCK_TYPE,
-    WORLD_SAVE_VERSION, WORLD_SAVE_VERSION_V1,
+    MAX_SAVE_ENTITIES, SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, TABLE_DIGEST_BLOCK_TYPE,
+    TABLE_DIGEST_VERSION, WORLD_SAVE_BLOCK_TYPE, WORLD_SAVE_VERSION, WORLD_SAVE_VERSION_V1,
 };
 pub use scale::{QuadCols, ScaleCols, SwarmBar, SwarmBarScratch};
 pub use scene::{

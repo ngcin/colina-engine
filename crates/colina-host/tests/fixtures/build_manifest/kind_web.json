@@ -20,6 +20,9 @@
   "clips": [
     { "key": "anims/run.clip", "guid": "0189a000-0000-7000-8000-000000000003", "text": "{\"format\":\"colina\"}" }
   ],
+  "tables": [
+    { "key": "data/demo.asset", "guid": "0189a000-0000-7000-8000-000000000006", "text": "{\"format\":\"colina\",\"kind\":\"table\",\"version\":1,\"columns\":[],\"rows\":[]}" }
+  ],
   "sets": [
     { "key": "anims/run.ani", "guid": "0189a000-0000-7000-8000-000000000004", "text": "{\"format\":\"colina\"}" }
   ],

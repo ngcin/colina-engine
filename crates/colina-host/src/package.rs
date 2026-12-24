@@ -47,7 +47,7 @@ pub struct PackRow {
     pub file: String,
 }
 
-/// One text payload row used by clips and sets.
+/// One text payload row used by clips, tables and sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextRow {
     pub key: String,
@@ -68,6 +68,7 @@ pub struct BuildManifest {
     pub textures: Vec<GuidFileRow>,
     pub packs: Vec<PackRow>,
     pub clips: Vec<TextRow>,
+    pub tables: Vec<TextRow>,
     pub sets: Vec<TextRow>,
     pub audio: Vec<GuidFileRow>,
 }
@@ -196,6 +197,7 @@ pub fn validate_manifest(raw: &Value) -> ManifestCheck {
         textures: rows(root.get("textures"), "textures", &mut errors, guid_file_row),
         packs: rows(root.get("packs"), "packs", &mut errors, pack_row),
         clips: rows(root.get("clips"), "clips", &mut errors, text_row),
+        tables: rows(root.get("tables"), "tables", &mut errors, text_row),
         sets: rows(root.get("sets"), "sets", &mut errors, text_row),
         audio: rows(root.get("audio"), "audio", &mut errors, guid_file_row),
     };

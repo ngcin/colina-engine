@@ -11,7 +11,7 @@
 
 use colina_binding::AppSim;
 use colina_engine::{
-    ComponentRegistry, EngineWorld, SceneFile, ScriptState, SpriteKeyTable, BOOT_SCENE,
+    ComponentRegistry, EngineWorld, SceneFile, ScriptState, SpriteKeyTable, TableStore, BOOT_SCENE,
 };
 
 use crate::ui_state::UiState;
@@ -86,8 +86,14 @@ pub fn check(engine: EngineWorld, src: &str) -> ScriptCheck {
 
 /// Validate `src` against the document `world` exports. The authoring world is
 /// only read (an export walks the ECS and the source document); the sandbox
-/// world is assembled from that export and dropped before this returns.
-pub fn check_world(world: &EngineWorld, registry: &ComponentRegistry, src: &str) -> ScriptCheck {
+/// world is assembled from that export, receives the host table snapshot
+/// before the script top level runs, and is dropped before this returns.
+pub fn check_world(
+    world: &EngineWorld,
+    registry: &ComponentRegistry,
+    src: &str,
+    tables: &TableStore,
+) -> ScriptCheck {
     let document = match world.export_scene_file(registry) {
         Ok(document) => document,
         Err(error) => {
@@ -95,7 +101,10 @@ pub fn check_world(world: &EngineWorld, registry: &ComponentRegistry, src: &str)
         }
     };
     match EngineWorld::from_scene_document(document, world.seed(), world.layer_mask()) {
-        Ok((sandbox, _report)) => check(sandbox, src),
+        Ok((mut sandbox, _report)) => {
+            sandbox.world_mut().insert_resource(tables.clone());
+            check(sandbox, src)
+        }
         Err(error) => ScriptCheck::failed(format!("the sandbox world does not assemble: {error}")),
     }
 }
@@ -191,7 +200,12 @@ mod tests {
             const state = engine.state.declare({ monsters: engine.count("monster"), spawned: 0 });
             state.spawned = 2;
         "#;
-        let check = check_world(&world, &ComponentRegistry::with_builtins(), src);
+        let check = check_world(
+            &world,
+            &ComponentRegistry::with_builtins(),
+            src,
+            &TableStore::default(),
+        );
         assert!(check.available, "the sandbox VM comes up");
         assert_eq!(check.error, None, "{:?}", check.error);
         assert_eq!(check.errors, 0);
@@ -220,6 +234,7 @@ mod tests {
             &world,
             &ComponentRegistry::with_builtins(),
             r#"throw new Error("sandbox boom");"#,
+            &TableStore::default(),
         );
         assert!(check.available);
         let error = check.error.expect("the throw is kept as red text");
@@ -236,6 +251,7 @@ mod tests {
             &world,
             &ComponentRegistry::with_builtins(),
             "while (true) {}",
+            &TableStore::default(),
         );
         assert!(check.available, "the runtime came up; the script ran away");
         assert!(check.error.is_some(), "the cut is reported");
@@ -253,6 +269,7 @@ mod tests {
             &world,
             &ComponentRegistry::with_builtins(),
             r##"engine.ui.panel(0, { bgg: "#FFFFFF" });"##,
+            &TableStore::default(),
         );
         assert_eq!(check.error, None, "{:?}", check.error);
         assert!(
@@ -265,9 +282,54 @@ mod tests {
     #[test]
     fn an_empty_world_exports_and_checks_as_an_empty_document() {
         let world = EngineWorld::new();
-        let check = check_world(&world, &ComponentRegistry::with_builtins(), "var ok = 1;");
+        let check = check_world(
+            &world,
+            &ComponentRegistry::with_builtins(),
+            "var ok = 1;",
+            &TableStore::default(),
+        );
         assert!(check.available);
         assert_eq!(check.error, None);
+    }
+
+    #[test]
+    fn the_sandbox_sees_the_table_snapshot_before_the_top_level_runs() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use colina_engine::{table_entries_digest, StateValue};
+
+        let world = boot_world();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "data/demo.asset".to_owned(),
+            Arc::from(r#"{"path":"data/demo.asset","columns":[],"rows":[{"id":"a"},{"id":"b"}]}"#),
+        );
+        let digest = table_entries_digest(std::iter::once(("data/demo.asset", "raw")));
+        let tables = TableStore::new(entries, digest);
+        let src = r#"
+            const demo = engine.data.table("data/demo.asset");
+            if (demo === null || demo.rows.length !== 2) throw new Error("table not loaded");
+            const state = engine.state.declare({ rows: demo.rows.length });
+        "#;
+        let check = check_world(&world, &ComponentRegistry::with_builtins(), src, &tables);
+        assert!(check.available);
+        assert_eq!(check.error, None, "{:?}", check.error);
+        let state = check.state.expect("the top level declared state");
+        assert_eq!(
+            state.read("rows").expect("declared"),
+            &StateValue::Number(2.0)
+        );
+
+        let missing = r#"if (engine.data.table("data/demo.asset") !== null) throw new Error("unexpected table");"#;
+        let check = check_world(
+            &world,
+            &ComponentRegistry::with_builtins(),
+            missing,
+            &TableStore::default(),
+        );
+        assert!(check.available);
+        assert_eq!(check.error, None, "{:?}", check.error);
     }
 
     #[test]

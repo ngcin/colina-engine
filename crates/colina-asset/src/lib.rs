@@ -18,6 +18,7 @@ pub mod loader;
 pub mod meta;
 pub mod pack;
 pub mod project;
+pub mod table;
 pub mod texture;
 
 pub use ani::{
@@ -42,8 +43,8 @@ pub use loader::{LoadState, TextureLibrary};
 pub use meta::{
     meta_path, parse_meta, validate_pack_name, validate_region_names, write_meta, AssetMeta,
     AtlasGrid, AtlasSettings, MetaError, TextureFilterSetting, TextureImportSettings, KIND_ANI,
-    KIND_AUDIO, KIND_CLIP, KIND_TEXTURE, MAX_META_TEXT_BYTES, MAX_PACK_NAME, MAX_REGION_NAME,
-    META_FORMAT, META_SUFFIX, META_VERSION,
+    KIND_AUDIO, KIND_CLIP, KIND_TABLE, KIND_TEXTURE, MAX_META_TEXT_BYTES, MAX_PACK_NAME,
+    MAX_REGION_NAME, META_FORMAT, META_SUFFIX, META_VERSION,
 };
 pub use pack::{
     bake_pack, pack_textures, PackError, PackPng, PackSource, MAX_PACK_SOURCES, MAX_SOURCE_DIM,
@@ -52,6 +53,11 @@ pub use pack::{
 pub use project::{
     parse_project, write_project, ProjectError, ProjectManifest, MAX_PROJECT_TEXT_BYTES,
     PROJECT_FILE, PROJECT_FORMAT, PROJECT_VERSION,
+};
+pub use table::{
+    parse_table, write_table, TableEntry, TableError, TableLibrary, TableStatus, MAX_TABLE_COLUMNS,
+    MAX_TABLE_NAME_BYTES, MAX_TABLE_PATH, MAX_TABLE_ROWS, MAX_TABLE_STRING_BYTES,
+    MAX_TABLE_TEXT_BYTES, TABLE_FORMAT, TABLE_VERSION,
 };
 pub use texture::{
     atlas_regions, import_png, ImportError, TextureImage, MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS,

@@ -16,6 +16,7 @@ use crate::assets::SpriteTexture;
 use crate::audio::{AudioBus, AudioCommand, AudioCommands, AudioPlayOptions};
 use crate::camera::ScriptCamera;
 use crate::components::{SpriteColor, SwarmTally, Team, UserValue};
+use crate::data::TableStore;
 use crate::fx::{validate_burst, FxBurst, FxBurstOptions, FxCommands, FX_BURST_CAPACITY};
 use crate::identity::{AssetGuid, OrderSerial};
 use crate::input::InputState;
@@ -450,6 +451,12 @@ pub trait ScriptApi {
     /// when the queue is full or a field is over its cap (the dropped count is
     /// reported on the next drain).
     fn api_emit(&mut self, name: &str, payload: &str) -> bool;
+    /// `engine.data.table(path) -> JSON text | "null"`: the pre-serialized
+    /// `{path, columns, rows}` snapshot of a loaded table, or `"null"` when
+    /// the world has no table under that path. A miss writes one
+    /// `engine.data.table: table <path> is not loaded` log line per path per
+    /// session.
+    fn api_data_table(&mut self, path: &str) -> String;
     /// `engine.positions()` column-store lending channel: current column-store generation; empty
     /// scene -> `None` (empty column vs "byteLength==0 invalid" is ambiguous, so the precheck rejects).
     fn api_soa_generation(&self) -> Option<u64>;
@@ -894,6 +901,21 @@ impl ScriptApi for EngineWorld {
         self.world_mut()
             .get_resource_mut::<ScriptEvents>()
             .is_some_and(|mut events| events.push(name, payload))
+    }
+
+    fn api_data_table(&mut self, path: &str) -> String {
+        let found = self
+            .world()
+            .get_resource::<TableStore>()
+            .and_then(|store| store.lookup_json(path))
+            .map(str::to_owned);
+        if let Some(text) = found {
+            return text;
+        }
+        if self.table_miss_logged.insert(path.to_owned()) {
+            self.api_log(&format!("engine.data.table: table {path} is not loaded"));
+        }
+        "null".to_owned()
     }
 
     fn api_soa_generation(&self) -> Option<u64> {
@@ -1951,5 +1973,59 @@ mod tests {
             0.0,
             "clearing zeroes the rows the table wrote"
         );
+    }
+
+    #[test]
+    fn api_data_table_returns_hits_and_logs_a_miss_once_per_path() {
+        let mut world = EngineWorld::new();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "data/demo.asset".to_owned(),
+            std::sync::Arc::from("{\"path\":\"data/demo.asset\",\"columns\":[],\"rows\":[]}"),
+        );
+        let digest = crate::data::table_entries_digest(std::iter::once(("data/demo.asset", "raw")));
+        world
+            .world_mut()
+            .insert_resource(TableStore::new(entries, digest));
+
+        assert_eq!(
+            world.api_data_table("data/demo.asset"),
+            "{\"path\":\"data/demo.asset\",\"columns\":[],\"rows\":[]}"
+        );
+        assert!(world.drain_script_log().is_empty(), "a hit logs nothing");
+
+        assert_eq!(world.api_data_table("data/missing.asset"), "null");
+        let lines = world.drain_script_log();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            "engine.data.table: table data/missing.asset is not loaded"
+        );
+        assert_eq!(world.api_data_table("data/missing.asset"), "null");
+        assert!(
+            world.drain_script_log().is_empty(),
+            "the same missing path logs once per session"
+        );
+        assert_eq!(world.api_data_table("data/other.asset"), "null");
+        let lines = world.drain_script_log();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            "engine.data.table: table data/other.asset is not loaded"
+        );
+    }
+
+    #[test]
+    fn api_data_table_without_a_store_answers_null_and_logs_once() {
+        let mut world = EngineWorld::new();
+        assert_eq!(world.api_data_table("data/demo.asset"), "null");
+        let lines = world.drain_script_log();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            "engine.data.table: table data/demo.asset is not loaded"
+        );
+        assert_eq!(world.api_data_table("data/demo.asset"), "null");
+        assert!(world.drain_script_log().is_empty());
     }
 }

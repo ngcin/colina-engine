@@ -49,6 +49,8 @@ use crate::world::{EngineWorld, LocalIdAllocator, SpawnCounter};
 pub const WORLD_SAVE_BLOCK_TYPE: u32 = 0x574C_4F43;
 /// Container block type for the script digest, `COLS` in file order.
 pub const SCRIPT_DIGEST_BLOCK_TYPE: u32 = 0x534C_4F43;
+/// Container block type for the loaded table-set digest, `COLT` in file order.
+pub const TABLE_DIGEST_BLOCK_TYPE: u32 = 0x544C_4F43;
 /// Current body version. The container skips newer versions; this decoder
 /// reads this one and [`WORLD_SAVE_VERSION_V1`].
 pub const WORLD_SAVE_VERSION: u16 = 2;
@@ -56,6 +58,8 @@ pub const WORLD_SAVE_VERSION: u16 = 2;
 pub const WORLD_SAVE_VERSION_V1: u16 = 1;
 /// Script digest block version this build reads.
 pub const SCRIPT_DIGEST_VERSION: u16 = 1;
+/// Table-set digest block version this build reads.
+pub const TABLE_DIGEST_VERSION: u16 = 1;
 /// Upper bound of one decoded save body: 32 MiB.
 pub const MAX_SAVE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Upper bound of entity rows in one save: 500,000.
@@ -341,13 +345,15 @@ impl std::fmt::Display for SaveError {
 impl std::error::Error for SaveError {}
 
 /// One decoded save container: a world body with the digest of the script
-/// source it was saved under. The world block version is carried out as it
+/// source it was saved under, plus the digest of the loaded table set when
+/// the saved world had one. The world block version is carried out as it
 /// was read; [`EngineWorld::load_body`] decides whether this build runs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveContainer {
     pub version: u16,
     pub body: Vec<u8>,
     pub script: StateDigest,
+    pub tables: Option<StateDigest>,
 }
 
 /// Digest of one script source: the same [`StateHasher`] the world digest
@@ -359,43 +365,58 @@ pub fn script_digest(src: &str) -> StateDigest {
     hasher.finish()
 }
 
-/// Pack one world body and its script digest into a save container: the world
-/// block first, the digest block second, at the shared compression level. The
-/// same body and digest always give the same bytes.
-pub fn pack_save(body: &[u8], script: StateDigest) -> Result<Vec<u8>, SaveError> {
-    let digest = block(SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, &script.0)
+/// Pack one world body, its script digest and an optional table-set digest
+/// into a save container: the world block first, the script digest block
+/// second and, when the saved world had loaded tables, the table digest
+/// block last, at the shared compression level. A `None` table digest writes
+/// the two-block container byte for byte; the same inputs always give the
+/// same bytes.
+pub fn pack_save(
+    body: &[u8],
+    script: StateDigest,
+    tables: Option<StateDigest>,
+) -> Result<Vec<u8>, SaveError> {
+    let script_block = block(SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, &script.0)
         .map_err(|err| SaveError::Container(err.to_string()))?;
-    encode(
-        &[
-            Block {
-                block_type: WORLD_SAVE_BLOCK_TYPE,
-                version: WORLD_SAVE_VERSION,
-                body: body.to_vec(),
-            },
-            digest,
-        ],
-        SAVE_ZSTD_LEVEL,
-    )
-    .map_err(|err| SaveError::Container(err.to_string()))
+    let mut blocks = vec![
+        Block {
+            block_type: WORLD_SAVE_BLOCK_TYPE,
+            version: WORLD_SAVE_VERSION,
+            body: body.to_vec(),
+        },
+        script_block,
+    ];
+    if let Some(tables) = tables {
+        blocks.push(
+            block(TABLE_DIGEST_BLOCK_TYPE, TABLE_DIGEST_VERSION, &tables.0)
+                .map_err(|err| SaveError::Container(err.to_string()))?,
+        );
+    }
+    encode(&blocks, SAVE_ZSTD_LEVEL).map_err(|err| SaveError::Container(err.to_string()))
 }
 
 /// Decode one save container.
 ///
-/// Exactly one world block and exactly one digest block are required; a
-/// missing or duplicate block, a digest block of another version and any
-/// damaged container are errors, never a panic and never a silent accept.
-/// Unknown block types are skipped by the container framing. The world block
-/// version is returned unchanged for [`EngineWorld::load_body`] to judge.
+/// Exactly one world block and exactly one digest block are required; an
+/// optional table-set digest block, when present, must be unique and at
+/// [`TABLE_DIGEST_VERSION`]. A missing or duplicate required block, a digest
+/// block of another version and any damaged container are errors, never a
+/// panic and never a silent accept. Unknown block types are skipped by the
+/// container framing. The world block version is returned unchanged for
+/// [`EngineWorld::load_body`] to judge.
 pub fn unpack_save(bytes: &[u8]) -> Result<SaveContainer, SaveError> {
-    // Both block types are returned at any version: the digest version is
+    // All block types are returned at any version: the digest versions are
     // judged below, and the world version is the body decoder's call.
     let blocks = decode_with_limit(bytes, MAX_SAVE_CONTAINER_BYTES, |block_type| {
-        (block_type == WORLD_SAVE_BLOCK_TYPE || block_type == SCRIPT_DIGEST_BLOCK_TYPE)
+        (block_type == WORLD_SAVE_BLOCK_TYPE
+            || block_type == SCRIPT_DIGEST_BLOCK_TYPE
+            || block_type == TABLE_DIGEST_BLOCK_TYPE)
             .then_some(u16::MAX)
     })
     .map_err(|err| SaveError::Container(err.to_string()))?;
     let mut world = None;
     let mut digest = None;
+    let mut tables = None;
     for block in blocks {
         if block.block_type == WORLD_SAVE_BLOCK_TYPE {
             if world.is_some() {
@@ -411,6 +432,13 @@ pub fn unpack_save(bytes: &[u8]) -> Result<SaveContainer, SaveError> {
                 ));
             }
             digest = Some(block);
+        } else if block.block_type == TABLE_DIGEST_BLOCK_TYPE {
+            if tables.is_some() {
+                return Err(SaveError::Container(
+                    "the save container has more than one table digest block".to_owned(),
+                ));
+            }
+            tables = Some(block);
         }
     }
     let Some(world) = world else {
@@ -432,10 +460,26 @@ pub fn unpack_save(bytes: &[u8]) -> Result<SaveContainer, SaveError> {
     let script: u128 = decode_typed(&digest).map_err(|err| {
         SaveError::Container(format!("the script digest block is malformed: {err}"))
     })?;
+    let tables = match tables {
+        None => None,
+        Some(block) => {
+            if block.version != TABLE_DIGEST_VERSION {
+                return Err(SaveError::Container(format!(
+                    "unsupported table digest block version {} (expected {TABLE_DIGEST_VERSION})",
+                    block.version
+                )));
+            }
+            let digest: u128 = decode_typed(&block).map_err(|err| {
+                SaveError::Container(format!("the table digest block is malformed: {err}"))
+            })?;
+            Some(StateDigest(digest))
+        }
+    };
     Ok(SaveContainer {
         version: world.version,
         body: world.body,
         script: StateDigest(script),
+        tables,
     })
 }
 
@@ -3571,7 +3615,7 @@ mod tests {
     fn saved_container() -> (Vec<u8>, StateDigest) {
         let body = saved_world().save_body().expect("the world saves");
         let script = script_digest("function update(dt) {}");
-        let bytes = pack_save(&body, script).expect("the container packs");
+        let bytes = pack_save(&body, script, None).expect("the container packs");
         (bytes, script)
     }
 
@@ -3579,9 +3623,9 @@ mod tests {
     fn a_saved_container_round_trips_its_body_and_digest() {
         let body = saved_world().save_body().expect("the world saves");
         let script = script_digest("function update(dt) {}");
-        let bytes = pack_save(&body, script).expect("the container packs");
+        let bytes = pack_save(&body, script, None).expect("the container packs");
         assert_eq!(
-            pack_save(&body, script).expect("the container packs twice"),
+            pack_save(&body, script, None).expect("the container packs twice"),
             bytes,
             "two packs of one body are byte-identical"
         );
@@ -3590,6 +3634,10 @@ mod tests {
         assert_eq!(container.version, WORLD_SAVE_VERSION);
         assert_eq!(container.body, body);
         assert_eq!(container.script, script);
+        assert_eq!(
+            container.tables, None,
+            "a two-block container has no tables"
+        );
         assert!(
             EngineWorld::load_body(container.version, &container.body).is_ok(),
             "the decoded body still restores"
@@ -3676,6 +3724,102 @@ mod tests {
             script_digest("a b"),
             script_digest("ab"),
             "the digest covers the source bytes, not a concatenation"
+        );
+    }
+
+    #[test]
+    fn a_none_table_digest_packs_byte_identical_to_the_two_block_container() {
+        let body = saved_world().save_body().expect("the world saves");
+        let script = script_digest("function update(dt) {}");
+        let old = encode(
+            &[
+                Block {
+                    block_type: WORLD_SAVE_BLOCK_TYPE,
+                    version: WORLD_SAVE_VERSION,
+                    body: body.clone(),
+                },
+                block(SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, &script.0)
+                    .expect("the script digest block builds"),
+            ],
+            SAVE_ZSTD_LEVEL,
+        )
+        .expect("the old two-block container encodes");
+        let packed = pack_save(&body, script, None).expect("the container packs");
+        assert_eq!(packed, old, "no tables writes the same bytes as before");
+        assert_eq!(
+            unpack_save(&old).expect("the old form unpacks").tables,
+            None
+        );
+    }
+
+    #[test]
+    fn a_table_digest_block_round_trips() {
+        let body = saved_world().save_body().expect("the world saves");
+        let script = script_digest("function update(dt) {}");
+        let tables = crate::data::table_entries_digest(std::iter::once(("data/demo.asset", "raw")));
+        let bytes = pack_save(&body, script, Some(tables)).expect("the container packs");
+        assert_eq!(
+            pack_save(&body, script, Some(tables)).expect("the container packs twice"),
+            bytes,
+            "the same inputs give the same bytes"
+        );
+        let container = unpack_save(&bytes).expect("the container unpacks");
+        assert_eq!(container.version, WORLD_SAVE_VERSION);
+        assert_eq!(container.body, body);
+        assert_eq!(container.script, script);
+        assert_eq!(container.tables, Some(tables));
+    }
+
+    #[test]
+    fn a_duplicate_newer_or_malformed_table_block_is_refused() {
+        let body = saved_world().save_body().expect("the world saves");
+        let script = script_digest("src");
+        let tables = crate::data::empty_table_digest();
+        let world = Block {
+            block_type: WORLD_SAVE_BLOCK_TYPE,
+            version: WORLD_SAVE_VERSION,
+            body,
+        };
+        let script_block = block(SCRIPT_DIGEST_BLOCK_TYPE, SCRIPT_DIGEST_VERSION, &script.0)
+            .expect("the script block builds");
+        let table_block = block(TABLE_DIGEST_BLOCK_TYPE, TABLE_DIGEST_VERSION, &tables.0)
+            .expect("the table block builds");
+        let encoded = |blocks: &[Block]| encode(blocks, SAVE_ZSTD_LEVEL).expect("encodes");
+
+        assert!(
+            matches!(
+                unpack_save(&encoded(&[
+                    world.clone(),
+                    script_block.clone(),
+                    table_block.clone(),
+                    table_block,
+                ])),
+                Err(SaveError::Container(_))
+            ),
+            "two table digest blocks must be refused"
+        );
+
+        let newer = block(TABLE_DIGEST_BLOCK_TYPE, TABLE_DIGEST_VERSION + 1, &tables.0)
+            .expect("the newer table block builds");
+        assert!(
+            matches!(
+                unpack_save(&encoded(&[world.clone(), script_block.clone(), newer])),
+                Err(SaveError::Container(_))
+            ),
+            "a table digest block of another version must be refused"
+        );
+
+        let short = Block {
+            block_type: TABLE_DIGEST_BLOCK_TYPE,
+            version: TABLE_DIGEST_VERSION,
+            body: Vec::new(),
+        };
+        assert!(
+            matches!(
+                unpack_save(&encoded(&[world, script_block, short])),
+                Err(SaveError::Container(_))
+            ),
+            "a malformed table digest block must be refused without panicking"
         );
     }
 }

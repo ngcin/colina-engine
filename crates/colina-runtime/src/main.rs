@@ -37,7 +37,7 @@ Run a built package in a 1280x720 window, or check it without one.
 A bare launch inside a desktop bundle runs the package bundled with it; a bare
 launch elsewhere prints this usage.
 colina check verifies the manifest, font, asset index, textures, packs, clips,
-audio, entry scene and script without opening a window: it prints each problem
+tables, sets, audio, entry scene and script without opening a window: it prints each problem
 on its own line and exits 1, or `check ok: <n> files` and exits 0.
 
 Exit codes: 0 normal exit, 1 boot failed or check failed, 2 usage, 3 probe measured no frames.";

@@ -232,7 +232,7 @@ fn script_user_components_continue_from_their_save() {
         "the session changed the declared default"
     );
 
-    let packed = pack_save(&body, script_digest(USER_SCRIPT)).expect("the save packs");
+    let packed = pack_save(&body, script_digest(USER_SCRIPT), None).expect("the save packs");
     let container = unpack_save(&packed).expect("the save unpacks");
     assert_eq!(container.version, WORLD_SAVE_VERSION);
     assert_eq!(

@@ -898,6 +898,17 @@ impl EngineHost {
         self.runtime.load_sets(entries_json)
     }
 
+    /// A fresh table `.meta` text: format/version, a new UUID v7 and the
+    /// `table` kind (identity only). The editor writes it beside a `.asset`
+    /// that has no sidecar.
+    pub fn new_table_meta(&self) -> String {
+        write_meta(&AssetMeta::table(new_guid()))
+    }
+
+    pub fn load_tables(&mut self, entries_json: &str) -> String {
+        self.runtime.load_tables(entries_json)
+    }
+
     pub fn set_report(&self) -> String {
         self.runtime.set_report()
     }

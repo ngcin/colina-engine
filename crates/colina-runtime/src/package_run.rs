@@ -94,8 +94,8 @@ fn report_errors(report: &str, label: &str, failure: &str, emit: &mut dyn FnMut(
 pub(crate) struct Booted;
 
 /// Steps 1 and 3..9 of the boot sequence over the package files: the
-/// manifest, font, asset index, textures, packs, clips and sets, audio,
-/// entry scene and project script. An `Err` is one fatal boot line; the
+/// manifest, font, asset index, textures, packs, clips, tables and sets,
+/// audio, entry scene and project script. An `Err` is one fatal boot line; the
 /// non-fatal lines are printed here as they are met.
 pub(crate) fn boot_package(
     runtime: &mut Runtime,
@@ -214,7 +214,7 @@ fn boot_package_emit(
         }
     }
 
-    // 6. Clips and animation sets.
+    // 6. Clips, tables and animation sets.
     let rows: Vec<Value> = manifest
         .clips
         .iter()
@@ -222,6 +222,13 @@ fn boot_package_emit(
         .collect();
     let report = runtime.load_clips(&Value::Array(rows).to_string());
     report_errors(&report, "clips", "clips failed", emit);
+    let rows: Vec<Value> = manifest
+        .tables
+        .iter()
+        .map(|row| json!({ "path": &row.key, "text": &row.text }))
+        .collect();
+    let report = runtime.load_tables(&Value::Array(rows).to_string());
+    report_errors(&report, "tables", "tables failed", emit);
     let rows: Vec<Value> = manifest
         .sets
         .iter()
@@ -1152,5 +1159,72 @@ mod tests {
         app.occluded = false;
         assert!(!app.redraw_view(1.0 / 60.0, &mut view));
         assert_eq!(*renders.borrow(), 1, "a visible window draws one frame");
+    }
+
+    fn write_package_file(dir: &Path, name: &str, bytes: &[u8]) {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture directory");
+        }
+        std::fs::write(path, bytes).expect("write fixture file");
+    }
+
+    #[test]
+    fn a_broken_package_table_is_one_boot_problem_and_a_missing_tables_field_passes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "colina-boot-tables-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp package");
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        write_package_file(
+            &dir,
+            "scene.scene",
+            &std::fs::read(assets.join("scenes/boot.scene")).expect("boot scene fixture"),
+        );
+        write_package_file(
+            &dir,
+            "boot.js",
+            &std::fs::read(assets.join("scripts/boot.js")).expect("boot script fixture"),
+        );
+        write_package_file(
+            &dir,
+            "font.ttf",
+            &std::fs::read(assets.join("fonts/colina-placeholder.ttf")).expect("font fixture"),
+        );
+        let base = r#"{
+            "format": "colina",
+            "kind": "desktop",
+            "version": 1,
+            "project": {"name": "boot-tables"},
+            "entryScene": {"file": "scene.scene"},
+            "script": {"file": "boot.js"},
+            "font": {"file": "font.ttf"}
+        }"#;
+        write_package_file(&dir, "build.cln", base.as_bytes());
+        let files = crate::check::check_package(&dir)
+            .expect("an old manifest without tables passes the check");
+        assert_eq!(files, 4);
+
+        let broken = base.replace(
+            "\"font\": {\"file\": \"font.ttf\"}",
+            r#""font": {"file": "font.ttf"},
+            "tables": [
+                {"key": "data/demo.asset", "guid": "0189a000-0000-7000-8000-000000000008", "text": "not a table"}
+            ]"#,
+        );
+        assert_ne!(broken, base, "the manifest replacement matches");
+        write_package_file(&dir, "build.cln", broken.as_bytes());
+        let problems =
+            crate::check::check_package(&dir).expect_err("a broken package table fails the check");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("tables: "),
+            "the broken table is one problem line: {problems:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
