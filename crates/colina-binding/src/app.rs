@@ -128,6 +128,14 @@ pub(crate) struct SaveState {
 pub const BOOT_JS: &str = include_str!("../../../assets/scripts/boot.js");
 pub const STEP: f32 = 1.0 / colina_engine::TICK_HZ as f32;
 
+/// Frame times within this share of [`STEP`] count as a 60 Hz frame: the
+/// leftover is pulled to half a step so jitter runs one tick per frame.
+const STEP_BAND: f32 = 0.125;
+
+/// Fraction of the leftover's distance from half a step kept by the lock:
+/// high enough to hold the phase, low enough that drift still moves the ticks.
+const STEP_PULL: f32 = 0.95;
+
 /// Longest suspend gap settled in one `settle(seconds)` callback. A host can
 /// measure a machine asleep for days; the script gets one day at most.
 pub const MAX_SETTLE_SECONDS: f64 = 86_400.0;
@@ -1065,7 +1073,9 @@ impl AppSim {
     /// non-finite or non-positive `dt` is refused before it reaches the
     /// accumulator: a host-side `f32::clamp(0.0, 0.1)` passes NaN through, so
     /// the guard is sealed here, at the single entry, and a poisoned `dt` can
-    /// never freeze the fixed-step loop for good.
+    /// never freeze the fixed-step loop for good. A frame within an eighth of
+    /// a step pulls the leftover toward half a step: the phase lock keeps a
+    /// jittering 60 Hz host at one tick per frame instead of 0 and 2.
     pub fn advance(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
@@ -1073,6 +1083,9 @@ impl AppSim {
         self.accumulator += dt;
         while self.accumulator >= STEP {
             self.tick(STEP);
+        }
+        if (dt - STEP).abs() < STEP * STEP_BAND {
+            self.accumulator = STEP * 0.5 + (self.accumulator - STEP * 0.5) * STEP_PULL;
         }
     }
 
@@ -1567,18 +1580,91 @@ mod tests {
     }
 
     #[test]
-    fn advance_refuses_non_finite_and_non_positive_dt() {
+    fn a_jittered_60_hz_frame_runs_one_tick_not_zero_and_two() {
         let mut sim = AppSim::boot(UPDATE_JS);
-        for dt in [f32::NAN, f32::INFINITY, -1e9] {
+        let jitter = 0.000_9_f32;
+        for frame in 0..500 {
+            let dt = if frame % 2 == 0 {
+                STEP - jitter
+            } else {
+                STEP + jitter
+            };
             let before = sim.frames;
             sim.advance(dt);
+            if frame == 0 {
+                // The first frame is shorter than a step on an empty
+                // accumulator, so there is no whole tick to land yet.
+                assert_eq!(sim.frames, before, "the short first frame cannot tick");
+                continue;
+            }
+            assert_eq!(
+                sim.frames,
+                before + 1,
+                "frame {frame} at {dt} must run one tick, not alternate 0 and 2"
+            );
+        }
+    }
+
+    #[test]
+    fn an_out_of_band_frame_leaves_the_leftover_alone() {
+        let mut sim = AppSim::boot(UPDATE_JS);
+        let dt = STEP * 1.2;
+        sim.advance(dt);
+        // `dt - STEP` is 0.2 steps; `STEP * 0.2` rounds one ulp lower in f32.
+        let leftover = dt - STEP;
+        assert!(
+            (sim.accumulator - leftover).abs() <= leftover * 1e-9,
+            "a 1.2-step frame keeps 0.2 steps of leftover: {}",
+            sim.accumulator
+        );
+
+        let mut sim = AppSim::boot(UPDATE_JS);
+        let dt = STEP * 1.1;
+        sim.advance(dt);
+        let expected = STEP * 0.5 + ((dt - STEP) - STEP * 0.5) * STEP_PULL;
+        assert!(
+            (sim.accumulator - expected).abs() <= expected * 1e-6,
+            "a 1.1-step frame pulls the leftover toward half a step: {}",
+            sim.accumulator
+        );
+    }
+
+    #[test]
+    fn a_59_94_hz_host_holds_the_fixed_rate_over_a_long_run() {
+        let mut sim = AppSim::boot(UPDATE_JS);
+        // 1000.0 / 59.94 ms per frame, in seconds.
+        let dt = 1.0_f32 / 59.94;
+        for _ in 0..6000 {
+            sim.advance(dt);
+        }
+        let drift = (sim.frames as i64 - 6000).abs();
+        assert!(
+            drift <= 8,
+            "6000 frames at 59.94 Hz stay within 8 ticks of 60 Hz: {}",
+            sim.frames
+        );
+    }
+
+    #[test]
+    fn advance_refuses_non_finite_and_non_positive_dt() {
+        let mut sim = AppSim::boot(UPDATE_JS);
+        let mut locked = 0.0_f32;
+        for dt in [f32::NAN, f32::INFINITY, -1e9] {
+            let before = sim.frames;
+            let before_acc = sim.accumulator;
+            sim.advance(dt);
             assert_eq!(sim.frames, before, "{dt} must not step the simulation");
-            assert_eq!(sim.accumulator, 0.0, "{dt} must not poison the accumulator");
+            assert_eq!(
+                sim.accumulator, before_acc,
+                "{dt} must not poison the accumulator"
+            );
             sim.advance(STEP);
             assert_eq!(sim.frames, before + 1, "a valid step after {dt} must land");
-            assert_eq!(
-                sim.accumulator, 0.0,
-                "a valid step after {dt} must not leave residue"
+            locked = STEP * 0.5 + (locked - STEP * 0.5) * STEP_PULL;
+            assert!(
+                (sim.accumulator - locked).abs() <= STEP * 1e-6,
+                "a valid step after {dt} locks the leftover toward half a step: {}",
+                sim.accumulator
             );
         }
         assert_eq!(
