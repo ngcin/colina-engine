@@ -2,8 +2,11 @@
 //! add/remove with structure bumps, generated node spawn/despawn and the node-id
 //! high-water mark. Every failure is checked to leave the world untouched.
 
+use std::collections::BTreeMap;
+
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
+use bevy_ecs::hierarchy::{ChildOf, Children};
 use bevy_ecs::world::{EntityRef, EntityWorldMut, World};
 use serde_json::{json, Map, Value};
 
@@ -12,7 +15,7 @@ use colina_engine::component::{
 };
 use colina_engine::pick::{handle_of, resolve_handle, resolve_handle_in};
 use colina_engine::scene::{
-    PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, MAX_RESOLVED_NODES,
+    PrefabLibrary, PrefabRef, PrefabStore, SceneError, SceneFile, SceneKind, MAX_RESOLVED_NODES,
 };
 use colina_engine::{
     inspect, state_hash, AssetGuid, ComponentValues, EditError, EngineWorld, EntityHandle,
@@ -2142,4 +2145,706 @@ fn restore_shifts_colliding_siblings_and_survives_save_and_reload() {
         ],
         "the shifted order survives save and reload"
     );
+}
+
+#[test]
+fn paste_nodes_maps_dfs_preorder_ids_and_inserts_the_root_at_index() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sibling_world();
+    let doc = r#"{
+      "format":"colina","version":1,"kind":"scene","next_local_id":6,
+      "nodes":[
+        {"id":1,"parent":null,"order":9,"name":"Pasted","components":{"Transform":{"translation":[1,2]}}},
+        {"id":5,"parent":1,"order":1,"name":"Second","components":{}},
+        {"id":3,"parent":1,"order":0,"name":"First","components":{"Team":3}},
+        {"id":4,"parent":3,"order":0,"name":"Nested","components":{}}
+      ]
+    }"#;
+    let report = world
+        .paste_nodes(&registry, doc, Some(EntityHandle::Local(1)), 1, 20)
+        .expect("the document pastes under the parent");
+    assert_eq!(report.nodes, 4);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    let rows = inspect::node_rows(world.world());
+    let row = |handle: &str| {
+        rows.iter()
+            .find(|row| row.handle == handle)
+            .unwrap_or_else(|| panic!("{handle} is in the table"))
+    };
+    // DFS pre-order: root (id1 -> 20), children sorted by (order, id):
+    // id3 (-> 21), its child id4 (-> 22), then id5 (-> 23).
+    assert_eq!(row("local:20").parent.as_deref(), Some("local:1"));
+    assert_eq!(row("local:20").order, 1, "the root lands at index 1");
+    assert_eq!(row("local:20").name.as_deref(), Some("Pasted"));
+    assert_eq!(row("local:21").parent.as_deref(), Some("local:20"));
+    assert_eq!(
+        row("local:21").order,
+        0,
+        "non-root order keeps its doc value"
+    );
+    assert_eq!(row("local:21").name.as_deref(), Some("First"));
+    assert_eq!(row("local:22").parent.as_deref(), Some("local:21"));
+    assert_eq!(row("local:22").order, 0);
+    assert_eq!(row("local:22").name.as_deref(), Some("Nested"));
+    assert_eq!(row("local:23").parent.as_deref(), Some("local:20"));
+    assert_eq!(row("local:23").order, 1);
+    assert_eq!(row("local:23").name.as_deref(), Some("Second"));
+    // The target sibling group is renumbered densely around the inserted root.
+    assert_eq!(
+        child_order(&world),
+        vec![
+            ("local:2".to_owned(), 0),
+            ("local:20".to_owned(), 1),
+            ("local:3".to_owned(), 2),
+            ("local:4".to_owned(), 3),
+        ]
+    );
+    assert_eq!(world.next_node_id(), 24, "the id high-water mark advances");
+    assert_eq!(
+        leaf(
+            &world,
+            &registry,
+            EntityHandle::Local(20),
+            "Transform",
+            "translation.x"
+        ),
+        FieldValue::F32(1.0)
+    );
+    assert_eq!(
+        leaf(&world, &registry, EntityHandle::Local(21), "Team", "value"),
+        FieldValue::U8(3)
+    );
+
+    // A root paste inserts among the root group and densifies it too.
+    let root_doc = r#"{
+      "format":"colina","version":1,"kind":"scene","next_local_id":2,
+      "nodes":[{"id":1,"parent":null,"order":7,"name":"RootPaste","components":{}}]
+    }"#;
+    let root_report = world
+        .paste_nodes(&registry, root_doc, None, 0, 40)
+        .expect("a root document pastes");
+    assert_eq!(root_report.nodes, 1);
+    let roots: Vec<(String, u32)> = inspect::node_rows(world.world())
+        .into_iter()
+        .filter(|row| row.parent.is_none())
+        .map(|row| (row.handle, row.order))
+        .collect();
+    assert_eq!(
+        roots,
+        vec![("local:40".to_owned(), 0), ("local:1".to_owned(), 1)],
+        "the new root takes index 0 and the old root shifts"
+    );
+}
+
+#[test]
+fn paste_nodes_refuses_every_bad_document_and_target_and_keeps_the_world() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = sample_world();
+    let one_root = r#"{"format":"colina","version":1,"kind":"scene","next_local_id":2,"nodes":[{"id":1,"parent":null,"order":0,"name":"One","components":{}}]}"#;
+    let two_roots = r#"{"format":"colina","version":1,"kind":"scene","next_local_id":3,"nodes":[{"id":1,"parent":null,"order":0,"name":"A","components":{}},{"id":2,"parent":null,"order":1,"name":"B","components":{}}]}"#;
+    let zero_roots =
+        r#"{"format":"colina","version":1,"kind":"scene","next_local_id":1,"nodes":[]}"#;
+    let two_nodes = r#"{"format":"colina","version":1,"kind":"scene","next_local_id":3,"nodes":[{"id":1,"parent":null,"order":0,"name":"A","components":{}},{"id":2,"parent":1,"order":0,"name":"B","components":{}}]}"#;
+
+    let runtime_entity = world
+        .world_mut()
+        .spawn(colina_engine::OrderSerial(9999))
+        .id();
+    let runtime = EntityHandle::Runtime(EntityId::from_entity(runtime_entity));
+    let before = view(&world, &registry);
+
+    let refusals: Vec<(&str, Result<colina_engine::SceneLoadReport, EditError>)> = vec![
+        (
+            "zero roots",
+            world.paste_nodes(&registry, zero_roots, None, 0, 50),
+        ),
+        (
+            "two roots",
+            world.paste_nodes(&registry, two_roots, None, 0, 50),
+        ),
+        (
+            "zero root id",
+            world.paste_nodes(&registry, one_root, None, 0, 0),
+        ),
+        (
+            "id collision",
+            world.paste_nodes(&registry, one_root, None, 0, 2),
+        ),
+        (
+            "id overflow",
+            world.paste_nodes(&registry, two_nodes, None, 0, u32::MAX - 1),
+        ),
+        (
+            "high-water overflow",
+            world.paste_nodes(&registry, one_root, None, 0, u32::MAX),
+        ),
+        (
+            "past child count",
+            world.paste_nodes(&registry, one_root, Some(EntityHandle::Local(7)), 1, 50),
+        ),
+        (
+            "missing parent",
+            world.paste_nodes(&registry, one_root, Some(EntityHandle::Local(999)), 0, 50),
+        ),
+        (
+            "runtime parent",
+            world.paste_nodes(&registry, one_root, Some(runtime), 0, 50),
+        ),
+        (
+            "malformed text",
+            world.paste_nodes(&registry, "{ not json", None, 0, 50),
+        ),
+        (
+            "invalid document",
+            world.paste_nodes(
+                &registry,
+                r#"{"format":"colina","version":1,"kind":"scene","next_local_id":2,"nodes":[{"id":1,"parent":9,"order":0,"name":"A","components":{}}]}"#,
+                None,
+                0,
+                50,
+            ),
+        ),
+    ];
+    for (label, outcome) in refusals {
+        assert!(outcome.is_err(), "{label} should refuse");
+        assert_eq!(view(&world, &registry), before, "{label} keeps the world");
+    }
+    assert_eq!(
+        world.paste_nodes(&registry, one_root, None, 0, 2),
+        Err(EditError::NodeIdInUse(2))
+    );
+    assert!(matches!(
+        world.paste_nodes(&registry, "{ not json", None, 0, 50),
+        Err(EditError::Scene(_))
+    ));
+    assert!(matches!(
+        world.paste_nodes(&registry, one_root, Some(EntityHandle::Local(999)), 0, 50),
+        Err(EditError::NoLiveEntity(EntityHandle::Local(999)))
+    ));
+
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(2),
+            "SceneNode",
+            "locked",
+            FieldValue::Bool(true),
+        )
+        .expect("the parent locks");
+    let locked_before = view(&world, &registry);
+    let locked = world
+        .paste_nodes(&registry, one_root, Some(EntityHandle::Local(2)), 0, 50)
+        .expect_err("a locked parent refuses");
+    assert!(locked.to_string().contains("locked"), "{locked}");
+    assert_eq!(
+        view(&world, &registry),
+        locked_before,
+        "locked parent keeps the world"
+    );
+
+    // A prefab-internal parent refuses too.
+    let (library, prefab_guid) = prefab_library();
+    let mut prefab_scene = r#"{"format":"colina","version":1,"kind":"scene","next_local_id":2,"nodes":[{"id":1,"parent":null,"order":0,"name":"Inst","components":{},"prefab":{"guid":"__GUID__"}}]}"#.to_owned();
+    prefab_scene = prefab_scene.replace("__GUID__", &prefab_guid.to_string());
+    let mut prefab_world = EngineWorld::new();
+    prefab_world
+        .spawn_scene_file(&prefab_scene, AssetGuid::nil(), &library)
+        .expect("the instance scene loads");
+    let root_entity = resolve_handle(prefab_world.world(), EntityHandle::Local(1))
+        .expect("the instance root is live");
+    let internal = prefab_world
+        .world()
+        .get::<Children>(root_entity)
+        .and_then(|children| children.iter().next())
+        .expect("the prefab child is live");
+    let internal_handle = handle_of(prefab_world.world(), *internal);
+    let prefab_before = state_hash(prefab_world.world()).expect("the prefab world hashes");
+    let internal_refusal = prefab_world
+        .paste_nodes(&registry, one_root, Some(internal_handle), 0, 50)
+        .expect_err("a prefab-internal parent refuses");
+    assert!(
+        internal_refusal
+            .to_string()
+            .contains("prefab node structure is read-only"),
+        "{internal_refusal}"
+    );
+    assert_eq!(
+        state_hash(prefab_world.world()).expect("the prefab world hashes"),
+        prefab_before,
+        "a prefab-internal refusal keeps the world"
+    );
+}
+
+#[test]
+fn paste_nodes_expands_instances_and_missing_prefabs_degrade_to_placeholders() {
+    let registry = ComponentRegistry::with_builtins();
+    let (library, prefab_guid) = prefab_library();
+    let mut world = EngineWorld::new();
+    world.world_mut().insert_resource(PrefabStore {
+        library: std::sync::Arc::new(library),
+        paths: BTreeMap::new(),
+    });
+    let doc = r#"{
+      "format":"colina","version":1,"kind":"scene","next_local_id":3,
+      "nodes":[
+        {"id":1,"parent":null,"order":0,"name":"Inst","components":{},"prefab":{"guid":"__GUID__"}},
+        {"id":2,"parent":1,"order":0,"name":"Explicit","components":{"Transform":{"translation":[7,0]}}}
+      ]
+    }"#
+    .replace("__GUID__", &prefab_guid.to_string());
+    let report = world
+        .paste_nodes(&registry, &doc, None, 0, 10)
+        .expect("the instance document pastes");
+    assert_eq!(
+        report.nodes, 3,
+        "instance root + internal child + explicit child"
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let root = resolve_handle(world.world(), EntityHandle::Local(10)).expect("root is live");
+    let root_meta = world
+        .world()
+        .get::<SceneNodeMeta>(root)
+        .expect("the root carries metadata");
+    assert_eq!(root_meta.instance_of, Some(prefab_guid));
+    let children: Vec<Entity> = world
+        .world()
+        .get::<Children>(root)
+        .map(|children| children.iter().copied().collect())
+        .unwrap_or_default();
+    assert!(
+        children.iter().any(|child| world
+            .world()
+            .get::<SceneNodeMeta>(*child)
+            .is_some_and(|meta| meta.source_asset == prefab_guid)),
+        "the prefab-internal child expands under the pasted root"
+    );
+    let explicit = resolve_handle(world.world(), EntityHandle::Local(11)).expect("child is live");
+    assert_eq!(
+        world.world().get::<ChildOf>(explicit).map(ChildOf::parent),
+        Some(root)
+    );
+    assert_eq!(
+        world
+            .world()
+            .get::<LocalTransform>(explicit)
+            .expect("the explicit child has a transform")
+            .translation
+            .x,
+        7.0
+    );
+
+    // The missing prefab degrades to a placeholder row with one warning.
+    let missing = r#"{
+      "format":"colina","version":1,"kind":"scene","next_local_id":2,
+      "nodes":[{"id":1,"parent":null,"order":0,"name":"Ghost","components":{},"prefab":{"guid":"018f0000-0000-7000-8000-0000000000ff"}}]
+    }"#;
+    let missing_report = world
+        .paste_nodes(&registry, missing, None, 1, 20)
+        .expect("a missing prefab still pastes");
+    assert_eq!(missing_report.nodes, 1);
+    assert!(
+        missing_report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("is missing")),
+        "{:?}",
+        missing_report.warnings
+    );
+    let placeholder = resolve_handle(world.world(), EntityHandle::Local(20))
+        .expect("the placeholder root is live");
+    let placeholder_meta = world
+        .world()
+        .get::<SceneNodeMeta>(placeholder)
+        .expect("the placeholder carries metadata");
+    assert_eq!(
+        placeholder_meta.instance_of,
+        Some(guid("018f0000-0000-7000-8000-0000000000ff"))
+    );
+    assert!(
+        world
+            .world()
+            .get::<Children>(placeholder)
+            .is_none_or(|children| children.is_empty()),
+        "a missing prefab stays a placeholder, never a flattened subtree"
+    );
+}
+
+fn instance_scene_world() -> (EngineWorld, AssetGuid, std::sync::Arc<PrefabLibrary>) {
+    let (library, prefab_guid) = prefab_library();
+    let library = std::sync::Arc::new(library);
+    let scene = format!(
+        r#"{{
+  "format":"colina","version":1,"kind":"scene","next_local_id":5,
+  "nodes":[
+    {{"id":1,"parent":null,"order":0,"name":"Root","components":{{"Transform":{{"translation":[100,50]}}}}}},
+    {{"id":2,"parent":1,"order":0,"name":"Inst","components":{{"Transform":{{"translation":[10,20],"tag":7}}}},"prefab":{{"guid":"{guid}"}}}},
+    {{"id":3,"parent":2,"order":0,"name":"KidA","components":{{}}}},
+    {{"id":4,"parent":2,"order":1,"name":"KidB","components":{{}}}}
+  ]
+}}"#,
+        guid = prefab_guid
+    );
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(&scene, AssetGuid::nil(), &library)
+        .expect("the instance scene loads");
+    world.world_mut().insert_resource(PrefabStore {
+        library: std::sync::Arc::clone(&library),
+        paths: BTreeMap::new(),
+    });
+    (world, prefab_guid, library)
+}
+
+fn scene_child_orders(world: &EngineWorld, parent: &str) -> Vec<(String, u32)> {
+    inspect::node_rows(world.world())
+        .into_iter()
+        .filter(|row| row.parent.as_deref() == Some(parent) && row.handle.starts_with("local:"))
+        .map(|row| (row.handle, row.order))
+        .collect()
+}
+
+fn internal_child_order(world: &EngineWorld, prefab_guid: AssetGuid) -> u32 {
+    let internal = resolve_handle_in(world.world(), prefab_guid, EntityHandle::Local(2))
+        .expect("the prefab-internal child is live");
+    world
+        .world()
+        .get::<SceneNodeMeta>(internal)
+        .expect("the prefab child carries metadata")
+        .order
+}
+
+#[test]
+fn paste_move_and_restore_under_an_instance_root_keep_scene_orders_and_internal_orders() {
+    let registry = ComponentRegistry::with_builtins();
+    let (mut world, prefab_guid, library) = instance_scene_world();
+    let internal_order = internal_child_order(&world, prefab_guid);
+    assert_eq!(
+        scene_child_orders(&world, "local:2"),
+        vec![("local:3".to_owned(), 0), ("local:4".to_owned(), 1)]
+    );
+    let doc = r#"{"format":"colina","version":1,"kind":"scene","next_local_id":2,"nodes":[{"id":1,"parent":null,"order":0,"name":"Pasted","components":{}}]}"#;
+    let refused = world
+        .paste_nodes(&registry, doc, Some(EntityHandle::Local(2)), 3, 20)
+        .expect_err("index 3 is past the two scene-declared children");
+    assert!(refused.to_string().contains("index 3"), "{refused}");
+    world
+        .paste_nodes(&registry, doc, Some(EntityHandle::Local(2)), 2, 20)
+        .expect("index 2 counts scene-declared siblings only");
+    assert_eq!(
+        scene_child_orders(&world, "local:2"),
+        vec![
+            ("local:3".to_owned(), 0),
+            ("local:4".to_owned(), 1),
+            ("local:20".to_owned(), 2),
+        ]
+    );
+    assert_eq!(internal_child_order(&world, prefab_guid), internal_order);
+
+    // Undo of the paste (despawn the pasted root), then redo with the same id.
+    world
+        .despawn_node(EntityHandle::Local(20))
+        .expect("the pasted root despawns");
+    assert_eq!(
+        scene_child_orders(&world, "local:2"),
+        vec![("local:3".to_owned(), 0), ("local:4".to_owned(), 1)]
+    );
+    world
+        .paste_nodes(&registry, doc, Some(EntityHandle::Local(2)), 2, 20)
+        .expect("the paste replays at the same index");
+    assert_eq!(
+        scene_child_orders(&world, "local:2"),
+        vec![
+            ("local:3".to_owned(), 0),
+            ("local:4".to_owned(), 1),
+            ("local:20".to_owned(), 2),
+        ]
+    );
+    assert_eq!(internal_child_order(&world, prefab_guid), internal_order);
+
+    // Move under the instance root: the scene sibling group renumbers densely.
+    world
+        .move_node(EntityHandle::Local(20), Some(EntityHandle::Local(2)), 0)
+        .expect("the pasted root moves to index 0");
+    assert_eq!(
+        scene_child_orders(&world, "local:2"),
+        vec![
+            ("local:20".to_owned(), 0),
+            ("local:3".to_owned(), 1),
+            ("local:4".to_owned(), 2),
+        ]
+    );
+    assert_eq!(internal_child_order(&world, prefab_guid), internal_order);
+
+    // Move a scene child out: both sibling groups renumber scene rows only.
+    world
+        .move_node(EntityHandle::Local(4), Some(EntityHandle::Local(1)), 1)
+        .expect("KidB moves under the root");
+    assert_eq!(
+        scene_child_orders(&world, "local:2"),
+        vec![("local:20".to_owned(), 0), ("local:3".to_owned(), 1)]
+    );
+    assert_eq!(internal_child_order(&world, prefab_guid), internal_order);
+
+    // The live order equals the order after export and reload.
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the scene exports");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &library)
+        .expect("the scene reloads");
+    assert_eq!(
+        scene_child_orders(&reloaded, "local:2"),
+        scene_child_orders(&world, "local:2")
+    );
+    assert_eq!(
+        scene_child_orders(&reloaded, "local:1"),
+        scene_child_orders(&world, "local:1")
+    );
+    assert_eq!(internal_child_order(&reloaded, prefab_guid), internal_order);
+
+    // Restore of a deleted scene child ignores the internal sibling in its
+    // collision check and never rewrites the internal order.
+    let (mut restore_world, restore_guid, restore_library) = instance_scene_world();
+    let restore_internal = internal_child_order(&restore_world, restore_guid);
+    restore_world
+        .despawn_node(EntityHandle::Local(3))
+        .expect("KidA despawns");
+    restore_world
+        .restore_node(EntityHandle::Local(3), &restore_library)
+        .expect("KidA restores");
+    assert_eq!(
+        scene_child_orders(&restore_world, "local:2"),
+        vec![("local:3".to_owned(), 0), ("local:4".to_owned(), 1)]
+    );
+    assert_eq!(
+        internal_child_order(&restore_world, restore_guid),
+        restore_internal
+    );
+}
+
+#[test]
+fn moved_instance_root_keeps_its_local_transform_through_subtree_copy_and_save_reload() {
+    let registry = ComponentRegistry::with_builtins();
+    let (library, prefab_guid) = prefab_library();
+    let library = std::sync::Arc::new(library);
+    let scene = format!(
+        r#"{{
+  "format":"colina","version":1,"kind":"scene","next_local_id":5,
+  "nodes":[
+    {{"id":1,"parent":null,"order":0,"name":"Root","components":{{"Transform":{{"translation":[100,50]}}}}}},
+    {{"id":2,"parent":null,"order":1,"name":"Inst","components":{{"Transform":{{"translation":[10,20],"tag":7}}}},"prefab":{{"guid":"{guid}"}}}}
+  ]
+}}"#,
+        guid = prefab_guid
+    );
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(&scene, AssetGuid::nil(), &library)
+        .expect("the moved-scene fixture loads");
+    world.world_mut().insert_resource(PrefabStore {
+        library: std::sync::Arc::clone(&library),
+        paths: BTreeMap::new(),
+    });
+    world
+        .move_node(EntityHandle::Local(2), Some(EntityHandle::Local(1)), 0)
+        .expect("the instance moves under the root");
+    let moved_x = f32_leaf(
+        &world,
+        &registry,
+        EntityHandle::Local(2),
+        "Transform",
+        "translation.x",
+    );
+    let moved_y = f32_leaf(
+        &world,
+        &registry,
+        EntityHandle::Local(2),
+        "Transform",
+        "translation.y",
+    );
+    assert_close(moved_x, -90.0, "moved local x keeps the world position");
+    assert_close(moved_y, -30.0, "moved local y keeps the world position");
+    let (wx, wy) = global_position(&world, EntityHandle::Local(2));
+    assert_close(wx, 10.0, "moved world x");
+    assert_close(wy, 20.0, "moved world y");
+
+    let subtree = world
+        .export_subtree(&registry, EntityHandle::Local(2))
+        .expect("the moved instance subtree exports");
+    let root_row = subtree.node(1).expect("the exported root row");
+    assert_eq!(
+        root_row.prefab.as_ref().map(|prefab| prefab.guid),
+        Some(prefab_guid)
+    );
+    let transform = root_row
+        .components
+        .get("Transform")
+        .expect("the base transform is updated");
+    assert_eq!(transform["tag"], json!(7), "unknown base shape survives");
+    assert_close(
+        transform["translation"][0].as_f64().expect("x is a number") as f32,
+        moved_x,
+        "subtree base x",
+    );
+    assert_close(
+        transform["translation"][1].as_f64().expect("y is a number") as f32,
+        moved_y,
+        "subtree base y",
+    );
+
+    world
+        .paste_nodes(
+            &registry,
+            &subtree.to_json_string().expect("the subtree serializes"),
+            Some(EntityHandle::Local(1)),
+            1,
+            5,
+        )
+        .expect("the moved instance copy pastes");
+    assert_close(
+        f32_leaf(
+            &world,
+            &registry,
+            EntityHandle::Local(5),
+            "Transform",
+            "translation.x",
+        ),
+        moved_x,
+        "the pasted copy keeps the local x",
+    );
+    let (cx, cy) = global_position(&world, EntityHandle::Local(5));
+    assert_close(cx, 10.0, "pasted copy world x");
+    assert_close(cy, 20.0, "pasted copy world y");
+
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the scene exports");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &library)
+        .expect("the scene reloads");
+    for id in [2, 5] {
+        assert_close(
+            f32_leaf(
+                &reloaded,
+                &registry,
+                EntityHandle::Local(id),
+                "Transform",
+                "translation.x",
+            ),
+            moved_x,
+            "reloaded local x",
+        );
+        assert_close(
+            f32_leaf(
+                &reloaded,
+                &registry,
+                EntityHandle::Local(id),
+                "Transform",
+                "translation.y",
+            ),
+            moved_y,
+            "reloaded local y",
+        );
+        let (x, y) = global_position(&reloaded, EntityHandle::Local(id));
+        assert_close(x, 10.0, "reloaded world x");
+        assert_close(y, 20.0, "reloaded world y");
+    }
+}
+
+#[test]
+fn extra_base_components_on_a_pasted_instance_survive_save_reload_and_duplicate() {
+    let registry = ComponentRegistry::with_builtins();
+    let (library, prefab_guid) = prefab_library();
+    let library = std::sync::Arc::new(library);
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(
+            r#"{"format":"colina","version":1,"kind":"scene","next_local_id":2,"nodes":[{"id":1,"parent":null,"order":0,"name":"Root","components":{}}]}"#,
+            AssetGuid::nil(),
+            &library,
+        )
+        .expect("the parent scene loads");
+    world.world_mut().insert_resource(PrefabStore {
+        library: std::sync::Arc::clone(&library),
+        paths: BTreeMap::new(),
+    });
+    let doc = format!(
+        r#"{{"format":"colina","version":1,"kind":"scene","next_local_id":2,"nodes":[{{"id":1,"parent":null,"order":0,"name":"Inst","components":{{"Team":4,"UserFields":{{"hero":{{"score":7}}}}}},"prefab":{{"guid":"{guid}"}}}}]}}"#,
+        guid = prefab_guid
+    );
+    world
+        .paste_nodes(&registry, &doc, Some(EntityHandle::Local(1)), 0, 10)
+        .expect("the instance pastes");
+    assert_eq!(
+        leaf(&world, &registry, EntityHandle::Local(10), "Team", "value"),
+        FieldValue::U8(4)
+    );
+    assert_eq!(
+        world
+            .user_fields(EntityHandle::Local(10))
+            .expect("the instance keeps its user block")
+            .entries["hero"]["score"],
+        colina_engine::UserValue::Number(7.0)
+    );
+    world
+        .duplicate_node(&registry, EntityHandle::Local(10), 11)
+        .expect("the pasted instance duplicates");
+    for id in [10, 11] {
+        assert_eq!(
+            leaf(&world, &registry, EntityHandle::Local(id), "Team", "value"),
+            FieldValue::U8(4),
+            "duplicate keeps the extra base component"
+        );
+        assert_eq!(
+            world
+                .user_fields(EntityHandle::Local(id))
+                .expect("the copy keeps its user block")
+                .entries["hero"]["score"],
+            colina_engine::UserValue::Number(7.0)
+        );
+    }
+    let text = world
+        .export_scene_text(&registry)
+        .expect("the scene exports");
+    let exported = SceneFile::from_json_str(&text).expect("the exported text parses");
+    for id in [10, 11] {
+        let row = exported.node(id).expect("the exported row is present");
+        assert_eq!(
+            row.components.get("Team"),
+            Some(&json!(4)),
+            "the exported row keeps Team in its base components"
+        );
+        assert_eq!(
+            row.components.get("UserFields"),
+            Some(&json!({ "hero": { "score": 7.0 } })),
+            "the exported row keeps UserFields in its base components"
+        );
+        assert!(row.prefab.is_some(), "the row stays an instance");
+    }
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &library)
+        .expect("the exported scene reloads");
+    for id in [10, 11] {
+        assert_eq!(
+            leaf(
+                &reloaded,
+                &registry,
+                EntityHandle::Local(id),
+                "Team",
+                "value"
+            ),
+            FieldValue::U8(4)
+        );
+        assert_eq!(
+            reloaded
+                .user_fields(EntityHandle::Local(id))
+                .expect("the reloaded instance keeps its user block")
+                .entries["hero"]["score"],
+            colina_engine::UserValue::Number(7.0)
+        );
+    }
 }

@@ -344,7 +344,7 @@ pub fn move_node(
     }
 
     let old_parent = world.get::<ChildOf>(node).map(ChildOf::parent);
-    let mut new_siblings = sibling_entities(world, parent_entity);
+    let mut new_siblings = writable_siblings(world, parent_entity);
     new_siblings.retain(|sibling| *sibling != node);
     let index_usize = usize::try_from(index).map_err(|_| {
         EditError::Write(format!(
@@ -359,7 +359,7 @@ pub fn move_node(
         )));
     }
     let old_siblings = (old_parent != parent_entity).then(|| {
-        let mut siblings = sibling_entities(world, old_parent);
+        let mut siblings = writable_siblings(world, old_parent);
         siblings.retain(|sibling| *sibling != node);
         siblings
     });
@@ -533,6 +533,24 @@ pub(crate) fn sibling_entities(world: &World, parent: Option<Entity>) -> Vec<Ent
         .collect()
 }
 
+/// Scene-declared siblings under `parent` (`None` for roots): authoring
+/// siblings whose [`SceneNodeMeta`] is declared by the open scene asset,
+/// sorted like [`sibling_entities`]. Prefab-internal siblings are excluded:
+/// their order is owned by the prefab asset and read-only in the open scene.
+pub(crate) fn writable_siblings(world: &World, parent: Option<Entity>) -> Vec<Entity> {
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0);
+    sibling_entities(world, parent)
+        .into_iter()
+        .filter(|entity| {
+            world
+                .get::<SceneNodeMeta>(*entity)
+                .is_some_and(|meta| meta.source_asset == scene_asset)
+        })
+        .collect()
+}
+
 /// The authoring subtree of `root` in depth-first order (root first, siblings
 /// in `Children` order).
 pub(crate) fn node_subtree(world: &World, root: Entity) -> Vec<Entity> {
@@ -655,14 +673,37 @@ pub fn duplicate_node(
             let base_components = source_row
                 .map(|row| row.components.clone())
                 .unwrap_or_default();
-            let overrides = crate::scene_export::compute_instance_overrides(
+            let declared = source_row
+                .filter(|row| {
+                    row.prefab
+                        .as_ref()
+                        .is_some_and(|prefab| prefab.guid == guid)
+                })
+                .and_then(|row| row.prefab.as_ref());
+            let declared_overrides = declared
+                .map(|prefab| prefab.overrides.as_slice())
+                .unwrap_or(&[]);
+            let (components, overrides) = match crate::scene_export::instance_row_update(
                 world,
                 registry,
                 prefabs,
                 entity,
                 guid,
                 &base_components,
-            );
+                declared_overrides,
+            ) {
+                Some(update) => {
+                    let merged = if declared.is_some() {
+                        crate::scene_export::merge_overrides(declared_overrides, update.overrides)
+                    } else {
+                        update.overrides
+                    };
+                    (update.components, merged)
+                }
+                // Missing prefab: keep the base and the source row's declared
+                // overrides (matching GUID) instead of emptying them.
+                None => (base_components, declared_overrides.to_vec()),
+            };
             let prefab_extra = source_row
                 .and_then(|row| row.prefab.as_ref())
                 .map(|prefab| prefab.extra.clone())
@@ -674,7 +715,7 @@ pub fn duplicate_node(
                 name: meta.name.clone(),
                 visible: meta.visible,
                 locked: meta.locked,
-                components: base_components,
+                components,
                 prefab: Some(PrefabRef {
                     guid,
                     overrides,
@@ -697,6 +738,213 @@ pub fn duplicate_node(
         };
         file.nodes.push(row);
     }
+    let report = spawn_scene_rows(
+        world,
+        scene_asset,
+        file,
+        root_id,
+        last,
+        live_parent,
+        prefabs,
+    )?;
+    let new_ids: Vec<u32> = (root_id..=last).collect();
+    Ok((report, new_ids))
+}
+
+/// Paste the single-root document `file` under `parent` at `index` among its
+/// new siblings.
+///
+/// Nodes take ids `root_id..root_id + n - 1` in depth-first pre-order (root
+/// first, siblings ordered by `(order, id)`), the root is inserted at `index`
+/// into the target sibling group and both the root and its new siblings are
+/// renumbered densely from zero, while non-root orders keep their document
+/// values. Prefab instance rows expand through `prefabs` (a missing prefab
+/// degrades to a placeholder plus a warning, never flattening the instance);
+/// the spawn tail is shared with [`duplicate_node`]. A zero root id, a live
+/// scene-row id collision, an overflowing id range, an index past the target's
+/// children, a missing/runtime/prefab-internal/locked parent, a document that
+/// is not single-root, or a structurally invalid file refuses with the world
+/// untouched.
+pub fn paste_nodes(
+    world: &mut World,
+    registry: &ComponentRegistry,
+    file: &SceneFile,
+    parent: Option<EntityHandle>,
+    index: u32,
+    root_id: u32,
+    prefabs: &PrefabLibrary,
+) -> Result<SceneLoadReport, EditError> {
+    let _ = registry;
+    file.validate()
+        .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+    let rows = document_dfs_order(file)?;
+    if root_id == 0 {
+        return Err(EditError::Write(format!(
+            "paste_nodes needs a non-zero node id, got {root_id}"
+        )));
+    }
+    let count = u32::try_from(rows.len())
+        .map_err(|_| EditError::Write("paste document is too large".to_owned()))?;
+    if count == 0 {
+        return Err(EditError::Write(
+            "paste document needs one root node".to_owned(),
+        ));
+    }
+    let last = root_id
+        .checked_add(count - 1)
+        .ok_or_else(|| EditError::Write("node id range overflows".to_owned()))?;
+    let next_local = last
+        .checked_add(1)
+        .ok_or_else(|| EditError::Write("node id range overflows".to_owned()))?;
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0);
+
+    let parent_entity = match parent {
+        Some(handle) => {
+            let entity = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+            let meta = world.get::<SceneNodeMeta>(entity).ok_or_else(|| {
+                EditError::Write("paste_nodes parent must be an authoring scene node".to_owned())
+            })?;
+            if crate::scene_runtime::is_prefab_internal(world, entity) {
+                return Err(EditError::Write(
+                    "prefab node structure is read-only; open the prefab asset".to_owned(),
+                ));
+            }
+            if meta.locked {
+                return Err(EditError::Write("paste_nodes parent is locked".to_owned()));
+            }
+            Some(entity)
+        }
+        None => None,
+    };
+    let sibling_count = writable_siblings(world, parent_entity).len();
+    let index_usize = usize::try_from(index).map_err(|_| {
+        EditError::Write(format!(
+            "paste_nodes index {index} is past the target's {sibling_count} children"
+        ))
+    })?;
+    if index_usize > sibling_count {
+        return Err(EditError::Write(format!(
+            "paste_nodes index {index} is past the target's {sibling_count} children"
+        )));
+    }
+    for id in root_id..=last {
+        if resolve_handle_in(world, scene_asset, EntityHandle::Local(id)).is_some() {
+            return Err(EditError::NodeIdInUse(id));
+        }
+    }
+
+    let ids: BTreeMap<u32, u32> = rows
+        .iter()
+        .enumerate()
+        .map(|(offset, node)| (node.id, root_id + offset as u32))
+        .collect();
+    let mut pasted = SceneFile::new(SceneKind::Scene);
+    pasted.next_local_id = next_local;
+    for (offset, node) in rows.iter().enumerate() {
+        let id = root_id + offset as u32;
+        let parent_id = if offset == 0 {
+            None
+        } else {
+            Some(
+                node.parent
+                    .and_then(|parent| ids.get(&parent).copied())
+                    .ok_or_else(|| {
+                        EditError::Scene(SceneError::Json(format!(
+                            "paste node {} has no parent in the document",
+                            node.id
+                        )))
+                    })?,
+            )
+        };
+        let mut row = (*node).clone();
+        row.id = id;
+        row.parent = parent_id;
+        pasted.nodes.push(row);
+    }
+    let report = spawn_scene_rows(
+        world,
+        scene_asset,
+        pasted,
+        root_id,
+        last,
+        parent_entity,
+        prefabs,
+    )?;
+    let root_entity = resolve_handle_in(world, scene_asset, EntityHandle::Local(root_id))
+        .ok_or_else(|| EditError::Write("paste_nodes produced no root node".to_owned()))?;
+    let mut siblings = writable_siblings(world, parent_entity);
+    siblings.retain(|sibling| *sibling != root_entity);
+    siblings.insert(index_usize, root_entity);
+    for (order, sibling) in siblings.into_iter().enumerate() {
+        if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(sibling) {
+            meta.order = u32::try_from(order).unwrap_or(u32::MAX);
+        }
+    }
+    refresh_node_visibility(world, root_entity);
+    bump_structure(world);
+    propagate_transforms(world);
+    Ok(report)
+}
+
+/// Depth-first pre-order of a validated single-root document's nodes; refuses
+/// zero or multiple roots.
+fn document_dfs_order(file: &SceneFile) -> Result<Vec<&SceneNode>, EditError> {
+    let mut children: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
+    let mut nodes: BTreeMap<u32, &SceneNode> = BTreeMap::new();
+    for node in &file.nodes {
+        nodes.insert(node.id, node);
+        children.entry(node.parent).or_default().push(node.id);
+    }
+    for ids in children.values_mut() {
+        ids.sort_by_key(|id| (nodes.get(id).map(|node| node.order).unwrap_or(0), *id));
+    }
+    let roots = children.get(&None).cloned().unwrap_or_default();
+    if roots.len() != 1 {
+        return Err(EditError::Write(format!(
+            "paste document needs exactly one root, got {}",
+            roots.len()
+        )));
+    }
+    let mut order = Vec::with_capacity(file.nodes.len());
+    let mut stack = vec![roots[0]];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = nodes.get(&id).copied() else {
+            continue;
+        };
+        order.push(node);
+        if let Some(kids) = children.get(&Some(id)) {
+            for child in kids.iter().rev() {
+                stack.push(*child);
+            }
+        }
+    }
+    if order.len() != file.nodes.len() {
+        return Err(EditError::Write(
+            "paste document has nodes outside its root".to_owned(),
+        ));
+    }
+    Ok(order)
+}
+
+/// Shared spawn tail of [`duplicate_node`] and [`paste_nodes`]: validate and
+/// resolve the rows against the scene asset and prefab library, spawn them
+/// once, attach the root under `parent` when it is live, refresh visibility
+/// and propagate transforms.
+fn spawn_scene_rows(
+    world: &mut World,
+    scene_asset: AssetGuid,
+    file: SceneFile,
+    root_id: u32,
+    last: u32,
+    parent: Option<Entity>,
+    prefabs: &PrefabLibrary,
+) -> Result<SceneLoadReport, EditError> {
     file.validate()
         .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
     let resolved = file
@@ -711,7 +959,7 @@ pub fn duplicate_node(
     world.insert_resource(serials);
     observe_local_id(world, last.saturating_add(1));
 
-    if let Some(parent) = live_parent {
+    if let Some(parent) = parent {
         if world.get_entity(parent).is_ok() {
             if let Some(root) = resolve_handle_in(world, scene_asset, EntityHandle::Local(root_id))
             {
@@ -720,39 +968,20 @@ pub fn duplicate_node(
             }
         }
     }
-    // The copy was spawned as a root, so its globals still hold local values
+    // The rows spawned as roots, so their globals still hold local values
     // until the new parent chain is propagated.
     propagate_transforms(world);
-
-    let new_ids: Vec<u32> = (root_id..=last).collect();
-    Ok((
-        SceneLoadReport {
-            nodes: spawned.by_local_id.len(),
-            warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
-        },
-        new_ids,
-    ))
+    Ok(SceneLoadReport {
+        nodes: spawned.by_local_id.len(),
+        warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
+    })
 }
 
 /// Next sibling order under `parent` (or among roots when `parent` is `None`).
 fn next_child_order(world: &World, parent: Option<Entity>) -> u32 {
-    let max = if let Some(parent) = parent {
-        let children: Vec<Entity> = world
-            .get::<Children>(parent)
-            .map(|children| children.to_vec())
-            .unwrap_or_default();
-        children
-            .into_iter()
-            .filter_map(|child| world.get::<SceneNodeMeta>(child).map(|meta| meta.order))
-            .max()
-    } else {
-        world
-            .iter_entities()
-            .filter_map(|entity| {
-                let meta = entity.get::<SceneNodeMeta>()?;
-                (entity.get::<ChildOf>().is_none()).then_some(meta.order)
-            })
-            .max()
-    };
-    max.map_or(0, |order| order.saturating_add(1))
+    writable_siblings(world, parent)
+        .into_iter()
+        .filter_map(|sibling| world.get::<SceneNodeMeta>(sibling).map(|meta| meta.order))
+        .max()
+        .map_or(0, |order| order.saturating_add(1))
 }

@@ -823,6 +823,65 @@ impl EngineWorld {
         }
     }
 
+    /// Paste the single-root document text `document` under `parent` at
+    /// `index` among its new siblings, giving its rows the ids
+    /// `root_id..root_id + n - 1` in depth-first pre-order.
+    ///
+    /// The text must parse as a valid scene document; a parse or validation
+    /// failure is [`EditError::Scene`]. Prefab instance rows expand through the
+    /// world's [`PrefabStore`] library (an empty library when the world has no
+    /// store), so a missing prefab degrades to a placeholder plus a warning.
+    pub fn paste_nodes(
+        &mut self,
+        registry: &ComponentRegistry,
+        document: &str,
+        parent: Option<EntityHandle>,
+        index: u32,
+        root_id: u32,
+    ) -> Result<SceneLoadReport, EditError> {
+        let file = SceneFile::from_json_str(document).map_err(EditError::Scene)?;
+        let id_count = u32::try_from(file.nodes.len()).unwrap_or(u32::MAX);
+        let library = {
+            let world = self.world();
+            world
+                .get_resource::<PrefabStore>()
+                .map(|store| std::sync::Arc::clone(&store.library))
+                .unwrap_or_else(|| std::sync::Arc::new(PrefabLibrary::new()))
+        };
+        let outcome = crate::edit::paste_nodes(
+            self.world_mut(),
+            registry,
+            &file,
+            parent,
+            index,
+            root_id,
+            &library,
+        );
+        if outcome.is_ok() {
+            for offset in 0..id_count {
+                self.deleted.remove(&root_id.saturating_add(offset));
+            }
+        }
+        outcome
+    }
+
+    /// Export one live authoring node subtree as a single-root scene document
+    /// against the current scene source (the base for source row extras and
+    /// instance components). Dead handles and prefab-internal nodes are
+    /// refused; the world is never changed.
+    pub fn export_subtree(
+        &self,
+        registry: &ComponentRegistry,
+        handle: EntityHandle,
+    ) -> Result<SceneFile, EditError> {
+        crate::scene_export::export_subtree(
+            self.world(),
+            registry,
+            handle,
+            self.scene_source.as_ref(),
+        )
+    }
+
     /// Source rows in one live node subtree with the placement they hold now:
     /// only ids the export base declares are tombstone material (a
     /// prefab-expanded child has no row of its own), and a parent outside the
@@ -1225,7 +1284,7 @@ fn place_restored_orders(world: &mut World, restored: &[(Entity, u32, u32)]) {
         siblings.sort_unstable_by_key(|&(desired, source_id, entity)| {
             (desired, source_id, entity.to_bits())
         });
-        let live_siblings = crate::edit::sibling_entities(world, parent);
+        let live_siblings = crate::edit::writable_siblings(world, parent);
         for index in (0..siblings.len()).rev() {
             let (desired, _source_id, entity) = siblings[index];
             let pending: Vec<Entity> = siblings[..index].iter().map(|&(_, _, e)| e).collect();

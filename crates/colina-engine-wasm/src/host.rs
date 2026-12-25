@@ -1081,6 +1081,60 @@ impl EngineHost {
         self.after_edit(outcome)
     }
 
+    /// Export one live authoring node subtree as single-root scene-file text
+    /// (compact JSON, starting with `{"format":"colina"`). Refused while a
+    /// play session runs, for a dead handle and for prefab-internal nodes.
+    pub fn export_subtree(
+        &self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+    ) -> Result<String, JsValue> {
+        self.runtime
+            .require_authoring("export_subtree")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let handle = required_handle(local_id, entity_id)?;
+        let engine = self.runtime.sim().engine.borrow();
+        if handle_is_prefab_internal(engine.world(), handle) {
+            return Err(prefab_refusal());
+        }
+        let file = engine
+            .export_subtree(self.runtime.registry(), handle)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        file.to_json_string()
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Paste one single-root scene-file document under `parent` (`None` is a
+    /// root) at `index`, giving its rows the ids `root_id..root_id + n - 1`.
+    /// Prefab instance rows expand through the authoring world's library.
+    /// Refused while a play session runs and for a prefab-internal parent;
+    /// every refusal is English text, never a panic.
+    pub fn paste_nodes(
+        &mut self,
+        document: &str,
+        parent_local_id: Option<u32>,
+        parent_entity_id: Option<u64>,
+        index: u32,
+        root_id: u32,
+    ) -> Result<(), JsValue> {
+        self.runtime
+            .require_authoring("paste_nodes")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let parent = optional_handle(parent_local_id, parent_entity_id)?;
+        let outcome = {
+            let (sim, registry) = self.runtime.parts_mut();
+            let mut engine = sim.engine.borrow_mut();
+            if parent.is_some_and(|parent| handle_is_prefab_internal(engine.world(), parent)) {
+                Err(EditError::Write(PREFAB_STRUCTURE_READ_ONLY.to_owned()))
+            } else {
+                engine
+                    .paste_nodes(registry, document, parent, index, root_id)
+                    .map(|_| ())
+            }
+        };
+        self.after_edit(outcome)
+    }
+
     /// Move one authored node under `parent` (`None` is a root) at `index`
     /// among its new siblings, keeping its world transform. Refused while a
     /// play session runs. A prefab-internal node or parent is refused: the

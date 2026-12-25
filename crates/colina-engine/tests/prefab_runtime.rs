@@ -1129,8 +1129,11 @@ fn non_empty_row_components_lock_root_leaves_but_not_internal_ones() {
     let row = exported.node(1).expect("instance row");
     assert_eq!(
         Value::Object(row.components.clone()),
-        locked_components,
-        "the source row's locked components stay verbatim"
+        json!({
+            "Transform": { "translation": [77.0, 60.0] },
+            "UserFields": { "s": { "f": 3.0 } }
+        }),
+        "the source row's base components follow live root leaves without becoming overrides"
     );
     assert_eq!(
         row.prefab.as_ref().expect("prefab").overrides,
