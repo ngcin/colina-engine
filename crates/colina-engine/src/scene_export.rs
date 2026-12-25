@@ -12,22 +12,26 @@
 //! deleting rows is not an export operation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::world::EntityRef;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::{UserFields, UserValue};
 use crate::identity::{AssetGuid, EntityHandle};
-use crate::pick::resolve_handle_in;
+use crate::pick::{handle_of, resolve_handle, resolve_handle_in};
 use crate::scene::{
     PrefabLibrary, PrefabRef, PrefabStore, PropertyOverride, ResolvedNode, SceneError, SceneFile,
     SceneKind, SceneNode,
 };
-use crate::scene_runtime::{self, LoadedState, SceneNodeMeta, USER_FIELDS_ID};
+use crate::scene_runtime::{
+    self, is_prefab_internal, LoadedState, SceneAsset, SceneNodeMeta, USER_FIELDS_ID,
+};
 use crate::user::UserFieldEntries;
-use crate::world::LocalIdAllocator;
+use crate::world::{EngineWorld, LocalIdAllocator};
 
 /// Writable leaf values keyed by leaf path.
 type Leaves = BTreeMap<&'static str, FieldValue>;
@@ -321,8 +325,17 @@ fn collect_new_nodes(
     nodes
 }
 
+/// One live override leaf plus the prefab default it differs from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverrideLeaf {
+    /// The live property override the export writes.
+    pub live: PropertyOverride,
+    /// The prefab baseline leaf as JSON; a revert writes this value back.
+    pub base: Value,
+}
+
 /// Difference between one prefab instance's live leaves and the prefab's
-/// defaults for the instance's own node set.
+/// defaults for the instance's own node set, each paired with its baseline.
 ///
 /// The baseline is the prefab expanded through its single-root wrapper with
 /// `base_row_components` overlaid on the root. Only nodes the prefab declares
@@ -330,26 +343,41 @@ fn collect_new_nodes(
 /// are candidates; root leaves whose component key appears in
 /// `base_row_components` are skipped because the source row locks them. A GUID
 /// missing from `library` answers an empty difference.
-pub fn compute_instance_overrides(
+pub fn instance_override_leaves(
     world: &World,
     registry: &ComponentRegistry,
     library: &PrefabLibrary,
     root: Entity,
     guid: AssetGuid,
     base_row_components: &Map<String, Value>,
-) -> Vec<PropertyOverride> {
-    let Some(prefab_file) = library.get(guid) else {
-        return Vec::new();
-    };
+) -> Vec<OverrideLeaf> {
+    instance_override_entries(world, registry, library, root, guid, base_row_components)
+        .into_iter()
+        .map(|(_, leaf)| leaf)
+        .collect()
+}
+
+/// [`instance_override_leaves`] paired with the live entity each leaf belongs
+/// to; the single difference implementation behind the export, the badges,
+/// revert and apply.
+fn instance_override_entries(
+    world: &World,
+    registry: &ComponentRegistry,
+    library: &PrefabLibrary,
+    root: Entity,
+    guid: AssetGuid,
+    base_row_components: &Map<String, Value>,
+) -> Vec<(Entity, OverrideLeaf)> {
     let Some(root_meta) = world.get::<SceneNodeMeta>(root) else {
         return Vec::new();
     };
-    let Some(prefab_root_id) = prefab_file
-        .nodes
-        .iter()
-        .find(|node| node.parent.is_none())
-        .map(|node| node.id)
-    else {
+    let Some((prefab_root_id, baseline)) = resolve_prefab_baseline(
+        library,
+        guid,
+        root_meta.source_id,
+        &root_meta.name,
+        base_row_components,
+    ) else {
         return Vec::new();
     };
 
@@ -357,40 +385,7 @@ pub fn compute_instance_overrides(
     live.insert(prefab_root_id, root);
     collect_instance_candidates(world, root, guid, &mut live);
 
-    let wrapper_id = root_meta.source_id;
-    let mut wrapper = SceneFile::new(SceneKind::Scene);
-    wrapper.next_local_id = wrapper_id.saturating_add(1);
-    wrapper.nodes.push(SceneNode {
-        id: wrapper_id,
-        parent: None,
-        order: 0,
-        name: root_meta.name.clone(),
-        visible: true,
-        locked: false,
-        components: base_row_components.clone(),
-        prefab: Some(PrefabRef {
-            guid,
-            overrides: Vec::new(),
-            extra: Map::new(),
-        }),
-        extra: Map::new(),
-    });
-    let Ok(resolved) = wrapper.resolve(AssetGuid::nil(), library) else {
-        return Vec::new();
-    };
-    let Some(&root_local_id) = resolved.roots.first() else {
-        return Vec::new();
-    };
-    let mut baseline: BTreeMap<u32, &ResolvedNode> = BTreeMap::new();
-    for node in &resolved.nodes {
-        if node.local_id == root_local_id {
-            baseline.insert(prefab_root_id, node);
-        } else if node.source_asset == guid {
-            baseline.insert(node.source_id, node);
-        }
-    }
-
-    let mut overrides = Vec::new();
+    let mut entries: Vec<(Entity, OverrideLeaf)> = Vec::new();
     let empty_user_fields = UserFieldEntries::new();
     for (&node_key, base_node) in &baseline {
         let Some(&entity) = live.get(&node_key) else {
@@ -425,13 +420,19 @@ pub fn compute_instance_overrides(
                 if leaf_values_equal(live_value, base_value) {
                     continue;
                 }
-                overrides.push(PropertyOverride {
-                    node: node_key,
-                    component: spec.id.to_owned(),
-                    field: (*path).to_owned(),
-                    value: scene_runtime::json_value(live_value),
-                    extra: Map::new(),
-                });
+                entries.push((
+                    entity,
+                    OverrideLeaf {
+                        live: PropertyOverride {
+                            node: node_key,
+                            component: spec.id.to_owned(),
+                            field: (*path).to_owned(),
+                            value: scene_runtime::json_value(live_value),
+                            extra: Map::new(),
+                        },
+                        base: scene_runtime::json_value(base_value),
+                    },
+                ));
             }
         }
         if is_root && base_row_components.contains_key(USER_FIELDS_ID) {
@@ -463,30 +464,699 @@ pub fn compute_instance_overrides(
                 if user_values_equal(live_value, base_value) {
                     continue;
                 }
-                overrides.push(PropertyOverride {
-                    node: node_key,
-                    component: USER_FIELDS_ID.to_owned(),
-                    field: format!("{schema}.{field}"),
-                    value: user_value_json(live_value),
-                    extra: Map::new(),
-                });
+                entries.push((
+                    entity,
+                    OverrideLeaf {
+                        live: PropertyOverride {
+                            node: node_key,
+                            component: USER_FIELDS_ID.to_owned(),
+                            field: format!("{schema}.{field}"),
+                            value: user_value_json(live_value),
+                            extra: Map::new(),
+                        },
+                        base: user_value_json(base_value),
+                    },
+                ));
             }
         }
     }
-    overrides.sort_by(|a, b| {
-        (a.node, a.component.as_str(), a.field.as_str()).cmp(&(
-            b.node,
-            b.component.as_str(),
-            b.field.as_str(),
-        ))
+    entries.sort_by(|a, b| {
+        (
+            a.1.live.node,
+            a.1.live.component.as_str(),
+            a.1.live.field.as_str(),
+        )
+            .cmp(&(
+                b.1.live.node,
+                b.1.live.component.as_str(),
+                b.1.live.field.as_str(),
+            ))
     });
-    overrides
+    entries
+}
+
+/// Difference between one prefab instance's live leaves and the prefab's
+/// defaults for the instance's own node set.
+///
+/// The live half of [`instance_override_leaves`]; the candidate, locking and
+/// ordering rules live there.
+pub fn compute_instance_overrides(
+    world: &World,
+    registry: &ComponentRegistry,
+    library: &PrefabLibrary,
+    root: Entity,
+    guid: AssetGuid,
+    base_row_components: &Map<String, Value>,
+) -> Vec<PropertyOverride> {
+    instance_override_leaves(world, registry, library, root, guid, base_row_components)
+        .into_iter()
+        .map(|leaf| leaf.live)
+        .collect()
+}
+
+/// Resolve one prefab instance's baseline: the prefab root node id and every
+/// node declared by `guid` in the expanded wrapper, keyed by prefab-local id.
+/// The wrapper root carries `base_row_components` overlaid on the prefab root.
+fn resolve_prefab_baseline(
+    library: &PrefabLibrary,
+    guid: AssetGuid,
+    root_source_id: u32,
+    root_name: &str,
+    base_row_components: &Map<String, Value>,
+) -> Option<(u32, BTreeMap<u32, ResolvedNode>)> {
+    let prefab_file = library.get(guid)?;
+    let prefab_root_id = prefab_file
+        .nodes
+        .iter()
+        .find(|node| node.parent.is_none())
+        .map(|node| node.id)?;
+    let wrapper_id = root_source_id;
+    let mut wrapper = SceneFile::new(SceneKind::Scene);
+    wrapper.next_local_id = wrapper_id.saturating_add(1);
+    wrapper.nodes.push(SceneNode {
+        id: wrapper_id,
+        parent: None,
+        order: 0,
+        name: root_name.to_owned(),
+        visible: true,
+        locked: false,
+        components: base_row_components.clone(),
+        prefab: Some(PrefabRef {
+            guid,
+            overrides: Vec::new(),
+            extra: Map::new(),
+        }),
+        extra: Map::new(),
+    });
+    let resolved = wrapper.resolve(AssetGuid::nil(), library).ok()?;
+    let root_local_id = *resolved.roots.first()?;
+    let mut baseline = BTreeMap::new();
+    for node in resolved.nodes {
+        if node.local_id == root_local_id {
+            baseline.insert(prefab_root_id, node);
+        } else if node.source_asset == guid {
+            baseline.insert(node.source_id, node);
+        }
+    }
+    Some((prefab_root_id, baseline))
+}
+
+/// The scene asset the world was loaded from (nil before any document loads).
+fn world_scene_asset(world: &World) -> AssetGuid {
+    world
+        .get_resource::<SceneAsset>()
+        .map_or(AssetGuid::nil(), |asset| asset.0)
+}
+
+/// Components of the scene source row that declares the instance root, when
+/// that row names the same prefab GUID; empty when there is no such row.
+fn source_row_components(
+    source: Option<&SceneFile>,
+    row_id: u32,
+    guid: AssetGuid,
+) -> Map<String, Value> {
+    source
+        .and_then(|file| file.node(row_id))
+        .filter(|row| {
+            row.prefab
+                .as_ref()
+                .is_some_and(|prefab| prefab.guid == guid)
+        })
+        .map(|row| row.components.clone())
+        .unwrap_or_default()
+}
+
+/// The scene-row prefab instance root that owns `entity`: `entity` itself when
+/// it is one, otherwise the first such ancestor along `ChildOf` (with cycle
+/// protection).
+pub(crate) fn owning_instance_root(world: &World, entity: Entity) -> Option<Entity> {
+    let scene_asset = world_scene_asset(world);
+    let mut current = Some(entity);
+    let mut seen = BTreeSet::new();
+    while let Some(candidate) = current {
+        if !seen.insert(candidate) {
+            return None;
+        }
+        if let Some(meta) = world.get::<SceneNodeMeta>(candidate) {
+            if meta.source_asset == scene_asset && meta.instance_of.is_some() {
+                return Some(candidate);
+            }
+        }
+        current = world.get::<ChildOf>(candidate).map(ChildOf::parent);
+    }
+    None
+}
+
+/// Whether `entity`'s node structure is owned by a prefab and read-only in the
+/// open scene: a placeholder instance root whose prefab is missing, or a
+/// prefab-internal node that is unreachable, unloaded or outside its owning
+/// instance's candidates (past a nested instance root).
+pub fn is_prefab_node_locked(world: &World, entity: Entity) -> bool {
+    let Some(meta) = world.get::<SceneNodeMeta>(entity) else {
+        return false;
+    };
+    let scene_asset = world_scene_asset(world);
+    let store = world.get_resource::<PrefabStore>();
+    if meta.source_asset == scene_asset {
+        let Some(guid) = meta.instance_of else {
+            return false;
+        };
+        return !store.is_some_and(|store| store.library.get(guid).is_some());
+    }
+    let Some(store) = store else {
+        return true;
+    };
+    if store.library.get(meta.source_asset).is_none() {
+        return true;
+    }
+    let Some(root) = owning_instance_root(world, entity) else {
+        return true;
+    };
+    let Some(root_meta) = world.get::<SceneNodeMeta>(root) else {
+        return true;
+    };
+    let Some(guid) = root_meta.instance_of else {
+        return true;
+    };
+    if store.library.get(guid).is_none() {
+        return true;
+    }
+    let mut candidates = BTreeMap::new();
+    collect_instance_candidates(world, root, guid, &mut candidates);
+    // Compare by entity: a nested prefab's node can share its source id with an
+    // outer candidate and must not be mistaken for it.
+    candidates.get(&meta.source_id) != Some(&entity)
+}
+
+/// Prefab ownership of one live entity, for the host Inspector.
+struct PrefabBaselineContext {
+    prefab_root_id: u32,
+    baseline: BTreeMap<u32, ResolvedNode>,
+    base_row_components: Map<String, Value>,
+}
+
+impl EngineWorld {
+    /// Resolve the baseline of the owning scene instance for `entity` from the
+    /// world's [`PrefabStore`]: the library keyed by the instance root's
+    /// `instance_of` and the baseline node keyed by the entity's `source_id`.
+    fn prefab_baseline_context(&self, entity: Entity) -> Option<PrefabBaselineContext> {
+        let world = self.world();
+        let meta = world.get::<SceneNodeMeta>(entity)?;
+        let scene_asset = self.scene_asset();
+        let root = if meta.source_asset == scene_asset && meta.instance_of.is_some() {
+            entity
+        } else if meta.source_asset != scene_asset {
+            owning_instance_root(world, entity)?
+        } else {
+            return None;
+        };
+        let root_meta = world.get::<SceneNodeMeta>(root)?;
+        let root_guid = root_meta.instance_of?;
+        let store = world.get_resource::<PrefabStore>()?;
+        let base_row_components =
+            source_row_components(self.scene_source(), root_meta.source_id, root_guid);
+        let (prefab_root_id, baseline) = resolve_prefab_baseline(
+            &store.library,
+            root_guid,
+            root_meta.source_id,
+            &root_meta.name,
+            &base_row_components,
+        )?;
+        Some(PrefabBaselineContext {
+            prefab_root_id,
+            baseline,
+            base_row_components,
+        })
+    }
+
+    /// Whether a leaf write on `entity` would be dropped by the scene export.
+    ///
+    /// A plain scene node is never locked. Prefab-owned nodes are refused when
+    /// the structural node lock applies, when the instance's source row locks
+    /// the root component, when the baseline component did not load as parsed,
+    /// or when a `UserFields` leaf has a dot in either segment or does not
+    /// exist in the baseline block. The same candidate and baseline helpers as
+    /// [`instance_override_leaves`] keep "writable" equal to "the diff exports
+    /// it".
+    pub fn prefab_field_locked(&self, entity: Entity, component: &str, field: &str) -> bool {
+        let world = self.world();
+        let Some(meta) = world.get::<SceneNodeMeta>(entity) else {
+            return false;
+        };
+        let scene_asset = self.scene_asset();
+        let is_root = meta.source_asset == scene_asset && meta.instance_of.is_some();
+        let is_internal = meta.source_asset != scene_asset;
+        if !is_root && !is_internal {
+            return false;
+        }
+        if is_prefab_node_locked(world, entity) {
+            return true;
+        }
+        let Some(context) = self.prefab_baseline_context(entity) else {
+            return true;
+        };
+        if is_root && context.base_row_components.contains_key(component) {
+            return true;
+        }
+        let node_key = if is_root {
+            context.prefab_root_id
+        } else {
+            meta.source_id
+        };
+        let Some(base_node) = context.baseline.get(&node_key) else {
+            return true;
+        };
+        let loaded = scene_runtime::load_node_state(&base_node.components, base_node.source_id);
+        if component == USER_FIELDS_ID {
+            let Some((schema, leaf)) = field.split_once('.') else {
+                return true;
+            };
+            if schema.is_empty() || leaf.is_empty() || schema.contains('.') || leaf.contains('.') {
+                return true;
+            }
+            let Some(base_fields) = loaded.user_fields() else {
+                return true;
+            };
+            return base_fields
+                .get(schema)
+                .and_then(|fields| fields.get(leaf))
+                .is_none();
+        }
+        !matches!(loaded.state(component), Some(LoadedState::Parsed(_)))
+    }
+
+    /// Whether a world-position move of `entity` would write a `Transform`
+    /// translation leaf the scene export drops. The viewport drag path checks
+    /// this before rewriting the transform.
+    pub fn prefab_translation_locked(&self, entity: Entity) -> bool {
+        self.prefab_field_locked(entity, "Transform", "translation.x")
+            || self.prefab_field_locked(entity, "Transform", "translation.y")
+    }
+}
+
+/// One override leaf as the editor Inspector reads it: its prefab-local node
+/// id, the live entity handle, the leaf path and the live and baseline values.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefabOverrideRow {
+    pub node: u32,
+    pub handle: String,
+    pub component: String,
+    pub field: String,
+    pub value: Value,
+    pub base: Value,
+}
+
+/// Prefab ownership and override state of one live entity, for the editor
+/// Inspector.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityPrefabState {
+    pub internal: bool,
+    pub instance_root: bool,
+    pub overridable: bool,
+    pub prefab_guid: Option<String>,
+    pub prefab_path: Option<String>,
+    pub prefab_name: Option<String>,
+    pub overridden: BTreeMap<String, Value>,
+    pub live_overrides: Vec<PrefabOverrideRow>,
+    pub locked_components: Vec<String>,
+    pub locked_user_fields: Vec<String>,
+}
+
+impl EngineWorld {
+    /// Prefab state of the entity behind `handle`.
+    ///
+    /// `host_library` is the library the host currently holds: when it is a
+    /// different library than the authoring world's store, the override
+    /// difference is intersected with the host library's difference so a value
+    /// the prefab just adopted no longer reads as an override. The export keeps
+    /// using the authoring library.
+    pub fn entity_prefab_state(
+        &self,
+        registry: &ComponentRegistry,
+        handle: EntityHandle,
+        host_library: Option<&PrefabLibrary>,
+    ) -> Result<EntityPrefabState, String> {
+        let world = self.world();
+        let entity = resolve_handle(world, handle)
+            .ok_or_else(|| format!("no live entity for handle {}", handle.to_text()))?;
+        let meta = world.get::<SceneNodeMeta>(entity);
+        let scene_asset = self.scene_asset();
+        let internal = is_prefab_internal(world, entity);
+        let instance_root =
+            meta.is_some_and(|meta| meta.source_asset == scene_asset && meta.instance_of.is_some());
+        let overridable = !is_prefab_node_locked(world, entity);
+
+        let prefab_guid = if instance_root {
+            meta.and_then(|meta| meta.instance_of)
+        } else if internal {
+            meta.map(|meta| meta.source_asset)
+        } else {
+            None
+        };
+        let store = world.get_resource::<PrefabStore>();
+        let prefab_path = match (prefab_guid, store) {
+            (Some(guid), Some(store)) => store
+                .paths
+                .iter()
+                .find_map(|(path, mapped)| (*mapped == guid).then(|| path.clone())),
+            _ => None,
+        };
+        let prefab_name = prefab_path.as_deref().map(|path| {
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            file_name
+                .strip_suffix(".prefab")
+                .unwrap_or(file_name)
+                .to_owned()
+        });
+
+        let owning_root = if instance_root {
+            Some(entity)
+        } else if internal {
+            owning_instance_root(world, entity)
+        } else {
+            None
+        };
+
+        let mut leaves: Vec<(Entity, PrefabOverrideRow)> = Vec::new();
+        if let Some(root) = owning_root {
+            if let Some(store) = store {
+                let root_info = world
+                    .get::<SceneNodeMeta>(root)
+                    .and_then(|meta| meta.instance_of.map(|guid| (guid, meta.source_id)));
+                if let Some((root_guid, root_source_id)) = root_info {
+                    if store.library.get(root_guid).is_some() {
+                        let base_row_components =
+                            source_row_components(self.scene_source(), root_source_id, root_guid);
+                        leaves = instance_override_entries(
+                            world,
+                            registry,
+                            &store.library,
+                            root,
+                            root_guid,
+                            &base_row_components,
+                        )
+                        .into_iter()
+                        .map(|(entity, leaf)| {
+                            let handle = handle_of(world, entity).to_text();
+                            (
+                                entity,
+                                PrefabOverrideRow {
+                                    node: leaf.live.node,
+                                    handle,
+                                    component: leaf.live.component,
+                                    field: leaf.live.field,
+                                    value: leaf.live.value,
+                                    base: leaf.base,
+                                },
+                            )
+                        })
+                        .collect();
+                        if let Some(host) = host_library {
+                            let same_library = std::ptr::eq(Arc::as_ptr(&store.library), host);
+                            if !same_library {
+                                let host_keys: BTreeSet<(u32, String, String)> =
+                                    if host.get(root_guid).is_some() {
+                                        instance_override_entries(
+                                            world,
+                                            registry,
+                                            host,
+                                            root,
+                                            root_guid,
+                                            &base_row_components,
+                                        )
+                                        .into_iter()
+                                        .map(|(_, leaf)| {
+                                            (leaf.live.node, leaf.live.component, leaf.live.field)
+                                        })
+                                        .collect()
+                                    } else {
+                                        BTreeSet::new()
+                                    };
+                                leaves.retain(|(_, row)| {
+                                    host_keys.contains(&(
+                                        row.node,
+                                        row.component.clone(),
+                                        row.field.clone(),
+                                    ))
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let live_overrides: Vec<PrefabOverrideRow> =
+            leaves.iter().map(|(_, row)| row.clone()).collect();
+        let mut overridden = BTreeMap::new();
+        if overridable {
+            for (leaf_entity, row) in &leaves {
+                if *leaf_entity != entity {
+                    continue;
+                }
+                overridden.insert(format!("{}.{}", row.component, row.field), row.base.clone());
+            }
+        }
+
+        let mut locked_components = BTreeSet::new();
+        let mut locked_user_fields = BTreeSet::new();
+        if overridable && (instance_root || internal) {
+            if let Some(context) = self.prefab_baseline_context(entity) {
+                let node_key = if instance_root {
+                    context.prefab_root_id
+                } else {
+                    meta.map(|meta| meta.source_id).unwrap_or(0)
+                };
+                if let Some(base_node) = context.baseline.get(&node_key) {
+                    if instance_root {
+                        for component in context.base_row_components.keys() {
+                            if component != USER_FIELDS_ID {
+                                locked_components.insert(component.clone());
+                            }
+                        }
+                    }
+                    let loaded =
+                        scene_runtime::load_node_state(&base_node.components, base_node.source_id);
+                    for component in base_node.components.keys() {
+                        if component == USER_FIELDS_ID {
+                            continue;
+                        }
+                        if !matches!(loaded.state(component), Some(LoadedState::Parsed(_))) {
+                            locked_components.insert(component.clone());
+                        }
+                    }
+                    if let Some(base_fields) = loaded.user_fields() {
+                        let lock_all = instance_root
+                            && context.base_row_components.contains_key(USER_FIELDS_ID);
+                        for (schema, fields) in base_fields {
+                            let schema_has_dot = schema.contains('.');
+                            for field in fields.keys() {
+                                if lock_all || schema_has_dot || field.contains('.') {
+                                    locked_user_fields.insert(format!("{schema}.{field}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(EntityPrefabState {
+            internal,
+            instance_root,
+            overridable,
+            prefab_guid: prefab_guid.map(|guid| guid.to_string()),
+            prefab_path,
+            prefab_name,
+            overridden,
+            live_overrides,
+            locked_components: locked_components.into_iter().collect(),
+            locked_user_fields: locked_user_fields.into_iter().collect(),
+        })
+    }
+}
+
+/// One override leaf applied to a `.prefab` document: the prefab-local node,
+/// the leaf path and live value, plus the baseline value the scene diff
+/// recorded when the instance was loaded. The baseline is checked against the
+/// disk document before anything is written.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApplyLeaf {
+    pub node: u32,
+    pub component: String,
+    pub field: String,
+    pub value: Value,
+    pub base: Value,
+}
+
+const PREFAB_CHANGED_ON_DISK: &str =
+    "prefab changed on disk since this instance was loaded; reopen the scene and apply again";
+
+/// The baseline value of one leaf path inside a resolved baseline node, in the
+/// same JSON shape the scene diff records for `base`.
+fn baseline_leaf_value(base_node: &ResolvedNode, component: &str, field: &str) -> Option<Value> {
+    let loaded = scene_runtime::load_node_state(&base_node.components, base_node.source_id);
+    if component == USER_FIELDS_ID {
+        let (schema, leaf) = field.split_once('.')?;
+        if schema.is_empty() || leaf.is_empty() || schema.contains('.') || leaf.contains('.') {
+            return None;
+        }
+        let fields = loaded.user_fields()?;
+        fields.get(schema)?.get(leaf).map(user_value_json)
+    } else {
+        let Some(LoadedState::Parsed(leaves)) = loaded.state(component) else {
+            return None;
+        };
+        leaves
+            .iter()
+            .find(|(path, _)| *path == field)
+            .map(|(_, value)| scene_runtime::json_value(value))
+    }
+}
+
+/// Apply `leaves` to a `.prefab` document's text and return the new text
+/// (pretty JSON plus one trailing newline).
+///
+/// The document must parse as a valid prefab with at least one leaf; every
+/// leaf's recorded baseline must equal the value the disk document's baseline
+/// resolves to, and the changed leaf must be writable on its target row. A row
+/// carrying a `prefab` reference receives the leaf in its `prefab.overrides`
+/// targeting the referenced prefab's root node; any other row receives it in
+/// `row.components`. Any failure returns an English [`SceneError`] without
+/// changing the caller's text: the work happens on a parsed copy.
+pub fn apply_overrides_to_prefab(
+    prefab_text: &str,
+    guid: AssetGuid,
+    leaves: &[ApplyLeaf],
+    library: Option<&PrefabLibrary>,
+) -> Result<String, SceneError> {
+    let mut file = SceneFile::from_json_str(prefab_text)?;
+    if file.kind != SceneKind::Prefab {
+        return Err(SceneError::NotAPrefab);
+    }
+    if let Err(errors) = file.validate() {
+        if let Some(first) = errors.into_iter().next() {
+            return Err(first);
+        }
+        return Err(SceneError::Json("prefab validation failed".to_owned()));
+    }
+    if leaves.is_empty() {
+        return Err(SceneError::Json("no overrides to apply".to_owned()));
+    }
+
+    let mut check = PrefabLibrary::new();
+    if let Some(library) = library {
+        for (entry_guid, entry_file) in library.iter() {
+            check.insert(entry_guid, entry_file.clone())?;
+        }
+    }
+    check.insert(guid, file.clone())?;
+    let empty = Map::new();
+    let Some((_, baseline)) = resolve_prefab_baseline(&check, guid, 1, "apply", &empty) else {
+        return Err(SceneError::Json(
+            "cannot resolve the prefab baseline".to_owned(),
+        ));
+    };
+    for leaf in leaves {
+        let Some(base_node) = baseline.get(&leaf.node) else {
+            return Err(SceneError::Json(format!(
+                "node {} is not in the prefab: {PREFAB_CHANGED_ON_DISK}",
+                leaf.node
+            )));
+        };
+        let matches = baseline_leaf_value(base_node, &leaf.component, &leaf.field)
+            .is_some_and(|value| json_values_equal(&value, &leaf.base));
+        if !matches {
+            return Err(SceneError::Json(format!(
+                "node {} {}.{}: {PREFAB_CHANGED_ON_DISK}",
+                leaf.node, leaf.component, leaf.field
+            )));
+        }
+    }
+
+    for leaf in leaves {
+        let Some(row) = file.nodes.iter_mut().find(|node| node.id == leaf.node) else {
+            return Err(SceneError::Json(format!(
+                "node {} is not in the prefab: {PREFAB_CHANGED_ON_DISK}",
+                leaf.node
+            )));
+        };
+        if let Some(prefab) = row.prefab.as_mut() {
+            // Validate the value against the referenced prefab's resolved
+            // root, where the override will actually land.
+            let Some((inner_root_id, inner_baseline)) =
+                resolve_prefab_baseline(&check, prefab.guid, 1, "apply", &empty)
+            else {
+                return Err(SceneError::Json(format!(
+                    "node {} references prefab {} which is not in the prefab library",
+                    leaf.node, prefab.guid
+                )));
+            };
+            let Some(inner_root) = inner_baseline.get(&inner_root_id) else {
+                return Err(SceneError::Json(format!(
+                    "prefab {} has no root node",
+                    prefab.guid
+                )));
+            };
+            let mut scratch = inner_root.components.clone();
+            if let Err(message) = scene_runtime::apply_property_override(
+                &mut scratch,
+                &leaf.component,
+                &leaf.field,
+                &leaf.value,
+            ) {
+                return Err(SceneError::Json(format!(
+                    "node {} {}.{}: {message}",
+                    leaf.node, leaf.component, leaf.field
+                )));
+            }
+            if let Some(existing) = prefab.overrides.iter_mut().find(|item| {
+                item.node == inner_root_id
+                    && item.component == leaf.component.as_str()
+                    && item.field == leaf.field.as_str()
+            }) {
+                existing.value = leaf.value.clone();
+            } else {
+                prefab.overrides.push(PropertyOverride {
+                    node: inner_root_id,
+                    component: leaf.component.clone(),
+                    field: leaf.field.clone(),
+                    value: leaf.value.clone(),
+                    extra: Map::new(),
+                });
+            }
+        } else {
+            scene_runtime::apply_property_override(
+                &mut row.components,
+                &leaf.component,
+                &leaf.field,
+                &leaf.value,
+            )
+            .map_err(|message| {
+                SceneError::Json(format!(
+                    "node {} {}.{}: {message}",
+                    leaf.node, leaf.component, leaf.field
+                ))
+            })?;
+        }
+    }
+    if let Err(errors) = file.validate() {
+        if let Some(first) = errors.into_iter().next() {
+            return Err(first);
+        }
+        return Err(SceneError::Json("prefab validation failed".to_owned()));
+    }
+    let mut text = file.to_json_string_pretty()?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// Collect `root`'s eligible prefab-internal descendants into `out` keyed by
 /// their prefab-file source id: nodes declared by `guid` whose ancestor path
 /// up to `root` (exclusive) crosses no nested instance root.
-fn collect_instance_candidates(
+pub(crate) fn collect_instance_candidates(
     world: &World,
     root: Entity,
     guid: AssetGuid,

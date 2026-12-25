@@ -87,8 +87,8 @@ pub use identity::{
 };
 pub use input::{InputState, MAX_HELD_KEYS, MAX_KEY_BYTES, MAX_VELOCITY_BATCH};
 pub use inspect::{
-    ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodeRow,
-    NodeTable, QuadPayload, SnapshotPayload,
+    ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodePrefab,
+    NodePrefabRole, NodeRow, NodeTable, QuadPayload, SnapshotPayload,
 };
 pub use ordering::{build_render_index, RenderKey, RenderOrder};
 pub use pick::{handle_of, EntitySnapshot, SpriteQuad};
@@ -112,7 +112,9 @@ pub use scene::{
     SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
 };
 pub use scene_export::{
-    compute_instance_overrides, export_scene_file, export_scene_file_with_deleted,
+    apply_overrides_to_prefab, compute_instance_overrides, export_scene_file,
+    export_scene_file_with_deleted, instance_override_leaves, is_prefab_node_locked, ApplyLeaf,
+    EntityPrefabState, OverrideLeaf, PrefabOverrideRow,
 };
 pub use scene_runtime::{
     apply_property_override, is_prefab_component_locked, is_prefab_internal, SceneAsset,

@@ -303,6 +303,37 @@
       ],
       "type": "object"
     },
+    "NodePrefab": {
+      "description": "The prefab role and declaring prefab GUID of one node row.",
+      "properties": {
+        "guid": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/NodePrefabRole"
+        }
+      },
+      "required": [
+        "role",
+        "guid"
+      ],
+      "type": "object"
+    },
+    "NodePrefabRole": {
+      "description": "Which prefab role a node row plays in the open scene.",
+      "oneOf": [
+        {
+          "const": "instance",
+          "description": "A scene row that instantiates a prefab.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "A node declared by a prefab rather than the scene (nested instance\nroots included).",
+          "type": "string"
+        }
+      ]
+    },
     "NodeRow": {
       "description": "One row of the flat node table.",
       "properties": {
@@ -343,6 +374,17 @@
             "string",
             "null"
           ]
+        },
+        "prefab": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodePrefab"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Prefab role and declaring GUID; `null` for scene-owned nodes."
         },
         "visible": {
           "description": "The node's own eye state; a generated entity is visible.",

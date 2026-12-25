@@ -19,8 +19,26 @@ use crate::identity::{EntityHandle, EntityId, OrderSerial};
 use crate::layers::LAYERS;
 use crate::pick;
 use crate::scene::SceneError;
-use crate::scene_runtime::{SceneLoadReport, SceneNodeMeta};
+use crate::scene_runtime::{SceneAsset, SceneLoadReport, SceneNodeMeta};
 use crate::soa::StructureRev;
+
+/// Which prefab role a node row plays in the open scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum NodePrefabRole {
+    /// A scene row that instantiates a prefab.
+    Instance,
+    /// A node declared by a prefab rather than the scene (nested instance
+    /// roots included).
+    Internal,
+}
+
+/// The prefab role and declaring prefab GUID of one node row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, TS)]
+pub struct NodePrefab {
+    pub role: NodePrefabRole,
+    pub guid: String,
+}
 
 /// One row of the flat node table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, TS)]
@@ -43,6 +61,8 @@ pub struct NodeRow {
     pub locked: bool,
     /// Direct child nodes of this row.
     pub children: u32,
+    /// Prefab role and declaring GUID; `null` for scene-owned nodes.
+    pub prefab: Option<NodePrefab>,
 }
 
 /// One component's field values as read from a live entity.
@@ -306,6 +326,22 @@ fn node_row(
     children_of: &BTreeMap<Entity, Vec<Entity>>,
 ) -> NodeRow {
     let meta = world.get::<SceneNodeMeta>(entity);
+    let scene_asset = world
+        .get_resource::<SceneAsset>()
+        .map_or(crate::identity::AssetGuid::nil(), |asset| asset.0);
+    let prefab = meta.and_then(|meta| {
+        if meta.source_asset == scene_asset {
+            meta.instance_of.map(|guid| NodePrefab {
+                role: NodePrefabRole::Instance,
+                guid: guid.to_string(),
+            })
+        } else {
+            Some(NodePrefab {
+                role: NodePrefabRole::Internal,
+                guid: meta.source_asset.to_string(),
+            })
+        }
+    });
     NodeRow {
         handle: pick::handle_of(world, entity).to_text(),
         parent: parent_of
@@ -320,6 +356,7 @@ fn node_row(
             .get(&entity)
             .map(|children| u32::try_from(children.len()).unwrap_or(u32::MAX))
             .unwrap_or(0),
+        prefab,
     }
 }
 

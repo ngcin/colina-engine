@@ -31,9 +31,10 @@ use colina_engine::play::{
 use colina_engine::scene::{PrefabLibrary, PrefabStore};
 use colina_engine::transform::propagate_transforms;
 use colina_engine::{
-    engine_10k, engine_anim, entity_hashes, is_prefab_component_locked, is_prefab_internal,
-    AssetGuid, EditError, EngineWorld, EntitySnapshot, LocalTransform, NewNode, OverlayQuad,
-    SceneAsset, SceneNodeMeta, ScriptApi, SnapshotPayload, SpriteTexture, StructureRev,
+    apply_overrides_to_prefab, engine_10k, engine_anim, entity_hashes, is_prefab_component_locked,
+    is_prefab_internal, ApplyLeaf, AssetGuid, EditError, EngineWorld, EntitySnapshot,
+    LocalTransform, NewNode, OverlayQuad, SceneAsset, SceneNodeMeta, ScriptApi, SnapshotPayload,
+    SpriteTexture, StructureRev,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -580,6 +581,57 @@ impl EngineHost {
         engine.user_fields(handle).map(inspect::user_fields_json)
     }
 
+    /// Prefab ownership and override state of the entity behind a handle, as
+    /// JSON text (`EntityPrefabState`). The host's current prefab library is
+    /// passed alongside the authoring world's store so the badge difference
+    /// can settle after a host library reload. Refused while a play session
+    /// runs; an unresolved handle is English error text.
+    pub fn entity_prefab_state(
+        &self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+    ) -> Result<String, JsValue> {
+        self.runtime
+            .require_authoring("entity_prefab_state")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let handle = required_handle(local_id, entity_id)?;
+        let host_library = self.runtime.prefab_library_snapshot();
+        let engine = self.runtime.sim().engine.borrow();
+        let state = engine
+            .entity_prefab_state(self.runtime.registry(), handle, Some(&host_library))
+            .map_err(|error| JsValue::from_str(&error))?;
+        serde_json::to_string(&state).map_err(|error| {
+            JsValue::from_str(&format!(
+                "entity_prefab_state: cannot serialize state: {error}"
+            ))
+        })
+    }
+
+    /// Apply one set of property overrides to `.prefab` document text and
+    /// return the rewritten text. Pure: reads no file and leaves the world
+    /// untouched. The host's current prefab library snapshot is passed so a
+    /// nested prefab row can be verified and written. `guid` names the prefab
+    /// document being rewritten; `leaves_json` is an array of apply leaves
+    /// (an extra `handle` field from the Inspector rows is ignored). A
+    /// malformed document or payload, a non-prefab document, an unknown node,
+    /// a stale baseline or a bad leaf value is English error text.
+    pub fn apply_prefab_text(
+        &self,
+        base_text: &str,
+        guid: &str,
+        leaves_json: &str,
+    ) -> Result<String, JsValue> {
+        let prefab_guid = parse_guid(guid)?;
+        let leaves: Vec<ApplyLeaf> = serde_json::from_str(leaves_json).map_err(|error| {
+            JsValue::from_str(&format!(
+                "apply_prefab_text: invalid overrides payload: {error}"
+            ))
+        })?;
+        let library = self.runtime.prefab_library_snapshot();
+        apply_overrides_to_prefab(base_text, prefab_guid, &leaves, Some(&library))
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
     /// Make the entity behind a handle the current selection, without a hit
     /// test (a hierarchy row click, or a host restoring a saved selection).
     /// Exactly one of the two slots names the handle; returns the selection
@@ -610,7 +662,11 @@ impl EngineHost {
     /// Write one writable leaf of a component on the entity behind a handle.
     /// The JS value must match the registry's leaf kind; every other shape is
     /// rejected with English text. A rejected call leaves the world and the
-    /// display columns untouched. Refused while a play session runs.
+    /// display columns untouched. Refused while a play session runs. A prefab
+    /// leaf the scene export would not carry (a locked source-row component, a
+    /// degraded baseline component, a nested or placeholder node) is refused
+    /// after the existing `SceneNode` internal-node check; `SceneNode` row
+    /// attributes stay writable on instance roots and placeholders.
     pub fn set_component_field(
         &mut self,
         local_id: Option<u32>,
@@ -631,6 +687,17 @@ impl EngineHost {
             if blocked {
                 return Err(prefab_refusal());
             }
+        } else {
+            let locked = {
+                let engine = self.runtime.sim().engine.borrow();
+                handle_from_args(local_id, entity_id).is_some_and(|handle| {
+                    resolve_handle(engine.world(), handle)
+                        .is_some_and(|entity| engine.prefab_field_locked(entity, component, field))
+                })
+            };
+            if locked {
+                return Err(prefab_refusal());
+            }
         }
         self.write_component_field(local_id, entity_id, component, field, value)
     }
@@ -639,7 +706,8 @@ impl EngineHost {
     /// JS value's shape picks the kind (number / boolean / string); the name,
     /// value and count bounds are the engine data plane's, so a refused write
     /// changes nothing and reads as English text. Refused while a play session
-    /// runs, like every authoring edit.
+    /// runs, like every authoring edit. Prefab-locked user leaves are refused
+    /// like component fields.
     pub fn set_user_field(
         &mut self,
         local_id: Option<u32>,
@@ -652,12 +720,14 @@ impl EngineHost {
             .require_authoring("set_user_field")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
+        let user_leaf = format!("{schema}.{field}");
         let blocked = {
             let engine = self.runtime.sim().engine.borrow();
             let world = engine.world();
             resolve_handle(world, handle).is_some_and(|entity| {
-                is_prefab_component_locked(world, entity)
-                    && !prefab_baseline_allows_user_field(world, entity, schema, field)
+                (is_prefab_component_locked(world, entity)
+                    && !prefab_baseline_allows_user_field(world, entity, schema, field))
+                    || engine.prefab_field_locked(entity, "UserFields", &user_leaf)
             })
         };
         if blocked {
@@ -751,7 +821,8 @@ impl EngineHost {
     /// Move the entity behind a handle so its world translation becomes
     /// `(x, y)`. The engine computes the parent chain's inverse; a parent with
     /// zero scale (or a missing entity) answers English text and leaves the
-    /// world untouched. Refused while a play session runs.
+    /// world untouched. Refused while a play session runs, and refused for a
+    /// prefab leaf whose translation the scene export would drop.
     pub fn set_world_position(
         &mut self,
         local_id: Option<u32>,
@@ -762,6 +833,16 @@ impl EngineHost {
         self.runtime
             .require_authoring("set_world_position")
             .map_err(|error| JsValue::from_str(&error))?;
+        let locked = {
+            let engine = self.runtime.sim().engine.borrow();
+            handle_from_args(local_id, entity_id).is_some_and(|handle| {
+                resolve_handle(engine.world(), handle)
+                    .is_some_and(|entity| engine.prefab_translation_locked(entity))
+            })
+        };
+        if locked {
+            return Err(prefab_refusal());
+        }
         self.write_world_position(local_id, entity_id, x, y)
     }
 

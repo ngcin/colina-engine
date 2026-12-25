@@ -13,8 +13,8 @@ use std::path::Path;
 
 use colina_engine::component::{ComponentCategory, FieldKind, FieldValue};
 use colina_engine::inspect::{
-    ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodeRow,
-    NodeTable, QuadPayload, SnapshotPayload,
+    ComponentInfo, ComponentValues, FieldInfo, HandleKind, LoadError, LoadReport, NodePrefab,
+    NodePrefabRole, NodeRow, NodeTable, QuadPayload, SnapshotPayload,
 };
 use colina_engine::layers::{LayerDef, LAYERS};
 use colina_engine::play::{PlayEnter, PlayExit, PlayFailure};
@@ -34,6 +34,8 @@ fn typescript_artifacts() -> Vec<(&'static str, String)> {
         ("FieldInfo.d.ts", export::<FieldInfo>(&cfg)),
         ("ComponentInfo.d.ts", export::<ComponentInfo>(&cfg)),
         ("ComponentValues.d.ts", export::<ComponentValues>(&cfg)),
+        ("NodePrefabRole.d.ts", export::<NodePrefabRole>(&cfg)),
+        ("NodePrefab.d.ts", export::<NodePrefab>(&cfg)),
         ("NodeRow.d.ts", export::<NodeRow>(&cfg)),
         ("NodeTable.d.ts", export::<NodeTable>(&cfg)),
         ("LoadReport.d.ts", export::<LoadReport>(&cfg)),
@@ -81,6 +83,8 @@ fn schema_artifact() -> String {
     generator.subschema_for::<FieldInfo>();
     generator.subschema_for::<ComponentInfo>();
     generator.subschema_for::<ComponentValues>();
+    generator.subschema_for::<NodePrefabRole>();
+    generator.subschema_for::<NodePrefab>();
     generator.subschema_for::<NodeRow>();
     generator.subschema_for::<NodeTable>();
     generator.subschema_for::<LoadReport>();
@@ -119,6 +123,8 @@ fn checked_in(name: &str) -> &'static str {
         "FieldInfo.d.ts" => include_str!("../bindings/FieldInfo.d.ts"),
         "ComponentInfo.d.ts" => include_str!("../bindings/ComponentInfo.d.ts"),
         "ComponentValues.d.ts" => include_str!("../bindings/ComponentValues.d.ts"),
+        "NodePrefabRole.d.ts" => include_str!("../bindings/NodePrefabRole.d.ts"),
+        "NodePrefab.d.ts" => include_str!("../bindings/NodePrefab.d.ts"),
         "NodeRow.d.ts" => include_str!("../bindings/NodeRow.d.ts"),
         "NodeTable.d.ts" => include_str!("../bindings/NodeTable.d.ts"),
         "LoadReport.d.ts" => include_str!("../bindings/LoadReport.d.ts"),

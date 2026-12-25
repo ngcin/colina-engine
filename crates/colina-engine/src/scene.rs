@@ -393,6 +393,11 @@ impl PrefabLibrary {
         self.prefabs.get(&guid)
     }
 
+    /// Every registered prefab keyed by its GUID, in ascending GUID order.
+    pub fn iter(&self) -> impl Iterator<Item = (AssetGuid, &SceneFile)> {
+        self.prefabs.iter().map(|(guid, file)| (*guid, file))
+    }
+
     pub fn len(&self) -> usize {
         self.prefabs.len()
     }
