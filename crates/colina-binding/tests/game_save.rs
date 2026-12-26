@@ -215,6 +215,84 @@ fn a_loaded_session_continues_like_an_uninterrupted_run() {
     );
 }
 
+/// A save load through `swap_world` carries the host channels: a store
+/// request and an undrained log line from the old context before the swap
+/// survive, the old line stays ahead of the new top level's lines, and the
+/// new top level reads the slot table the host pushed.
+const LOAD_CHANNEL_SCRIPT: &str = r#"
+const S = engine.state.declare({ topSlots: "", queued: 0 });
+globalThis.S = S;
+S.topSlots = engine.save.list().map((row) => row.slot + ":" + row.label).join(",");
+engine.log("top " + S.topSlots); // libm-exempt: a script call, not a math call
+function update(dt) {
+    if (engine.tick() === 1) {
+        S.queued = engine.save.store(2, "before load") ? 1 : 0;
+        engine.log("old update line"); // libm-exempt: a script call, not a math call
+    }
+}
+"#;
+
+#[test]
+fn a_load_swap_carries_save_requests_logs_and_the_host_slot_table() {
+    let bytes = packed_save(LOAD_CHANNEL_SCRIPT, 1);
+    let mut sim = AppSim::resume(world(), LOAD_CHANNEL_SCRIPT);
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    sim.drain_script_log();
+    sim.set_save_slots(&[
+        SaveSlotInfo {
+            slot: 1,
+            label: "one".to_owned(),
+        },
+        SaveSlotInfo {
+            slot: 3,
+            label: "three".to_owned(),
+        },
+    ]);
+
+    sim.tick(STEP);
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    assert!(
+        sim.deliver_save_bytes(1, &bytes),
+        "the matching save is accepted"
+    );
+    sim.tick(STEP);
+
+    assert_eq!(sim.load_count(), 1, "the load swapped the world once");
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    assert_eq!(
+        sim.drain_script_log(),
+        vec![
+            "old update line".to_owned(),
+            "top 1:one,3:three".to_owned(),
+            "save loaded".to_owned(),
+        ],
+        "the undrained old line comes before the new top level and the swap line"
+    );
+    assert_eq!(
+        sim.eval_script_f64("globalThis.S.topSlots === '1:one,3:three' ? 1 : 0")
+            .expect("the new top level readout"),
+        1.0,
+        "the new top level read the host-pushed slot table"
+    );
+    match sim.take_save_requests().as_slice() {
+        [SaveRequest::Store {
+            slot,
+            label,
+            bytes: stored,
+        }] => {
+            assert_eq!(*slot, 2);
+            assert_eq!(label, "before load");
+            assert_eq!(
+                unpack_save(stored)
+                    .expect("the stored request packs")
+                    .script,
+                script_digest(LOAD_CHANNEL_SCRIPT)
+            );
+        }
+        other => panic!("expected the queued store request to survive the load, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_script_digest_mismatch_is_red_and_leaves_the_world_alone() {
     let bytes = packed_save(SCRIPT, SAVE_TICK);

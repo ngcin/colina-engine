@@ -2,12 +2,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use colina_host::{
-    is_safe_file_ref, parse_manifest, validate_manifest, BuildManifest, ManifestKind, TextRow,
+    is_safe_file_ref, parse_manifest, validate_manifest, BuildManifest, ManifestKind, SceneRow,
+    TextRow,
 };
 use serde_json::Value;
 
-const TABLES: [&str; 7] = [
-    "index", "textures", "packs", "clips", "tables", "sets", "audio",
+const TABLES: [&str; 8] = [
+    "index", "textures", "packs", "clips", "tables", "sets", "scenes", "audio",
 ];
 
 fn fixtures_dir() -> PathBuf {
@@ -23,6 +24,7 @@ fn kept_count(manifest: Option<&BuildManifest>, table: &str) -> usize {
         (Some(manifest), "clips") => manifest.clips.len(),
         (Some(manifest), "tables") => manifest.tables.len(),
         (Some(manifest), "sets") => manifest.sets.len(),
+        (Some(manifest), "scenes") => manifest.scenes.len(),
         (Some(manifest), "audio") => manifest.audio.len(),
         (Some(_), other) => panic!("unknown table in expectations: {other}"),
     }
@@ -227,6 +229,60 @@ fn prefab_rows_validate_like_text_rows_and_missing_is_empty() {
             .prefabs
             .is_empty(),
         "missing prefabs is an empty list, not an error"
+    );
+}
+
+#[test]
+fn scene_rows_use_the_shared_path_rule_and_missing_is_empty() {
+    let raw = serde_json::json!({
+        "format": "colina",
+        "kind": "web",
+        "version": 1,
+        "project": {"name": "scenes"},
+        "entryScene": {"file": "main.scene"},
+        "script": {"file": "game.js"},
+        "font": {"file": "font.otf"},
+        "scenes": [
+            {"key": "scenes/main.scene", "file": "scene/scenes/main.scene"},
+            {"key": "../escape.scene", "file": "scene/escape.scene"},
+            {"key": "/abs.scene", "file": "scene/abs.scene"},
+            {"key": "scenes/bad.scene", "file": "../escape.scene"},
+            {"key": "scenes/no-file.scene"}
+        ]
+    });
+    let check = validate_manifest(&raw);
+    assert!(check.fatal.is_empty(), "{:?}", check.fatal);
+    let manifest = check.manifest.expect("the manifest validates");
+    assert_eq!(
+        manifest.scenes,
+        vec![SceneRow {
+            key: "scenes/main.scene".to_owned(),
+            file: "scene/scenes/main.scene".to_owned(),
+        }]
+    );
+    assert_eq!(check.errors.len(), 4, "{:?}", check.errors);
+    for (index, line) in check.errors.iter().enumerate() {
+        assert!(
+            line.contains(&format!("manifest scenes[{}]", index + 1)),
+            "{:?}",
+            check.errors
+        );
+    }
+
+    let mut missing = raw.clone();
+    missing
+        .as_object_mut()
+        .expect("manifest object")
+        .remove("scenes");
+    let check = validate_manifest(&missing);
+    assert!(check.errors.is_empty(), "{:?}", check.errors);
+    assert!(
+        check
+            .manifest
+            .expect("an old manifest validates")
+            .scenes
+            .is_empty(),
+        "missing scenes is an empty list, not an error"
     );
 }
 

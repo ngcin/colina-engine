@@ -529,6 +529,42 @@ pub struct PrefabStore {
     pub paths: BTreeMap<String, AssetGuid>,
 }
 
+/// The project scenes a session can switch to, as one world resource.
+///
+/// Keys are project-relative paths and values are parsed, validated scene
+/// documents; a host installs the store before a script resumes and
+/// `engine.scene.load` resolves paths against it. Cloning shares the map.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct SceneStore {
+    entries: Arc<BTreeMap<String, Arc<SceneFile>>>,
+}
+
+impl SceneStore {
+    pub fn new(entries: BTreeMap<String, Arc<SceneFile>>) -> Self {
+        Self {
+            entries: Arc::new(entries),
+        }
+    }
+
+    /// The document under one project-relative path, if loaded.
+    pub fn get(&self, path: &str) -> Option<Arc<SceneFile>> {
+        self.entries.get(path).cloned()
+    }
+
+    /// A copy of this store with one entry added or replaced.
+    pub fn with_entry(&self, path: &str, file: Arc<SceneFile>) -> Self {
+        let mut entries = (*self.entries).clone();
+        entries.insert(path.to_owned(), file);
+        Self {
+            entries: Arc::new(entries),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// One fully expanded node after prefab resolution.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedNode {

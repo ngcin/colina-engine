@@ -277,6 +277,42 @@ mod tests {
     }
 
     #[test]
+    fn check_accepts_two_scenes_and_reports_a_missing_or_broken_extra_scene() {
+        let package = good_package();
+        let scene =
+            std::fs::read(assets_dir().join("scenes/boot.scene")).expect("boot scene fixture");
+        let manifest = r#"{
+            "format": "colina",
+            "kind": "desktop",
+            "version": 1,
+            "project": {"name": "check-scenes"},
+            "entryScene": {"file": "scene.scene"},
+            "script": {"file": "boot.js"},
+            "font": {"file": "font.ttf"},
+            "scenes": [
+                {"key": "scene.scene", "file": "scene.scene"},
+                {"key": "extra.scene", "file": "extra.scene"}
+            ]
+        }"#;
+        write_file(&package.dir, "build.cln", manifest.as_bytes());
+        write_file(&package.dir, "extra.scene", &scene);
+        assert_eq!(check_package(&package.dir), Ok(5));
+
+        std::fs::remove_file(package.dir.join("extra.scene")).expect("remove extra scene");
+        let problems = check_package(&package.dir).expect_err("a missing scene fails the check");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("scene extra.scene: read failed:"),
+            "{problems:?}"
+        );
+
+        write_file(&package.dir, "extra.scene", b"not a scene file");
+        let problems = check_package(&package.dir).expect_err("a broken scene fails the check");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("scenes: "), "{problems:?}");
+    }
+
+    #[test]
     fn check_reports_one_line_for_a_bad_manifest_root_field() {
         let package = good_package();
         let manifest = GOOD_MANIFEST.replace("\"format\": \"colina\"", "\"format\": \"other\"");

@@ -19,9 +19,9 @@ use colina_engine::play::{enter_warnings, play_failure_json, PlayEnter, PlayFail
 use colina_engine::{
     entity_hashes, inspect, prefab_library, AssetGuid, Camera2d, CameraTarget, EngineWorld,
     EntityHash, Fit, GpuCounts, OverlayQuad, ParticleCols, PrefabEntryStatus, PrefabLibrary,
-    PrefabLibraryEntry, PrefabStore, ScaleCols, SceneFile, ScriptApi, ScriptEvent, SpriteCols,
-    SpriteFlashTable, StatsPayload, SwarmMeters, TextCols, TextureBinding, TextureSlots, UiCols,
-    UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    PrefabLibraryEntry, PrefabStore, ScaleCols, SceneFile, SceneKind, SceneStore, ScriptApi,
+    ScriptEvent, SpriteCols, SpriteFlashTable, StatsPayload, SwarmMeters, TextCols, TextureBinding,
+    TextureSlots, UiCols, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 use colina_ui::{UiImage, UiImageRef};
 use glam::Vec2;
@@ -301,6 +301,43 @@ struct PrefabsReport {
 const INVALID_LOAD_PREFABS_REPORT: &str =
     r#"{"prefabs":[],"errors":["load_prefabs: invalid entries payload"]}"#;
 
+/// One row of the `load_scenes` payload: the project-relative path and the
+/// raw `.scene` file text. Unknown keys are ignored.
+#[derive(Deserialize)]
+struct ScenesPayloadRow {
+    path: String,
+    text: String,
+}
+
+/// One row of a `load_scenes` report.
+#[derive(Serialize)]
+struct SceneReportRow {
+    path: String,
+    ok: bool,
+    nodes: u32,
+    error: Option<String>,
+}
+
+/// What `load_scenes` answers: every entry in path order and the problems of
+/// the refused ones.
+#[derive(Serialize)]
+struct ScenesReport {
+    scenes: Vec<SceneReportRow>,
+    errors: Vec<String>,
+}
+
+/// The answer a `load_scenes` call gives when its outer payload cannot be
+/// read; the kept library stays as it was.
+const INVALID_LOAD_SCENES_REPORT: &str =
+    r#"{"scenes":[],"errors":["load_scenes: invalid entries payload"]}"#;
+
+/// Whether `path` names a project-relative `.scene` file a session's scene
+/// store can hold under the boot scene path: the shared asset path rule and
+/// the `.scene` suffix (case-insensitive).
+fn valid_boot_scene_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".scene") && colina_asset::validate_table_path(path).is_ok()
+}
+
 /// The shared runtime state and the methods one frame drives.
 pub struct Runtime {
     sim: AppSim,
@@ -346,6 +383,11 @@ pub struct Runtime {
     /// Project-relative path to GUID of the prefabs that entered the library
     /// on the last `load_prefabs` call (`ok` entries only).
     prefab_paths: BTreeMap<String, AssetGuid>,
+    /// The scenes the host loaded; host-owned like the tables and prefabs. A
+    /// session receives a [`SceneStore`] snapshot before its script top level
+    /// runs, and `load_scenes` replaces this library without touching a
+    /// running session.
+    scenes: SceneStore,
     /// Fonts, labels and the glyph page: display data, host-owned like the
     /// selection, never part of a world.
     text: TextState,
@@ -444,6 +486,7 @@ impl Runtime {
             tables: TableLibrary::new(),
             prefabs,
             prefab_paths,
+            scenes: SceneStore::default(),
             text: TextState::new(),
             ui: UiState::new(),
             flashes: SpriteFlashTable::default(),
@@ -491,12 +534,13 @@ impl Runtime {
             self.sim.set_clock(clock);
         }
         if !self.paused {
-            // A delivered save applies at the tick boundary and replaces the
-            // whole script context: the new `engine.ui.*` ids restart at 1,
-            // so the old panel tree and its pointer state must go with it.
-            // Comparing the counter before and after the step (instead of
-            // keeping a baseline) leaves Play entry/exit alone: those swap
-            // the sim and the ui together, so neither side sees a load.
+            // A delivered save or an `engine.scene.load` switch applies at the
+            // tick boundary and replaces the whole script context: the new
+            // `engine.ui.*` ids restart at 1, so the old panel tree and its
+            // pointer state must go with it. Comparing the counter before and
+            // after the step (instead of keeping a baseline) leaves Play
+            // entry/exit alone: those swap the sim and the ui together, so
+            // neither side sees a load.
             let loads = self.sim.load_count();
             self.sim.advance(step_dt);
             if self.sim.load_count() != loads {
@@ -873,7 +917,14 @@ impl Runtime {
             .get_resource::<PrefabStore>()
             .map(|store| Arc::clone(&store.library))
             .unwrap_or_else(|| Arc::clone(&self.prefabs));
-        session::check_world(&engine, &self.registry, src, &tables, &prefabs)
+        session::check_world(
+            &engine,
+            &self.registry,
+            src,
+            &tables,
+            &prefabs,
+            &self.scenes,
+        )
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -1060,6 +1111,12 @@ impl Runtime {
     /// installed through [`Runtime::set_save_slots`]) is installed into the
     /// session before any script callback runs.
     ///
+    /// The session's scene library starts from the host's loaded scenes; when
+    /// `boot_scene_path` names a project-relative `.scene` file (passed
+    /// through the shared asset path rule), the entry under that path is
+    /// replaced by the live exported document this session starts from, so a
+    /// later `engine.scene.load` back to it returns the live scene.
+    ///
     /// Returns the session world's audited entity count and the
     /// ten-thousand-entity warning with the readings taken on entry when the
     /// session starts, or a refusal carrying English text when a session
@@ -1069,6 +1126,7 @@ impl Runtime {
         &mut self,
         preview: bool,
         view: &dyn View,
+        boot_scene_path: Option<&str>,
     ) -> Result<(PlayEnter, SessionReadings), PlayFailure> {
         if self.parked.is_some() {
             return Err(PlayFailure {
@@ -1102,7 +1160,7 @@ impl Runtime {
         // copied from the authoring world: only document nodes enter, and its
         // script top level runs on a world that was never edited in place.
         let session_lib = Arc::clone(&self.prefabs);
-        let (mut world, session_warnings) = match session::session_world(
+        let (mut world, document, session_warnings) = match session::session_world(
             &self.sim.engine.borrow(),
             &self.registry,
             self.clips.sprite_keys(),
@@ -1120,6 +1178,16 @@ impl Runtime {
             library: Arc::clone(&session_lib),
             paths: self.prefab_paths.clone(),
         });
+        // The scene library starts from the host's loaded scenes; the boot
+        // scene path is replaced by the live exported document instead of the
+        // disk file, so switching back returns this session's scene.
+        let mut scenes = self.scenes.clone();
+        if let Some(path) = boot_scene_path {
+            if valid_boot_scene_path(path) {
+                scenes = scenes.with_entry(path, Arc::new(document));
+            }
+        }
+        world.world_mut().insert_resource(scenes);
         // The audited count describes the world the session runs, the same
         // metric the entry digests use; an entity the authoring world
         // generated at runtime has no document row and is not in it.
@@ -1725,6 +1793,93 @@ impl Runtime {
         });
         self.tables.load(entries);
         self.tables.report()
+    }
+
+    /// Load every project scene at once: a JSON array of `{path, text}` rows
+    /// (the project-relative path and the raw `.scene` file text; other keys
+    /// are ignored). The library is rebuilt from exactly this list in stable
+    /// path order: a path the shared asset rule refuses, a duplicate path, a
+    /// document that does not parse or is not a scene, and a scene whose
+    /// expansion against the host's prefab library fails are refused in
+    /// isolation (the later duplicate never replaces the first), while every
+    /// other row enters. Returns `{"scenes":[{path,ok,nodes,error}],"errors":[…]}`.
+    /// A payload that is not a JSON array of rows carrying both string fields
+    /// is refused whole: one English error line back and the previous library
+    /// stays. A running session keeps its own [`SceneStore`] snapshot: the
+    /// next Play takes the new library. Never throws.
+    pub fn load_scenes(&mut self, entries_json: &str) -> String {
+        let mut rows: Vec<ScenesPayloadRow> = match serde_json::from_str(entries_json) {
+            Ok(rows) => rows,
+            Err(_) => return INVALID_LOAD_SCENES_REPORT.to_owned(),
+        };
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut kept: BTreeMap<String, Arc<SceneFile>> = BTreeMap::new();
+        let mut statuses: Vec<SceneReportRow> = Vec::with_capacity(rows.len());
+        let mut seen_paths: BTreeMap<String, ()> = BTreeMap::new();
+        for row in rows {
+            let mut status = SceneReportRow {
+                path: row.path.clone(),
+                ok: false,
+                nodes: 0,
+                error: None,
+            };
+            if let Err(reason) = colina_asset::validate_table_path(&row.path) {
+                status.error = Some(reason);
+                statuses.push(status);
+                continue;
+            }
+            if seen_paths.insert(row.path.clone(), ()).is_some() {
+                status.error = Some(format!(
+                    "duplicate scene path {:?}; keeping the first entry",
+                    row.path
+                ));
+                statuses.push(status);
+                continue;
+            }
+            let file = match SceneFile::from_json_str(&row.text) {
+                Ok(file) => file,
+                Err(error) => {
+                    status.error = Some(error.to_string());
+                    statuses.push(status);
+                    continue;
+                }
+            };
+            if file.kind != SceneKind::Scene {
+                status.error = Some(format!("scene path {:?} is not a scene file", row.path));
+                statuses.push(status);
+                continue;
+            }
+            match file.resolve(AssetGuid::nil(), &self.prefabs) {
+                Ok(resolved) => {
+                    status.ok = true;
+                    status.nodes = resolved.nodes.len() as u32;
+                    kept.insert(row.path, Arc::new(file));
+                }
+                Err(errors) => {
+                    status.error = Some(
+                        errors
+                            .into_iter()
+                            .next()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "scene expansion failed".to_owned()),
+                    );
+                }
+            }
+            statuses.push(status);
+        }
+        let errors: Vec<String> = statuses
+            .iter()
+            .filter(|status| !status.ok)
+            .filter_map(|status| status.error.clone())
+            .collect();
+        self.scenes = SceneStore::new(kept);
+        let report = ScenesReport {
+            scenes: statuses,
+            errors,
+        };
+        serde_json::to_string(&report).unwrap_or_else(|_| {
+            r#"{"scenes":[],"errors":["scene report failed to serialize"]}"#.to_owned()
+        })
     }
 
     /// Load every prefab of the project at once: a JSON array of
@@ -2450,7 +2605,7 @@ mod tests {
         let mut runtime = Runtime::new(Box::new(services), Box::new(SilentSink::new()));
         runtime.set_camera(640.0, 360.0, 1.0, 0.0, 1280.0, 720.0, 0, &mut view);
         runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map(|_| ())
             .unwrap_or_else(|failure| panic!("the boot session starts: {}", failure.error));
         runtime
@@ -2598,7 +2753,7 @@ function init() {
             .set_script(SLOT_LISTING_SCRIPT)
             .expect("the session script validates");
         runtime
-            .start_session(false, view)
+            .start_session(false, view, None)
             .map(|_| ())
             .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
         runtime.call_script("init");
@@ -2696,7 +2851,7 @@ function update(dt) {}
             .set_script(TABLE_ROW_SCRIPT)
             .expect("the sandbox reads the table snapshot");
         runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map(|_| ())
             .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
         let logs = runtime.drain_logs();
@@ -2728,7 +2883,7 @@ function update(dt) {}
             .set_script(TABLE_ROW_SCRIPT)
             .expect("the script validates");
         runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map(|_| ())
             .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
         assert_eq!(runtime.drain_logs(), vec!["rows 2".to_owned()]);
@@ -2763,7 +2918,7 @@ function update(dt) {}
             .end_session(&mut view)
             .unwrap_or_else(|failure| panic!("the session ends: {}", failure.error));
         runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map(|_| ())
             .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
         assert_eq!(runtime.drain_logs(), vec!["rows 2".to_owned()]);
@@ -2787,7 +2942,7 @@ function update(dt) {}
             .end_session(&mut view)
             .unwrap_or_else(|failure| panic!("the session ends: {}", failure.error));
         runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map(|_| ())
             .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
         assert_eq!(
@@ -3009,7 +3164,7 @@ function update(dt) {}
         }
 
         let (enter, _readings) = runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map_err(|failure| failure.error)
             .expect("session starts");
         assert!(enter.warnings.is_empty(), "{:?}", enter.warnings);
@@ -3064,7 +3219,7 @@ function update(dt) {}
             .map_err(|failure| failure.error)
             .expect("session ends");
         let (enter, _readings) = runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map_err(|failure| failure.error)
             .expect("the next session starts");
         assert!(enter.warnings.is_empty(), "{:?}", enter.warnings);
@@ -3100,7 +3255,7 @@ function update(dt) {}
         .expect("report is JSON");
         assert_eq!(report["ok"], serde_json::json!(true), "{report}");
         let (enter, _readings) = runtime
-            .start_session(false, &view)
+            .start_session(false, &view, None)
             .map_err(|failure| failure.error)
             .expect("session starts");
         assert!(
@@ -3119,6 +3274,281 @@ function update(dt) {}
             "the export warning reaches PlayEnter: {:?}",
             enter.warnings
         );
+    }
+
+    fn scene_payload(rows: &[(&str, &str)]) -> String {
+        serde_json::json!(rows
+            .iter()
+            .map(|(path, text)| serde_json::json!({ "path": path, "text": text }))
+            .collect::<Vec<_>>())
+        .to_string()
+    }
+
+    fn minimal_scene(name: &str) -> String {
+        serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "scene",
+            "next_local_id": 2,
+            "nodes": [{
+                "id": 1,
+                "parent": null,
+                "order": 0,
+                "name": name,
+                "components": {}
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn frame_resets_the_panel_layer_after_a_scripted_scene_switch() {
+        let mut view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let report: serde_json::Value = serde_json::from_str(&runtime.load_scenes(&scene_payload(
+            &[("scenes/b.scene", &minimal_scene("Beta"))],
+        )))
+        .expect("the load report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]));
+        let script = r#"
+const S = engine.state.declare({ switched: 0 });
+globalThis.S = S;
+if (S.switched === 0) engine.ui.panel(0, {});
+function update(dt) {
+    if (S.switched === 0) {
+        S.switched = 1;
+        engine.scene.load("scenes/b.scene");
+    }
+}
+"#;
+        runtime.set_script(script).expect("the script validates");
+        runtime
+            .start_session(false, &view, None)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut |_, _| None,
+                },
+            )
+            .expect("the first frame draws");
+        let first: serde_json::Value =
+            serde_json::from_str(&runtime.ui_report()).expect("the report is JSON");
+        assert_eq!(first["nodes"], serde_json::json!(1), "{first}");
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut |_, _| None,
+                },
+            )
+            .expect("the switch frame draws");
+        let second: serde_json::Value =
+            serde_json::from_str(&runtime.ui_report()).expect("the report is JSON");
+        assert_eq!(
+            second["nodes"],
+            serde_json::json!(0),
+            "the context swap reset the panel layer and the new top level built none: {second}"
+        );
+        assert_eq!(
+            runtime.drain_logs(),
+            vec!["scene loaded scenes/b.scene".to_owned()]
+        );
+    }
+
+    #[test]
+    fn start_session_registers_the_live_export_under_the_boot_scene_path() {
+        let mut view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let report = runtime.load_scenes(&scene_payload(&[
+            ("map1.scene", &minimal_scene("DiskMap1")),
+            ("other.scene", &minimal_scene("Other")),
+        ]));
+        assert!(report.contains(r#""ok":true"#), "{report}");
+        let script = r#"
+const S = engine.state.declare({ step: 0, count: 0 });
+globalThis.S = S;
+S.count = engine.count("all");
+engine.log("top " + S.count); // libm-exempt: a script call, not a math call
+function update(dt) {
+    S.step += 1;
+    if (S.step === 1) engine.scene.load("other.scene");
+    else if (S.step === 2) engine.scene.load("map1.scene");
+}
+"#;
+        runtime.set_script(script).expect("the script validates");
+        runtime
+            .start_session(false, &view, Some("map1.scene"))
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        let session_entities = runtime.sim().engine.borrow().entity_count();
+        for _ in 0..3 {
+            runtime
+                .frame(
+                    1.0 / 60.0,
+                    &mut view,
+                    FrameHooks {
+                        follow_script_camera: false,
+                        overlay: &mut |_, _| None,
+                    },
+                )
+                .expect("the frame draws");
+        }
+        assert_eq!(runtime.sim().script_error_count(), 0);
+        let logs = runtime.drain_logs();
+        let tops: Vec<&str> = logs
+            .iter()
+            .filter(|line| line.starts_with("top "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(tops.len(), 3, "{logs:?}");
+        assert_ne!(tops[1], tops[0], "the other scene is a different world");
+        assert_eq!(
+            tops[2], tops[0],
+            "switching back to map1.scene returns the live export, not the disk file"
+        );
+        assert_eq!(
+            runtime.sim().engine.borrow().entity_count(),
+            session_entities,
+            "the boot scene path round-trips to the session's live document"
+        );
+        assert!(
+            logs.contains(&"scene loaded map1.scene".to_owned()),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn load_scenes_rebuilds_the_library_and_reports_bad_rows() {
+        let view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let report: serde_json::Value = serde_json::from_str(&runtime.load_scenes(&scene_payload(
+            &[("scenes/b.scene", &minimal_scene("Beta"))],
+        )))
+        .expect("the load report is JSON");
+        assert_eq!(report["scenes"][0]["ok"], serde_json::json!(true));
+        assert_eq!(report["scenes"][0]["nodes"], serde_json::json!(1));
+        assert_eq!(report["errors"], serde_json::json!([]));
+        assert!(runtime.scenes.get("scenes/b.scene").is_some());
+
+        runtime
+            .set_script("function update(dt) {}")
+            .expect("script validates");
+        runtime
+            .start_session(false, &view, None)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        for bad in [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            r#"{"path":"scenes/b.scene","text":"x"}"#.to_owned(),
+            r#"[{"path":"scenes/b.scene"}]"#.to_owned(),
+            r#"[{"path":7,"text":"x"}]"#.to_owned(),
+            r#"[{"path":"scenes/b.scene","text":7}]"#.to_owned(),
+            r#"[42]"#.to_owned(),
+        ] {
+            assert_eq!(
+                runtime.load_scenes(&bad),
+                r#"{"scenes":[],"errors":["load_scenes: invalid entries payload"]}"#,
+                "{bad}"
+            );
+            assert!(
+                runtime.scenes.get("scenes/b.scene").is_some(),
+                "the old library stays after {bad}"
+            );
+        }
+
+        let prefab_text = prefab_text("Turret", 0.0);
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.load_scenes(&scene_payload(&[
+                ("scenes/good.scene", &minimal_scene("Good")),
+                ("scenes/dup.scene", &minimal_scene("First")),
+                ("scenes/dup.scene", &minimal_scene("Second")),
+                ("scenes/notscene.scene", &prefab_text),
+                ("../escape.scene", &minimal_scene("Escape")),
+            ])))
+            .expect("the load report is JSON");
+        let rows = report["scenes"].as_array().expect("scene rows");
+        assert_eq!(rows.len(), 5, "{report}");
+        let paths: Vec<&str> = rows
+            .iter()
+            .map(|row| row["path"].as_str().expect("path"))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "../escape.scene",
+                "scenes/dup.scene",
+                "scenes/dup.scene",
+                "scenes/good.scene",
+                "scenes/notscene.scene",
+            ],
+            "the report lists every row in path order"
+        );
+        assert_eq!(rows[0]["ok"], serde_json::json!(false));
+        assert_eq!(rows[1]["ok"], serde_json::json!(true));
+        assert_eq!(rows[2]["ok"], serde_json::json!(false));
+        assert!(
+            rows[2]["error"]
+                .as_str()
+                .expect("duplicate error")
+                .contains("duplicate scene path"),
+            "{report}"
+        );
+        assert_eq!(rows[3]["ok"], serde_json::json!(true));
+        assert_eq!(rows[4]["ok"], serde_json::json!(false));
+        assert!(
+            rows[4]["error"]
+                .as_str()
+                .expect("kind error")
+                .contains("is not a scene file"),
+            "{report}"
+        );
+        let errors = report["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 3, "{report}");
+        assert!(runtime.scenes.get("scenes/dup.scene").is_some());
+        assert_eq!(
+            runtime
+                .scenes
+                .get("scenes/dup.scene")
+                .and_then(|file| file.nodes.first().map(|node| node.name.clone())),
+            Some("First".to_owned()),
+            "the first duplicate participates"
+        );
+        assert!(runtime.scenes.get("scenes/good.scene").is_some());
+        assert!(runtime.scenes.get("scenes/notscene.scene").is_none());
+        assert!(runtime.scenes.get("../escape.scene").is_none());
+        assert!(
+            runtime.scenes.get("scenes/b.scene").is_none(),
+            "the library is rebuilt from exactly this list"
+        );
+        {
+            let engine = runtime.sim().engine.borrow();
+            let live = engine
+                .world()
+                .get_resource::<SceneStore>()
+                .expect("the session keeps its scene store");
+            assert!(
+                live.get("scenes/b.scene").is_some(),
+                "load_scenes never touches the running session's store"
+            );
+            assert!(live.get("scenes/good.scene").is_none());
+        }
     }
 
     #[test]

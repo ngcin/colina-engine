@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use colina_engine::{
     empty_table_digest, script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget,
-    ClipTable, EngineWorld, PrefabStore, Refresh, ScriptApi, SpriteCols, SpriteKeyTable,
-    StateDigest, StateHashError, TableStore, TextureSlots, UiCommand, UiEdit, UiHover, UiOp,
-    UiPointerKind, UiScroll, DEFAULT_SEED,
+    ClipTable, EngineWorld, PrefabLibrary, PrefabStore, Refresh, SceneStore, ScriptApi,
+    ScriptState, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TableStore, TextureSlots,
+    UiCommand, UiEdit, UiHover, UiOp, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -416,8 +416,15 @@ impl AppSim {
         src: &str,
         prefs: Rc<RefCell<PrefsState>>,
         prefs_outbox: Rc<RefCell<Vec<PrefWrite>>>,
+        save: Rc<RefCell<SaveState>>,
     ) -> Self {
-        let mut sim = Self::with_channel(Rc::new(RefCell::new(engine)), src, prefs, prefs_outbox);
+        let mut sim = Self::with_channel(
+            Rc::new(RefCell::new(engine)),
+            src,
+            prefs,
+            prefs_outbox,
+            save,
+        );
         let _ = sim.take_script_metrics();
         sim
     }
@@ -475,24 +482,26 @@ impl AppSim {
             ..PrefsState::default()
         }));
         let prefs_outbox = Rc::new(RefCell::new(Vec::new()));
-        Self::with_channel(engine, src, prefs, prefs_outbox)
+        let save = Rc::new(RefCell::new(SaveState::default()));
+        Self::with_channel(engine, src, prefs, prefs_outbox, save)
     }
 
-    /// The context construction around an existing prefs channel: every new
-    /// script session builds one, and a loaded world keeps the old one (its
-    /// table, pending rows and outbox are host state, not world state).
+    /// The context construction around existing host channels: every new
+    /// script session builds them, and a swapped world keeps the old ones
+    /// (prefs, outbox and save state are host state, not world state).
     fn with_channel(
         engine: Rc<RefCell<EngineWorld>>,
         src: &str,
         prefs: Rc<RefCell<PrefsState>>,
         prefs_outbox: Rc<RefCell<Vec<PrefWrite>>>,
+        save: Rc<RefCell<SaveState>>,
     ) -> Self {
         let counters = Rc::new(ScriptCounters::default());
-        let save = Rc::new(RefCell::new(SaveState {
-            script_src: Some(Arc::from(src)),
-            ui_preview: prefs.borrow().ui_preview,
-            ..SaveState::default()
-        }));
+        {
+            let mut state = save.borrow_mut();
+            state.script_src = Some(Arc::from(src));
+            state.ui_preview = prefs.borrow().ui_preview;
+        }
         let mut sim = Self {
             engine,
             vm: None,
@@ -803,18 +812,15 @@ impl AppSim {
     }
 
     /// Apply a delivered save at the tick boundary, before the engine steps.
-    /// The order copies `enter_play`: the sprite key table goes into the
-    /// loaded world before the script runs (its top level may spawn sprites),
-    /// the host's texture and clip tables are re-installed after the resume.
     /// Any failure before the swap is red text and drops the pending world.
     fn apply_pending_load(&mut self) {
         let Some((_slot, bytes)) = self.save.borrow_mut().pending_deliver.take() else {
             return;
         };
-        let Some(src) = self.save.borrow().script_src.clone() else {
+        if self.save.borrow().script_src.is_none() {
             self.log_save("save load failed: no script source");
             return;
-        };
+        }
         let container = match unpack_save(&bytes) {
             Ok(container) => container,
             Err(err) => {
@@ -829,7 +835,68 @@ impl AppSim {
                 return;
             }
         };
-        let (keys, textures, clips, sets, tables, prefabs) = {
+        self.swap_world(loaded, "save loaded");
+    }
+
+    /// Apply a queued scene switch at the tick boundary, before the engine
+    /// steps. The target document is resolved in a fresh world built at the
+    /// old seed and layer mask with the session's prefab library and the old
+    /// declared script state; any failure is one log line and the old scene
+    /// keeps running.
+    fn apply_pending_scene(&mut self, path: &str) {
+        let file = {
+            let old = self.engine.borrow();
+            old.world()
+                .get_resource::<SceneStore>()
+                .and_then(|store| store.get(path))
+        };
+        let Some(file) = file else {
+            self.engine
+                .borrow_mut()
+                .api_log(&format!("scene load failed: {path}: scene is not loaded"));
+            return;
+        };
+        let (seed, mask, library, state) = {
+            let old = self.engine.borrow();
+            let world = old.world();
+            let library = world
+                .get_resource::<PrefabStore>()
+                .map(|store| Arc::clone(&store.library))
+                .unwrap_or_else(|| Arc::new(PrefabLibrary::new()));
+            let state = world
+                .get_resource::<ScriptState>()
+                .cloned()
+                .unwrap_or_default();
+            (old.seed(), old.layer_mask(), library, state)
+        };
+        let (mut loaded, report) =
+            match EngineWorld::from_scene_document((*file).clone(), seed, mask, &library) {
+                Ok(assembled) => assembled,
+                Err(error) => {
+                    self.engine
+                        .borrow_mut()
+                        .api_log(&format!("scene load failed: {path}: {error}"));
+                    return;
+                }
+            };
+        loaded.world_mut().insert_resource(state);
+        self.swap_world(loaded, &format!("scene loaded {path}"));
+        for warning in &report.warnings {
+            self.engine.borrow_mut().push_script_warning(warning);
+        }
+    }
+
+    /// Swap in a world assembled before the tick (a loaded save or a scene
+    /// switch): carry the session resources, move the replaced context's
+    /// untaken log lines ahead of the new top level, resume the script source
+    /// in a fresh context with the same host channels and re-install the
+    /// world's display tables. `line` is the swap's own log line.
+    fn swap_world(&mut self, loaded: EngineWorld, line: &str) {
+        let Some(src) = self.save.borrow().script_src.clone() else {
+            self.log_save("world swap failed: no script source");
+            return;
+        };
+        let (keys, textures, clips, sets, tables, prefabs, scenes) = {
             let old = self.engine.borrow();
             let world = old.world();
             (
@@ -839,33 +906,49 @@ impl AppSim {
                 world.get_resource::<AnimSetTable>().cloned(),
                 world.get_resource::<TableStore>().cloned(),
                 world.get_resource::<PrefabStore>().cloned(),
+                world.get_resource::<SceneStore>().cloned(),
             )
         };
+        let pending_logs = self.engine.borrow_mut().drain_script_log();
+        let pending_warnings = self.engine.borrow_mut().drain_script_warnings();
         let mut loaded = loaded;
         // The loaded world reads the table snapshot this session ran with,
-        // and its missing-table log set keeps one red line per path across
-        // the swap; both are installed before the loaded top level runs.
+        // resolves prefabs and scenes from the same snapshots, and keeps one
+        // red line per missing table path across the swap; all are installed
+        // before the loaded top level runs.
         if let Some(tables) = tables {
             loaded.world_mut().insert_resource(tables);
         }
-        // The loaded world keeps the session's prefab snapshot so
-        // `engine.prefab.spawn` still resolves the project's prefab paths.
         if let Some(prefabs) = prefabs {
             loaded.world_mut().insert_resource(prefabs);
+        }
+        if let Some(scenes) = scenes {
+            loaded.world_mut().insert_resource(scenes);
         }
         loaded.copy_table_miss_log_from(&self.engine.borrow());
         if let Some(keys) = keys {
             loaded.world_mut().insert_resource(keys);
         }
-        // A world swap keeps the prefs channel: the loaded script's first
-        // top level runs before the host could re-push its table, so the
-        // confirmed rows, the pending writes and the untouched outbox all
-        // travel into the new context.
+        // The replaced context's untaken lines go ahead of the new top level;
+        // they already printed when written, so they only re-enter the queue.
+        for line in &pending_logs {
+            loaded.push_script_log(line);
+        }
+        for line in &pending_warnings {
+            loaded.push_script_warning(line);
+        }
+        // A world swap keeps the prefs and save channels: the new script's
+        // first top level runs before the host could re-push anything, so the
+        // confirmed rows, pending writes, outbox, slot table and untaken save
+        // requests all travel into the new context.
+        let save = Rc::clone(&self.save);
+        save.borrow_mut().last_store_tick = None;
         let mut resumed = AppSim::resume_with_channel(
             loaded,
             &src,
             Rc::clone(&self.prefs),
             Rc::clone(&self.prefs_outbox),
+            save,
         );
         {
             let mut engine = resumed.engine.borrow_mut();
@@ -884,13 +967,14 @@ impl AppSim {
         // loaded tick exactly, like the host's texture-slot reinstall.
         resumed.sync_after_edit();
         resumed.loads = self.loads + 1;
-        resumed.engine.borrow_mut().api_log("save loaded");
+        resumed.engine.borrow_mut().api_log(line);
         *self = resumed;
     }
 
     /// Successful tick-boundary world swaps so far: one per delivered save
-    /// that was applied. A refused delivery never counts, and the counter is
-    /// host-facing state only (it enters no world, hash or save).
+    /// that was applied or queued scene switch that completed. A refused
+    /// delivery or failed switch never counts, and the counter is host-facing
+    /// state only (it enters no world, hash or save).
     pub fn load_count(&self) -> u64 {
         self.loads
     }
@@ -1116,9 +1200,14 @@ impl AppSim {
 
     /// One deterministic engine tick + one script `update(dt)` callback.
     pub fn tick(&mut self, dt: f32) {
-        // A generated save delivered by the host swaps the whole world here,
-        // before the step: the tick that follows runs on the loaded state.
+        // A queued scene switch or a save delivered by the host swaps the
+        // whole world here, before the step: the tick that follows runs on the
+        // new world. Both queued in one tick apply load first, scene second.
+        let scene = self.engine.borrow_mut().take_pending_scene();
         self.apply_pending_load();
+        if let Some(path) = scene {
+            self.apply_pending_scene(&path);
+        }
         // A real tick opens a fresh interpolation window; an edit that lands
         // inside the tick's script callback sets the flag again below.
         self.draw_current = false;

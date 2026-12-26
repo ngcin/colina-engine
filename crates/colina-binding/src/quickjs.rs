@@ -1159,6 +1159,20 @@ const PREFAB_SHIM: &str = r#"{
 }
 "#;
 
+/// `engine.scene.load(path)`: the public wrapper over the one scene-switch
+/// native. The shim checks the path type as an English throw; a path the
+/// session does not hold answers `false` from the engine with one log line.
+const SCENE_SHIM: &str = r#"{
+    const scene = engine.scene;
+    const loadNative = scene._load;
+    delete scene._load;
+    scene.load = (path) => {
+        if (typeof path !== "string") throw new Error("engine.scene.load: path must be a string");
+        return loadNative(path);
+    };
+}
+"#;
+
 /// Interpreter steps between two interrupt polls. QuickJS polls its handler
 /// once per this many steps (loop back-edges, function entries, array builtins,
 /// regexp backtracks), and each poll charges the same number to the budget.
@@ -3169,6 +3183,20 @@ impl QuickJsVm {
             }
             table.set("prefab", prefab)?;
 
+            // `engine.scene.load(path)`: one switch-request native; the shim
+            // owns the public table and the path type check.
+            let scene = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move |path: String| -> bool {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    api.borrow_mut().api_scene_load(&path)
+                })?;
+                scene.set("_load", f)?;
+            }
+            table.set("scene", scene)?;
+
             ctx.globals().set("engine", table.clone())?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
@@ -3188,6 +3216,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(SWARM_SHIM)?;
             ctx.eval::<(), _>(DATA_SHIM)?;
             ctx.eval::<(), _>(PREFAB_SHIM)?;
+            ctx.eval::<(), _>(SCENE_SHIM)?;
             // Every shim has built its table: an unbound string member names
             // itself in a TypeError at the call site, while existing members
             // and symbol lookups pass through to the table unchanged.

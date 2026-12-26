@@ -55,9 +55,9 @@ pub use project::{
     PROJECT_FILE, PROJECT_FORMAT, PROJECT_VERSION,
 };
 pub use table::{
-    parse_table, write_table, TableEntry, TableError, TableLibrary, TableStatus, MAX_TABLE_COLUMNS,
-    MAX_TABLE_NAME_BYTES, MAX_TABLE_PATH, MAX_TABLE_ROWS, MAX_TABLE_STRING_BYTES,
-    MAX_TABLE_TEXT_BYTES, TABLE_FORMAT, TABLE_VERSION,
+    parse_table, validate_table_path, write_table, TableEntry, TableError, TableLibrary,
+    TableStatus, MAX_TABLE_COLUMNS, MAX_TABLE_NAME_BYTES, MAX_TABLE_PATH, MAX_TABLE_ROWS,
+    MAX_TABLE_STRING_BYTES, MAX_TABLE_TEXT_BYTES, TABLE_FORMAT, TABLE_VERSION,
 };
 pub use texture::{
     atlas_regions, import_png, ImportError, TextureImage, MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS,

@@ -36,12 +36,19 @@ export interface ManifestPackRow {
   file: string;
 }
 
-/** A clip, animation set or data table: the inline text of the small file,
- *  keyed by the project-relative path the script uses. */
+/** A clip, animation set, data table or prefab: the inline text of the small
+ *  file, keyed by the project-relative path the script uses. */
 export interface ManifestTextRow {
   key: string;
   guid: string;
   text: string;
+}
+
+/** A project scene: the project-relative key a script loads and the file the
+ *  manifest names. */
+export interface ManifestSceneRow {
+  key: string;
+  file: string;
 }
 
 /** `build.cln`, the one contract between the build tool and the runtime. */
@@ -62,7 +69,9 @@ export interface BuildManifest {
   packs: ManifestPackRow[];
   clips: ManifestTextRow[];
   tables: ManifestTextRow[];
+  prefabs: ManifestTextRow[];
   sets: ManifestTextRow[];
+  scenes: ManifestSceneRow[];
   audio: ManifestAudioRow[];
 }
 
