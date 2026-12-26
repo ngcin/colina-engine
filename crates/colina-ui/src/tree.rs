@@ -348,6 +348,9 @@ impl UiTree {
         if let NodeContent::Label(slot) = &mut self.nodes[index].content {
             *slot = spans;
         }
+        if let Err(error) = self.taffy.mark_dirty(self.nodes[index].taffy) {
+            return self.reject(format!("text node {}: {error}", id.0));
+        }
         self.dirty = true;
         Ok(())
     }
@@ -1847,8 +1850,10 @@ fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::{intersect, UiNode, UiTree};
-    use crate::style::UiNodeAdd;
-    use crate::text::{UiContent, UiText, UiTextOut, UiTextSize, UiTextSpec};
+    use crate::style::{
+        UiAlign, UiDirection, UiInset, UiJustify, UiNodeAdd, UiPosition, UiStylePatch, UiVal,
+    };
+    use crate::text::{UiContent, UiSpan, UiText, UiTextOut, UiTextSize, UiTextSpec};
 
     #[test]
     fn an_inverted_intersection_collapses_to_zero_area() {
@@ -1934,5 +1939,129 @@ mod tests {
         tree.layout(&mut text);
         assert_eq!(tree.rect(id), Some([0.0, 0.0, 100.0, 10.0]));
         assert_eq!(tree.counts().labels, 1);
+    }
+
+    #[test]
+    fn set_text_remeasures_and_grows_the_parent_row() {
+        struct CharText;
+
+        impl UiText for CharText {
+            fn measure(
+                &mut self,
+                text: &UiTextSpec<'_>,
+                _max_width: Option<f32>,
+            ) -> Result<UiTextSize, String> {
+                let chars: usize = text
+                    .spans
+                    .iter()
+                    .map(|span| match span {
+                        UiSpan::Text { text, .. } => text.chars().count(),
+                        UiSpan::Icon { .. } => 0,
+                    })
+                    .sum();
+                Ok(UiTextSize {
+                    width: chars as f32 * 10.0,
+                    height: 20.0,
+                })
+            }
+
+            fn paint(
+                &mut self,
+                _text: &UiTextSpec<'_>,
+                _max_width: Option<f32>,
+                _origin: (f32, f32),
+                _scale: f32,
+                _out: UiTextOut<'_>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let mut tree = UiTree::new();
+        tree.set_viewport(200.0, 100.0);
+
+        let outer = UiNode(1);
+        tree.add(
+            outer,
+            UiNode(0),
+            UiNodeAdd {
+                style: UiStylePatch {
+                    position: Some(UiPosition::Absolute),
+                    inset: Some(UiInset([
+                        UiVal::Px(0.0),
+                        UiVal::Px(0.0),
+                        UiVal::Auto,
+                        UiVal::Px(0.0),
+                    ])),
+                    height: Some(UiVal::Px(48.0)),
+                    direction: Some(UiDirection::Row),
+                    justify: Some(UiJustify::Center),
+                    align: Some(UiAlign::Center),
+                    ..UiStylePatch::default()
+                },
+                ..UiNodeAdd::default()
+            },
+        )
+        .expect("outer row added");
+
+        let row = UiNode(2);
+        tree.add(
+            row,
+            outer,
+            UiNodeAdd {
+                style: UiStylePatch {
+                    direction: Some(UiDirection::Row),
+                    gap: Some(8.0),
+                    align: Some(UiAlign::Center),
+                    ..UiStylePatch::default()
+                },
+                ..UiNodeAdd::default()
+            },
+        )
+        .expect("inner row added");
+
+        let gold = UiNode(3);
+        tree.add(
+            gold,
+            row,
+            UiNodeAdd {
+                text: Some(UiContent::Plain("Gold".to_owned())),
+                ..UiNodeAdd::default()
+            },
+        )
+        .expect("gold label added");
+
+        let number = UiNode(4);
+        tree.add(
+            number,
+            row,
+            UiNodeAdd {
+                text: Some(UiContent::Plain("220".to_owned())),
+                ..UiNodeAdd::default()
+            },
+        )
+        .expect("number label added");
+
+        let mut text = CharText;
+        tree.layout(&mut text);
+        let before_row = tree.rect(row).expect("inner row laid out");
+        let before_number = tree.rect(number).expect("number label laid out");
+        assert_eq!(before_number[2], 30.0, "220 measures three chars wide");
+        assert_eq!(before_row[2], 40.0 + 8.0 + 30.0, "gold plus gap plus 220");
+
+        tree.set_text(number, UiContent::Plain("1,190".to_owned()))
+            .expect("text replaced");
+        tree.layout(&mut text);
+        let after_row = tree.rect(row).expect("inner row laid out again");
+        let after_number = tree.rect(number).expect("number label laid out again");
+        assert_eq!(
+            after_number[2], 50.0,
+            "the label remeasures at its new text width"
+        );
+        assert_eq!(
+            after_row[2] - before_row[2],
+            20.0,
+            "the parent row grows with the label"
+        );
     }
 }
