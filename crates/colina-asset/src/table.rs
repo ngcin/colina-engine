@@ -724,7 +724,10 @@ impl TableLibrary {
     }
 }
 
-fn validate_table_path(path: &str) -> Result<(), String> {
+/// Whether `path` is a safe project-relative asset path: 1..=1024 bytes,
+/// forward slashes only, no `..` segment and not absolute. The table library,
+/// the scene library and a build manifest's scene keys share this rule.
+pub fn validate_table_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.len() > MAX_TABLE_PATH {
         return Err(format!(
             "path must be 1..={MAX_TABLE_PATH} bytes, got {}",

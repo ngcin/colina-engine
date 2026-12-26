@@ -46,7 +46,7 @@ impl ScriptLog {
     /// Longest line kept, in bytes; the rest of a longer one is cut.
     pub const MAX_LINE_BYTES: usize = 4096;
 
-    fn push(&mut self, line: &str) {
+    pub(crate) fn push(&mut self, line: &str) {
         let (kept, cut) = if line.len() > Self::MAX_LINE_BYTES {
             // never cuts inside a UTF-8 sequence: the boundary only moves back
             let mut end = Self::MAX_LINE_BYTES;
@@ -103,7 +103,7 @@ impl ScriptWarnings {
     /// Longest line kept, in bytes; the rest of a longer one is cut.
     pub const MAX_LINE_BYTES: usize = 4096;
 
-    fn push(&mut self, line: &str) {
+    pub(crate) fn push(&mut self, line: &str) {
         let (kept, cut) = if line.len() > Self::MAX_LINE_BYTES {
             // never cuts inside a UTF-8 sequence: the boundary only moves back
             let mut end = Self::MAX_LINE_BYTES;
@@ -396,6 +396,12 @@ pub trait ScriptApi {
     /// `(x, y)`. Refusals answer `0` and log one `engine.prefab.spawn:` line;
     /// the second tuple element is the number of entities spawned.
     fn api_prefab_spawn(&mut self, path: &str, x: f32, y: f32) -> (i64, u32);
+    /// `engine.scene.load(path) -> bool`: request a switch to the scene the
+    /// world's `SceneStore` holds under `path` at the next tick head. A miss
+    /// answers `false` with one `engine.scene.load:` line; a second request
+    /// while one waits is refused the same way; a queued request answers
+    /// `true`.
+    fn api_scene_load(&mut self, path: &str) -> bool;
     /// `engine.spawn_sprite(path, region, x, y) -> id`: generate one static
     /// sprite from a project-relative texture path and a region name. A
     /// refused path, region or position answers `0` and logs one
@@ -750,6 +756,26 @@ impl ScriptApi for EngineWorld {
                 (0, 0)
             }
         }
+    }
+
+    fn api_scene_load(&mut self, path: &str) -> bool {
+        let known = self
+            .world()
+            .get_resource::<crate::scene::SceneStore>()
+            .is_some_and(|store| store.get(path).is_some());
+        if !known {
+            self.api_log(&format!(
+                "engine.scene.load: scene {} is not loaded",
+                echoed_path(path)
+            ));
+            return false;
+        }
+        if self.pending_scene.is_some() {
+            self.api_log("engine.scene.load: a scene switch is already pending");
+            return false;
+        }
+        self.pending_scene = Some(path.to_owned());
+        true
     }
 
     fn api_spawn_sprite(&mut self, path: &str, region: &str, x: f32, y: f32) -> i64 {

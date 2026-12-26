@@ -189,6 +189,10 @@ pub struct EngineWorld {
     /// Table paths whose missing-table log line was already written in this
     /// session. Ordinary bookkeeping, not ECS state: never hashed or saved.
     pub(crate) table_miss_logged: BTreeSet<String>,
+    /// Project-relative path of the scene a script asked to switch to at the
+    /// next tick head. Ordinary bookkeeping like `table_miss_logged`: never
+    /// hashed or saved.
+    pub(crate) pending_scene: Option<String>,
 }
 
 impl Default for EngineWorld {
@@ -273,6 +277,7 @@ impl EngineWorld {
             scene_asset: AssetGuid::nil(),
             deleted: BTreeMap::new(),
             table_miss_logged: BTreeSet::new(),
+            pending_scene: None,
         }
     }
 
@@ -1157,6 +1162,27 @@ impl EngineWorld {
     /// loaded world keeps answering one red line per missing path.
     pub fn copy_table_miss_log_from(&mut self, other: &EngineWorld) {
         self.table_miss_logged = other.table_miss_logged.clone();
+    }
+
+    /// Take the scene switch a script requested since the last tick head.
+    pub fn take_pending_scene(&mut self) -> Option<String> {
+        self.pending_scene.take()
+    }
+
+    /// Enqueue one `engine.log` line without printing it: a world swap moves
+    /// the replaced context's untaken lines into the new world this way.
+    pub fn push_script_log(&mut self, line: &str) {
+        if let Some(mut log) = self.world_mut().get_resource_mut::<ScriptLog>() {
+            log.push(line);
+        }
+    }
+
+    /// Enqueue one `engine.warn` line without printing it: the world-swap
+    /// counterpart of [`Self::push_script_log`].
+    pub fn push_script_warning(&mut self, line: &str) {
+        if let Some(mut warnings) = self.world_mut().get_resource_mut::<ScriptWarnings>() {
+            warnings.push(line);
+        }
     }
 
     /// Take the host events `engine.emit` queued since the last drain, oldest

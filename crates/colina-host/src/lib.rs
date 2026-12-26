@@ -23,7 +23,7 @@ mod ui_state;
 #[cfg(not(target_arch = "wasm32"))]
 pub use package::{
     is_safe_file_ref, parse_manifest, validate_manifest, BuildManifest, FileRef, GuidFileRow,
-    IndexRow, ManifestCheck, ManifestKind, PackRow, ProjectRef, TextRow,
+    IndexRow, ManifestCheck, ManifestKind, PackRow, ProjectRef, SceneRow, TextRow,
 };
 pub use play_shift::shift_for_uploads;
 pub use runtime::{FrameHooks, PrefWriteIn, Runtime, Services, SessionReadings, View};

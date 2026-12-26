@@ -11,7 +11,7 @@
 
 use colina_binding::AppSim;
 use colina_engine::{
-    ComponentRegistry, EngineWorld, PrefabLibrary, PrefabStore, SceneFile, ScriptState,
+    ComponentRegistry, EngineWorld, PrefabLibrary, PrefabStore, SceneFile, SceneStore, ScriptState,
     SpriteKeyTable, TableStore, BOOT_SCENE,
 };
 
@@ -88,14 +88,15 @@ pub fn check(engine: EngineWorld, src: &str) -> ScriptCheck {
 /// Validate `src` against the document `world` exports. The authoring world is
 /// only read (an export walks the ECS and the source document); the sandbox
 /// world is assembled from that export with `prefabs`, receives the host table
-/// snapshot and the authoring world's [`PrefabStore`] before the script top
-/// level runs, and is dropped before this returns.
+/// snapshot, the authoring world's [`PrefabStore`] and the host scene library
+/// before the script top level runs, and is dropped before this returns.
 pub fn check_world(
     world: &EngineWorld,
     registry: &ComponentRegistry,
     src: &str,
     tables: &TableStore,
     prefabs: &PrefabLibrary,
+    scenes: &SceneStore,
 ) -> ScriptCheck {
     let document = match world.export_scene_file(registry) {
         Ok(document) => document,
@@ -107,6 +108,7 @@ pub fn check_world(
     match EngineWorld::from_scene_document(document, world.seed(), world.layer_mask(), prefabs) {
         Ok((mut sandbox, _report)) => {
             sandbox.world_mut().insert_resource(tables.clone());
+            sandbox.world_mut().insert_resource(scenes.clone());
             if let Some(store) = author_store {
                 sandbox.world_mut().insert_resource(store);
             }
@@ -132,7 +134,9 @@ pub fn adopt(check: ScriptCheck, held: &ScriptCheck) -> (ScriptCheck, Option<Str
 /// `prefabs`, and install the sprite key table before any script runs (the
 /// session script's top level may spawn sprites). Only document nodes enter
 /// the session: entities the authoring world generated at runtime have no row
-/// to export.
+/// to export. The exported document is returned too: the caller registers it
+/// in the session's [`SceneStore`] under the boot scene path without
+/// serializing it again.
 ///
 /// The export computes its prefab-instance differences against the authoring
 /// world's [`PrefabStore`] library while the new world resolves against
@@ -147,16 +151,20 @@ pub fn session_world(
     registry: &ComponentRegistry,
     sprite_keys: SpriteKeyTable,
     prefabs: &PrefabLibrary,
-) -> Result<(EngineWorld, Vec<String>), String> {
+) -> Result<(EngineWorld, SceneFile, Vec<String>), String> {
     let (document, mut warnings) = author
         .export_scene_file_with_warnings(registry)
         .map_err(|error| format!("the authoring world does not export: {error}"))?;
-    let (mut world, report) =
-        EngineWorld::from_scene_document(document, author.seed(), author.layer_mask(), prefabs)
-            .map_err(|error| format!("the session world does not assemble: {error}"))?;
+    let (mut world, report) = EngineWorld::from_scene_document(
+        document.clone(),
+        author.seed(),
+        author.layer_mask(),
+        prefabs,
+    )
+    .map_err(|error| format!("the session world does not assemble: {error}"))?;
     warnings.extend(report.warnings);
     world.world_mut().insert_resource(sprite_keys);
-    Ok((world, warnings))
+    Ok((world, document, warnings))
 }
 
 #[cfg(test)]
@@ -291,6 +299,7 @@ mod tests {
             src,
             &TableStore::default(),
             &PrefabLibrary::new(),
+            &SceneStore::default(),
         );
         assert!(check.available, "the sandbox VM comes up");
         assert_eq!(check.error, None, "{:?}", check.error);
@@ -322,6 +331,7 @@ mod tests {
             r#"throw new Error("sandbox boom");"#,
             &TableStore::default(),
             &PrefabLibrary::new(),
+            &SceneStore::default(),
         );
         assert!(check.available);
         let error = check.error.expect("the throw is kept as red text");
@@ -340,6 +350,7 @@ mod tests {
             "while (true) {}",
             &TableStore::default(),
             &PrefabLibrary::new(),
+            &SceneStore::default(),
         );
         assert!(check.available, "the runtime came up; the script ran away");
         assert!(check.error.is_some(), "the cut is reported");
@@ -359,6 +370,7 @@ mod tests {
             r##"engine.ui.panel(0, { bgg: "#FFFFFF" });"##,
             &TableStore::default(),
             &PrefabLibrary::new(),
+            &SceneStore::default(),
         );
         assert_eq!(check.error, None, "{:?}", check.error);
         assert!(
@@ -377,6 +389,7 @@ mod tests {
             "var ok = 1;",
             &TableStore::default(),
             &PrefabLibrary::new(),
+            &SceneStore::default(),
         );
         assert!(check.available);
         assert_eq!(check.error, None);
@@ -408,6 +421,7 @@ mod tests {
             src,
             &tables,
             &PrefabLibrary::new(),
+            &SceneStore::default(),
         );
         assert!(check.available);
         assert_eq!(check.error, None, "{:?}", check.error);
@@ -424,6 +438,7 @@ mod tests {
             missing,
             &TableStore::default(),
             &PrefabLibrary::new(),
+            &SceneStore::default(),
         );
         assert!(check.available);
         assert_eq!(check.error, None, "{:?}", check.error);
@@ -450,7 +465,7 @@ mod tests {
             .world_mut()
             .insert_resource(prefab_store(Arc::clone(&old_lib), &[]));
 
-        let (session, warnings) =
+        let (session, _document, warnings) =
             session_world(&author, &registry, SpriteKeyTable::new(), &new_lib)
                 .expect("session assembles");
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -506,7 +521,7 @@ mod tests {
             .world_mut()
             .insert_resource(prefab_store(Arc::new(PrefabLibrary::new()), &[]));
 
-        let (session, warnings) = session_world(
+        let (session, _document, warnings) = session_world(
             &author,
             &registry,
             SpriteKeyTable::new(),
@@ -554,7 +569,14 @@ mod tests {
             const id = engine.prefab.spawn("prefabs/turret.prefab", 30, 40);
             engine.state.declare({ spawned: id !== 0 });
         "#;
-        let check = check_world(&author, &registry, src, &TableStore::default(), &library);
+        let check = check_world(
+            &author,
+            &registry,
+            src,
+            &TableStore::default(),
+            &library,
+            &SceneStore::default(),
+        );
         assert!(check.available, "the sandbox VM comes up");
         assert_eq!(check.error, None, "{:?}", check.error);
         let state = check.state.expect("the top level declared state");
@@ -600,7 +622,7 @@ mod tests {
         let (author, _report) =
             EngineWorld::from_scene_document(boot_document(), 4242, 0x5, &PrefabLibrary::new())
                 .expect("assembles");
-        let (session, warnings) = session_world(
+        let (session, _document, warnings) = session_world(
             &author,
             &ComponentRegistry::with_builtins(),
             SpriteKeyTable::new(),
@@ -647,7 +669,7 @@ mod tests {
             "the runtime entity is visible in the authoring hashes"
         );
 
-        let (session, warnings) = session_world(
+        let (session, _document, warnings) = session_world(
             &author,
             &ComponentRegistry::with_builtins(),
             SpriteKeyTable::new(),
@@ -703,7 +725,7 @@ mod tests {
             .despawn_node(monster)
             .expect("the monster is deleted");
 
-        let (session, _warnings) = session_world(
+        let (session, _document, _warnings) = session_world(
             &author,
             &registry,
             SpriteKeyTable::new(),

@@ -55,6 +55,14 @@ pub struct TextRow {
     pub text: String,
 }
 
+/// One packaged project scene: its project-relative key and the package file
+/// that holds the `.scene` bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneRow {
+    pub key: String,
+    pub file: String,
+}
+
 /// The normalized build manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildManifest {
@@ -71,6 +79,7 @@ pub struct BuildManifest {
     pub tables: Vec<TextRow>,
     pub prefabs: Vec<TextRow>,
     pub sets: Vec<TextRow>,
+    pub scenes: Vec<SceneRow>,
     pub audio: Vec<GuidFileRow>,
 }
 
@@ -201,6 +210,7 @@ pub fn validate_manifest(raw: &Value) -> ManifestCheck {
         tables: rows(root.get("tables"), "tables", &mut errors, text_row),
         prefabs: rows(root.get("prefabs"), "prefabs", &mut errors, text_row),
         sets: rows(root.get("sets"), "sets", &mut errors, text_row),
+        scenes: rows(root.get("scenes"), "scenes", &mut errors, scene_row),
         audio: rows(root.get("audio"), "audio", &mut errors, guid_file_row),
     };
     ManifestCheck {
@@ -358,5 +368,18 @@ fn text_row(row: &Value) -> Option<TextRow> {
         key: key.to_owned(),
         guid: guid.to_owned(),
         text: text.to_owned(),
+    })
+}
+
+fn scene_row(row: &Value) -> Option<SceneRow> {
+    let row = row.as_object()?;
+    let key = row.get("key")?.as_str()?;
+    if colina_asset::validate_table_path(key).is_err() {
+        return None;
+    }
+    let file = safe_file(row.get("file"))?;
+    Some(SceneRow {
+        key: key.to_owned(),
+        file: file.to_owned(),
     })
 }

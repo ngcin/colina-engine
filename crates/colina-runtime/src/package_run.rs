@@ -236,6 +236,18 @@ fn boot_package_emit(
         .collect();
     let report = runtime.load_prefabs(&Value::Array(rows).to_string());
     report_errors(&report, "prefabs", "prefabs failed", emit);
+    let mut scene_rows: Vec<Value> = Vec::with_capacity(manifest.scenes.len());
+    for row in &manifest.scenes {
+        match read_package_text(dir, &row.file) {
+            Ok(text) => scene_rows.push(json!({ "path": &row.key, "text": text })),
+            Err(error) => {
+                emit(format!("scene {}: read failed: {error}", row.key));
+                continue;
+            }
+        }
+    }
+    let report = runtime.load_scenes(&Value::Array(scene_rows).to_string());
+    report_errors(&report, "scenes", "scenes failed", emit);
     let rows: Vec<Value> = manifest
         .sets
         .iter()
@@ -451,7 +463,7 @@ impl PackageApp {
         }
 
         // 12. Enter play.
-        match runtime.start_session(false, surface) {
+        match runtime.start_session(false, surface, None) {
             Err(failure) => return Err(format!("play entry rejected: {}", failure.error)),
             Ok((enter, _)) => {
                 for line in enter.warnings {
@@ -1358,6 +1370,62 @@ mod tests {
         assert!(
             problems[1].starts_with("entry scene: ") && problems[1].contains(PREFAB_GUID),
             "the refused prefab leaves its entry scene instance missing: {problems:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_package_with_two_scenes_boots_with_every_scene_loaded() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "colina-boot-scenes-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp package");
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let scene = std::fs::read(assets.join("scenes/boot.scene")).expect("boot scene fixture");
+        write_package_file(&dir, "scene.scene", &scene);
+        write_package_file(&dir, "scenes/extra.scene", &scene);
+        write_package_file(
+            &dir,
+            "boot.js",
+            &std::fs::read(assets.join("scripts/boot.js")).expect("boot script fixture"),
+        );
+        write_package_file(
+            &dir,
+            "font.ttf",
+            &std::fs::read(assets.join("fonts/colina-placeholder.ttf")).expect("font fixture"),
+        );
+        let manifest = r#"{
+            "format": "colina",
+            "kind": "desktop",
+            "version": 1,
+            "project": {"name": "boot-scenes"},
+            "entryScene": {"file": "scene.scene"},
+            "script": {"file": "boot.js"},
+            "font": {"file": "font.ttf"},
+            "scenes": [
+                {"key": "scene.scene", "file": "scene.scene"},
+                {"key": "scenes/extra.scene", "file": "scenes/extra.scene"}
+            ]
+        }"#;
+        write_package_file(&dir, "build.cln", manifest.as_bytes());
+        let mut runtime = Runtime::new(Box::new(TestServices), Box::new(SilentSink::new()));
+        let mut view = RecordingView {
+            renders: Rc::new(RefCell::new(0)),
+        };
+        let mut lines = Vec::new();
+        let booted = boot_package_lines(&mut runtime, &mut view, &dir, &mut lines);
+        assert!(
+            booted.is_ok(),
+            "boot failed: {:?} lines={lines:?}",
+            booted.err()
+        );
+        assert!(
+            lines.is_empty(),
+            "both scenes load without a problem line: {lines:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3,30 +3,75 @@
   "kind": "web",
   "version": 1,
   "engine": "deadbeef",
-  "project": { "name": "demo" },
-  "entryScene": { "file": "scene/main.scene" },
-  "script": { "file": "scripts/main.js" },
-  "font": { "file": "fonts/ui.otf" },
+  "project": {
+    "name": "demo"
+  },
+  "entryScene": {
+    "file": "scene/main.scene"
+  },
+  "script": {
+    "file": "scripts/main.js"
+  },
+  "font": {
+    "file": "fonts/ui.otf"
+  },
   "index": [
-    { "key": "sprites/hero.png", "meta": "{\"format\":\"colina\"}" },
-    { "key": "sprites/foe.png", "meta": "{\"format\":\"colina\"}" }
+    {
+      "key": "sprites/hero.png",
+      "meta": "{\"format\":\"colina\"}"
+    },
+    {
+      "key": "sprites/foe.png",
+      "meta": "{\"format\":\"colina\"}"
+    }
   ],
   "textures": [
-    { "guid": "0189a000-0000-7000-8000-000000000001", "key": "sprites/hero.png", "file": "bakes/hero.baked" }
+    {
+      "guid": "0189a000-0000-7000-8000-000000000001",
+      "key": "sprites/hero.png",
+      "file": "bakes/hero.baked"
+    }
   ],
   "packs": [
-    { "guids": ["0189a000-0000-7000-8000-000000000002"], "file": "bakes/hud.baked" }
+    {
+      "guids": [
+        "0189a000-0000-7000-8000-000000000002"
+      ],
+      "file": "bakes/hud.baked"
+    }
   ],
   "clips": [
-    { "key": "anims/run.clip", "guid": "0189a000-0000-7000-8000-000000000003", "text": "{\"format\":\"colina\"}" }
+    {
+      "key": "anims/run.clip",
+      "guid": "0189a000-0000-7000-8000-000000000003",
+      "text": "{\"format\":\"colina\"}"
+    }
   ],
   "tables": [
-    { "key": "data/demo.asset", "guid": "0189a000-0000-7000-8000-000000000006", "text": "{\"format\":\"colina\",\"kind\":\"table\",\"version\":1,\"columns\":[],\"rows\":[]}" }
+    {
+      "key": "data/demo.asset",
+      "guid": "0189a000-0000-7000-8000-000000000006",
+      "text": "{\"format\":\"colina\",\"kind\":\"table\",\"version\":1,\"columns\":[],\"rows\":[]}"
+    }
   ],
   "sets": [
-    { "key": "anims/run.ani", "guid": "0189a000-0000-7000-8000-000000000004", "text": "{\"format\":\"colina\"}" }
+    {
+      "key": "anims/run.ani",
+      "guid": "0189a000-0000-7000-8000-000000000004",
+      "text": "{\"format\":\"colina\"}"
+    }
   ],
   "audio": [
-    { "guid": "0189a000-0000-7000-8000-000000000005", "key": "audio/hit.wav", "file": "audio/hit.wav" }
+    {
+      "guid": "0189a000-0000-7000-8000-000000000005",
+      "key": "audio/hit.wav",
+      "file": "audio/hit.wav"
+    }
+  ],
+  "scenes": [
+    {
+      "key": "scenes/main.scene",
+      "file": "scene/scenes/main.scene"
+    }
   ]
 }

@@ -109,7 +109,7 @@ pub use scale::{QuadCols, ScaleCols, SwarmBar, SwarmBarScratch};
 pub use scene::{
     prefab_library, PrefabEntryStatus, PrefabLibrary, PrefabLibraryEntry, PrefabRef, PrefabStore,
     PropertyOverride, ResolvedNode, ResolvedScene, SceneError, SceneFile, SceneKind, SceneNode,
-    SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
+    SceneStore, SceneTree, SceneWarning, TreeNode, SCENE_FORMAT, SCENE_VERSION,
 };
 pub use scene_export::{
     apply_overrides_to_prefab, compute_instance_overrides, export_scene_file,

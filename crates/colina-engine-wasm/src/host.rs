@@ -1322,6 +1322,10 @@ impl EngineHost {
         self.runtime.load_prefabs(entries_json)
     }
 
+    pub fn load_scenes(&mut self, entries_json: &str) -> String {
+        self.runtime.load_scenes(entries_json)
+    }
+
     pub fn set_report(&self) -> String {
         self.runtime.set_report()
     }
@@ -1760,13 +1764,22 @@ impl EngineHost {
     /// The host's prefs table (the last one [`EngineHost::sync_prefs`]
     /// installed) is put in place before the session script's top level runs.
     ///
+    /// `boot_scene_path` is the project-relative path of the scene this
+    /// session starts from; when it names a valid `.scene` path, the session
+    /// scene store holds the live exported document under it, so a later
+    /// `engine.scene.load` back to it returns the live scene. `null` (or an
+    /// invalid path) leaves the disk scenes as loaded.
+    ///
     /// Returns `{"ok":true,"entities":<n>,"warnings":[…]}` — the session
     /// world's audited entity count and the ten-thousand-entity warning — or
     /// `{"ok":false,"error":"…"}` when a session already runs or the authoring
     /// document cannot be hashed, exported or assembled. A refusal leaves the
     /// world untouched. Never throws.
-    pub fn enter_play(&mut self, preview: bool) -> String {
-        match self.runtime.start_session(preview, &self.view) {
+    pub fn enter_play(&mut self, preview: bool, boot_scene_path: Option<String>) -> String {
+        match self
+            .runtime
+            .start_session(preview, &self.view, boot_scene_path.as_deref())
+        {
             Ok((enter, readings)) => {
                 self.session = Some(readings);
                 self.play_view = true;

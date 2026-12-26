@@ -101,6 +101,31 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.length > 0;
 }
 
+/** Whether `value` is a well-formed Unicode string: no lone surrogate.
+ *  `encodeURIComponent` throws URIError on one, so a non-well-formed key is
+ *  refused here instead of rejecting the whole `load_scenes` payload. */
+function isWellFormedString(value) {
+  try {
+    encodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `value` is a safe project-relative asset key, the same rule the
+ *  table library applies: 1..=1024 UTF-8 bytes, forward slashes only, no
+ *  `..` segment and not absolute. */
+function isSafeAssetKey(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (!isWellFormedString(value)) return false;
+  if (new TextEncoder().encode(value).length > 1024) return false;
+  if (value.startsWith('/')) return false;
+  if (value.includes('\\')) return false;
+  if (value.split('/').includes('..')) return false;
+  return true;
+}
+
 function fileRow(row, field, errors) {
   if (!isRecord(row)) {
     errors.push(`manifest ${field}: missing or not an object`);
@@ -205,6 +230,10 @@ export function validateManifest(raw) {
       if (!isRecord(row) || !isNonEmptyString(row.key) || !isNonEmptyString(row.guid)) return null;
       if (typeof row.text !== 'string') return null;
       return { key: row.key, guid: row.guid, text: row.text };
+    }),
+    scenes: rows(raw.scenes, 'scenes', errors, (row) => {
+      if (!isRecord(row) || !isSafeAssetKey(row.key) || !isSafeFileRef(row.file)) return null;
+      return { key: row.key, file: row.file };
     }),
     audio: rows(raw.audio, 'audio', errors, (row) => {
       if (
@@ -1484,6 +1513,29 @@ export async function boot(options) {
     }
   } catch (error) {
     return fail(`entry scene failed: ${messageOf(error)}`);
+  }
+
+  // 8b. The scene library: every project scene, fetched in parallel. A missing
+  //     file is one red line and that row is skipped; the host's report names
+  //     the scenes it refused.
+  const sceneRows = await Promise.all(
+    build.scenes.map(async (row) => {
+      try {
+        return { path: row.key, text: await fetchText(new URL(row.file, baseUrl)) };
+      } catch (error) {
+        reporter.error(`scene ${row.key}: read failed: ${messageOf(error)}`);
+        return null;
+      }
+    }),
+  );
+  try {
+    const text = host.load_scenes(JSON.stringify(sceneRows.filter((row) => row !== null)));
+    const report = JSON.parse(text);
+    if (Array.isArray(report?.errors)) {
+      for (const line of report.errors) reporter.error(`scenes: ${line}`);
+    }
+  } catch (error) {
+    reporter.error(`scenes failed: ${messageOf(error)}`);
   }
 
   // 9. The project script. The host validates it in a sandbox.
