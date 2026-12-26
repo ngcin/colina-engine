@@ -27,6 +27,8 @@ pub const MAX_HELD_KEYS: usize = 32;
 pub const MAX_KEY_BYTES: usize = 32;
 /// Most entities one `engine.velocity` call may write.
 pub const MAX_VELOCITY_BATCH: usize = 1024;
+/// Most entities one `engine.rotation` call may write.
+pub const MAX_ROTATION_BATCH: usize = 1024;
 
 /// Physical keys held and the pointer's world and screen positions.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
@@ -234,6 +236,60 @@ impl EngineWorld {
         }
         Ok(entities.len() as u32)
     }
+
+    /// Replace the `LocalTransform` rotation of every named entity in one
+    /// validated batch. Angles are radians, positive clockwise on screen, 0
+    /// facing right; the value is stored as given and never normalized. The
+    /// whole batch is checked before the first write, so a refused call leaves
+    /// the world untouched.
+    pub fn set_rotations(&mut self, ids: &[i64], angles: &[f32]) -> Result<u32, String> {
+        if ids.len() != angles.len() {
+            return Err(format!(
+                "engine.rotation: arrays differ in length ({} ids, {} angles)",
+                ids.len(),
+                angles.len()
+            ));
+        }
+        if ids.is_empty() || ids.len() > MAX_ROTATION_BATCH {
+            return Err(format!(
+                "engine.rotation: expected 1..={MAX_ROTATION_BATCH} entities, got {}",
+                ids.len()
+            ));
+        }
+        let mut entities = Vec::with_capacity(ids.len());
+        {
+            let world = self.world();
+            for (index, id) in ids.iter().enumerate() {
+                let entity = script_entity(*id).ok_or_else(|| {
+                    format!("engine.rotation: id {index} is not an entity id ({id})")
+                })?;
+                if world.get_entity(entity).is_err() {
+                    return Err(format!(
+                        "engine.rotation: id {index} is not a live entity ({id})"
+                    ));
+                }
+                if world.get::<LocalTransform>(entity).is_none() {
+                    return Err(format!(
+                        "engine.rotation: id {index} has no transform ({id})"
+                    ));
+                }
+                if !angles[index].is_finite() {
+                    return Err(format!(
+                        "engine.rotation: angle {index} must be finite ({})",
+                        angles[index]
+                    ));
+                }
+                entities.push(entity);
+            }
+        }
+        let world = self.world_mut();
+        for (entity, angle) in entities.iter().zip(angles.iter()) {
+            if let Some(mut transform) = world.get_mut::<LocalTransform>(*entity) {
+                transform.rotation = *angle;
+            }
+        }
+        Ok(entities.len() as u32)
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +298,8 @@ mod tests {
     use crate::identity::AssetGuid;
     use crate::scene::PrefabLibrary;
     use crate::script::ScriptApi;
+    use crate::transform::GlobalTransform;
+    use std::f32::consts::FRAC_PI_2;
 
     const SCENE: &str = r#"{
         "format": "colina",
@@ -351,5 +409,131 @@ mod tests {
         assert!(world.api_velocity(&[], &[], &[]).is_err());
         assert!(world.api_velocity(&[hero], &[f32::NAN], &[0.0]).is_err());
         assert!(world.api_velocity(&[hero], &[1.0], &[0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn rotation_validates_before_writing() {
+        let mut world = scene_world();
+        let hero = world.find_by_name("Hero");
+        let entity = script_entity(hero).unwrap();
+
+        let written = world
+            .api_rotation(&[hero], &[0.5])
+            .expect("a valid batch writes");
+        assert_eq!(written, 1);
+        let rotation = |world: &EngineWorld| {
+            world
+                .world()
+                .get::<LocalTransform>(entity)
+                .expect("the hero keeps its transform")
+                .rotation
+        };
+        assert_eq!(rotation(&world), 0.5, "the angle is stored as given");
+
+        let before = rotation(&world);
+        assert!(
+            world.api_rotation(&[hero], &[0.1, 0.2]).is_err(),
+            "a length mismatch is refused"
+        );
+        assert_eq!(rotation(&world), before, "a refused batch writes nothing");
+        assert!(
+            world.api_rotation(&[], &[]).is_err(),
+            "an empty batch is refused"
+        );
+        let over_cap = vec![hero; MAX_ROTATION_BATCH + 1];
+        let angles = vec![0.25; MAX_ROTATION_BATCH + 1];
+        assert!(
+            world.api_rotation(&over_cap, &angles).is_err(),
+            "a batch past the cap is refused"
+        );
+        assert_eq!(
+            rotation(&world),
+            before,
+            "an oversized batch writes nothing"
+        );
+
+        let dead = world.world_mut().spawn(LocalTransform::default()).id();
+        let dead_id = dead.to_bits() as i64;
+        world.world_mut().entity_mut(dead).despawn();
+        assert!(
+            world.api_rotation(&[hero, dead_id], &[0.75, 0.75]).is_err(),
+            "one dead id refuses the whole batch"
+        );
+        assert_eq!(rotation(&world), before, "the dead id writes nothing");
+
+        let bare = world.world_mut().spawn(()).id();
+        let bare_id = bare.to_bits() as i64;
+        assert!(
+            world.api_rotation(&[hero, bare_id], &[0.75, 0.75]).is_err(),
+            "one entity without a transform refuses the whole batch"
+        );
+        assert_eq!(
+            rotation(&world),
+            before,
+            "the transform-less id writes nothing"
+        );
+
+        for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                world.api_rotation(&[hero], &[angle]).is_err(),
+                "a non-finite angle ({angle}) is refused"
+            );
+            assert!(
+                world.api_rotation(&[hero, hero], &[0.9, angle]).is_err(),
+                "a non-finite angle past a valid one refuses the whole batch"
+            );
+            assert_eq!(
+                rotation(&world),
+                before,
+                "a non-finite angle writes nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_write_reaches_the_global_transform_on_the_next_tick() {
+        let mut world = scene_world();
+        let hero = world.find_by_name("Hero");
+        let entity = script_entity(hero).unwrap();
+        world.tick(1.0 / 60.0);
+        let before = world
+            .world()
+            .get::<GlobalTransform>(entity)
+            .unwrap()
+            .linear();
+        assert_eq!(before.x_axis, Vec2::new(1.0, 0.0), "unrotated x axis");
+
+        let written = world
+            .api_rotation(&[hero], &[FRAC_PI_2])
+            .expect("a valid batch writes");
+        assert_eq!(written, 1);
+        assert_eq!(
+            world
+                .world()
+                .get::<LocalTransform>(entity)
+                .unwrap()
+                .rotation,
+            FRAC_PI_2
+        );
+        world.tick(1.0 / 60.0);
+        let after = world
+            .world()
+            .get::<GlobalTransform>(entity)
+            .unwrap()
+            .linear();
+        assert!(
+            (after.x_axis - Vec2::new(0.0, 1.0)).length() < 1e-5,
+            "a clockwise quarter turn maps the x axis to screen-down: {:?}",
+            after.x_axis
+        );
+        assert!(
+            (after.y_axis - Vec2::new(-1.0, 0.0)).length() < 1e-5,
+            "a clockwise quarter turn maps the y axis to screen-left: {:?}",
+            after.y_axis
+        );
+        assert_ne!(
+            before, after,
+            "the global linear part follows the local turn"
+        );
     }
 }

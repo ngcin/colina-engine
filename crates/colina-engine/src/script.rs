@@ -574,6 +574,10 @@ pub trait ScriptApi {
     /// `engine.velocity(ids, vxs, vys) -> count`: replace or attach `Velocity`
     /// on a validated batch of entities.
     fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String>;
+    /// `engine.rotation(ids, angles) -> count`: replace the `LocalTransform`
+    /// rotation of a validated batch of entities. Angles are radians, positive
+    /// clockwise on screen, 0 facing right; stored as given, not normalized.
+    fn api_rotation(&mut self, ids: &[i64], angles: &[f32]) -> Result<u32, String>;
     /// `engine.camera.set(x, y, zoom) -> bool`: queue an explicit camera
     /// centre and (when given) zoom for the host's next frame. Only the
     /// centre and zoom move; rotation, viewport and fit stay the host's. A
@@ -1236,6 +1240,10 @@ impl ScriptApi for EngineWorld {
 
     fn api_velocity(&mut self, ids: &[i64], vxs: &[f32], vys: &[f32]) -> Result<u32, String> {
         self.set_velocities(ids, vxs, vys)
+    }
+
+    fn api_rotation(&mut self, ids: &[i64], angles: &[f32]) -> Result<u32, String> {
+        self.set_rotations(ids, angles)
     }
 
     fn api_camera_set(&mut self, x: f32, y: f32, zoom: Option<f32>) -> bool {

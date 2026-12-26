@@ -556,10 +556,11 @@ const CAMERA_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.input.*`, `engine.find`, `engine.velocity`, `engine.node` and
-/// `engine.exists`: the public shapes over the natives. Wrong argument types
-/// are English throws; a key that is not held is `false`, a pointer outside
-/// the drawn world is `null`, and an unknown node answers `{ x: 0, y: 0 }`.
+/// `engine.input.*`, `engine.find`, `engine.velocity`, `engine.rotation`,
+/// `engine.node` and `engine.exists`: the public shapes over the natives.
+/// Wrong argument types are English throws; a key that is not held is `false`,
+/// a pointer outside the drawn world is `null`, and an unknown node answers
+/// `{ x: 0, y: 0 }`.
 const INPUT_SHIM: &str = r#"{
     const input = engine.input;
     const down = input._down, pointer = input._pointer, screenPointer = input._screenPointer;
@@ -578,10 +579,11 @@ const INPUT_SHIM: &str = r#"{
         const p = screenPointer();
         return p === undefined ? null : p;
     };
-    const find = engine._find, velocity = engine._velocity;
+    const find = engine._find, velocity = engine._velocity, rotation = engine._rotation;
     const nodeNative = engine._node, existsNative = engine._exists;
     delete engine._find;
     delete engine._velocity;
+    delete engine._rotation;
     delete engine._node;
     delete engine._exists;
     engine.find = (name) => {
@@ -594,6 +596,13 @@ const INPUT_SHIM: &str = r#"{
         if (ids.length > 1024 || vxs.length > 1024 || vys.length > 1024)
             throw new Error("engine.velocity: at most 1024 entities per call");
         return velocity(ids, vxs, vys);
+    };
+    engine.rotation = (ids, angles) => {
+        if (!Array.isArray(ids) || !Array.isArray(angles))
+            throw new Error("engine.rotation: ids and angles must be arrays");
+        if (ids.length > 1024 || angles.length > 1024)
+            throw new Error("engine.rotation: at most 1024 entities per call");
+        return rotation(ids, angles);
     };
     engine.node = (id) => {
         if (typeof id !== "number") throw new Error("engine.node: id must be a number");
@@ -2364,9 +2373,10 @@ impl QuickJsVm {
             }
             table.set("input", input)?;
 
-            // `engine.find(name)` and `engine.velocity(ids, vxs, vys)`: the
-            // shim below checks argument shapes; a lookup charges the same
-            // watchdog steps as a structural call, a batch call once.
+            // `engine.find(name)`, `engine.velocity(ids, vxs, vys)` and
+            // `engine.rotation(ids, angles)`: the shim below checks argument
+            // shapes; a lookup charges the same watchdog steps as a structural
+            // call, a batch call once.
             {
                 let api = Rc::clone(&api);
                 let steps = Rc::clone(&self.steps_used);
@@ -2434,6 +2444,48 @@ impl QuickJsVm {
                     },
                 )?;
                 table.set("_velocity", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, ids: Vec<f64>, angles: Vec<f64>| -> Result<u32, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let mut id_bits = Vec::with_capacity(ids.len());
+                        for (index, id) in ids.iter().enumerate() {
+                            if !id.is_finite()
+                                || id.fract() != 0.0
+                                || id.abs() > 9_007_199_254_740_992.0
+                            {
+                                return Err(Exception::throw_message(
+                                    &ctx,
+                                    &format!(
+                                        "engine.rotation: id {index} must be a safe integer ({id})"
+                                    ),
+                                ));
+                            }
+                            id_bits.push(*id as i64);
+                        }
+                        let mut written = Vec::with_capacity(angles.len());
+                        for (index, value) in angles.iter().enumerate() {
+                            let narrowed = *value as f32;
+                            if !value.is_finite() || !narrowed.is_finite() {
+                                return Err(Exception::throw_message(
+                                    &ctx,
+                                    &format!(
+                                        "engine.rotation: angle {index} must be finite ({value})"
+                                    ),
+                                ));
+                            }
+                            written.push(narrowed);
+                        }
+                        api.borrow_mut()
+                            .api_rotation(&id_bits, &written)
+                            .map_err(|message| Exception::throw_message(&ctx, &message))
+                    },
+                )?;
+                table.set("_rotation", f)?;
             }
             {
                 let api = Rc::clone(&api);
@@ -3735,6 +3787,61 @@ mod tests {
                 "{call}: {lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn rotation_surface_checks_arguments_and_writes_the_batch() {
+        let mut world = EngineWorld::new();
+        let hero = world.spawn_player(100.0, 100.0);
+        let bits = hero.to_bits();
+        let mut sim = AppSim::resume(world, "function update(dt) {}");
+        let cases = [
+            (
+                "engine.rotation('1', [0])".to_string(),
+                "engine.rotation: ids and angles must be arrays",
+            ),
+            (
+                format!("engine.rotation([{bits}], 0)"),
+                "engine.rotation: ids and angles must be arrays",
+            ),
+            (
+                "engine.rotation([1.5], [0])".to_string(),
+                "engine.rotation: id 0 must be a safe integer",
+            ),
+            (
+                format!("engine.rotation([{bits}], [Infinity])"),
+                "engine.rotation: angle 0 must be finite",
+            ),
+            (
+                format!("engine.rotation([{bits}], [0, 1])"),
+                "engine.rotation: arrays differ in length",
+            ),
+            (
+                format!("engine.rotation([{bits}, 0], [0, 0])"),
+                "engine.rotation:",
+            ),
+        ];
+        for (snippet, needle) in &cases {
+            let error = sim.eval_script(snippet).expect_err(snippet);
+            assert!(error.contains(needle), "{snippet}: {error}");
+        }
+        assert_eq!(
+            sim.script_error_count(),
+            0,
+            "REPL argument errors must not count toward the fuse"
+        );
+        let written = sim
+            .eval_script_f64(&format!("engine.rotation([{bits}], [0.5])"))
+            .expect("a valid rotation batch answers");
+        assert_eq!(written, 1.0);
+        let rotation = sim
+            .engine
+            .borrow()
+            .world()
+            .get::<colina_engine::transform::LocalTransform>(hero)
+            .expect("the hero keeps its transform")
+            .rotation;
+        assert_eq!(rotation, 0.5);
     }
 
     #[test]
