@@ -1183,6 +1183,7 @@ fn node_rows_carry_prefab_markers() {
         Some(NodePrefab {
             role: NodePrefabRole::Instance,
             guid: outer_guid.clone(),
+            instance: None,
         })
     );
     assert_eq!(row_of("Plain").prefab, None);
@@ -1191,6 +1192,7 @@ fn node_rows_carry_prefab_markers() {
         Some(NodePrefab {
             role: NodePrefabRole::Internal,
             guid: outer_guid.clone(),
+            instance: None,
         })
     );
     assert_eq!(
@@ -1198,14 +1200,16 @@ fn node_rows_carry_prefab_markers() {
         Some(NodePrefab {
             role: NodePrefabRole::Internal,
             guid: outer_guid.clone(),
+            instance: Some(inner_guid.clone()),
         }),
-        "a nested instance root reports the outer prefab that declares it"
+        "a nested instance root reports the outer prefab in guid and the inner prefab in instance"
     );
     assert_eq!(
         row_of("InnerChild").prefab,
         Some(NodePrefab {
             role: NodePrefabRole::Internal,
             guid: inner_guid.clone(),
+            instance: None,
         })
     );
     let runtime_row = rows

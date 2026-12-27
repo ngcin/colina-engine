@@ -309,6 +309,13 @@
         "guid": {
           "type": "string"
         },
+        "instance": {
+          "description": "Prefab GUID this row instantiates when it is a nested instance root;\n`None` on top-level instance roots and every other prefab row.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "role": {
           "$ref": "#/$defs/NodePrefabRole"
         }

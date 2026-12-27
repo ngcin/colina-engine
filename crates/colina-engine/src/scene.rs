@@ -12,11 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use bevy_ecs::prelude::Resource;
+use bevy_ecs::prelude::{QueryState, Resource, World};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::identity::AssetGuid;
+use crate::scene_runtime::SceneNodeMeta;
 
 pub const SCENE_FORMAT: &str = "colina";
 pub const SCENE_VERSION: u32 = 1;
@@ -389,6 +390,23 @@ impl PrefabLibrary {
         Ok(())
     }
 
+    /// A copy of this library with one prefab added: every existing entry is
+    /// re-registered through [`insert`](Self::insert) and then the new one is
+    /// inserted. Any failure returns `Err` without producing a half-built
+    /// library; `self` stays untouched.
+    pub fn with_entry(
+        &self,
+        guid: AssetGuid,
+        prefab: SceneFile,
+    ) -> Result<PrefabLibrary, SceneError> {
+        let mut library = PrefabLibrary::new();
+        for (entry_guid, file) in self.iter() {
+            library.insert(entry_guid, file.clone())?;
+        }
+        library.insert(guid, prefab)?;
+        Ok(library)
+    }
+
     pub fn get(&self, guid: AssetGuid) -> Option<&SceneFile> {
         self.prefabs.get(&guid)
     }
@@ -431,7 +449,7 @@ const MAX_PREFAB_PATH_BYTES: usize = 1024;
 
 /// Whether `path` is a safe project-relative prefab path: non-empty, within
 /// the byte bound, forward slashes only, no `..` segment and not absolute.
-fn valid_prefab_path(path: &str) -> Result<(), String> {
+pub(crate) fn valid_prefab_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err(format!("prefab path {path:?} is empty"));
     }
@@ -527,6 +545,100 @@ pub fn prefab_library(entries: &[PrefabLibraryEntry]) -> (PrefabLibrary, Vec<Pre
 pub struct PrefabStore {
     pub library: Arc<PrefabLibrary>,
     pub paths: BTreeMap<String, AssetGuid>,
+}
+
+impl PrefabStore {
+    /// A copy of this store with one prefab entry added, plus whether the
+    /// entry was added (`false` when the GUID was already in the library and
+    /// the store is returned unchanged).
+    ///
+    /// Only adds, never replaces: a refused call returns `Err` and leaves the
+    /// original store untouched.
+    pub fn with_entry(
+        &self,
+        path: &str,
+        guid: AssetGuid,
+        text: &str,
+    ) -> Result<(PrefabStore, bool), String> {
+        valid_prefab_path(path)?;
+        if guid == AssetGuid::nil() {
+            return Err(format!("prefab path {path:?} has a nil GUID"));
+        }
+        if self.library.get(guid).is_some() {
+            return Ok((self.clone(), false));
+        }
+        if let Some(existing) = self.paths.get(path) {
+            if *existing != guid {
+                return Err(format!(
+                    "prefab path {path:?} conflicts with the earlier entry for GUID {existing}"
+                ));
+            }
+        }
+        let file = SceneFile::from_json_str(text)
+            .map_err(|error| format!("prefab path {path:?}: {error}"))?;
+        let library = self
+            .library
+            .with_entry(guid, file)
+            .map_err(|error| format!("prefab path {path:?}: {error}"))?;
+        let mut paths = self.paths.clone();
+        paths.insert(path.to_owned(), guid);
+        Ok((
+            PrefabStore {
+                library: Arc::new(library),
+                paths,
+            },
+            true,
+        ))
+    }
+}
+
+/// Ensure the authoring prefab store holds one entry, unless the scene still
+/// has placeholder rows waiting on that GUID.
+///
+/// A placeholder instance root in `world` means the scene was expanded without
+/// the prefab: adding its entry now without re-expanding would turn the
+/// placeholder's default values into overrides, so the call is refused and
+/// tells the host to reopen the scene. Otherwise the entry is added through
+/// [`PrefabStore::with_entry`]; neither the world nor the store is changed on
+/// `Err`.
+pub fn ensure_prefab_entry(
+    world: &World,
+    store: &PrefabStore,
+    path: &str,
+    guid: AssetGuid,
+    text: &str,
+) -> Result<(PrefabStore, bool), String> {
+    if store.library.get(guid).is_none() {
+        let has_placeholder = QueryState::<&SceneNodeMeta>::try_new(world).is_some_and(|query| {
+            query
+                .iter_manual(world)
+                .any(|meta| meta.instance_of == Some(guid))
+        });
+        if has_placeholder {
+            return Err(format!(
+                "prefab {guid} has placeholder instances in this scene; reopen the scene"
+            ));
+        }
+    }
+    store.with_entry(path, guid, text)
+}
+
+/// Canonical single-root `.prefab` text for one exported subtree, plus one
+/// trailing newline.
+///
+/// The file's kind is set to [`SceneKind::Prefab`] and admitted through the
+/// same gate as a loaded prefab (one root, validated). A nil GUID or a file
+/// the gate refuses returns `Err`; the pretty serde form keeps float literals
+/// such as `1.0` distinct from integers.
+pub fn prefab_text(mut file: SceneFile, guid: AssetGuid) -> Result<String, SceneError> {
+    if guid == AssetGuid::nil() {
+        return Err(SceneError::Json("prefab has a nil GUID".to_owned()));
+    }
+    file.kind = SceneKind::Prefab;
+    PrefabLibrary::new().insert(guid, file.clone())?;
+    let mut text = file.to_json_string_pretty()?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// The project scenes a session can switch to, as one world resource.

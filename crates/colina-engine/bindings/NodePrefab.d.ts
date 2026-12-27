@@ -4,4 +4,9 @@ import type { NodePrefabRole } from "./NodePrefabRole";
 /**
  * The prefab role and declaring prefab GUID of one node row.
  */
-export type NodePrefab = { role: NodePrefabRole, guid: string, };
+export type NodePrefab = { role: NodePrefabRole, guid: string, 
+/**
+ * Prefab GUID this row instantiates when it is a nested instance root;
+ * `None` on top-level instance roots and every other prefab row.
+ */
+instance: string | null, };
