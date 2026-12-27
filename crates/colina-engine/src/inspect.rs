@@ -38,6 +38,9 @@ pub enum NodePrefabRole {
 pub struct NodePrefab {
     pub role: NodePrefabRole,
     pub guid: String,
+    /// Prefab GUID this row instantiates when it is a nested instance root;
+    /// `None` on top-level instance roots and every other prefab row.
+    pub instance: Option<String>,
 }
 
 /// One row of the flat node table.
@@ -334,11 +337,13 @@ fn node_row(
             meta.instance_of.map(|guid| NodePrefab {
                 role: NodePrefabRole::Instance,
                 guid: guid.to_string(),
+                instance: None,
             })
         } else {
             Some(NodePrefab {
                 role: NodePrefabRole::Internal,
                 guid: meta.source_asset.to_string(),
+                instance: meta.instance_of.map(|guid| guid.to_string()),
             })
         }
     });

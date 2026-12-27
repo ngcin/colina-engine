@@ -31,10 +31,10 @@ use colina_engine::play::{
 use colina_engine::scene::{PrefabLibrary, PrefabStore};
 use colina_engine::transform::propagate_transforms;
 use colina_engine::{
-    apply_overrides_to_prefab, engine_10k, engine_anim, entity_hashes, is_prefab_component_locked,
-    is_prefab_internal, ApplyLeaf, AssetGuid, EditError, EngineWorld, EntitySnapshot,
-    LocalTransform, NewNode, OverlayQuad, SceneAsset, SceneNodeMeta, ScriptApi, SnapshotPayload,
-    SpriteTexture, StructureRev,
+    apply_overrides_to_prefab, engine_10k, engine_anim, ensure_prefab_entry, entity_hashes,
+    is_prefab_component_locked, is_prefab_internal, prefab_text, ApplyLeaf, AssetGuid, EditError,
+    EngineWorld, EntitySnapshot, LocalTransform, NewNode, OverlayQuad, SceneAsset, SceneNodeMeta,
+    ScriptApi, SnapshotPayload, SpriteTexture, StructureRev,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -1102,6 +1102,65 @@ impl EngineHost {
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         file.to_json_string()
             .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Export one live authoring node subtree as canonical single-root prefab
+    /// text (pretty JSON, trailing newline) under `guid`. Pure: reads the
+    /// world and never changes it. Refused while a play session runs, for a
+    /// dead handle, for prefab-internal nodes and for a bad GUID.
+    pub fn export_prefab_text(
+        &self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        guid: &str,
+    ) -> Result<String, JsValue> {
+        self.runtime
+            .require_authoring("export_prefab_text")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let handle = required_handle(local_id, entity_id)?;
+        let engine = self.runtime.sim().engine.borrow();
+        if handle_is_prefab_internal(engine.world(), handle) {
+            return Err(prefab_refusal());
+        }
+        let file = engine
+            .export_subtree(self.runtime.registry(), handle)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        prefab_text(file, parse_guid(guid)?).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Add one prefab entry to the authoring scene's [`PrefabStore`] without
+    /// replacing an entry already present for the GUID. Returns `true` when
+    /// the library gained the entry and `false` when it was already there.
+    /// Refused while a play session runs, for a bad GUID, for a scene with no
+    /// prefab library, for a bad path or document and for a scene with
+    /// placeholder instances of the GUID; a refused call leaves the world
+    /// untouched. No entity changes, so nothing is resynced.
+    pub fn ensure_authoring_prefab(
+        &mut self,
+        path: &str,
+        guid: &str,
+        text: &str,
+    ) -> Result<bool, JsValue> {
+        self.runtime
+            .require_authoring("ensure_authoring_prefab")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let prefab_guid = parse_guid(guid)?;
+        let outcome = {
+            let engine = self.runtime.sim().engine.borrow();
+            let world = engine.world();
+            let Some(store) = world.get_resource::<PrefabStore>() else {
+                return Err(JsValue::from_str(
+                    "the authoring scene has no prefab library",
+                ));
+            };
+            ensure_prefab_entry(world, store, path, prefab_guid, text)
+        };
+        let (store, added) = outcome.map_err(|error| JsValue::from_str(&error))?;
+        if added {
+            let mut engine = self.runtime.sim().engine.borrow_mut();
+            engine.world_mut().insert_resource(store);
+        }
+        Ok(added)
     }
 
     /// Paste one single-root scene-file document under `parent` (`None` is a
