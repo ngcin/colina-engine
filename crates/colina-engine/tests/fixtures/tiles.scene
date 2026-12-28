@@ -1,0 +1,75 @@
+{
+  "format": "colina",
+  "version": 1,
+  "kind": "scene",
+  "next_local_id": 4,
+  "nodes": [
+    {
+      "id": 1,
+      "parent": null,
+      "order": 0,
+      "name": "Map",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            0
+          ]
+        },
+        "Tilemap": {
+          "width": 32,
+          "height": 16,
+          "tile_size": 16
+        }
+      }
+    },
+    {
+      "id": 2,
+      "parent": 1,
+      "order": 0,
+      "name": "Ground",
+      "cells": "32x1;32x2;32x3;32x4;32x257;32x258;32x259;32x260;32x513;32x514;32x515;32x516;32x769;32x770;32x771;32x772",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            0
+          ]
+        },
+        "RenderOrder": {
+          "layer": 0,
+          "z": 0,
+          "y_sort": false
+        },
+        "TileLayer": {
+          "tileset": "0193c0de-0000-7000-8000-00000000a102",
+          "collision": true
+        }
+      }
+    },
+    {
+      "id": 3,
+      "parent": 1,
+      "order": 1,
+      "name": "Decor",
+      "cells": "260;15x0;258;52x0;516;79x0;514;22x0;772;142x0;770;179x0;4;15x0;2",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            0
+          ]
+        },
+        "RenderOrder": {
+          "layer": 0,
+          "z": 1,
+          "y_sort": false
+        },
+        "TileLayer": {
+          "tileset": "0193c0de-0000-7000-8000-00000000a102",
+          "collision": false
+        }
+      }
+    }
+  ]
+}

@@ -21,8 +21,8 @@ use colina_engine::{
     EntityHash, Fit, GpuCounts, OverlayQuad, ParticleCols, PrefabEntryStatus, PrefabLibrary,
     PrefabLibraryEntry, PrefabStore, ScaleCols, SceneFile, SceneKind, SceneStore, ScriptApi,
     ScriptEvent, SpriteCols, SpriteFlashTable, StatsPayload, SwarmMeters, TextCols, TextureBinding,
-    TextureSlots, TileSetEntry, TileSetStore, UiCols, UiHover, UiPointerKind, UiScroll, UiViewport,
-    DEFAULT_SEED,
+    TextureSlots, TileCols, TileSetEntry, TileSetSourceEntry, TileSetStore, UiCols, UiHover,
+    UiPointerKind, UiScroll, UiViewport, DEFAULT_SEED,
 };
 use colina_ui::{UiImage, UiImageRef};
 use glam::Vec2;
@@ -84,6 +84,23 @@ pub trait View {
         ui: Option<UiCols<'_>>,
         scale: Option<ScaleCols<'_>>,
     ) -> Result<(), String>;
+    /// Draw one frame with the tile chunk plane beside the sprite columns.
+    /// The default drops the tile plane and draws the sprite frame, so views
+    /// that track no tiles keep working unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_tiles(
+        &mut self,
+        cols: SpriteCols<'_>,
+        tiles: Option<TileCols<'_>>,
+        overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
+        text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
+    ) -> Result<(), String> {
+        let _ = tiles;
+        self.render(cols, overlay, particles, text, ui, scale)
+    }
 }
 
 /// What one frame may call back into the shell for.
@@ -650,6 +667,9 @@ impl Runtime {
         // script callback that spawns after its tick's refresh); bring the
         // columns up to date so this frame draws the world as it is now.
         self.sim.refresh_columns();
+        // Rebuild the tile chunk plane after the sprite columns: its merged
+        // draw index mirrors the current sprite permutation and draw order.
+        self.sim.engine.borrow_mut().refresh_tiles();
         // White flashes are display data too: advance the host timers (frozen
         // while paused) and publish their amounts for this frame's draw.
         self.update_sprite_flash(dt);
@@ -748,12 +768,20 @@ impl Runtime {
         let text_cols = text.cols();
         let ui_cols = if in_play { ui.cols() } else { None };
         let render_started = services.now_ms();
-        let rendered = sim.with_sprite_columns(|cols| {
+        let rendered = sim.with_sprite_and_tile_columns(|cols, tiles| {
             let scale_cols = scale.as_mut().map(|scale| {
                 scale.pack(&cols);
                 scale.cols()
             });
-            view.render(cols, overlay, particle_cols, text_cols, ui_cols, scale_cols)
+            view.render_with_tiles(
+                cols,
+                tiles,
+                overlay,
+                particle_cols,
+                text_cols,
+                ui_cols,
+                scale_cols,
+            )
         });
         *frame_render_ms = services.now_ms() - render_started;
         *last_frame_ms = services.now_ms() - t0;
@@ -1056,6 +1084,8 @@ impl Runtime {
             sprite_rows: metrics.sprite_rows as f64,
             sprite_sorts: metrics.sprite_sorts as f64,
             sprite_structural: metrics.sprite_structural as f64,
+            tile_chunks: metrics.tile_chunks as f64,
+            tile_dirty: metrics.tile_dirty as f64,
             swarm_rebuilds: metrics.swarm_rebuilds as f64,
             swarm_rows: metrics.swarm_rows as f64,
             swarm_phase_rows: metrics.swarm_phase_rows as f64,
@@ -1913,8 +1943,16 @@ impl Runtime {
                     let mut entry = TileSetEntry {
                         tile_size: tileset.tile_size,
                         solid: BTreeSet::new(),
+                        sources: Vec::new(),
                     };
                     for (index, source) in tileset.sources.iter().enumerate() {
+                        let (columns, rows) =
+                            self.clips.atlas_grid(source.texture).unwrap_or((0, 0));
+                        entry.sources.push(TileSetSourceEntry {
+                            texture: source.texture,
+                            columns,
+                            rows,
+                        });
                         let Ok(source_index) = u8::try_from(index) else {
                             continue;
                         };
@@ -2867,6 +2905,8 @@ mod tests {
         assert_eq!(stats.sprite_rows, 0.0);
         assert_eq!(stats.sprite_sorts, 0.0);
         assert_eq!(stats.sprite_structural, 0.0);
+        assert_eq!(stats.tile_chunks, 0.0);
+        assert_eq!(stats.tile_dirty, 0.0);
         assert_eq!(stats.swarm_rebuilds, 0.0);
         assert_eq!(stats.swarm_rows, 0.0);
         assert_eq!(stats.swarm_phase_rows, 0.0);

@@ -8,7 +8,8 @@
 
 use colina_asset::TextureFilterSetting;
 use colina_engine::{
-    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, ScaleCols, SpriteCols, TextCols, UiCols,
+    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, ScaleCols, SpriteCols, TextCols, TileCols,
+    UiCols,
 };
 use colina_host::View;
 use colina_render::{Renderer, Target, TextureFilter};
@@ -278,10 +279,12 @@ impl CanvasRenderer {
         (self.config.width, self.config.height)
     }
 
-    /// Draw one frame and present it (see [`Renderer::render_with_scale`]).
-    pub fn render(
+    /// Draw one frame and present it (see [`Renderer::render_with_tiles`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_tiles(
         &mut self,
         cols: SpriteCols<'_>,
+        tiles: Option<TileCols<'_>>,
         overlay: Option<OverlayQuad>,
         particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
@@ -297,13 +300,14 @@ impl CanvasRenderer {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.renderer.render_with_scale(
+            self.renderer.render_with_tiles(
                 Target {
                     view: &view,
                     width: self.config.width,
                     height: self.config.height,
                 },
                 cols,
+                tiles,
                 overlay,
                 particles,
                 text,
@@ -313,6 +317,19 @@ impl CanvasRenderer {
         }
         self.queue.present(frame);
         Ok(())
+    }
+
+    /// Draw one frame and present it (see [`Renderer::render_with_scale`]).
+    pub fn render(
+        &mut self,
+        cols: SpriteCols<'_>,
+        overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
+        text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
+    ) -> Result<(), String> {
+        self.render_with_tiles(cols, None, overlay, particles, text, ui, scale)
     }
 
     /// The device the viewport runs on; the capture entry draws on it too.
@@ -386,5 +403,18 @@ impl View for CanvasRenderer {
         scale: Option<ScaleCols<'_>>,
     ) -> Result<(), String> {
         CanvasRenderer::render(self, cols, overlay, particles, text, ui, scale)
+    }
+
+    fn render_with_tiles(
+        &mut self,
+        cols: SpriteCols<'_>,
+        tiles: Option<TileCols<'_>>,
+        overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
+        text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
+    ) -> Result<(), String> {
+        CanvasRenderer::render_with_tiles(self, cols, tiles, overlay, particles, text, ui, scale)
     }
 }

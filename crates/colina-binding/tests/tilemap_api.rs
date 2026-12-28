@@ -9,13 +9,14 @@ use serde_json::json;
 
 use colina_binding::{AppSim, STEP};
 use colina_engine::{
-    AssetGuid, EngineWorld, PrefabLibrary, SceneFile, SceneStore, TileSetEntry, TileSetStore,
-    UiViewport, DEFAULT_SEED,
+    AssetGuid, EngineWorld, PrefabLibrary, SceneFile, SceneStore, TextureBinding, TextureSlots,
+    TileSetEntry, TileSetSourceEntry, TileSetStore, UiViewport, DEFAULT_SEED,
 };
 
 const TILESET_GUID: &str = "0193c0de-0000-7000-8000-000000000001";
 const OTHER_TILESET_GUID: &str = "0193c0de-0000-7000-8000-000000000002";
 const NIL_GUID: &str = "00000000-0000-0000-0000-000000000000";
+const TEXTURE_GUID: &str = "0193c0de-0000-7000-8000-0000000000b1";
 
 fn scene_json(nodes: Vec<serde_json::Value>) -> String {
     json!({
@@ -270,4 +271,108 @@ function update(dt) {
         1.0,
         "the swapped world kept the tile set store and answers blocked"
     );
+}
+
+fn render_tile_set_store() -> TileSetStore {
+    let texture = AssetGuid::parse(TEXTURE_GUID).expect("texture guid");
+    let mut entries = BTreeMap::new();
+    for guid in [TILESET_GUID, OTHER_TILESET_GUID] {
+        let entry = TileSetEntry {
+            tile_size: [16, 16],
+            solid: Default::default(),
+            sources: vec![TileSetSourceEntry {
+                texture,
+                columns: 8,
+                rows: 4,
+            }],
+        };
+        entries.insert(
+            AssetGuid::parse(guid).expect("tileset guid"),
+            Arc::new(entry),
+        );
+    }
+    TileSetStore::new(entries)
+}
+
+fn render_texture_slots() -> TextureSlots {
+    let mut regions = Vec::new();
+    for row in 0..4u32 {
+        for col in 0..8u32 {
+            regions.push([
+                col as f32 / 8.0,
+                row as f32 / 4.0,
+                (col + 1) as f32 / 8.0,
+                (row + 1) as f32 / 4.0,
+            ]);
+        }
+    }
+    let mut slots = TextureSlots::new();
+    slots.set_binding(
+        AssetGuid::parse(TEXTURE_GUID).expect("texture guid"),
+        TextureBinding::with_regions(1, regions),
+    );
+    slots
+}
+
+#[test]
+fn a_scene_switch_drops_the_previous_world_tile_rows() {
+    let a_scene = SceneFile::from_json_str(&tilemap_scene()).expect("scene a parses");
+    let b_scene = SceneFile::from_json_str(&scene_json(vec![json!({
+        "id": 1,
+        "parent": null,
+        "order": 0,
+        "name": "Empty",
+        "components": { "Transform": { "translation": [0, 0] } },
+    })]))
+    .expect("scene b parses");
+    let mut scenes = BTreeMap::new();
+    scenes.insert("b.scene".to_owned(), Arc::new(b_scene));
+    let (mut world, report) =
+        EngineWorld::from_scene_document(a_scene, DEFAULT_SEED, u32::MAX, &PrefabLibrary::new())
+            .expect("scene a loads");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    world.world_mut().insert_resource(SceneStore::new(scenes));
+    world.world_mut().insert_resource(render_tile_set_store());
+    world.world_mut().insert_resource(render_texture_slots());
+    let script = r#"
+const S = engine.state.declare({ phase: 0 });
+globalThis.S = S;
+function update(dt) {
+    if (S.phase === 0) {
+        S.phase = 1;
+        engine.scene.load("b.scene");
+    }
+}
+"#;
+    let mut sim = AppSim::resume(world, script);
+    sim.engine.borrow_mut().refresh_tiles();
+    assert_eq!(
+        sim.engine
+            .borrow()
+            .tiles()
+            .expect("tile plane")
+            .rows()
+            .len(),
+        2,
+        "the tile scene baked its two layer chunks"
+    );
+    let metrics = sim.take_script_metrics();
+    assert_eq!(metrics.tile_chunks, 2);
+    assert_eq!(metrics.tile_dirty, 2);
+    sim.tick(STEP);
+    sim.tick(STEP);
+    assert_eq!(sim.load_count(), 1, "the queued scene switch applied");
+    sim.engine.borrow_mut().refresh_tiles();
+    let engine = sim.engine.borrow();
+    let tiles = engine.tiles().expect("tile plane");
+    assert!(
+        tiles.is_empty(),
+        "the swapped world leaves no tile row from the previous world"
+    );
+    assert_eq!(tiles.quad_count(), 0);
+    drop(engine);
+    let metrics = sim.take_script_metrics();
+    assert_eq!(metrics.tile_chunks, 0);
+    assert_eq!(metrics.tile_dirty, 0);
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
 }

@@ -42,6 +42,7 @@ use crate::swarm::{
     swarm, SwarmEventLog, SwarmEvents, SwarmMeters, SwarmProfileLives, SwarmScratch,
     SwarmStatusDefs, SwarmTeamLive,
 };
+use crate::tile_plane::{TileCols, TileSoa};
 use crate::transform::{propagate_transforms, GlobalTransform, LocalTransform};
 use crate::ui::{
     UiCommand, UiCommands, UiEvents, UiHover, UiPointerEvent, UiPointerKind, UiScroll,
@@ -258,6 +259,7 @@ impl EngineWorld {
         app.init_resource::<UiCommands>();
         app.init_resource::<UiEvents>();
         app.init_resource::<LayerMask>();
+        app.init_resource::<TileSoa>();
         app.init_resource::<crate::collision::CollisionMeters>();
         app.init_resource::<SwarmScratch>();
         app.init_resource::<SwarmEvents>();
@@ -1117,10 +1119,21 @@ impl EngineWorld {
     /// A binding written outside the engine tick is read here and the marker
     /// goes away.
     pub fn refresh_sprites(&mut self) -> crate::soa::Refresh {
-        let world = self.app.world_mut();
+        let Self { app, sprites, .. } = self;
+        let world = app.world_mut();
         world.remove_resource::<BindingsDirty>();
         let rev = world.resource::<StructureRev>().0;
-        self.sprites.refresh(world, rev)
+        sprites.refresh(world, rev)
+    }
+
+    /// Advance the tile chunk plane by one frame's rebuild budget and merge its
+    /// draw index with the sprite rows, without running systems. The host frame
+    /// path calls this after the sprite columns are current; scene assembly
+    /// installs its tile set snapshot before the first frame, so loading a
+    /// valid map never warns about a missing store.
+    pub fn refresh_tiles(&mut self) {
+        let Self { app, sprites, .. } = self;
+        refresh_tile_plane(app.world_mut(), sprites);
     }
 
     /// Whether a script rebound a sprite since the last column refresh: the
@@ -1234,6 +1247,48 @@ impl EngineWorld {
     /// visibility-layer slot is hidden are absent; rows themselves never move).
     pub fn render_index(&self) -> &[u32] {
         self.sprites.render_index()
+    }
+
+    /// The world's tile chunk plane, when the world was built through
+    /// [`EngineWorld`] (it always is; the `Option` keeps a hand-built world
+    /// from panicking on a read).
+    pub fn tiles(&self) -> Option<&TileSoa> {
+        self.world().get_resource::<TileSoa>()
+    }
+
+    /// Latest tile-plane meters for the host statistics page (display data;
+    /// never part of the world hash).
+    pub fn tile_meters(&self) -> crate::tile_plane::TileMeters {
+        self.world()
+            .get_resource::<TileSoa>()
+            .map(TileSoa::meters)
+            .unwrap_or_default()
+    }
+
+    /// Hand the sprite columns and the tile plane (where the draw index is
+    /// already merged with the sprite rows) to a render callback. A lent
+    /// sprite column passes its JS-owned x/y slices as `lent_xy`.
+    pub fn with_render_columns<'a, R>(
+        &'a self,
+        alpha: f32,
+        lent_xy: Option<(&'a [f64], &'a [f64])>,
+        f: impl FnOnce(crate::soa::SpriteCols<'a>, Option<TileCols<'a>>) -> R,
+    ) -> R {
+        let cols = self.sprites.cols();
+        let tiles = self.world().get_resource::<TileSoa>().map(TileSoa::cols);
+        let (x, y) = match lent_xy {
+            Some((x, y)) => (x, y),
+            None => (cols.x, cols.y),
+        };
+        f(
+            crate::soa::SpriteCols {
+                x,
+                y,
+                alpha,
+                ..cols
+            },
+            tiles,
+        )
     }
 
     /// Host picking: topmost sprite under a world-space point.
@@ -1412,6 +1467,15 @@ impl EngineWorld {
         }
         self.world_mut().entity_mut(entity).despawn();
     }
+}
+
+/// Rebuild the tile plane while keeping it a world resource: the plane is
+/// taken out, rebuilt against the world, then put back, so queries and the
+/// mutable plane never borrow the world twice.
+fn refresh_tile_plane(world: &mut World, sprites: &SpriteSoa) {
+    let mut tiles = world.remove_resource::<TileSoa>().unwrap_or_default();
+    tiles.refresh(world, sprites);
+    world.insert_resource(tiles);
 }
 
 /// Place freshly restored siblings at their recorded orders, grouped by live

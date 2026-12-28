@@ -10,7 +10,8 @@ use colina_engine::{
     empty_table_digest, script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget,
     ClipTable, EngineWorld, PrefabLibrary, PrefabStore, Refresh, SceneStore, ScriptApi,
     ScriptState, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TableStore, TextureSlots,
-    TileSetStore, UiCommand, UiEdit, UiHover, UiOp, UiPointerKind, UiScroll, DEFAULT_SEED,
+    TileCols, TileSetStore, UiCommand, UiEdit, UiHover, UiOp, UiPointerKind, UiScroll,
+    DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -215,6 +216,10 @@ pub struct ScriptMetrics {
     pub sprite_sorts: u64,
     /// Structural column-store refreshes in the window.
     pub sprite_structural: u64,
+    /// Tile chunk rows after the latest refresh (latest reading).
+    pub tile_chunks: u32,
+    /// Dirty tile chunks rebuilt by the latest refresh (latest reading).
+    pub tile_dirty: u32,
     /// Swarm tick rebuilds in the window.
     pub swarm_rebuilds: u64,
     /// Row count of the latest swarm rebuild (latest reading).
@@ -1145,6 +1150,7 @@ impl AppSim {
         let meters = self.engine.borrow_mut().take_collision_meters();
         let sprite = self.engine.borrow_mut().sprites_mut().take_meters();
         let swarm = self.engine.borrow_mut().take_swarm_work_meters();
+        let tile = self.engine.borrow().tile_meters();
         ScriptMetrics {
             entity_calls,
             frame_ms: std::mem::take(&mut self.script_ms),
@@ -1155,6 +1161,8 @@ impl AppSim {
             sprite_rows: sprite.rows,
             sprite_sorts: sprite.sorts,
             sprite_structural: sprite.structural,
+            tile_chunks: tile.chunks,
+            tile_dirty: tile.dirty,
             swarm_rebuilds: swarm.rebuilds,
             swarm_rows: swarm.rows,
             swarm_phase_rows: swarm.phase_rows,
@@ -1426,84 +1434,73 @@ impl AppSim {
     /// red text, never a panic — the old code returned `cols()` directly, empty lent x/y
     /// panicked render out of bounds and wedged the wasm-bindgen object; found in review).
     pub fn with_sprite_columns<R>(&mut self, f: impl FnOnce(SpriteCols<'_>) -> R) -> R {
+        self.with_columns(|cols, _tiles| f(cols))
+    }
+
+    /// The sprite columns and the tile chunk plane in one borrow: the tile
+    /// plane carries the merged draw index, so the renderer draws both planes
+    /// in one sorted pass. Lent state follows the same no-JS window as
+    /// [`Self::with_sprite_columns`].
+    pub fn with_sprite_and_tile_columns<R>(
+        &mut self,
+        f: impl FnOnce(SpriteCols<'_>, Option<TileCols<'_>>) -> R,
+    ) -> R {
+        self.with_columns(f)
+    }
+
+    fn with_columns<R>(&mut self, f: impl FnOnce(SpriteCols<'_>, Option<TileCols<'_>>) -> R) -> R {
         // Render interpolation rides on the fixed-step accumulator: the frame
         // draws between the previous tick and the current one by this share.
         // An edit / paused host draws the current tick exactly instead.
         let alpha = self.draw_alpha();
-        let Some(vm) = &self.vm else {
-            let mut engine = self.engine.borrow_mut();
-            let soa = engine.sprites_mut();
+        if self.vm.is_none() {
+            let engine = self.engine.borrow();
+            let soa = engine.sprites();
             if !soa.lent() {
                 // A scriptless world owns its columns: hand them out whole, or
                 // the authoring viewport would draw nothing.
-                return f(SpriteCols {
-                    alpha,
-                    ..soa.cols()
-                });
+                return engine.with_render_columns(alpha, None, f);
             }
             // A lent store belongs to a VM that is gone. The lending channel
             // cannot recover x/y without a context, so this frame degrades to
             // empty columns instead of reading a store nobody owns.
             let cols = soa.cols();
-            return f(SpriteCols {
-                x: &[],
-                y: &[],
-                prev_x: &[],
-                prev_y: &[],
-                linear: &[],
-                width: cols.width,
-                height: cols.height,
-                team: cols.team,
-                texture: cols.texture,
-                uv: cols.uv,
-                anchor: &[],
-                tint: cols.tint,
-                flash: cols.flash,
-                render_index: cols.render_index,
-                generation: cols.generation,
-                alpha,
-            });
-        };
-        let mut engine = self.engine.borrow_mut();
-        let soa = engine.sprites_mut();
-        if !soa.lent() {
-            return f(SpriteCols {
-                alpha,
-                ..soa.cols()
-            });
+            return f(
+                SpriteCols {
+                    x: &[],
+                    y: &[],
+                    prev_x: &[],
+                    prev_y: &[],
+                    linear: &[],
+                    width: cols.width,
+                    height: cols.height,
+                    team: cols.team,
+                    texture: cols.texture,
+                    uv: cols.uv,
+                    anchor: &[],
+                    tint: cols.tint,
+                    flash: cols.flash,
+                    render_index: cols.render_index,
+                    generation: cols.generation,
+                    alpha,
+                },
+                None,
+            );
         }
-        let generation = soa.generation();
-        let (
-            width,
-            height,
-            team,
-            texture,
-            uv,
-            anchor,
-            tint,
-            flash,
-            linear,
-            prev_x,
-            prev_y,
-            render_index,
-        ) = {
-            let cols = soa.cols();
-            (
-                cols.width,
-                cols.height,
-                cols.team,
-                cols.texture,
-                cols.uv,
-                cols.anchor,
-                cols.tint,
-                cols.flash,
-                cols.linear,
-                cols.prev_x,
-                cols.prev_y,
-                cols.render_index,
-            )
+        let (generation, lent, width_len) = {
+            let engine = self.engine.borrow();
+            let soa = engine.sprites();
+            (soa.generation(), soa.lent(), soa.len())
         };
-        let result = vm.with_ctx(|js| -> R {
+        if !lent {
+            let engine = self.engine.borrow();
+            return engine.with_render_columns(alpha, None, f);
+        }
+        let Self { vm, engine, .. } = self;
+        let Some(vm) = vm.as_ref() else {
+            unreachable!("vm presence checked above");
+        };
+        vm.with_ctx(|js| -> R {
             let mut ab_x = match crate::soa::lent_ab(js, "x") {
                 Ok(ab) => ab,
                 Err(msg) => return degrade_frame(f, msg, generation, alpha),
@@ -1517,33 +1514,19 @@ impl AppSim {
             let x = unsafe { crate::soa::f64_mut(&mut ab_x) };
             let y = unsafe { crate::soa::f64_mut(&mut ab_y) };
             match (x, y) {
-                (Ok(x), Ok(y)) if x.len() == width.len() && y.len() == width.len() => f(SpriteCols {
-                    x: &*x,
-                    y: &*y,
-                    prev_x,
-                    prev_y,
-                    linear,
-                    width,
-                    height,
-                    team,
-                    texture,
-                    uv,
-                    anchor,
-                    tint,
-                    flash,
-                    render_index,
-                    generation,
-                    alpha,
-                }),
+                (Ok(x), Ok(y)) if x.len() == width_len && y.len() == width_len => {
+                    let engine = engine.borrow();
+                    engine.with_render_columns(alpha, Some((&*x, &*y)), f)
+                }
                 _ => degrade_frame(
                     f,
-                    "lent column length/shape does not match the engine columns (structural desync?)".into(),
+                    "lent column length/shape does not match the engine columns (structural desync?)"
+                        .into(),
                     generation,
                     alpha,
                 ),
             }
-        });
-        result
+        })
     }
 }
 
@@ -1561,30 +1544,33 @@ pub fn script_boot(seed: u64, ticks: u32) -> Result<StateDigest, StateHashError>
 
 /// Degraded frame when the lent-column window fails (red text + empty columns, never a panic).
 fn degrade_frame<R>(
-    f: impl FnOnce(SpriteCols<'_>) -> R,
+    f: impl FnOnce(SpriteCols<'_>, Option<TileCols<'_>>) -> R,
     msg: String,
     generation: u64,
     alpha: f32,
 ) -> R {
     log::error!("[colina] lent-column render window failed (degraded to an empty frame): {msg}");
-    f(SpriteCols {
-        x: &[],
-        y: &[],
-        prev_x: &[],
-        prev_y: &[],
-        linear: &[],
-        width: &[],
-        height: &[],
-        team: &[],
-        texture: &[],
-        uv: &[],
-        anchor: &[],
-        tint: &[],
-        flash: &[],
-        render_index: &[],
-        generation,
-        alpha,
-    })
+    f(
+        SpriteCols {
+            x: &[],
+            y: &[],
+            prev_x: &[],
+            prev_y: &[],
+            linear: &[],
+            width: &[],
+            height: &[],
+            team: &[],
+            texture: &[],
+            uv: &[],
+            anchor: &[],
+            tint: &[],
+            flash: &[],
+            render_index: &[],
+            generation,
+            alpha,
+        },
+        None,
+    )
 }
 
 #[cfg(test)]

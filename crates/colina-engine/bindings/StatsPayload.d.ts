@@ -83,6 +83,16 @@ sprite_sorts: number,
  */
 sprite_structural: number, 
 /**
+ * Tile chunk rows after the latest refresh (display data; not part of the
+ * world hash).
+ */
+tile_chunks: number, 
+/**
+ * Dirty tile chunks the latest refresh rebuilt (display data; not part of
+ * the world hash).
+ */
+tile_dirty: number, 
+/**
  * Swarm tick rebuilds since the last host frame.
  */
 swarm_rebuilds: number, 

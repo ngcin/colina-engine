@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use colina_asset::TextureFilterSetting;
 use colina_engine::{
-    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, ScaleCols, SpriteCols, TextCols, UiCols,
+    Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, ScaleCols, SpriteCols, TextCols, TileCols,
+    UiCols,
 };
 use colina_host::{Services, View};
 use colina_render::{Renderer, Target, TextureFilter};
@@ -147,6 +148,19 @@ impl View for Surface {
         ui: Option<UiCols<'_>>,
         scale: Option<ScaleCols<'_>>,
     ) -> Result<(), String> {
+        self.render_with_tiles(cols, None, overlay, particles, text, ui, scale)
+    }
+
+    fn render_with_tiles(
+        &mut self,
+        cols: SpriteCols<'_>,
+        tiles: Option<TileCols<'_>>,
+        overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
+        text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
+    ) -> Result<(), String> {
         let frame = match self.pending.take() {
             Some(texture) => texture,
             None => match self.surface.get_current_texture() {
@@ -160,13 +174,14 @@ impl View for Surface {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.renderer.render_with_scale(
+            self.renderer.render_with_tiles(
                 Target {
                     view: &view,
                     width: self.config.width,
                     height: self.config.height,
                 },
                 cols,
+                tiles,
                 overlay,
                 particles,
                 text,

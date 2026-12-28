@@ -1,0 +1,25 @@
+{
+  "format": "colina",
+  "version": 1,
+  "kind": "tileset",
+  "tile_size": [
+    16,
+    16
+  ],
+  "sources": [
+    {
+      "texture": "0193c0de-0000-7000-8000-00000000a101",
+      "solid": [
+        [
+          3,
+          0
+        ],
+        [
+          0,
+          3
+        ]
+      ]
+    }
+  ],
+  "terrains": []
+}

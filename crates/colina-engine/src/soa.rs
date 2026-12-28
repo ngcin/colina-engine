@@ -1148,6 +1148,18 @@ impl SpriteSoa {
         Ok(len)
     }
 
+    /// Render sort key of one row (`(layer, y|z, OrderSerial)`); `None` for a
+    /// row outside the table. The tile plane merges its chunk rows into the
+    /// same draw index with the same keys.
+    pub(crate) fn row_key(&self, row: u32) -> Option<RenderKey> {
+        let row = row as usize;
+        Some(RenderKey::for_row(
+            *self.order.get(row)?,
+            *self.global_y.get(row)?,
+            *self.serial.get(row)?,
+        ))
+    }
+
     /// Structural rebuild requested by the borrower after detaching old
     /// buffers. Uses the same survivor-row logic as `refresh`; the generation
     /// was already bumped by the structural refresh (not repeated here).

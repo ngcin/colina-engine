@@ -408,6 +408,14 @@ impl ClipState {
     pub fn sprite_keys(&self) -> SpriteKeyTable {
         self.sprite_keys.clone()
     }
+
+    /// The atlas grid (columns, rows) the kept asset index declared for a
+    /// texture asset, if the sidecar declared one.
+    pub fn atlas_grid(&self, guid: AssetGuid) -> Option<(u32, u32)> {
+        let asset = self.index.get_by_guid(guid)?;
+        let atlas = asset.import.as_ref()?.atlas.as_ref()?;
+        Some((atlas.grid.columns, atlas.grid.rows))
+    }
 }
 
 /// Split checked rows into the entries a library takes and the refused rows

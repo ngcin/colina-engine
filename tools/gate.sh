@@ -12,6 +12,7 @@
 #   redlines  every tools/redline_*.sh
 #   golden    tools/det-check.sh + tools/save-check.sh (native against the
 #             determinism and save fixtures; wasm same-host reproducibility)
+#             and the tile fixture generator --check
 #
 # Usage: bash tools/gate.sh                 all groups, in the order above
 #        bash tools/gate.sh l0 tests        only these groups, any order
@@ -54,6 +55,7 @@ group_redlines() {
 group_golden() {
   bash tools/det-check.sh || return 1
   bash tools/save-check.sh || return 1
+  python3 tools/make-tile-fixtures.py --check || return 1
 }
 
 detail_tests() {

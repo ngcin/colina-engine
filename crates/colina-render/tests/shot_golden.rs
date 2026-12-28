@@ -22,7 +22,10 @@ use std::path::{Path, PathBuf};
 
 use glam::{Mat2, Vec2};
 
-use colina_engine::{ParticleCols, SpriteCols, TextCols, TextQuad, UiCols, UiQuad, UiTexture};
+use colina_engine::{
+    ParticleCols, SpriteCols, TextCols, TextQuad, TileChunk, TileCols, TileQuad, UiCols, UiQuad,
+    UiTexture, TILE_ROW_FLAG,
+};
 use colina_render::palette::{team_color, team_color_linear, unorm8, CLEAR_COLOR};
 use colina_render::reference::{
     upload_texture, RefFrame, RefQuad, FRAME_HEIGHT, FRAME_WIDTH, MOVER_CURRENT, MOVER_SPRITE,
@@ -652,6 +655,7 @@ fn native_end_particles_add_over_sprites_and_sit_under_text() {
         None,
         None,
         None,
+        None,
     );
     let with = render_test_shot(
         &target_device,
@@ -660,6 +664,7 @@ fn native_end_particles_add_over_sprites_and_sit_under_text() {
         64,
         64,
         cols,
+        None,
         Some(particles),
         None,
         None,
@@ -698,6 +703,7 @@ fn native_end_particles_add_over_sprites_and_sit_under_text() {
         64,
         cols,
         None,
+        None,
         Some(text),
         None,
     );
@@ -708,6 +714,7 @@ fn native_end_particles_add_over_sprites_and_sit_under_text() {
         64,
         64,
         cols,
+        None,
         Some(particles),
         Some(text),
         None,
@@ -717,6 +724,141 @@ fn native_end_particles_add_over_sprites_and_sit_under_text() {
         "text draws after the particles: {:?} vs {:?}",
         pixel_at(&text_only, 32, 32),
         pixel_at(&text_over, 32, 32)
+    );
+}
+
+/// Tile chunks carry the layer's sort key and are culled by their chunk
+/// bounds: a higher-`z` layer paints over a lower one where they overlap, a
+/// chunk whose bounds lie outside the view paints nothing even when its quads
+/// would land on frame, and the rest of the frame stays clear.
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
+    use colina_engine::Entity;
+
+    let (device, queue) = native_device();
+    let target_device = device.clone();
+    let mut renderer = Renderer::new(device, queue.clone(), wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    renderer.set_view(0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 64.0, 64.0);
+
+    let red = [255u8, 0, 0, 255];
+    let green = [0u8, 255, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    renderer
+        .upload_texture(1, 1, 1, &red, colina_render::TextureFilter::Nearest)
+        .expect("upload the ground texture");
+    renderer
+        .upload_texture(2, 1, 1, &green, colina_render::TextureFilter::Nearest)
+        .expect("upload the top texture");
+    renderer
+        .upload_texture(3, 1, 1, &blue, colina_render::TextureFilter::Nearest)
+        .expect("upload the off-view texture");
+
+    // Ground covers 0..48, the higher-z top layer covers 16..48 where it
+    // overlaps Ground. The third row's chunk bounds start past the 64-wide
+    // view, but its quad is placed over the overlap: if the row were not
+    // culled the blue quad would cover the green pixel.
+    let ground_layer = Entity::try_from_bits(1).expect("a ground layer entity");
+    let top_layer = Entity::try_from_bits(2).expect("a top layer entity");
+    let rows = [
+        TileChunk {
+            layer: ground_layer,
+            chunk_index: 0,
+            first_quad: 0,
+            quad_count: 1,
+            bounds: [0.0, 0.0, 48.0, 48.0],
+        },
+        TileChunk {
+            layer: top_layer,
+            chunk_index: 0,
+            first_quad: 1,
+            quad_count: 1,
+            bounds: [16.0, 16.0, 48.0, 48.0],
+        },
+        TileChunk {
+            layer: ground_layer,
+            chunk_index: 1,
+            first_quad: 2,
+            quad_count: 1,
+            bounds: [80.0, 0.0, 96.0, 16.0],
+        },
+    ];
+    let quads = [
+        TileQuad {
+            x: 24.0,
+            y: 24.0,
+            size: 48.0,
+            texture: 1,
+            uv: [0.0, 0.0, 1.0, 1.0],
+        },
+        TileQuad {
+            x: 32.0,
+            y: 32.0,
+            size: 32.0,
+            texture: 2,
+            uv: [0.0, 0.0, 1.0, 1.0],
+        },
+        TileQuad {
+            x: 32.0,
+            y: 32.0,
+            size: 16.0,
+            texture: 3,
+            uv: [0.0, 0.0, 1.0, 1.0],
+        },
+    ];
+    let draw_index = [TILE_ROW_FLAG, TILE_ROW_FLAG | 1, TILE_ROW_FLAG | 2];
+    let tiles = TileCols {
+        rows: &rows,
+        quads: &quads,
+        draw_index: &draw_index,
+    };
+    let shot = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        empty_cols(),
+        Some(tiles),
+        None,
+        None,
+        None,
+    );
+    let clear = [
+        unorm8(CLEAR_COLOR.0 as f32),
+        unorm8(CLEAR_COLOR.1 as f32),
+        unorm8(CLEAR_COLOR.2 as f32),
+        unorm8(CLEAR_COLOR.3 as f32),
+    ];
+    assert!(
+        close(pixel_at(&shot, 8, 8), red),
+        "the lower layer shows outside the overlap: {:?}",
+        pixel_at(&shot, 8, 8)
+    );
+    assert!(
+        close(pixel_at(&shot, 32, 32), green),
+        "the higher z layer paints over the lower: {:?}",
+        pixel_at(&shot, 32, 32)
+    );
+    assert!(
+        close(pixel_at(&shot, 20, 20), green),
+        "the overlap takes the higher layer's colour: {:?}",
+        pixel_at(&shot, 20, 20)
+    );
+    assert!(
+        close(pixel_at(&shot, 60, 60), clear),
+        "outside every chunk the frame stays clear: {:?}",
+        pixel_at(&shot, 60, 60)
+    );
+    assert!(
+        !shot
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| close(*pixel, blue)),
+        "the off-view chunk paints nothing"
     );
 }
 
@@ -768,11 +910,13 @@ fn render_ui_shot(
     cols: SpriteCols<'_>,
     ui: Option<UiCols<'_>>,
 ) -> Shot {
-    render_test_shot(device, queue, renderer, width, height, cols, None, None, ui)
+    render_test_shot(
+        device, queue, renderer, width, height, cols, None, None, None, ui,
+    )
 }
 
-/// The general offscreen render: sprites, optional particles, optional text
-/// and optional UI, in the renderer's draw order.
+/// The general offscreen render: sprites, optional tiles, particles, text and
+/// UI, in the renderer's draw order.
 #[allow(clippy::too_many_arguments)]
 fn render_test_shot(
     device: &wgpu::Device,
@@ -781,6 +925,7 @@ fn render_test_shot(
     width: u32,
     height: u32,
     cols: SpriteCols<'_>,
+    tiles: Option<TileCols<'_>>,
     particles: Option<ParticleCols<'_>>,
     text: Option<TextCols<'_>>,
     ui: Option<UiCols<'_>>,
@@ -802,17 +947,19 @@ fn render_test_shot(
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     renderer
-        .render(
+        .render_with_tiles(
             Target {
                 view: &view,
                 width,
                 height,
             },
             cols,
+            tiles,
             None,
             particles,
             text,
             ui,
+            None,
         )
         .expect("render the test frame");
 

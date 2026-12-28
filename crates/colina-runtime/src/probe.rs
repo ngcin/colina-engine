@@ -474,6 +474,8 @@ mod tests {
             sprite_rows: 0.0,
             sprite_sorts: 0.0,
             sprite_structural: 0.0,
+            tile_chunks: 0.0,
+            tile_dirty: 0.0,
             swarm_rebuilds: 0.0,
             swarm_rows: 0.0,
             swarm_phase_rows: 0.0,

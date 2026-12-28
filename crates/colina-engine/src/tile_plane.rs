@@ -1,0 +1,1942 @@
+//! Tile chunk plane: baked quads per (layer entity, 16 x 16 cell chunk).
+//!
+//! This plane sits beside the sprite column store, never inside [`crate::soa::SpriteSoa`]:
+//! tile layer entities carry no `Team` row, so they need their own rows and
+//! their own bake. One row is one chunk of one layer, in layer order then
+//! chunk index order. Every chunk row carries the layer's [`RenderKey`], so
+//! chunk rows and sprite rows are merged into one draw index and tie-break on
+//! the same `OrderSerial` space.
+//!
+//! A refresh rebuilds at most [`TILE_CHUNK_BUDGET`] dirty chunks and leaves
+//! the rest queued for later frames; the first fill of a large map goes
+//! through the same budget. A cells change marks only the chunks it touches
+//! dirty (the touched chunk's cells are compared against the last seen cells),
+//! and a layer whose geometry changed (width, height or another Tilemap) resets
+//! to a fresh budgeted fill. An origin or tile-size change keeps the rows,
+//! re-places their quads and bounds about the new origin the same frame and
+//! marks every chunk dirty; a tileset, atlas grid or binding change keeps the
+//! rows and marks every chunk dirty, with stale quads left until the budgeted
+//! rebuild replaces them. Key-only changes (`RenderOrder.z`, a y-sorted
+//! layer's position) update the row keys and the merged draw index in the same
+//! frame without a rebake.
+//!
+//! The plane is a world resource and display data only: it enters no state
+//! hash, save or snapshot. A layer that cannot be resolved (no dense cells, no
+//! tileset binding, unloaded tile set, a key naming no source, a length
+//! mismatch or no ancestor `Tilemap`) bakes zero instances and queues one
+//! English warning naming the node.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use bevy_ecs::prelude::*;
+use glam::Vec2;
+
+use crate::assets::{TextureBinding, TextureSlots};
+use crate::components::{TileCells, TileLayer, Tilemap, MAX_TILE_KEY};
+use crate::data::{TileSetEntry, TileSetSourceEntry, TileSetStore};
+use crate::identity::OrderSerial;
+use crate::layers::{layer_mask_of, layer_visible, VisibilityLayer};
+use crate::ordering::{RenderKey, RenderOrder};
+use crate::scene_runtime::SceneNodeMeta;
+use crate::script::ScriptWarnings;
+use crate::soa::SpriteSoa;
+use crate::transform::{GlobalTransform, LocalTransform};
+
+/// Chunk edge in tiles.
+pub const TILE_CHUNK: u32 = 16;
+/// Most dirty chunks one refresh rebuilds; the rest wait for later frames.
+pub const TILE_CHUNK_BUDGET: usize = 4;
+/// High bit of a merged draw-index entry: set for a tile chunk row, clear for
+/// a sprite row. Sprite rows and chunk rows share one `Vec<u32>` draw index.
+pub const TILE_ROW_FLAG: u32 = 1 << 31;
+/// Low bits of a tagged tile chunk row: index into [`TileCols::rows`].
+pub const TILE_ROW_MASK: u32 = !TILE_ROW_FLAG;
+
+/// One baked chunk row: a rectangle of the map that has at least one non-empty
+/// cell, the range of quads it owns in [`TileSoa`]'s quad list and the layer's
+/// sort key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileChunk {
+    /// The layer entity this chunk belongs to.
+    pub layer: Entity,
+    /// Row-major chunk index (`chunk_y * chunks_x + chunk_x`).
+    pub chunk_index: u32,
+    /// First quad in the plane's quad list.
+    pub first_quad: u32,
+    /// Number of quads this chunk owns.
+    pub quad_count: u32,
+    /// World-space rectangle `[min_x, min_y, max_x, max_y]` covering the chunk.
+    pub bounds: [f32; 4],
+}
+
+/// One baked tile quad: a square cell of the map sampling one atlas region.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileQuad {
+    /// Quad centre x in world space.
+    pub x: f32,
+    /// Quad centre y in world space.
+    pub y: f32,
+    /// Quad edge in pixels (the map's tile size).
+    pub size: f32,
+    /// Renderer texture slot of the source texture.
+    pub texture: u32,
+    /// Atlas region UV rectangle `[u0, v0, u1, v1]`.
+    pub uv: [f32; 4],
+}
+
+const ZERO_QUAD: TileQuad = TileQuad {
+    x: 0.0,
+    y: 0.0,
+    size: 0.0,
+    texture: 0,
+    uv: [0.0; 4],
+};
+
+/// Read-only view of the tile plane (and the merged draw index) handed to the
+/// renderer.
+#[derive(Clone, Copy, Debug)]
+pub struct TileCols<'a> {
+    /// Chunk rows in layer order then chunk index order.
+    pub rows: &'a [TileChunk],
+    /// Baked quads, referenced by each row's `first_quad` and `quad_count`.
+    pub quads: &'a [TileQuad],
+    /// Merged draw index: plain sprite row numbers and `TILE_ROW_FLAG`-tagged
+    /// chunk row numbers in `RenderKey` order.
+    pub draw_index: &'a [u32],
+}
+
+/// Tile-plane meters for the host statistics page. Display data only: never
+/// part of the state digest, a save or a play snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileMeters {
+    /// Chunk rows in the plane after the latest refresh.
+    pub chunks: u32,
+    /// Dirty chunks the latest refresh rebuilt.
+    pub dirty: u32,
+}
+
+/// Cached state of one usable layer: its structural signature, the dense
+/// cells it last saw and the chunks waiting for a rebuild.
+#[derive(Debug)]
+struct LayerState {
+    order_key: (u32, u64, u64),
+    tilemap: Entity,
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    origin: Vec2,
+    render_key: RenderKey,
+    tileset: String,
+    set_tile_size: [u32; 2],
+    set_sources: Vec<TileSetSourceEntry>,
+    bindings: Vec<Option<TextureBinding>>,
+    cells: Vec<u32>,
+    dirty: BTreeSet<u32>,
+}
+
+impl LayerState {
+    /// A geometry change drops the layer's rows: the chunk grid itself moved.
+    fn geometry_differs(&self, plan: &PlanInputs) -> bool {
+        self.tilemap != plan.tilemap || self.width != plan.width || self.height != plan.height
+    }
+
+    /// An origin or tile-size change keeps the rows and re-places them.
+    fn placement_differs(&self, plan: &PlanInputs) -> bool {
+        origin_differs(self.origin, plan.origin) || self.tile_size != plan.tile_size
+    }
+
+    /// A tileset, atlas grid or texture binding change keeps the rows and
+    /// marks every chunk dirty so each rebuilds from the new sources.
+    fn tileset_differs(&self, plan: &PlanInputs) -> bool {
+        self.tileset != plan.tileset
+            || self.set_tile_size != plan.set_tile_size
+            || self.set_sources != plan.set_sources
+            || self.bindings != plan.bindings
+    }
+}
+
+fn origin_differs(a: Vec2, b: Vec2) -> bool {
+    a.x.to_bits() != b.x.to_bits() || a.y.to_bits() != b.y.to_bits()
+}
+
+/// Validated inputs of one layer before any chunk bake.
+struct PlanInputs {
+    order_key: (u32, u64, u64),
+    tilemap: Entity,
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    origin: Vec2,
+    render_key: RenderKey,
+    tileset: String,
+    set_tile_size: [u32; 2],
+    set_sources: Vec<TileSetSourceEntry>,
+    bindings: Vec<Option<TextureBinding>>,
+}
+
+enum LayerPlan {
+    /// Hidden or invisible layer: no rows and no warning.
+    Skipped,
+    /// Unusable layer: no rows and one warning naming the node.
+    Degraded(String),
+    Valid(PlanInputs),
+}
+
+/// World resource holding the baked tile chunk plane and its merged draw
+/// index. Display data only: never hashed, saved or copied into a snapshot.
+#[derive(Resource, Default, Debug)]
+pub struct TileSoa {
+    rows: Vec<TileChunk>,
+    quads: Vec<TileQuad>,
+    row_keys: Vec<RenderKey>,
+    /// Free quad ranges in `quads` as `(start, count)`, sorted by start and
+    /// coalesced, so a rebuild that changes a chunk's quad count reuses space.
+    free_ranges: Vec<(u32, u32)>,
+    /// Row indices sorted by row key (stable on row order for equal keys).
+    key_order: Vec<u32>,
+    draw_index: Vec<u32>,
+    layers: BTreeMap<Entity, LayerState>,
+    /// Last warning queued per degraded layer, so one degraded state warns
+    /// once instead of once per refresh.
+    warned: BTreeMap<Entity, String>,
+    rows_need_order: bool,
+    keys_changed: bool,
+    last_rebuilt: u32,
+}
+
+impl TileSoa {
+    /// Chunk rows in layer order then chunk index order.
+    pub fn rows(&self) -> &[TileChunk] {
+        &self.rows
+    }
+
+    /// Baked quads in row bake order.
+    pub fn quads(&self) -> &[TileQuad] {
+        &self.quads
+    }
+
+    /// Merged draw index of sprite rows and tagged chunk rows.
+    pub fn draw_index(&self) -> &[u32] {
+        &self.draw_index
+    }
+
+    /// Sort key of each chunk row, in row order.
+    pub fn row_keys(&self) -> &[RenderKey] {
+        &self.row_keys
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn quad_count(&self) -> usize {
+        self.quads.len()
+    }
+
+    /// Dirty chunks still waiting for a rebuild; zero when the plane is
+    /// current with the world's cells.
+    pub fn pending_dirty(&self) -> usize {
+        self.layers.values().map(|state| state.dirty.len()).sum()
+    }
+
+    /// Latest tile-plane meters for the host statistics page.
+    pub fn meters(&self) -> TileMeters {
+        TileMeters {
+            chunks: u32::try_from(self.rows.len()).unwrap_or(u32::MAX),
+            dirty: self.last_rebuilt,
+        }
+    }
+
+    /// The renderer view over the current plane and draw index.
+    pub fn cols(&self) -> TileCols<'_> {
+        TileCols {
+            rows: &self.rows,
+            quads: &self.quads,
+            draw_index: &self.draw_index,
+        }
+    }
+
+    /// Advance the plane one frame: detect what changed, rebuild at most
+    /// [`TILE_CHUNK_BUDGET`] dirty chunks and merge the chunk rows with the
+    /// sprite plane's visible rows into one draw index.
+    pub fn refresh(&mut self, world: &mut World, sprites: &SpriteSoa) {
+        let mask = layer_mask_of(world);
+        let tilesets = world.get_resource::<TileSetStore>().cloned();
+        let textures = world.get_resource::<TextureSlots>().cloned();
+
+        let mut candidates: Vec<Entity> = {
+            let mut query = world.query_filtered::<Entity, With<TileLayer>>();
+            query.iter(world).collect()
+        };
+        candidates.sort_by_key(|entity| layer_sort_key(world, *entity));
+        let candidate_set: BTreeSet<Entity> = candidates.iter().copied().collect();
+        let stale: Vec<Entity> = self
+            .layers
+            .keys()
+            .filter(|entity| !candidate_set.contains(entity))
+            .copied()
+            .collect();
+        for entity in stale {
+            self.remove_layer_rows(entity);
+            self.layers.remove(&entity);
+        }
+
+        let mut new_warned: BTreeMap<Entity, String> = BTreeMap::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        {
+            let world: &World = world;
+            for entity in candidates {
+                let label = layer_label(world, entity);
+                let inputs =
+                    match plan_layer(world, entity, mask, tilesets.as_ref(), textures.as_ref()) {
+                        LayerPlan::Skipped => {
+                            self.remove_layer_rows(entity);
+                            self.layers.remove(&entity);
+                            continue;
+                        }
+                        LayerPlan::Degraded(reason) => {
+                            new_warned
+                                .insert(entity, format!("tile layer {label} skipped: {reason}"));
+                            self.remove_layer_rows(entity);
+                            self.layers.remove(&entity);
+                            continue;
+                        }
+                        LayerPlan::Valid(inputs) => inputs,
+                    };
+                let Some(entry) = tilesets
+                    .as_ref()
+                    .and_then(|store| store.lookup_text(&inputs.tileset))
+                else {
+                    new_warned.insert(
+                        entity,
+                        format!(
+                            "tile layer {label} skipped: tileset {} is not loaded",
+                            inputs.tileset
+                        ),
+                    );
+                    self.remove_layer_rows(entity);
+                    self.layers.remove(&entity);
+                    continue;
+                };
+                let Some(cells) = world.get::<TileCells>(entity) else {
+                    new_warned.insert(
+                        entity,
+                        format!("tile layer {label} skipped: layer has no dense cells"),
+                    );
+                    self.remove_layer_rows(entity);
+                    self.layers.remove(&entity);
+                    continue;
+                };
+                let geometry = ChunkGeometry::new(inputs.width, inputs.height);
+                let geometry_changed = self
+                    .layers
+                    .get(&entity)
+                    .is_none_or(|state| state.geometry_differs(&inputs));
+
+                if geometry_changed {
+                    self.remove_layer_rows(entity);
+                    let mut checker = TileKeyChecker::new(entry, textures.as_ref());
+                    match checker.validate_all(&geometry, &cells.0) {
+                        Ok(nonempty) => {
+                            self.layers.insert(
+                                entity,
+                                LayerState {
+                                    order_key: inputs.order_key,
+                                    tilemap: inputs.tilemap,
+                                    width: inputs.width,
+                                    height: inputs.height,
+                                    tile_size: inputs.tile_size,
+                                    origin: inputs.origin,
+                                    render_key: inputs.render_key,
+                                    tileset: inputs.tileset,
+                                    set_tile_size: inputs.set_tile_size,
+                                    set_sources: inputs.set_sources,
+                                    bindings: inputs.bindings,
+                                    cells: cells.0.clone(),
+                                    dirty: nonempty.into_iter().collect(),
+                                },
+                            );
+                        }
+                        Err(reason) => {
+                            new_warned
+                                .insert(entity, format!("tile layer {label} skipped: {reason}"));
+                            self.layers.remove(&entity);
+                        }
+                    }
+                    continue;
+                }
+
+                let (old_origin, old_tile, placement_changed, tileset_changed) = {
+                    let state = self
+                        .layers
+                        .get(&entity)
+                        .expect("a layer without geometry drift keeps its state");
+                    (
+                        state.origin,
+                        state.tile_size,
+                        state.placement_differs(&inputs),
+                        state.tileset_differs(&inputs),
+                    )
+                };
+
+                if tileset_changed {
+                    let mut checker = TileKeyChecker::new(entry, textures.as_ref());
+                    let nonempty = match checker.validate_all(&geometry, &cells.0) {
+                        Ok(nonempty) => nonempty,
+                        Err(reason) => {
+                            new_warned
+                                .insert(entity, format!("tile layer {label} skipped: {reason}"));
+                            self.remove_layer_rows(entity);
+                            self.layers.remove(&entity);
+                            continue;
+                        }
+                    };
+                    let row_chunks: Vec<u32> = self
+                        .rows
+                        .iter()
+                        .filter(|row| row.layer == entity)
+                        .map(|row| row.chunk_index)
+                        .collect();
+                    if let Some(state) = self.layers.get_mut(&entity) {
+                        state.tileset = inputs.tileset.clone();
+                        state.set_tile_size = inputs.set_tile_size;
+                        state.set_sources = inputs.set_sources.clone();
+                        state.bindings = inputs.bindings.clone();
+                        state.cells = cells.0.clone();
+                        state.dirty.extend(row_chunks);
+                        state.dirty.extend(nonempty);
+                    }
+                }
+
+                if placement_changed {
+                    let row_chunks: Vec<u32> = self
+                        .rows
+                        .iter()
+                        .filter(|row| row.layer == entity)
+                        .map(|row| row.chunk_index)
+                        .collect();
+                    let new_origin = inputs.origin;
+                    let new_tile = inputs.tile_size;
+                    if old_tile != 0 {
+                        let ratio = new_tile as f32 / old_tile as f32;
+                        let new_tile_f = new_tile as f32;
+                        for row in self.rows.iter_mut().filter(|row| row.layer == entity) {
+                            let [min_x, min_y, max_x, max_y] = row.bounds;
+                            row.bounds = [
+                                new_origin.x + (min_x - old_origin.x) * ratio,
+                                new_origin.y + (min_y - old_origin.y) * ratio,
+                                new_origin.x + (max_x - old_origin.x) * ratio,
+                                new_origin.y + (max_y - old_origin.y) * ratio,
+                            ];
+                        }
+                        let ranges: Vec<(u32, u32)> = self
+                            .rows
+                            .iter()
+                            .filter(|row| row.layer == entity)
+                            .map(|row| (row.first_quad, row.quad_count))
+                            .collect();
+                        for (first, count) in ranges {
+                            let start = first as usize;
+                            let Some(quads) = self
+                                .quads
+                                .get_mut(start..start.saturating_add(count as usize))
+                            else {
+                                continue;
+                            };
+                            for quad in quads {
+                                quad.x = new_origin.x + (quad.x - old_origin.x) * ratio;
+                                quad.y = new_origin.y + (quad.y - old_origin.y) * ratio;
+                                quad.size = new_tile_f;
+                            }
+                        }
+                    }
+                    if let Some(state) = self.layers.get_mut(&entity) {
+                        state.origin = new_origin;
+                        state.tile_size = new_tile;
+                        state.dirty.extend(row_chunks);
+                    }
+                }
+
+                let mut order_changed = false;
+                let mut key_changed = false;
+                if let Some(state) = self.layers.get_mut(&entity) {
+                    order_changed = state.order_key != inputs.order_key;
+                    key_changed = state.render_key != inputs.render_key;
+                    if order_changed {
+                        state.order_key = inputs.order_key;
+                    }
+                    if key_changed {
+                        state.render_key = inputs.render_key;
+                    }
+                }
+                if order_changed {
+                    self.rows_need_order = true;
+                    self.keys_changed = true;
+                }
+                if key_changed {
+                    for (index, row) in self.rows.iter().enumerate() {
+                        if row.layer == entity {
+                            self.row_keys[index] = inputs.render_key;
+                        }
+                    }
+                    self.keys_changed = true;
+                }
+
+                let mut changed: Vec<u32> = Vec::new();
+                if let Some(state) = self.layers.get(&entity) {
+                    for chunk_index in 0..geometry.chunk_count() {
+                        if geometry.cells_differ(&state.cells, &cells.0, chunk_index) {
+                            changed.push(chunk_index);
+                        }
+                    }
+                }
+                if changed.is_empty() {
+                    continue;
+                }
+                let mut checker = TileKeyChecker::new(entry, textures.as_ref());
+                let mut failure: Option<String> = None;
+                for &chunk_index in &changed {
+                    if let Err(reason) = checker.validate_chunk(&geometry, &cells.0, chunk_index) {
+                        failure = Some(reason);
+                        break;
+                    }
+                }
+                if let Some(reason) = failure {
+                    new_warned.insert(entity, format!("tile layer {label} skipped: {reason}"));
+                    self.remove_layer_rows(entity);
+                    self.layers.remove(&entity);
+                    continue;
+                }
+                if let Some(state) = self.layers.get_mut(&entity) {
+                    for chunk_index in changed {
+                        geometry.copy_cells(&cells.0, &mut state.cells, chunk_index);
+                        state.dirty.insert(chunk_index);
+                    }
+                }
+            }
+
+            for (entity, line) in &new_warned {
+                if self.warned.get(entity) != Some(line) {
+                    warnings.push(line.clone());
+                }
+            }
+            self.warned = new_warned;
+
+            let mut dirty_candidates: Vec<((u32, u64, u64), Entity, u32)> = Vec::new();
+            for (entity, state) in &self.layers {
+                for &chunk_index in &state.dirty {
+                    dirty_candidates.push((state.order_key, *entity, chunk_index));
+                }
+            }
+            dirty_candidates.sort_by_key(|left| (left.0, left.2));
+
+            let mut rebuilt = 0u32;
+            for (_, entity, chunk_index) in dirty_candidates.into_iter().take(TILE_CHUNK_BUDGET) {
+                let Some((width, height, tile_size, origin, tileset, render_key)) =
+                    self.layers.get(&entity).map(|state| {
+                        (
+                            state.width,
+                            state.height,
+                            state.tile_size,
+                            state.origin,
+                            state.tileset.clone(),
+                            state.render_key,
+                        )
+                    })
+                else {
+                    continue;
+                };
+                let Some(entry) = tilesets
+                    .as_ref()
+                    .and_then(|store| store.lookup_text(&tileset))
+                else {
+                    degrade_after_plan(
+                        self,
+                        world,
+                        entity,
+                        format!("tileset {tileset} is not loaded"),
+                        &mut warnings,
+                    );
+                    continue;
+                };
+                let Some(cells) = world.get::<TileCells>(entity) else {
+                    degrade_after_plan(
+                        self,
+                        world,
+                        entity,
+                        "layer has no dense cells".to_owned(),
+                        &mut warnings,
+                    );
+                    continue;
+                };
+                let geometry = ChunkGeometry::new(width, height);
+                let mut checker = TileKeyChecker::new(entry, textures.as_ref());
+                match bake_chunk(
+                    &mut checker,
+                    &geometry,
+                    &cells.0,
+                    origin,
+                    tile_size as f32,
+                    chunk_index,
+                ) {
+                    Ok((quads, bounds)) => {
+                        self.write_chunk_row(entity, chunk_index, bounds, quads, render_key);
+                        if let Some(state) = self.layers.get_mut(&entity) {
+                            state.dirty.remove(&chunk_index);
+                        }
+                        rebuilt += 1;
+                    }
+                    Err(reason) => {
+                        degrade_after_plan(self, world, entity, reason, &mut warnings);
+                    }
+                }
+            }
+            self.last_rebuilt = rebuilt;
+        }
+
+        if !warnings.is_empty() {
+            if let Some(mut sink) = world.get_resource_mut::<ScriptWarnings>() {
+                for line in &warnings {
+                    sink.push(line);
+                }
+            }
+        }
+
+        if self.rows_need_order {
+            self.sort_rows_by_layer();
+        }
+        if self.keys_changed {
+            self.key_order.clear();
+            self.key_order.extend(0..self.rows.len() as u32);
+            let keys = &self.row_keys;
+            self.key_order
+                .sort_by(|&left, &right| keys[left as usize].cmp_total(&keys[right as usize]));
+            self.keys_changed = false;
+        }
+        self.merge_draw_index(sprites);
+    }
+
+    fn merge_draw_index(&mut self, sprites: &SpriteSoa) {
+        self.draw_index.clear();
+        let sprite_index = sprites.render_index();
+        if self.key_order.is_empty() {
+            self.draw_index.reserve(sprite_index.len());
+            self.draw_index.extend(
+                sprite_index
+                    .iter()
+                    .copied()
+                    .filter(|&row| row < TILE_ROW_FLAG),
+            );
+            return;
+        }
+        self.draw_index
+            .reserve(sprite_index.len() + self.key_order.len());
+        let mut sprite_pos = 0usize;
+        let mut chunk_pos = 0usize;
+        loop {
+            while sprite_pos < sprite_index.len() {
+                let row = sprite_index[sprite_pos];
+                if row < TILE_ROW_FLAG && sprites.row_key(row).is_some() {
+                    break;
+                }
+                sprite_pos += 1;
+            }
+            if sprite_pos >= sprite_index.len() {
+                for &row in &self.key_order[chunk_pos..] {
+                    self.draw_index.push(TILE_ROW_FLAG | row);
+                }
+                break;
+            }
+            if chunk_pos >= self.key_order.len() {
+                for &row in &sprite_index[sprite_pos..] {
+                    if row < TILE_ROW_FLAG && sprites.row_key(row).is_some() {
+                        self.draw_index.push(row);
+                    }
+                }
+                break;
+            }
+            let sprite_row = sprite_index[sprite_pos];
+            let sprite_key = sprites
+                .row_key(sprite_row)
+                .expect("checked in the skip loop");
+            let chunk_row = self.key_order[chunk_pos];
+            let chunk_key = self.row_keys[chunk_row as usize];
+            if sprite_key.cmp_total(&chunk_key) != Ordering::Greater {
+                self.draw_index.push(sprite_row);
+                sprite_pos += 1;
+            } else {
+                self.draw_index.push(TILE_ROW_FLAG | chunk_row);
+                chunk_pos += 1;
+            }
+        }
+    }
+
+    fn remove_layer_rows(&mut self, entity: Entity) -> bool {
+        let mut removed = false;
+        let mut index = 0usize;
+        while index < self.rows.len() {
+            if self.rows[index].layer == entity {
+                let row = self.rows.remove(index);
+                self.row_keys.remove(index);
+                self.free_quads(row.first_quad, row.quad_count);
+                removed = true;
+            } else {
+                index += 1;
+            }
+        }
+        if removed {
+            self.keys_changed = true;
+        }
+        removed
+    }
+
+    fn sort_rows_by_layer(&mut self) {
+        self.rows_need_order = false;
+        if self.rows.len() <= 1 {
+            return;
+        }
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        order.sort_by_key(|&index| {
+            let row = &self.rows[index];
+            let layer_key = self
+                .layers
+                .get(&row.layer)
+                .map_or((u32::MAX, u64::MAX, u64::MAX), |state| state.order_key);
+            (layer_key, row.chunk_index)
+        });
+        let rows: Vec<TileChunk> = order.iter().map(|&index| self.rows[index]).collect();
+        let keys: Vec<RenderKey> = order.iter().map(|&index| self.row_keys[index]).collect();
+        self.rows = rows;
+        self.row_keys = keys;
+        self.keys_changed = true;
+    }
+
+    fn write_chunk_row(
+        &mut self,
+        entity: Entity,
+        chunk_index: u32,
+        bounds: [f32; 4],
+        quads: Vec<TileQuad>,
+        key: RenderKey,
+    ) {
+        if let Some(row_index) = self
+            .rows
+            .iter()
+            .position(|row| row.layer == entity && row.chunk_index == chunk_index)
+        {
+            if quads.is_empty() {
+                let row = self.rows.remove(row_index);
+                self.row_keys.remove(row_index);
+                self.free_quads(row.first_quad, row.quad_count);
+                self.keys_changed = true;
+                return;
+            }
+            let old = self.rows[row_index];
+            self.rows[row_index].bounds = bounds;
+            if quads.len() == old.quad_count as usize {
+                let first = old.first_quad as usize;
+                self.quads[first..first + quads.len()].copy_from_slice(&quads);
+            } else {
+                self.free_quads(old.first_quad, old.quad_count);
+                let first = self.alloc_quads(quads.len());
+                let range = first as usize..first as usize + quads.len();
+                self.quads[range].copy_from_slice(&quads);
+                self.rows[row_index].first_quad = first;
+                self.rows[row_index].quad_count = quads.len() as u32;
+            }
+            if self.row_keys[row_index] != key {
+                self.row_keys[row_index] = key;
+                self.keys_changed = true;
+            }
+            return;
+        }
+        if quads.is_empty() {
+            return;
+        }
+        let first = self.alloc_quads(quads.len());
+        let range = first as usize..first as usize + quads.len();
+        self.quads[range].copy_from_slice(&quads);
+        self.rows.push(TileChunk {
+            layer: entity,
+            chunk_index,
+            first_quad: first,
+            quad_count: quads.len() as u32,
+            bounds,
+        });
+        self.row_keys.push(key);
+        self.rows_need_order = true;
+        self.keys_changed = true;
+    }
+
+    fn alloc_quads(&mut self, count: usize) -> u32 {
+        let count = count as u32;
+        if let Some(index) = self
+            .free_ranges
+            .iter()
+            .position(|&(_, length)| length >= count)
+        {
+            let (start, length) = self.free_ranges[index];
+            if length == count {
+                self.free_ranges.remove(index);
+            } else {
+                self.free_ranges[index] = (start + count, length - count);
+            }
+            return start;
+        }
+        let start = self.quads.len() as u32;
+        self.quads
+            .resize(self.quads.len() + count as usize, ZERO_QUAD);
+        start
+    }
+
+    fn free_quads(&mut self, start: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let mut free_start = start;
+        let mut free_count = count;
+        let position = self
+            .free_ranges
+            .partition_point(|&(range_start, _)| range_start < free_start);
+        if let Some(&(next_start, next_count)) = self.free_ranges.get(position) {
+            if free_start + free_count == next_start {
+                free_count += next_count;
+                self.free_ranges.remove(position);
+            }
+        }
+        if position > 0 {
+            let (prev_start, prev_count) = self.free_ranges[position - 1];
+            if prev_start + prev_count == free_start {
+                free_start = prev_start;
+                free_count += prev_count;
+                self.free_ranges.remove(position - 1);
+                self.free_ranges
+                    .insert(position - 1, (free_start, free_count));
+            } else {
+                self.free_ranges.insert(position, (free_start, free_count));
+            }
+        } else {
+            self.free_ranges.insert(position, (free_start, free_count));
+        }
+        while let Some(&(last_start, last_count)) = self.free_ranges.last() {
+            if last_start + last_count == self.quads.len() as u32 {
+                self.free_ranges.pop();
+                self.quads.truncate(last_start as usize);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn degrade_after_plan(
+    tiles: &mut TileSoa,
+    world: &World,
+    entity: Entity,
+    reason: String,
+    warnings: &mut Vec<String>,
+) {
+    let label = layer_label(world, entity);
+    let line = format!("tile layer {label} skipped: {reason}");
+    if tiles.warned.get(&entity) != Some(&line) {
+        warnings.push(line.clone());
+    }
+    tiles.warned.insert(entity, line);
+    tiles.remove_layer_rows(entity);
+    tiles.layers.remove(&entity);
+}
+
+/// Stable layer order: scene sibling order, creation serial, entity bits.
+fn layer_sort_key(world: &World, entity: Entity) -> (u32, u64, u64) {
+    let order = world
+        .get::<SceneNodeMeta>(entity)
+        .map_or(u32::MAX, |meta| meta.order);
+    let serial = world
+        .get::<OrderSerial>(entity)
+        .map_or(u64::MAX, |serial| serial.0);
+    (order, serial, entity.to_bits())
+}
+
+/// Human label of one layer for warnings: authoring id and name when the
+/// node carries scene metadata, else the entity bits.
+fn layer_label(world: &World, entity: Entity) -> String {
+    match world.get::<SceneNodeMeta>(entity) {
+        Some(meta) => format!("node {} ({})", meta.source_id, meta.name),
+        None => format!("entity {}", entity.to_bits()),
+    }
+}
+
+fn nearest_tilemap(world: &World, entity: Entity) -> Option<Entity> {
+    let mut current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    let mut seen = BTreeSet::new();
+    while let Some(ancestor) = current {
+        if !seen.insert(ancestor) {
+            return None;
+        }
+        if world.get::<Tilemap>(ancestor).is_some() {
+            return Some(ancestor);
+        }
+        current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+    }
+    None
+}
+
+fn plan_layer(
+    world: &World,
+    entity: Entity,
+    mask: u32,
+    tilesets: Option<&TileSetStore>,
+    textures: Option<&TextureSlots>,
+) -> LayerPlan {
+    let visibility = world
+        .get::<VisibilityLayer>(entity)
+        .copied()
+        .unwrap_or_default();
+    if !layer_visible(visibility.0, mask) {
+        return LayerPlan::Skipped;
+    }
+    let Some(tile_layer) = world.get::<TileLayer>(entity) else {
+        return LayerPlan::Skipped;
+    };
+    if world
+        .get::<SceneNodeMeta>(entity)
+        .is_some_and(|meta| meta.hidden)
+    {
+        return LayerPlan::Skipped;
+    }
+    let Some(tilemap_entity) = nearest_tilemap(world, entity) else {
+        return LayerPlan::Degraded("layer has no ancestor Tilemap".to_owned());
+    };
+    if world
+        .get::<SceneNodeMeta>(tilemap_entity)
+        .is_some_and(|meta| meta.hidden)
+    {
+        return LayerPlan::Skipped;
+    }
+    let Some(map) = world.get::<Tilemap>(tilemap_entity).copied() else {
+        return LayerPlan::Degraded("layer has no ancestor Tilemap".to_owned());
+    };
+    let Some(cells) = world.get::<TileCells>(entity) else {
+        return LayerPlan::Degraded("layer has no dense cells".to_owned());
+    };
+    let expected = map.cell_count();
+    if cells.0.len() != expected {
+        return LayerPlan::Degraded(format!(
+            "tile cells length {} do not match the Tilemap's {expected} cells",
+            cells.0.len()
+        ));
+    }
+    if !tile_layer.is_bound() {
+        return LayerPlan::Degraded("tileset is not bound".to_owned());
+    }
+    let Some(entry) = tilesets.and_then(|store| store.lookup_text(&tile_layer.tileset)) else {
+        return LayerPlan::Degraded(format!("tileset {} is not loaded", tile_layer.tileset));
+    };
+    let Some(order) = world.get::<RenderOrder>(entity).copied() else {
+        return LayerPlan::Degraded("layer has no RenderOrder".to_owned());
+    };
+    let Some(serial) = world.get::<OrderSerial>(entity).copied() else {
+        return LayerPlan::Degraded("layer has no OrderSerial".to_owned());
+    };
+    let global_y = world
+        .get::<GlobalTransform>(entity)
+        .map(|global| global.translation().y)
+        .unwrap_or(0.0);
+    let render_key = RenderKey::for_row(order, global_y, serial);
+    let origin = world
+        .get::<GlobalTransform>(tilemap_entity)
+        .map(|global| global.translation())
+        .or_else(|| {
+            world
+                .get::<LocalTransform>(tilemap_entity)
+                .map(|local| local.translation)
+        })
+        .unwrap_or(Vec2::ZERO);
+    if !origin.is_finite() {
+        return LayerPlan::Degraded("Tilemap transform is not finite".to_owned());
+    }
+    let set_sources = entry.sources.clone();
+    let set_tile_size = entry.tile_size;
+    let bindings = set_sources
+        .iter()
+        .map(|source| {
+            textures
+                .and_then(|slots| slots.get(source.texture))
+                .cloned()
+        })
+        .collect();
+    LayerPlan::Valid(PlanInputs {
+        order_key: layer_sort_key(world, entity),
+        tilemap: tilemap_entity,
+        width: map.width,
+        height: map.height,
+        tile_size: map.tile_size,
+        origin,
+        render_key,
+        tileset: tile_layer.tileset.clone(),
+        set_tile_size,
+        set_sources,
+        bindings,
+    })
+}
+
+struct ChunkGeometry {
+    width: u32,
+    height: u32,
+    chunks_x: u32,
+    chunks_y: u32,
+}
+
+impl ChunkGeometry {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            chunks_x: width.div_ceil(TILE_CHUNK),
+            chunks_y: height.div_ceil(TILE_CHUNK),
+        }
+    }
+
+    fn chunk_count(&self) -> u32 {
+        self.chunks_x * self.chunks_y
+    }
+
+    /// `(x0, y0, x1, y1)` half-open cell bounds of one chunk.
+    fn bounds(&self, chunk_index: u32) -> (u32, u32, u32, u32) {
+        let cx = chunk_index % self.chunks_x;
+        let cy = chunk_index / self.chunks_x;
+        let x0 = cx * TILE_CHUNK;
+        let y0 = cy * TILE_CHUNK;
+        (
+            x0,
+            y0,
+            (x0 + TILE_CHUNK).min(self.width),
+            (y0 + TILE_CHUNK).min(self.height),
+        )
+    }
+
+    fn cells_differ(&self, left: &[u32], right: &[u32], chunk_index: u32) -> bool {
+        let (x0, y0, x1, y1) = self.bounds(chunk_index);
+        let (x0, x1) = (x0 as usize, x1 as usize);
+        for y in y0..y1 {
+            let row = y as usize * self.width as usize;
+            if left[row + x0..row + x1] != right[row + x0..row + x1] {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn copy_cells(&self, source: &[u32], target: &mut [u32], chunk_index: u32) {
+        let (x0, y0, x1, y1) = self.bounds(chunk_index);
+        let (x0, x1) = (x0 as usize, x1 as usize);
+        for y in y0..y1 {
+            let row = y as usize * self.width as usize;
+            target[row + x0..row + x1].copy_from_slice(&source[row + x0..row + x1]);
+        }
+    }
+}
+
+struct ResolvedSource {
+    binding: TextureBinding,
+    slot: u32,
+    columns: u32,
+    rows: u32,
+    regions: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FastSource {
+    columns: u32,
+    rows: u32,
+    regions: u32,
+}
+
+struct TileKeyChecker<'a> {
+    entry: &'a TileSetEntry,
+    resolved: Vec<Result<ResolvedSource, String>>,
+    fast: Vec<FastSource>,
+}
+
+impl<'a> TileKeyChecker<'a> {
+    fn new(entry: &'a TileSetEntry, textures: Option<&'a TextureSlots>) -> Self {
+        let mut resolved = Vec::with_capacity(entry.sources.len());
+        let mut fast = Vec::with_capacity(entry.sources.len());
+        for (index, source) in entry.sources.iter().enumerate() {
+            let result = resolve_source(index, *source, textures);
+            fast.push(match &result {
+                Ok(resolved) => FastSource {
+                    columns: resolved.columns,
+                    rows: resolved.rows,
+                    regions: u32::try_from(resolved.regions).unwrap_or(u32::MAX),
+                },
+                Err(_) => FastSource {
+                    columns: 0,
+                    rows: 0,
+                    regions: 0,
+                },
+            });
+            resolved.push(result);
+        }
+        Self {
+            entry,
+            resolved,
+            fast,
+        }
+    }
+
+    /// The cheap validity check used while scanning a layer's cells; an
+    /// invalid key takes the slow path that builds the English reason.
+    #[inline(always)]
+    fn fast_valid(&self, key: u32) -> bool {
+        if key > MAX_TILE_KEY {
+            return false;
+        }
+        let packed = key - 1;
+        let source = ((packed >> 16) & 0xff) as usize;
+        let Some(fast) = self.fast.get(source) else {
+            return false;
+        };
+        let row = (packed >> 8) & 0xff;
+        let col = packed & 0xff;
+        if row >= fast.rows || col >= fast.columns {
+            return false;
+        }
+        let region = row * fast.columns + col;
+        if fast.regions == 0 {
+            region == 0
+        } else {
+            region < fast.regions
+        }
+    }
+
+    /// Check one nonzero tile key against the tileset sources and grid, or
+    /// answer the English reason the layer degrades.
+    #[inline]
+    fn check_key(&self, key: u32) -> Result<(), String> {
+        if key == 0 {
+            return Ok(());
+        }
+        if key > MAX_TILE_KEY {
+            return Err(format!(
+                "tile key {key} is above the maximum {MAX_TILE_KEY}"
+            ));
+        }
+        let packed = key - 1;
+        let source = (packed >> 16) & 0xff;
+        let Some(result) = self.resolved.get(source as usize) else {
+            return Err(format!(
+                "tile key {key} names source {source}, but the tileset has {} source(s)",
+                self.entry.sources.len()
+            ));
+        };
+        let resolved = match result {
+            Ok(resolved) => resolved,
+            Err(reason) => return Err(reason.clone()),
+        };
+        let row = (packed >> 8) & 0xff;
+        let col = packed & 0xff;
+        if row >= resolved.rows || col >= resolved.columns {
+            return Err(format!(
+                "tile key {key} names ({col}, {row}) outside the {}x{} source grid",
+                resolved.columns, resolved.rows
+            ));
+        }
+        let region = row * resolved.columns + col;
+        if resolved.regions == 0 {
+            if region != 0 {
+                return Err(format!(
+                    "tile key {key} names region {region}, but the source texture has no sliced regions"
+                ));
+            }
+        } else if region as usize >= resolved.regions {
+            return Err(format!(
+                "tile key {key} names region {region} outside the source texture's {} region(s)",
+                resolved.regions
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decode and resolve one tile key to `(texture slot, atlas UV rectangle)`.
+    fn resolve_key(&mut self, key: u32) -> Result<(u32, [f32; 4]), String> {
+        debug_assert!(key != 0, "empty cells are skipped before resolve_key");
+        self.check_key(key)?;
+        let packed = key - 1;
+        let source = ((packed >> 16) & 0xff) as usize;
+        let row = (packed >> 8) & 0xff;
+        let col = packed & 0xff;
+        let resolved = match self.resolved.get(source).expect("checked source index") {
+            Ok(resolved) => resolved,
+            Err(reason) => return Err(reason.clone()),
+        };
+        let region = row * resolved.columns + col;
+        let uv = if resolved.regions == 0 {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            resolved.binding.uv(region)
+        };
+        Ok((resolved.slot, uv))
+    }
+
+    fn validate_all(
+        &mut self,
+        geometry: &ChunkGeometry,
+        cells: &[u32],
+    ) -> Result<Vec<u32>, String> {
+        let mut nonempty = Vec::new();
+        for chunk_index in 0..geometry.chunk_count() {
+            let (x0, y0, x1, y1) = geometry.bounds(chunk_index);
+            let mut any = false;
+            for y in y0..y1 {
+                let start = y as usize * geometry.width as usize + x0 as usize;
+                let end = y as usize * geometry.width as usize + x1 as usize;
+                for &key in &cells[start..end] {
+                    if key == 0 {
+                        continue;
+                    }
+                    if !self.fast_valid(key) {
+                        self.check_key(key)?;
+                    }
+                    any = true;
+                }
+            }
+            if any {
+                nonempty.push(chunk_index);
+            }
+        }
+        Ok(nonempty)
+    }
+
+    fn validate_chunk(
+        &mut self,
+        geometry: &ChunkGeometry,
+        cells: &[u32],
+        chunk_index: u32,
+    ) -> Result<(), String> {
+        let (x0, y0, x1, y1) = geometry.bounds(chunk_index);
+        for y in y0..y1 {
+            let start = y as usize * geometry.width as usize + x0 as usize;
+            let end = y as usize * geometry.width as usize + x1 as usize;
+            for &key in &cells[start..end] {
+                if key != 0 && !self.fast_valid(key) {
+                    self.check_key(key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bake_chunk(
+    checker: &mut TileKeyChecker<'_>,
+    geometry: &ChunkGeometry,
+    cells: &[u32],
+    origin: Vec2,
+    tile: f32,
+    chunk_index: u32,
+) -> Result<(Vec<TileQuad>, [f32; 4]), String> {
+    let (x0, y0, x1, y1) = geometry.bounds(chunk_index);
+    let mut quads = Vec::new();
+    for y in y0..y1 {
+        let row = y as usize * geometry.width as usize;
+        for x in x0..x1 {
+            let key = cells[row + x as usize];
+            if key == 0 {
+                continue;
+            }
+            let (slot, uv) = checker.resolve_key(key)?;
+            quads.push(TileQuad {
+                x: origin.x + (x as f32 + 0.5) * tile,
+                y: origin.y + (y as f32 + 0.5) * tile,
+                size: tile,
+                texture: slot,
+                uv,
+            });
+        }
+    }
+    let bounds = [
+        origin.x + x0 as f32 * tile,
+        origin.y + y0 as f32 * tile,
+        origin.x + x1 as f32 * tile,
+        origin.y + y1 as f32 * tile,
+    ];
+    Ok((quads, bounds))
+}
+
+fn resolve_source(
+    index: usize,
+    source: TileSetSourceEntry,
+    textures: Option<&TextureSlots>,
+) -> Result<ResolvedSource, String> {
+    let binding = textures
+        .and_then(|slots| slots.get(source.texture))
+        .ok_or_else(|| {
+            format!(
+                "tileset source {index} texture {} is not loaded in the texture slots",
+                source.texture
+            )
+        })?
+        .clone();
+    let (columns, rows) = source_grid(source, &binding).ok_or_else(|| {
+        format!(
+            "tileset source {index} texture {} atlas grid cannot be resolved",
+            source.texture
+        )
+    })?;
+    let slot = binding.slot;
+    let regions = binding.region_count();
+    Ok(ResolvedSource {
+        binding,
+        slot,
+        columns,
+        rows,
+        regions,
+    })
+}
+
+/// The source's atlas grid: the declared grid when known, otherwise derived
+/// from the row-major region UVs of the loaded texture.
+fn source_grid(source: TileSetSourceEntry, binding: &TextureBinding) -> Option<(u32, u32)> {
+    if source.columns > 0 && source.rows > 0 {
+        return Some((source.columns, source.rows));
+    }
+    let count = binding.region_count();
+    if count == 0 || count == 1 {
+        return Some((1, 1));
+    }
+    let mut u0s: Vec<u32> = (0..count)
+        .map(|region| binding.uv(region as u32)[0].to_bits())
+        .collect();
+    u0s.sort_unstable();
+    u0s.dedup();
+    let columns = u0s.len() as u32;
+    if columns == 0 || !count.is_multiple_of(columns as usize) {
+        return None;
+    }
+    let rows = (count / columns as usize) as u32;
+    let mut v0s: Vec<u32> = (0..count)
+        .map(|region| binding.uv(region as u32)[1].to_bits())
+        .collect();
+    v0s.sort_unstable();
+    v0s.dedup();
+    if v0s.len() as u32 != rows {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::TextureBinding;
+    use crate::data::{TileSetEntry, TileSetSourceEntry};
+    use crate::identity::AssetGuid;
+    use crate::ordering::RenderOrder;
+    use crate::scene_runtime::SceneNodeMeta;
+    use crate::transform::LocalTransform;
+    use crate::world::EngineWorld;
+
+    const TILESET_GUID: &str = "0193c0de-0000-7000-8000-0000000000a1";
+    const TEXTURE_GUID: &str = "0193c0de-0000-7000-8000-0000000000b1";
+
+    fn grid_uvs(columns: u32, rows: u32) -> Vec<[f32; 4]> {
+        let mut uvs = Vec::new();
+        for row in 0..rows {
+            for col in 0..columns {
+                uvs.push([
+                    col as f32 / columns as f32,
+                    row as f32 / rows as f32,
+                    (col + 1) as f32 / columns as f32,
+                    (row + 1) as f32 / rows as f32,
+                ]);
+            }
+        }
+        uvs
+    }
+
+    fn tileset_store(columns: u32, rows: u32) -> TileSetStore {
+        let sources = vec![TileSetSourceEntry {
+            texture: AssetGuid::parse(TEXTURE_GUID).expect("texture guid"),
+            columns,
+            rows,
+        }];
+        let entry = TileSetEntry {
+            tile_size: [16, 16],
+            solid: BTreeSet::new(),
+            sources,
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            AssetGuid::parse(TILESET_GUID).expect("tileset guid"),
+            std::sync::Arc::new(entry),
+        );
+        TileSetStore::new(entries)
+    }
+
+    fn texture_slots(columns: u32, rows: u32) -> TextureSlots {
+        let mut slots = TextureSlots::new();
+        slots.set_binding(
+            AssetGuid::parse(TEXTURE_GUID).expect("texture guid"),
+            TextureBinding::with_regions(1, grid_uvs(columns, rows)),
+        );
+        slots
+    }
+
+    fn meta(source_id: u32, name: &str, order: u32) -> SceneNodeMeta {
+        SceneNodeMeta {
+            source_id,
+            source_asset: AssetGuid::nil(),
+            local_id: source_id,
+            name: name.to_owned(),
+            order,
+            visible: true,
+            locked: false,
+            hidden: false,
+            instance_of: None,
+        }
+    }
+
+    struct Fixture {
+        world: EngineWorld,
+        map: Entity,
+        layer: Entity,
+    }
+
+    fn fixture(width: u32, height: u32, cells: Vec<u32>, tileset: &str) -> Fixture {
+        let mut world = EngineWorld::new();
+        world.world_mut().insert_resource(tileset_store(4, 4));
+        world.world_mut().insert_resource(texture_slots(4, 4));
+        let map_local = LocalTransform::from_translation(Vec2::new(10.0, 20.0));
+        let map = world
+            .world_mut()
+            .spawn((
+                Tilemap {
+                    width,
+                    height,
+                    tile_size: 16,
+                },
+                map_local,
+                GlobalTransform::from_local(map_local),
+                RenderOrder {
+                    layer: 0,
+                    z: 0,
+                    y_sort: false,
+                },
+                OrderSerial(1),
+                meta(1, "Map", 0),
+            ))
+            .id();
+        let layer_local = LocalTransform::default();
+        let layer = world
+            .world_mut()
+            .spawn((
+                TileLayer {
+                    tileset: tileset.to_owned(),
+                    collision: false,
+                },
+                TileCells(cells),
+                layer_local,
+                GlobalTransform::from_local(layer_local),
+                RenderOrder {
+                    layer: 0,
+                    z: 0,
+                    y_sort: false,
+                },
+                OrderSerial(2),
+                meta(2, "Ground", 0),
+                ChildOf(map),
+            ))
+            .id();
+        Fixture { world, map, layer }
+    }
+
+    fn snapshot_bytes(tiles: &TileSoa) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for row in &tiles.rows {
+            bytes.extend_from_slice(&row.chunk_index.to_le_bytes());
+            bytes.extend_from_slice(&row.first_quad.to_le_bytes());
+            bytes.extend_from_slice(&row.quad_count.to_le_bytes());
+            for value in row.bounds {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for quad in &tiles.quads {
+            bytes.extend_from_slice(&quad.x.to_le_bytes());
+            bytes.extend_from_slice(&quad.y.to_le_bytes());
+            bytes.extend_from_slice(&quad.size.to_le_bytes());
+            bytes.extend_from_slice(&quad.texture.to_le_bytes());
+            for value in quad.uv {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for value in &tiles.draw_index {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn chunk_split_is_stable_across_builds() {
+        let cells: Vec<u32> = (0..80)
+            .map(|index| if index % 3 == 0 { 1 } else { 0 })
+            .collect();
+        let mut first = fixture(16, 5, cells.clone(), TILESET_GUID);
+        let mut second = fixture(16, 5, cells, TILESET_GUID);
+        first.world.refresh_tiles();
+        second.world.refresh_tiles();
+        let first_bytes = snapshot_bytes(first.world.tiles().expect("tile plane"));
+        let second_bytes = snapshot_bytes(second.world.tiles().expect("tile plane"));
+        assert!(!first_bytes.is_empty());
+        assert_eq!(first_bytes, second_bytes, "same input keeps the same bytes");
+        let tiles = first.world.tiles().expect("tile plane");
+        assert_eq!(tiles.rows()[0].chunk_index, 0);
+        assert_eq!(tiles.rows()[0].first_quad, 0);
+        assert!(!tiles.quads().is_empty());
+        assert!(tiles
+            .draw_index()
+            .iter()
+            .any(|entry| entry & TILE_ROW_FLAG != 0));
+    }
+
+    #[test]
+    fn dirty_budget_rebuilds_ten_chunks_in_three_frames() {
+        let empty = vec![0u32; 80 * 32];
+        let mut setup = fixture(80, 32, empty, TILESET_GUID);
+        setup.world.refresh_tiles();
+        assert!(
+            setup.world.tiles().expect("tile plane").is_empty(),
+            "an empty layer bakes nothing"
+        );
+
+        let mut cells = vec![0u32; 80 * 32];
+        for cy in 0..2u32 {
+            for cx in 0..5u32 {
+                let x = cx * 16 + 3;
+                let y = cy * 16 + 4;
+                cells[(y * 80 + x) as usize] = 1;
+            }
+        }
+        setup
+            .world
+            .world_mut()
+            .entity_mut(setup.layer)
+            .get_mut::<TileCells>()
+            .expect("layer cells")
+            .0 = cells;
+
+        setup.world.refresh_tiles();
+        {
+            let tiles = setup.world.tiles().expect("tile plane");
+            assert_eq!(tiles.rows().len(), 4, "the first frame bakes four chunks");
+            assert_eq!(tiles.pending_dirty(), 6);
+            assert_eq!(tiles.meters().dirty, 4);
+            assert_eq!(tiles.meters().chunks, 4);
+        }
+        setup.world.refresh_tiles();
+        {
+            let tiles = setup.world.tiles().expect("tile plane");
+            assert_eq!(tiles.rows().len(), 8, "the second frame bakes four more");
+            assert_eq!(tiles.pending_dirty(), 2);
+            assert_eq!(tiles.meters().dirty, 4);
+        }
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(
+            tiles.rows().len(),
+            10,
+            "the last two land on the third frame"
+        );
+        assert_eq!(tiles.pending_dirty(), 0);
+        assert_eq!(tiles.meters().dirty, 2);
+        assert_eq!(tiles.quad_count(), 10);
+    }
+
+    #[test]
+    fn one_change_dirties_only_its_chunk() {
+        let mut cells = vec![0u32; 32 * 32];
+        for cy in 0..2u32 {
+            for cx in 0..2u32 {
+                cells[(cy * 16 * 32 + cx * 16) as usize] = 1;
+            }
+        }
+        let mut setup = fixture(32, 32, cells, TILESET_GUID);
+        setup.world.refresh_tiles();
+        let before = {
+            let tiles = setup.world.tiles().expect("tile plane");
+            assert_eq!(tiles.rows().len(), 4, "one row per non-empty chunk");
+            assert_eq!(tiles.quad_count(), 4);
+            assert_eq!(tiles.pending_dirty(), 0);
+            tiles.quads().to_vec()
+        };
+
+        setup
+            .world
+            .world_mut()
+            .entity_mut(setup.layer)
+            .get_mut::<TileCells>()
+            .expect("layer cells")
+            .0[0] = 2;
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.meters().dirty, 1, "only the touched chunk rebuilds");
+        assert_eq!(tiles.pending_dirty(), 0);
+        assert_eq!(tiles.rows().len(), 4);
+        assert_eq!(tiles.quad_count(), 4);
+        let changed_row = tiles
+            .rows()
+            .iter()
+            .position(|row| row.chunk_index == 0)
+            .expect("chunk 0 has a row");
+        let changed_quad = tiles.quads()[tiles.rows()[changed_row].first_quad as usize];
+        assert_eq!(
+            changed_quad.uv,
+            grid_uvs(4, 4)[1],
+            "the edited cell samples the new atlas region"
+        );
+        for (index, row) in tiles.rows().iter().enumerate() {
+            if index == changed_row {
+                continue;
+            }
+            let quad = tiles.quads()[row.first_quad as usize];
+            assert_eq!(
+                quad, before[row.first_quad as usize],
+                "a chunk outside the edit is not rebuilt"
+            );
+        }
+    }
+
+    #[test]
+    fn degraded_layers_bake_zero_instances_and_warn_once() {
+        let cells: Vec<u32> = vec![1; 4];
+        // Unbound layer.
+        let unbound_tileset = AssetGuid::nil().to_string();
+        let mut unbound = fixture(2, 2, cells.clone(), &unbound_tileset);
+        unbound.world.refresh_tiles();
+        unbound.world.refresh_tiles();
+        assert!(
+            unbound
+                .world
+                .tiles()
+                .expect("tile plane")
+                .quads()
+                .is_empty(),
+            "an unbound layer bakes zero instances"
+        );
+        let warnings = unbound.world.drain_script_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Ground"), "{warnings:?}");
+
+        // Length mismatch.
+        let mut mismatch = fixture(2, 2, vec![1; 3], TILESET_GUID);
+        mismatch.world.refresh_tiles();
+        assert!(mismatch.world.tiles().expect("tile plane").is_empty());
+        let warnings = mismatch.world.drain_script_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Ground"), "{warnings:?}");
+
+        // Unloaded tileset.
+        let mut unloaded = fixture(2, 2, cells.clone(), "0193c0de-0000-7000-8000-0000000000c1");
+        unloaded.world.refresh_tiles();
+        assert!(unloaded.world.tiles().expect("tile plane").is_empty());
+        let warnings = unloaded.world.drain_script_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Ground"), "{warnings:?}");
+
+        // A key naming no source (source 1 while the tileset has one source).
+        let bad_key = 1 + (1u32 << 16);
+        let mut bad_source = fixture(2, 2, vec![bad_key; 4], TILESET_GUID);
+        bad_source.world.refresh_tiles();
+        assert!(bad_source.world.tiles().expect("tile plane").is_empty());
+        let warnings = bad_source.world.drain_script_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Ground"), "{warnings:?}");
+    }
+
+    #[test]
+    fn first_fill_512_full_map_respects_budget() {
+        let cells = vec![1u32; 512 * 512];
+        let mut setup = fixture(512, 512, cells, TILESET_GUID);
+        let mut frames = 0u32;
+        loop {
+            setup.world.refresh_tiles();
+            frames += 1;
+            if setup.world.tiles().expect("tile plane").pending_dirty() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            frames,
+            32 * 32 / TILE_CHUNK_BUDGET as u32,
+            "the first fill respects the per-frame chunk budget"
+        );
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.len(), 32 * 32, "every 16x16 chunk has a row");
+        assert_eq!(tiles.quad_count(), 512 * 512, "every cell bakes a quad");
+    }
+
+    #[test]
+    fn hidden_layer_drops_its_rows_the_same_frame() {
+        let mut setup = fixture(32, 32, vec![1; 32 * 32], TILESET_GUID);
+        setup.world.refresh_tiles();
+        {
+            let tiles = setup.world.tiles().expect("tile plane");
+            assert_eq!(tiles.len(), 4, "the layer bakes its chunks first");
+            assert_eq!(tiles.quad_count(), 4 * 256);
+        }
+        setup
+            .world
+            .world_mut()
+            .entity_mut(setup.layer)
+            .get_mut::<SceneNodeMeta>()
+            .expect("layer meta")
+            .hidden = true;
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(
+            tiles.len(),
+            0,
+            "a hidden layer drops its rows the same frame"
+        );
+        assert_eq!(tiles.quad_count(), 0);
+        assert_eq!(tiles.pending_dirty(), 0);
+        assert!(tiles.draw_index().is_empty());
+    }
+
+    #[test]
+    fn origin_move_keeps_all_rows_and_lands_quads_at_new_origin_the_same_frame() {
+        // 48 x 32 is six chunks, more than one budgeted frame can rebuild.
+        let mut setup = fixture(48, 32, vec![1; 48 * 32], TILESET_GUID);
+        setup.world.refresh_tiles();
+        setup.world.refresh_tiles();
+        let (before_rows, before_quads) = {
+            let tiles = setup.world.tiles().expect("tile plane");
+            assert_eq!(tiles.len(), 6);
+            assert_eq!(tiles.pending_dirty(), 0);
+            (tiles.rows().to_vec(), tiles.quads().to_vec())
+        };
+        let moved = LocalTransform::from_translation(Vec2::new(26.0, 20.0));
+        setup
+            .world
+            .world_mut()
+            .entity_mut(setup.map)
+            .insert(GlobalTransform::from_local(moved));
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.len(), 6, "an origin move keeps every row");
+        assert_eq!(
+            tiles.pending_dirty(),
+            2,
+            "all six chunks were dirtied and the budget rebuilt four"
+        );
+        assert_eq!(tiles.meters().dirty, 4);
+        for (index, (after, before)) in tiles.quads().iter().zip(&before_quads).enumerate() {
+            assert_eq!(
+                after.x,
+                before.x + 16.0,
+                "quad {index} lands at the new origin the same frame"
+            );
+            assert_eq!(after.y, before.y, "quad {index} keeps its row");
+            assert_eq!(after.size, before.size);
+            assert_eq!(after.texture, before.texture);
+            assert_eq!(after.uv, before.uv);
+        }
+        for (after, before) in tiles.rows().iter().zip(&before_rows) {
+            assert_eq!(after.chunk_index, before.chunk_index);
+            assert_eq!(after.quad_count, before.quad_count);
+            assert_eq!(
+                after.bounds,
+                [
+                    before.bounds[0] + 16.0,
+                    before.bounds[1],
+                    before.bounds[2] + 16.0,
+                    before.bounds[3],
+                ],
+                "chunk bounds follow the origin"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_size_change_keeps_all_rows_and_rescales_quads_the_same_frame() {
+        let mut setup = fixture(48, 32, vec![1; 48 * 32], TILESET_GUID);
+        setup.world.refresh_tiles();
+        setup.world.refresh_tiles();
+        let before_quads = setup.world.tiles().expect("tile plane").quads().to_vec();
+        setup
+            .world
+            .world_mut()
+            .entity_mut(setup.map)
+            .get_mut::<Tilemap>()
+            .expect("tilemap")
+            .tile_size = 32;
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.len(), 6, "a tile size change keeps every row");
+        assert_eq!(tiles.pending_dirty(), 2);
+        for (after, before) in tiles.quads().iter().zip(&before_quads) {
+            assert_eq!(after.x, 10.0 + (before.x - 10.0) * 2.0);
+            assert_eq!(after.y, 20.0 + (before.y - 20.0) * 2.0);
+            assert_eq!(after.size, 32.0, "quads take the new tile size");
+        }
+    }
+
+    #[test]
+    fn chunk_rows_and_sprite_rows_share_one_serial_sorted_index() {
+        use crate::components::{SpriteColor, Team};
+        use crate::layers::VisibilityLayer;
+
+        let mut setup = fixture(2, 2, vec![1; 4], TILESET_GUID);
+        // Put the layer on serial 4 so the sprite (serial 3) draws first at the
+        // same layer and z: both rows tie-break on the same OrderSerial space.
+        setup
+            .world
+            .world_mut()
+            .get_mut::<OrderSerial>(setup.layer)
+            .expect("layer serial")
+            .0 = 4;
+        let sprite_serial = 3;
+        let local = LocalTransform::from_translation(Vec2::new(40.0, 40.0));
+        let sprite = setup
+            .world
+            .world_mut()
+            .spawn((
+                local,
+                GlobalTransform::from_local(local),
+                Team(0),
+                SpriteColor::default(),
+                RenderOrder {
+                    layer: 0,
+                    z: 0,
+                    y_sort: false,
+                },
+                OrderSerial(sprite_serial),
+                VisibilityLayer::default(),
+                meta(3, "Hero", 1),
+            ))
+            .id();
+        setup.world.refresh_sprites();
+        setup.world.refresh_tiles();
+        let sprite_row = setup.world.sprites().row_of(sprite).expect("sprite row");
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.rows().len(), 1, "one chunk row");
+        let sprite_pos = tiles
+            .draw_index()
+            .iter()
+            .position(|&entry| entry == sprite_row)
+            .expect("sprite in merged index");
+        let tile_pos = tiles
+            .draw_index()
+            .iter()
+            .position(|&entry| entry == TILE_ROW_FLAG)
+            .expect("chunk in merged index");
+        assert!(
+            sprite_pos < tile_pos,
+            "serial 3 draws before serial 4 across both planes"
+        );
+    }
+
+    #[test]
+    fn tile_fixture_scene_bakes_both_layers_in_z_order() {
+        use crate::identity::EntityHandle;
+        use crate::pick::resolve_handle;
+        use crate::scene::{PrefabLibrary, SceneFile};
+
+        const SCENE: &str = include_str!("../tests/fixtures/tiles.scene");
+        const TILESET: &str = include_str!("../tests/fixtures/tiles.tileset");
+        const TILESET_META: &str = include_str!("../tests/fixtures/tiles.tileset.meta");
+        const TEXTURE_META: &str = include_str!("../tests/fixtures/tiles.png.meta");
+
+        let tileset_json: serde_json::Value =
+            serde_json::from_str(TILESET).expect("the fixture tileset is JSON");
+        let meta_json: serde_json::Value =
+            serde_json::from_str(TEXTURE_META).expect("the texture sidecar is JSON");
+        let tileset_meta: serde_json::Value =
+            serde_json::from_str(TILESET_META).expect("the tileset sidecar is JSON");
+        let texture_guid = AssetGuid::parse(
+            tileset_json["sources"][0]["texture"]
+                .as_str()
+                .expect("the tileset source names a texture"),
+        )
+        .expect("the texture GUID parses");
+        assert_eq!(
+            meta_json["guid"]
+                .as_str()
+                .expect("the texture sidecar GUID"),
+            texture_guid.to_string(),
+            "the texture sidecar and tileset source name the same asset"
+        );
+        let columns = meta_json["import"]["atlas"]["columns"]
+            .as_u64()
+            .expect("atlas columns") as u32;
+        let rows = meta_json["import"]["atlas"]["rows"]
+            .as_u64()
+            .expect("atlas rows") as u32;
+        assert_eq!((columns, rows), (4, 4), "the sheet is a 4 x 4 tile grid");
+        let tileset_guid = AssetGuid::parse(tileset_meta["guid"].as_str().expect("tileset GUID"))
+            .expect("the tileset GUID parses");
+        let entry = TileSetEntry {
+            tile_size: [16, 16],
+            solid: BTreeSet::new(),
+            sources: vec![TileSetSourceEntry {
+                texture: texture_guid,
+                columns,
+                rows,
+            }],
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert(tileset_guid, std::sync::Arc::new(entry));
+
+        let file = SceneFile::from_json_str(SCENE).expect("the fixture scene parses");
+        let (mut world, report) = EngineWorld::from_scene_document(
+            file,
+            crate::DEFAULT_SEED,
+            u32::MAX,
+            &PrefabLibrary::new(),
+        )
+        .expect("the fixture scene loads");
+        assert!(
+            report.warnings.is_empty(),
+            "the fixture loads without warnings: {:?}",
+            report.warnings
+        );
+        world
+            .world_mut()
+            .insert_resource(TileSetStore::new(entries));
+        world.world_mut().insert_resource(TextureSlots::from_iter([(
+            texture_guid,
+            TextureBinding::with_regions(1, grid_uvs(columns, rows)),
+        )]));
+        loop {
+            world.refresh_tiles();
+            if world.tiles().is_none_or(|tiles| tiles.pending_dirty() == 0) {
+                break;
+            }
+        }
+        let tiles = world.tiles().expect("tile plane");
+        assert!(!tiles.rows().is_empty(), "the fixture bakes chunk rows");
+        assert!(tiles.quad_count() > 0, "the fixture bakes tile quads");
+        let ground = resolve_handle(world.world(), EntityHandle::Local(2)).expect("Ground");
+        let decor = resolve_handle(world.world(), EntityHandle::Local(3)).expect("Decor");
+        let draw_index = tiles.draw_index();
+        let position = |layer: Entity| {
+            draw_index
+                .iter()
+                .position(|&entry| {
+                    entry & TILE_ROW_FLAG != 0
+                        && tiles.rows()[(entry & TILE_ROW_MASK) as usize].layer == layer
+                })
+                .expect("the layer has a chunk row in the draw index")
+        };
+        assert!(
+            position(ground) < position(decor),
+            "the higher z Decor layer draws after Ground"
+        );
+    }
+}

@@ -190,8 +190,23 @@ impl Default for TableStore {
     }
 }
 
-/// One loaded tile set as the simulation reads it: the pixel edge of its grid
-/// and the packed solid cells of every atlas source.
+/// One atlas source of a loaded tile set: the texture asset it binds and the
+/// row-major grid that texture's `.meta` declared. Zero columns or rows means
+/// the host did not know the grid; the renderer derives it from the texture
+/// binding when it can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileSetSourceEntry {
+    /// Texture asset GUID the source names.
+    pub texture: AssetGuid,
+    /// Atlas grid columns of that texture; zero when unknown.
+    pub columns: u32,
+    /// Atlas grid rows of that texture; zero when unknown.
+    pub rows: u32,
+}
+
+/// One loaded tile set as the simulation reads it: the pixel edge of its grid,
+/// the packed solid cells of every atlas source and the source bindings the
+/// renderer resolves atlas regions through.
 ///
 /// A tile key (`TileCells`) is `1 + (source << 16 | row << 8 | col)`; the
 /// solid set stores those packed triples directly (the tile key minus one),
@@ -202,6 +217,8 @@ pub struct TileSetEntry {
     pub tile_size: [u32; 2],
     /// Packed `source << 16 | row << 8 | col` solid cells.
     pub solid: BTreeSet<u32>,
+    /// Atlas sources in tile-key source order.
+    pub sources: Vec<TileSetSourceEntry>,
 }
 
 impl TileSetEntry {

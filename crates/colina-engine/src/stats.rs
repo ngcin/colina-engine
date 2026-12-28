@@ -85,6 +85,12 @@ pub struct StatsPayload {
     pub sprite_sorts: f64,
     /// Structural column-store refreshes since the last host frame.
     pub sprite_structural: f64,
+    /// Tile chunk rows after the latest refresh (display data; not part of the
+    /// world hash).
+    pub tile_chunks: f64,
+    /// Dirty tile chunks the latest refresh rebuilt (display data; not part of
+    /// the world hash).
+    pub tile_dirty: f64,
     /// Swarm tick rebuilds since the last host frame.
     pub swarm_rebuilds: f64,
     /// Row count of the latest swarm rebuild (display data; not part of the

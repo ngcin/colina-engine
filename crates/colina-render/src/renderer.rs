@@ -21,7 +21,7 @@
 
 use colina_engine::{
     Camera2d, Fit, GpuCounts, OverlayQuad, ParticleCols, QuadCols, ScaleCols, SpriteCols, TextCols,
-    UiCols,
+    TileChunk, TileCols, UiCols, TILE_ROW_FLAG, TILE_ROW_MASK,
 };
 use glam::{Mat2, Mat4, Vec2};
 
@@ -430,7 +430,7 @@ impl Renderer {
     /// empty world (the empty branch clears the buffer instead of keeping the
     /// previous frame's rows).
     pub fn visible_sprites(&self) -> u32 {
-        self.cull.len() as u32
+        visible_sprite_rows(&self.cull)
     }
 
     /// Sprite texture draw runs `(texture slot, first instance)` of the last
@@ -647,7 +647,7 @@ impl Renderer {
         text: Option<TextCols<'_>>,
         ui: Option<UiCols<'_>>,
     ) -> Result<(), String> {
-        self.render_with_scale(target, cols, overlay, particles, text, ui, None)
+        self.render_with_tiles(target, cols, None, overlay, particles, text, ui, None)
     }
 
     /// Draw one frame including the optional scale layer: fading corpses
@@ -659,6 +659,25 @@ impl Renderer {
         &mut self,
         target: Target<'_>,
         cols: SpriteCols<'_>,
+        overlay: Option<OverlayQuad>,
+        particles: Option<ParticleCols<'_>>,
+        text: Option<TextCols<'_>>,
+        ui: Option<UiCols<'_>>,
+        scale: Option<ScaleCols<'_>>,
+    ) -> Result<(), String> {
+        self.render_with_tiles(target, cols, None, overlay, particles, text, ui, scale)
+    }
+
+    /// Draw one frame with the tile chunk plane beside the sprite columns.
+    /// `tiles` carries the merged draw index of sprite rows and tagged chunk
+    /// rows; chunk rows are culled by their world bounds and every visible
+    /// chunk pushes its baked quads through the same instance path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_tiles(
+        &mut self,
+        target: Target<'_>,
+        cols: SpriteCols<'_>,
+        tiles: Option<TileCols<'_>>,
         overlay: Option<OverlayQuad>,
         particles: Option<ParticleCols<'_>>,
         text: Option<TextCols<'_>>,
@@ -696,9 +715,27 @@ impl Renderer {
         let ui_quads = ui.map_or(&[][..], |ui| ui.quads);
         let ghost_rows = scale.map_or(0, |scale| quad_rows(scale.ghosts));
         let bar_rows = scale.map_or(0, |scale| quad_rows(scale.bars));
+        // Visible rows in draw order: the merged sprite+chunk index (or the
+        // sprite index alone when no tile plane is handed in) filtered by the
+        // frame's world rectangle. Culling never reorders.
+        let mut cull = std::mem::take(&mut self.cull);
+        build_cull_index(&mut cull, &cols, tiles, n, alpha, frame.rect);
+        let visible_tile_quads: u64 = tiles.map_or(0, |tiles| {
+            cull.iter()
+                .filter(|&&packed| packed & TILE_ROW_FLAG != 0)
+                .map(|&packed| {
+                    let row = (packed & TILE_ROW_MASK) as usize;
+                    tiles
+                        .rows
+                        .get(row)
+                        .map_or(0, |row| u64::from(row.quad_count))
+                })
+                .sum()
+        });
         let upper = (n + usize::from(overlay.is_some()) + ghost_rows + particle_rows + bar_rows)
             as u64
-            + text_quads.len() as u64;
+            + text_quads.len() as u64
+            + visible_tile_quads;
         if upper > self.capacity {
             let capacity = upper.next_power_of_two();
             let size = capacity * STRIDE;
@@ -706,6 +743,7 @@ impl Renderer {
             // which reaches the default handler as a panic; report it instead.
             let limit = self.device.limits().max_buffer_size;
             if !buffer_within(size, limit) {
+                self.cull = cull;
                 return Err(format!(
                     "instance buffer needs {size} bytes but the device allows {limit}"
                 ));
@@ -764,12 +802,41 @@ impl Renderer {
             if overlay_count > 0 && ghost_count == 0 {
                 self.runs.push((DEFAULT_TEXTURE_SLOT, 0));
             }
-            // Visible rows in draw order: `render_index` filtered by the
-            // frame's world rectangle (a subsequence, never a re-sort).
-            let mut cull = std::mem::take(&mut self.cull);
-            build_cull_index(&mut cull, &cols, n, alpha, frame.rect);
             for &packed in &cull {
+                if packed & TILE_ROW_FLAG != 0 {
+                    let row_index = (packed & TILE_ROW_MASK) as usize;
+                    let Some(row) = tiles.and_then(|tiles| tiles.rows.get(row_index)) else {
+                        continue;
+                    };
+                    let first = row.first_quad as usize;
+                    let end = first.saturating_add(row.quad_count as usize);
+                    let Some(quads) = tiles.and_then(|tiles| tiles.quads.get(first..end)) else {
+                        continue;
+                    };
+                    for quad in quads {
+                        let texture = self.resolve_texture_slot(quad.texture);
+                        let start = self.pack.len() as u32 / INSTANCE_FLOATS as u32;
+                        match self.runs.last() {
+                            Some((last, _)) if *last == texture => {}
+                            _ => self.runs.push((texture, start)),
+                        }
+                        push_instance(
+                            &mut self.pack,
+                            quad.x,
+                            quad.y,
+                            Mat2::IDENTITY,
+                            Vec2::splat(quad.size),
+                            WHITE_TINT,
+                            quad.uv,
+                            0.0,
+                        );
+                    }
+                    continue;
+                }
                 let row = packed as usize;
+                if row >= n {
+                    continue;
+                }
                 let texture = self.resolve_texture_slot(
                     cols.texture
                         .get(row)
@@ -881,6 +948,7 @@ impl Renderer {
             // An empty frame draws nothing: drop the previous frame's visible
             // rows and runs so `visible_sprites` and `draw_runs` report zero,
             // not stale data.
+            self.cull = cull;
             self.cull.clear();
             self.runs.clear();
             self.text_runs.clear();
@@ -1431,17 +1499,44 @@ fn resolve_view(
     }
 }
 
-/// Filter `render_index` into the rows this frame draws: draw order is kept
+/// Filter the draw index into the rows this frame draws: draw order is kept
 /// (the output is a subsequence of the index), out-of-range rows and rows
-/// whose interpolated quad is wholly outside `rect` are dropped.
+/// whose interpolated quad is wholly outside `rect` are dropped. With a tile
+/// plane the index is the merged sprite + tagged chunk sequence; chunk rows
+/// are culled by their world bounds and kept tagged for the pack pass.
 fn build_cull_index(
     out: &mut Vec<u32>,
     cols: &SpriteCols<'_>,
+    tiles: Option<TileCols<'_>>,
     n: usize,
     alpha: f32,
     rect: WorldRect,
 ) {
     out.clear();
+    if let Some(tiles) = tiles {
+        out.reserve(tiles.draw_index.len());
+        for &packed in tiles.draw_index {
+            if packed & TILE_ROW_FLAG != 0 {
+                let row = (packed & TILE_ROW_MASK) as usize;
+                if let Some(chunk) = tiles.rows.get(row) {
+                    if !chunk_culled(chunk, rect) {
+                        out.push(packed);
+                    }
+                }
+                continue;
+            }
+            let row = packed as usize;
+            if row >= n {
+                continue;
+            }
+            let (x, y) = sprite_center(cols, row, alpha);
+            let size = Vec2::new(cols.width[row], cols.height[row]);
+            if !sprite_culled(x, y, cols.linear[row], size, rect) {
+                out.push(packed);
+            }
+        }
+        return;
+    }
     out.reserve(cols.render_index.len());
     for &packed in cols.render_index {
         let row = packed as usize;
@@ -1454,6 +1549,24 @@ fn build_cull_index(
             out.push(packed);
         }
     }
+}
+
+/// Sprite rows in a culled draw list: chunk rows carry [`TILE_ROW_FLAG`] and
+/// are not sprites, so the sprite meter counts only plain row numbers.
+fn visible_sprite_rows(cull: &[u32]) -> u32 {
+    cull.iter()
+        .filter(|&&packed| packed & TILE_ROW_FLAG == 0)
+        .count() as u32
+}
+
+/// Whether a chunk's world rectangle is wholly outside the view rectangle.
+/// Non-finite bounds draw rather than silently disappearing.
+fn chunk_culled(chunk: &TileChunk, rect: WorldRect) -> bool {
+    let [min_x, min_y, max_x, max_y] = chunk.bounds;
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        return false;
+    }
+    max_x < rect.left || min_x > rect.right || max_y < rect.top || min_y > rect.bottom
 }
 
 /// Whether the quad is wholly outside the rectangle. The bounds are the
@@ -1624,7 +1737,7 @@ mod tests {
             ..lerp_cols(&x, &y, &[], &[], &linear, &size, &team, 1.0)
         };
         let mut out = Vec::new();
-        build_cull_index(&mut out, &cols, 1, 1.0, rect);
+        build_cull_index(&mut out, &cols, None, 1, 1.0, rect);
         assert_eq!(out, vec![0], "the anchored quad reaches the frame");
 
         let centred = SpriteCols {
@@ -1632,7 +1745,7 @@ mod tests {
             ..cols
         };
         let mut out = Vec::new();
-        build_cull_index(&mut out, &centred, 1, 1.0, rect);
+        build_cull_index(&mut out, &centred, None, 1, 1.0, rect);
         assert!(
             out.is_empty(),
             "the same position without the anchor is outside"
@@ -1890,7 +2003,7 @@ mod tests {
             ..lerp_cols(&x, &y, &prev_x, &prev_y, &linear, &size, &team, 1.0)
         };
         let mut out = Vec::new();
-        build_cull_index(&mut out, &cols, 5, 1.0, rect);
+        build_cull_index(&mut out, &cols, None, 5, 1.0, rect);
         assert_eq!(
             out,
             vec![3, 0, 2],
@@ -1916,8 +2029,44 @@ mod tests {
             ..lerp_cols(&x, &y, &prev_x, &prev_y, &linear, &size, &team, 0.5)
         };
         let mut out = Vec::new();
-        build_cull_index(&mut out, &cols, 1, 0.5, rect);
+        build_cull_index(&mut out, &cols, None, 1, 0.5, rect);
         assert_eq!(out, vec![0], "the interpolated midpoint is inside");
+    }
+
+    #[test]
+    fn off_view_chunks_are_absent_from_the_merged_submit_list() {
+        use colina_engine::Entity;
+        let rect = arena();
+        let cols = lerp_cols(&[], &[], &[], &[], &[], &[], &[], 1.0);
+        let chunks = [
+            TileChunk {
+                layer: Entity::PLACEHOLDER,
+                chunk_index: 0,
+                first_quad: 0,
+                quad_count: 1,
+                bounds: [0.0, 0.0, 16.0, 16.0],
+            },
+            TileChunk {
+                layer: Entity::PLACEHOLDER,
+                chunk_index: 1,
+                first_quad: 1,
+                quad_count: 1,
+                bounds: [200.0, 0.0, 216.0, 16.0],
+            },
+        ];
+        let draw_index = [TILE_ROW_FLAG, TILE_ROW_FLAG | 1];
+        let tiles = TileCols {
+            rows: &chunks,
+            quads: &[],
+            draw_index: &draw_index,
+        };
+        let mut out = Vec::new();
+        build_cull_index(&mut out, &cols, Some(tiles), 0, 1.0, rect);
+        assert_eq!(
+            out,
+            vec![TILE_ROW_FLAG],
+            "the off-view chunk is not submitted"
+        );
     }
 
     #[test]
@@ -2118,6 +2267,14 @@ mod tests {
         assert_eq!(frame.letterbox, None);
         assert_eq!(frame.rect, WHOLE_ARENA);
         assert_eq!(last, None, "a failure is not remembered as a frame");
+    }
+
+    #[test]
+    fn visible_sprites_ignores_chunk_rows() {
+        let cull = [3, TILE_ROW_FLAG, 7, TILE_ROW_FLAG | 1, 0];
+        assert_eq!(visible_sprite_rows(&cull), 3, "chunk rows are not sprites");
+        assert_eq!(visible_sprite_rows(&[TILE_ROW_FLAG | 2]), 0);
+        assert_eq!(visible_sprite_rows(&[]), 0);
     }
 
     #[test]

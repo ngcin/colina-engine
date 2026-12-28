@@ -5,6 +5,8 @@
 //! - `binding` depends on `engine` only.
 //! - downstream hosts (runtime, tooling) depend on `engine` + `binding`.
 
+pub use bevy_ecs::entity::Entity;
+
 pub mod anim;
 pub mod assets;
 pub mod audio;
@@ -42,6 +44,7 @@ pub mod state_hash;
 pub mod stats;
 pub mod swarm;
 pub mod text;
+pub mod tile_plane;
 pub mod transform;
 pub mod ui;
 pub mod user;
@@ -70,7 +73,8 @@ pub use components::{
 };
 pub use data::{
     empty_table_digest, table_entries_digest, DataColumn, DataColumnType, DataRow, DataTable,
-    DataValue, TableStore, TileSetEntry, TileSetStore, TABLE_FORMAT, TABLE_VERSION,
+    DataValue, TableStore, TileSetEntry, TileSetSourceEntry, TileSetStore, TABLE_FORMAT,
+    TABLE_VERSION,
 };
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
@@ -146,6 +150,10 @@ pub use swarm::{
     SWARM_EVENT_CAPACITY,
 };
 pub use text::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
+pub use tile_plane::{
+    TileChunk, TileCols, TileMeters, TileQuad, TileSoa, TILE_CHUNK_BUDGET, TILE_ROW_FLAG,
+    TILE_ROW_MASK,
+};
 pub use transform::{
     global_of, propagate_transforms, reparent_preserving_world, set_world_position,
     GlobalTransform, LocalTransform, TransformError,

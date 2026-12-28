@@ -1,0 +1,13 @@
+{
+  "format": "colina",
+  "version": 1,
+  "guid": "0193c0de-0000-7000-8000-00000000a101",
+  "kind": "texture",
+  "import": {
+    "filter": "nearest",
+    "atlas": {
+      "columns": 4,
+      "rows": 4
+    }
+  }
+}
