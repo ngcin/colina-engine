@@ -12,7 +12,6 @@
 //! deleting rows is not an export operation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::world::EntityRef;
@@ -25,15 +24,16 @@ use crate::components::{
     TileCells, TileLayer, Tilemap, UserFields, UserValue,
 };
 use crate::edit::EditError;
-use crate::identity::{AssetGuid, EntityHandle, OrderSerial};
+use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::pick::{handle_of, resolve_handle, resolve_handle_in};
 use crate::scene::{
-    PrefabLibrary, PrefabRef, PrefabStore, PropertyOverride, ResolvedNode, SceneError, SceneFile,
-    SceneKind, SceneNode,
+    PrefabLibrary, PrefabRef, PrefabStore, PropertyOverride, ResolvedNode, ResolvedScene,
+    SceneError, SceneFile, SceneKind, SceneNode,
 };
 use crate::scene_runtime::{
     self, is_prefab_internal, LoadedState, SceneAsset, SceneNodeMeta, USER_FIELDS_ID,
 };
+use crate::transform::propagate_transforms;
 use crate::user::UserFieldEntries;
 use crate::world::{EngineWorld, LocalIdAllocator};
 
@@ -1118,17 +1118,10 @@ pub struct EntityPrefabState {
 
 impl EngineWorld {
     /// Prefab state of the entity behind `handle`.
-    ///
-    /// `host_library` is the library the host currently holds: when it is a
-    /// different library than the authoring world's store, the override
-    /// difference is intersected with the host library's difference so a value
-    /// the prefab just adopted no longer reads as an override. The export keeps
-    /// using the authoring library.
     pub fn entity_prefab_state(
         &self,
         registry: &ComponentRegistry,
         handle: EntityHandle,
-        host_library: Option<&PrefabLibrary>,
     ) -> Result<EntityPrefabState, String> {
         let world = self.world();
         let entity = resolve_handle(world, handle)
@@ -1205,36 +1198,6 @@ impl EngineWorld {
                             )
                         })
                         .collect();
-                        if let Some(host) = host_library {
-                            let same_library = std::ptr::eq(Arc::as_ptr(&store.library), host);
-                            if !same_library {
-                                let host_keys: BTreeSet<(u32, String, String)> =
-                                    if host.get(root_guid).is_some() {
-                                        instance_override_entries(
-                                            world,
-                                            registry,
-                                            host,
-                                            root,
-                                            root_guid,
-                                            &base_row_components,
-                                        )
-                                        .into_iter()
-                                        .map(|(_, leaf)| {
-                                            (leaf.live.node, leaf.live.component, leaf.live.field)
-                                        })
-                                        .collect()
-                                    } else {
-                                        BTreeSet::new()
-                                    };
-                                leaves.retain(|(_, row)| {
-                                    host_keys.contains(&(
-                                        row.node,
-                                        row.component.clone(),
-                                        row.field.clone(),
-                                    ))
-                                });
-                            }
-                        }
                     }
                 }
             }
@@ -2026,4 +1989,1283 @@ pub(crate) fn canonical_components(
         }
     }
     components
+}
+
+/// Outcome of merging one prefab definition change into the live authoring
+/// world: how many live instance roots were visited and the English warnings
+/// for steps that were refused and left untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrefabMergeReport {
+    pub instances: usize,
+    pub warnings: Vec<String>,
+}
+
+/// One resolved prefab definition seen as an instance wrapper: the wrapper
+/// root node and every node declared by `guid` that sits outside a nested
+/// instance root, keyed by prefab-local id.
+struct InstanceResolution {
+    root_local_id: u32,
+    root_node: ResolvedNode,
+    eligible: BTreeMap<u32, ResolvedNode>,
+    all_nodes: Vec<ResolvedNode>,
+}
+
+/// The prefab root node id of a `.prefab` file.
+fn prefab_root_id(file: &SceneFile) -> Option<u32> {
+    file.nodes
+        .iter()
+        .find(|node| node.parent.is_none())
+        .map(|node| node.id)
+}
+
+/// Resolve one prefab definition through the same single-root wrapper the
+/// baseline and export use, carrying `base_row_components` on the root.
+fn resolve_instance_definition(
+    library: &PrefabLibrary,
+    guid: AssetGuid,
+    root_source_id: u32,
+    root_name: &str,
+    base_row_components: &Map<String, Value>,
+) -> Option<InstanceResolution> {
+    prefab_root_id(library.get(guid)?)?;
+    let wrapper_id = if root_source_id == 0 {
+        1
+    } else {
+        root_source_id
+    };
+    let mut wrapper = SceneFile::new(SceneKind::Scene);
+    wrapper.next_local_id = wrapper_id.saturating_add(1);
+    wrapper.nodes.push(SceneNode {
+        id: wrapper_id,
+        parent: None,
+        order: 0,
+        name: root_name.to_owned(),
+        visible: true,
+        locked: false,
+        components: base_row_components.clone(),
+        cells: None,
+        prefab: Some(PrefabRef {
+            guid,
+            overrides: Vec::new(),
+            extra: Map::new(),
+        }),
+        extra: Map::new(),
+    });
+    let resolved = wrapper.resolve(AssetGuid::nil(), library).ok()?;
+    let root_local_id = *resolved.roots.first()?;
+    let nodes_by_local: BTreeMap<u32, &ResolvedNode> = resolved
+        .nodes
+        .iter()
+        .map(|node| (node.local_id, node))
+        .collect();
+    let mut blocked_below: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut root_node = None;
+    let mut eligible = BTreeMap::new();
+    for node in &resolved.nodes {
+        let blocked = match node.parent {
+            Some(parent) if parent != root_local_id => {
+                let parent_blocked = blocked_below.get(&parent).copied().unwrap_or(false);
+                let parent_instance = nodes_by_local
+                    .get(&parent)
+                    .is_some_and(|parent_node| parent_node.instance_of.is_some());
+                parent_blocked || parent_instance
+            }
+            _ => false,
+        };
+        blocked_below.insert(node.local_id, blocked);
+        if node.local_id == root_local_id {
+            root_node = Some(node.clone());
+        } else if node.source_asset == guid && !blocked {
+            eligible.insert(node.source_id, node.clone());
+        }
+    }
+    Some(InstanceResolution {
+        root_local_id,
+        root_node: root_node?,
+        eligible,
+        all_nodes: resolved.nodes,
+    })
+}
+
+/// Components of the declaring row of an instance root when that row names
+/// the same prefab GUID; empty otherwise.
+fn declaring_row_components(
+    scene_source: Option<&SceneFile>,
+    scene_asset: AssetGuid,
+    library: &PrefabLibrary,
+    root_meta: &SceneNodeMeta,
+    guid: AssetGuid,
+) -> Map<String, Value> {
+    let row = if root_meta.source_asset == scene_asset {
+        scene_source.and_then(|file| file.node(root_meta.source_id))
+    } else {
+        library
+            .get(root_meta.source_asset)
+            .and_then(|file| file.node(root_meta.source_id))
+    };
+    row.filter(|row| {
+        row.prefab
+            .as_ref()
+            .is_some_and(|prefab| prefab.guid == guid)
+    })
+    .map(|row| row.components.clone())
+    .unwrap_or_default()
+}
+
+/// One matched node update: the live entity, its old baseline definition (when
+/// the old prefab had the same prefab-local id) and its new definition.
+struct MatchedUpdate {
+    entity: Entity,
+    old: Option<ResolvedNode>,
+    new: ResolvedNode,
+    internal: bool,
+}
+
+/// Where a matched internal node's new definition places its parent.
+enum ParentTarget {
+    /// The live instance root.
+    Root,
+    /// A matched live entity already known before the apply.
+    Entity(Entity),
+    /// A node the merge adds in this plan, keyed by its prefab-local source id.
+    AddedSource(u32),
+}
+
+/// One matched internal node to move under its new definition's parent.
+struct ReparentTask {
+    entity: Entity,
+    source_id: u32,
+    target: ParentTarget,
+    depth: usize,
+}
+
+/// One new subtree to spawn under an existing live parent entity.
+struct AddedSubtree {
+    parent: Entity,
+    scene: ResolvedScene,
+    root_local: u32,
+}
+
+/// One instance's merge plan, computed before the world is touched.
+struct InstancePlan {
+    root: Entity,
+    updates: Vec<MatchedUpdate>,
+    reparent: Vec<ReparentTask>,
+    added: Vec<AddedSubtree>,
+    removed: Vec<(Entity, u32)>,
+}
+
+/// Build the new subtree rooted at `root_local` from a resolved prefab
+/// definition, remapping local ids densely from 1. Nodes in `skip_roots` and
+/// their descendants are left out: they are backed by matched live entities
+/// the merge updates in place instead of spawning.
+fn resolved_subtree(
+    all_nodes: &[ResolvedNode],
+    root_local: u32,
+    root_local_id_of_definition: u32,
+    skip_roots: &BTreeSet<u32>,
+) -> Option<ResolvedScene> {
+    let by_local: BTreeMap<u32, &ResolvedNode> =
+        all_nodes.iter().map(|node| (node.local_id, node)).collect();
+    let mut keep: BTreeSet<u32> = BTreeSet::new();
+    for node in all_nodes {
+        let mut current = Some(node.local_id);
+        let mut seen = BTreeSet::new();
+        while let Some(local) = current {
+            if !seen.insert(local) {
+                break;
+            }
+            if skip_roots.contains(&local) {
+                break;
+            }
+            if local == root_local {
+                keep.insert(node.local_id);
+                break;
+            }
+            if local == root_local_id_of_definition {
+                break;
+            }
+            current = by_local.get(&local).and_then(|entry| entry.parent);
+        }
+    }
+    if !keep.contains(&root_local) {
+        return None;
+    }
+    let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+    for (offset, node) in all_nodes
+        .iter()
+        .filter(|node| keep.contains(&node.local_id))
+        .enumerate()
+    {
+        let id = u32::try_from(offset).ok()?.checked_add(1)?;
+        remap.insert(node.local_id, id);
+    }
+    let mut nodes = Vec::with_capacity(remap.len());
+    for node in all_nodes
+        .iter()
+        .filter(|node| keep.contains(&node.local_id))
+    {
+        let mut next = node.clone();
+        next.local_id = *remap.get(&node.local_id)?;
+        next.parent = if node.local_id == root_local {
+            None
+        } else {
+            Some(*remap.get(&node.parent?)?)
+        };
+        nodes.push(next);
+    }
+    Some(ResolvedScene {
+        nodes,
+        roots: vec![*remap.get(&root_local)?],
+        warnings: Vec::new(),
+    })
+}
+
+fn live_component_leaves(
+    world: &World,
+    registry: &ComponentRegistry,
+    entity: Entity,
+) -> BTreeMap<&'static str, Leaves> {
+    let mut out = BTreeMap::new();
+    let Ok(entity_ref) = world.get_entity(entity) else {
+        return out;
+    };
+    for spec in scene_runtime::component_specs() {
+        let Some(descriptor) = registry.get(spec.id) else {
+            continue;
+        };
+        let Some(raw) = (descriptor.read)(world, &entity_ref) else {
+            continue;
+        };
+        out.insert(spec.id, writable_leaves(registry, spec.id, raw));
+    }
+    out
+}
+
+fn user_field_entries(world: &World, entity: Entity) -> UserFieldEntries {
+    world
+        .get::<UserFields>(entity)
+        .map(|fields| fields.entries.clone())
+        .unwrap_or_default()
+}
+
+fn user_entries_equal(a: &UserFieldEntries, b: &UserFieldEntries) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|(schema, fields)| {
+        b.get(schema).is_some_and(|other| {
+            fields.len() == other.len()
+                && fields.iter().all(|(field, value)| {
+                    other
+                        .get(field)
+                        .is_some_and(|other_value| user_values_equal(value, other_value))
+                })
+        })
+    })
+}
+
+/// Whether a despawn of `entity` would take a scene-declared node with it.
+fn owns_scene_declared_descendant(world: &World, entity: Entity, scene_asset: AssetGuid) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<Entity> = world
+        .get::<Children>(entity)
+        .map(|children| children.iter().collect())
+        .unwrap_or_default();
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        if let Some(meta) = world.get::<SceneNodeMeta>(current) {
+            if meta.source_asset == scene_asset {
+                return true;
+            }
+        }
+        if let Some(children) = world.get::<Children>(current) {
+            stack.extend(children.iter());
+        }
+    }
+    false
+}
+
+/// Merge one matched node's live components with the new prefab definition:
+/// leaves whose live value differs from the old baseline stay, every other leaf
+/// takes the new default. Returns whether the live entity changed.
+fn apply_matched_node(
+    world: &mut World,
+    registry: &ComponentRegistry,
+    update: &MatchedUpdate,
+    guid: AssetGuid,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let entity = update.entity;
+    let old = update.old.as_ref();
+    let new = &update.new;
+    let internal = update.internal;
+    if world.get_entity(entity).is_err() {
+        return false;
+    }
+    let old_loaded =
+        old.map(|node| scene_runtime::load_node_state(&node.components, node.source_id));
+    let new_loaded = scene_runtime::load_node_state(&new.components, new.source_id);
+    let live_leaves = live_component_leaves(world, registry, entity);
+    let mut changed = false;
+
+    for spec in scene_runtime::component_specs() {
+        let Some(descriptor) = registry.get(spec.id) else {
+            continue;
+        };
+        let old_state = old_loaded.as_ref().and_then(|loaded| loaded.state(spec.id));
+        let new_state = new_loaded.state(spec.id);
+        match new_state {
+            None => {
+                if old_state.is_some() && live_leaves.contains_key(spec.id) {
+                    if let Some(remove) = descriptor.remove {
+                        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+                            remove(&mut entity_mut);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            Some(LoadedState::Degraded(_)) => {}
+            Some(LoadedState::Parsed(new_leaves)) => {
+                if !live_leaves.contains_key(spec.id) {
+                    let Some(insert) = descriptor.insert else {
+                        continue;
+                    };
+                    let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
+                        continue;
+                    };
+                    if insert(&mut entity_mut).is_err() {
+                        continue;
+                    }
+                    changed = true;
+                }
+                let old_leaves: Option<Leaves> = match old_state {
+                    Some(LoadedState::Parsed(leaves)) => Some(
+                        leaves
+                            .iter()
+                            .map(|(path, value)| (*path, value.clone()))
+                            .collect(),
+                    ),
+                    Some(LoadedState::Degraded(Some(leaves))) => Some(
+                        leaves
+                            .iter()
+                            .map(|(path, value)| (*path, value.clone()))
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                let live_map = live_leaves.get(spec.id);
+                for (field, new_value) in new_leaves {
+                    let field = *field;
+                    if registry.leaf_kind(spec.id, field).is_err() {
+                        continue;
+                    }
+                    let live_value = live_map.and_then(|leaves| leaves.get(field));
+                    let desired = match (
+                        old_leaves.as_ref().and_then(|leaves| leaves.get(field)),
+                        live_value,
+                    ) {
+                        (Some(old_value), Some(live_value))
+                            if !leaf_values_equal(live_value, old_value) =>
+                        {
+                            live_value.clone()
+                        }
+                        _ => new_value.clone(),
+                    };
+                    if live_value.is_some_and(|value| leaf_values_equal(value, &desired)) {
+                        continue;
+                    }
+                    let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
+                        continue;
+                    };
+                    if (descriptor.write)(&mut entity_mut, field, desired).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if new_loaded.user_fields_degraded() {
+        warnings.push(format!(
+            "prefab {guid}: node {} UserFields block is malformed; live user fields kept",
+            new.source_id
+        ));
+    } else {
+        let old_fields = old_loaded
+            .as_ref()
+            .and_then(|loaded| loaded.user_fields())
+            .cloned();
+        let new_fields = new_loaded.user_fields().cloned();
+        if old_fields.is_some() || new_fields.is_some() {
+            let live_fields = user_field_entries(world, entity);
+            let mut desired: UserFieldEntries = BTreeMap::new();
+            if let Some(new_fields) = &new_fields {
+                for (schema, fields) in new_fields {
+                    for (field, new_value) in fields {
+                        let live_value = live_fields
+                            .get(schema)
+                            .and_then(|entries| entries.get(field));
+                        let old_value = old_fields
+                            .as_ref()
+                            .and_then(|entries| entries.get(schema))
+                            .and_then(|entries| entries.get(field));
+                        let chosen = match (old_value, live_value) {
+                            (Some(old_value), Some(live_value))
+                                if !user_values_equal(live_value, old_value) =>
+                            {
+                                live_value.clone()
+                            }
+                            _ => new_value.clone(),
+                        };
+                        desired
+                            .entry(schema.clone())
+                            .or_default()
+                            .insert(field.clone(), chosen);
+                    }
+                }
+            }
+            if desired.is_empty() {
+                if !live_fields.is_empty() {
+                    if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+                        entity_mut.remove::<UserFields>();
+                        changed = true;
+                    }
+                }
+            } else if !user_entries_equal(&desired, &live_fields) {
+                if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+                    entity_mut.insert(UserFields { entries: desired });
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if internal {
+        if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(entity) {
+            if meta.name != new.name
+                || meta.order != new.order
+                || meta.visible != new.visible
+                || meta.locked != new.locked
+            {
+                meta.name.clone_from(&new.name);
+                meta.order = new.order;
+                meta.visible = new.visible;
+                meta.locked = new.locked;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Depth of every node in a resolved prefab tree, root at depth 0.
+fn resolved_depths(all_nodes: &[ResolvedNode]) -> BTreeMap<u32, usize> {
+    let by_local: BTreeMap<u32, &ResolvedNode> =
+        all_nodes.iter().map(|node| (node.local_id, node)).collect();
+    let mut depths = BTreeMap::new();
+    for node in all_nodes {
+        let mut depth = 0usize;
+        let mut current = node.parent;
+        let mut seen = BTreeSet::new();
+        while let Some(local) = current {
+            if !seen.insert(local) {
+                break;
+            }
+            depth += 1;
+            current = by_local.get(&local).and_then(|parent| parent.parent);
+        }
+        depths.insert(node.local_id, depth);
+    }
+    depths
+}
+
+/// Where a matched internal node's new definition places its parent.
+fn merge_parent_target(
+    guid: AssetGuid,
+    new_node: &ResolvedNode,
+    root_local_id: u32,
+    nodes_by_local: &BTreeMap<u32, &ResolvedNode>,
+    live: &BTreeMap<u32, Entity>,
+    added_sources: &BTreeSet<u32>,
+) -> Option<ParentTarget> {
+    let parent_local = new_node.parent?;
+    if parent_local == root_local_id {
+        return Some(ParentTarget::Root);
+    }
+    let parent = *nodes_by_local.get(&parent_local)?;
+    if parent.source_asset != guid {
+        return None;
+    }
+    if let Some(&entity) = live.get(&parent.source_id) {
+        Some(ParentTarget::Entity(entity))
+    } else if added_sources.contains(&parent.source_id) {
+        Some(ParentTarget::AddedSource(parent.source_id))
+    } else {
+        None
+    }
+}
+
+/// Whether `candidate` sits on `ancestor`'s live `ChildOf` chain (cycle guarded).
+fn is_descendant_of(world: &World, ancestor: Entity, candidate: Entity) -> bool {
+    let mut current = Some(candidate);
+    let mut seen = BTreeSet::new();
+    while let Some(entity) = current {
+        if entity == ancestor {
+            return true;
+        }
+        if !seen.insert(entity) {
+            return false;
+        }
+        current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    }
+    false
+}
+
+/// Spawn one remapped subtree under `parent`, allocating unique local ids from
+/// `next_local_id` and attaching its root. Returns the spawn report and the
+/// spawned root entity when it exists.
+fn spawn_added_subtree(
+    world: &mut World,
+    parent: Entity,
+    mut added: AddedSubtree,
+    next_local_id: &mut u32,
+    serials: &mut OrderSerialAllocator,
+) -> (scene_runtime::SpawnedScene, Option<Entity>) {
+    let base = *next_local_id;
+    let offset = base.saturating_sub(1);
+    let node_count = added.scene.nodes.len() as u32;
+    let root_local = added.root_local.saturating_add(offset);
+    for node in &mut added.scene.nodes {
+        node.local_id = node.local_id.saturating_add(offset);
+        node.parent = node.parent.map(|parent| parent.saturating_add(offset));
+    }
+    *next_local_id = next_local_id.saturating_add(node_count);
+    let spawned =
+        scene_runtime::spawn_resolved_scene_with_parent(world, &added.scene, serials, Some(parent));
+    let root_entity = spawned.by_local_id.get(&root_local).copied();
+    if let Some(root_entity) = root_entity {
+        if let Ok(mut entity_mut) = world.get_entity_mut(root_entity) {
+            entity_mut.insert(ChildOf(parent));
+        }
+    }
+    (spawned, root_entity)
+}
+
+/// Raise the world's generated local-id high-water mark after a merge spawned
+/// new nodes, so a later save never refuses the freshly allocated ids.
+fn raise_local_id_allocator(world: &mut World, next_local_id: u32) {
+    let current = world
+        .get_resource::<LocalIdAllocator>()
+        .map(|allocator| allocator.next)
+        .unwrap_or(1);
+    if next_local_id > current {
+        world.insert_resource(LocalIdAllocator {
+            next: next_local_id,
+        });
+    }
+}
+
+/// Pick up the live authoring components of the instance root after a rebuild
+/// and mirror the resolved root's cells when the root is a tile or collision
+/// layer.
+fn install_root_cells(world: &mut World, entity: Entity, cells: Option<&Value>) {
+    let kind = if world.get::<TileLayer>(entity).is_some() {
+        Some(LayerKind::Tile)
+    } else if world.get::<CollisionLayer>(entity).is_some() {
+        Some(LayerKind::Collision)
+    } else {
+        None
+    };
+    let Some(kind) = kind else {
+        return;
+    };
+    let expected = scene_runtime::nearest_tilemap_entity(world, entity)
+        .and_then(|tilemap| world.get::<Tilemap>(tilemap).copied())
+        .map(|tilemap| tilemap.cell_count());
+    let Some(expected) = expected else {
+        return;
+    };
+    let dense = match cells {
+        None => Some(DenseCells::empty(kind, expected)),
+        Some(Value::String(text)) => match kind {
+            LayerKind::Tile => parse_tile_cells(text, expected).ok().map(DenseCells::Tile),
+            LayerKind::Collision => parse_collision_cells(text, expected)
+                .ok()
+                .map(DenseCells::Collision),
+        },
+        Some(_) => None,
+    };
+    if let Some(dense) = dense {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            match dense {
+                DenseCells::Tile(values) => {
+                    entity_mut.insert(TileCells(values));
+                }
+                DenseCells::Collision(values) => {
+                    entity_mut.insert(CollisionCells(values));
+                }
+            }
+        }
+    }
+}
+
+/// Live prefab-owned descendants of `root` (nodes whose declaring asset is not
+/// the open scene asset).
+fn prefab_owned_descendants(world: &World, root: Entity, scene_asset: AssetGuid) -> Vec<Entity> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Entity> = world
+        .get::<Children>(root)
+        .map(|children| children.iter().collect())
+        .unwrap_or_default();
+    while let Some(entity) = stack.pop() {
+        if world
+            .get::<SceneNodeMeta>(entity)
+            .is_some_and(|meta| meta.source_asset != scene_asset)
+        {
+            out.push(entity);
+        }
+        if let Some(children) = world.get::<Children>(entity) {
+            stack.extend(children.iter());
+        }
+    }
+    out.sort_unstable_by_key(|entity| entity.to_bits());
+    out
+}
+
+/// Reattach scene-declared nodes that live under one of the prefab-owned
+/// subtrees about to be replaced to `root`, so replacing the subtree keeps
+/// them alive.
+fn detach_scene_descendants(
+    world: &mut World,
+    top_prefab: &[Entity],
+    root: Entity,
+    scene_asset: AssetGuid,
+) {
+    for &top in top_prefab {
+        let mut stack = vec![top];
+        while let Some(entity) = stack.pop() {
+            let children: Vec<Entity> = world
+                .get::<Children>(entity)
+                .map(|children| children.to_vec())
+                .unwrap_or_default();
+            for child in children {
+                let Some(meta) = world.get::<SceneNodeMeta>(child) else {
+                    continue;
+                };
+                if meta.source_asset == scene_asset {
+                    if let Ok(mut entity_mut) = world.get_entity_mut(child) {
+                        entity_mut.insert(ChildOf(root));
+                    }
+                } else {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+struct RebuildPlan {
+    root: Entity,
+    root_meta: SceneNodeMeta,
+    resolved: ResolvedScene,
+    root_local: u32,
+}
+
+impl EngineWorld {
+    /// Rebuild live instances of a prefab definition that just returned to the
+    /// library (the old definition is gone): each live instance root is reset
+    /// from its declaring row's recorded overrides applied on top of the new
+    /// definition, the same result reopening the scene gives.
+    fn rebuild_missing_prefab_instances(
+        &mut self,
+        guid: AssetGuid,
+        old_library: &PrefabLibrary,
+        new_library: &PrefabLibrary,
+    ) -> PrefabMergeReport {
+        let scene_asset = self.scene_asset();
+        let mut roots: Vec<(Entity, SceneNodeMeta)> = Vec::new();
+        if let Some(query) = QueryState::<(Entity, &SceneNodeMeta)>::try_new(self.world()) {
+            for (entity, meta) in query.iter_manual(self.world()) {
+                if meta.instance_of == Some(guid) {
+                    roots.push((entity, meta.clone()));
+                }
+            }
+        }
+        if roots.is_empty() {
+            return PrefabMergeReport::default();
+        }
+        roots.sort_by_key(|(entity, _)| entity.to_bits());
+
+        let mut warnings = Vec::new();
+        let mut plans = Vec::with_capacity(roots.len());
+        for (root, root_meta) in roots {
+            let row = if root_meta.source_asset == scene_asset {
+                self.scene_source()
+                    .and_then(|file| file.node(root_meta.source_id))
+                    .cloned()
+            } else {
+                new_library
+                    .get(root_meta.source_asset)
+                    .or_else(|| old_library.get(root_meta.source_asset))
+                    .and_then(|file| file.node(root_meta.source_id))
+                    .cloned()
+            };
+            let Some(mut row) = row else {
+                warnings.push(format!(
+                    "prefab {guid}: instance node {} has no declaring row; live instance kept",
+                    root_meta.source_id
+                ));
+                continue;
+            };
+            if !row
+                .prefab
+                .as_ref()
+                .is_some_and(|prefab| prefab.guid == guid)
+            {
+                warnings.push(format!(
+                    "prefab {guid}: instance node {} declaring row names another prefab; live instance kept",
+                    root_meta.source_id
+                ));
+                continue;
+            }
+            if root_meta.source_id == 0 {
+                warnings.push(format!(
+                    "prefab {guid}: instance node 0 cannot be rebuilt; live instance kept"
+                ));
+                continue;
+            }
+            row.id = root_meta.source_id;
+            row.parent = None;
+            row.name.clone_from(&root_meta.name);
+            row.order = root_meta.order;
+            row.visible = root_meta.visible;
+            row.locked = root_meta.locked;
+            let mut file = SceneFile::new(SceneKind::Scene);
+            file.next_local_id = root_meta.source_id.saturating_add(1);
+            file.nodes.push(row);
+            let Ok(resolved) = file.resolve(root_meta.source_asset, new_library) else {
+                warnings.push(format!(
+                    "prefab {guid}: instance node {} cannot be rebuilt from the new definition; live instance kept",
+                    root_meta.source_id
+                ));
+                continue;
+            };
+            let Some(&root_local) = resolved.roots.first() else {
+                warnings.push(format!(
+                    "prefab {guid}: instance node {} rebuilt without a root; live instance kept",
+                    root_meta.source_id
+                ));
+                continue;
+            };
+            plans.push(RebuildPlan {
+                root,
+                root_meta,
+                resolved,
+                root_local,
+            });
+        }
+        if plans.is_empty() {
+            return PrefabMergeReport {
+                instances: 0,
+                warnings,
+            };
+        }
+
+        let world = self.world_mut();
+        let mut next_local_id = {
+            let world_ref: &World = world;
+            QueryState::<&SceneNodeMeta>::try_new(world_ref)
+                .map(|query| {
+                    query
+                        .iter_manual(world_ref)
+                        .map(|meta| meta.local_id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                })
+                .unwrap_or(1)
+        };
+        let mut serials = world
+            .get_resource_mut::<OrderSerialAllocator>()
+            .map(|mut allocator| std::mem::take(&mut *allocator))
+            .unwrap_or_default();
+        let mut any_changed = false;
+        let mut spawned_any = false;
+        let mut rebuilt = 0usize;
+        for plan in plans {
+            if world.get_entity(plan.root).is_err() {
+                continue;
+            }
+            let Some(root_node) = plan
+                .resolved
+                .nodes
+                .iter()
+                .find(|node| node.local_id == plan.root_local)
+                .cloned()
+            else {
+                continue;
+            };
+            let loaded = scene_runtime::load_node_state(&root_node.components, root_node.source_id);
+            let live_user_fields = world.get::<UserFields>(plan.root).cloned();
+            if let Ok(mut entity_mut) = world.get_entity_mut(plan.root) {
+                scene_runtime::reset_entity_to_loaded(&mut entity_mut, &loaded);
+            }
+            if loaded.user_fields_degraded() {
+                warnings.push(format!(
+                    "prefab {guid}: node {} UserFields block is malformed; live user fields kept",
+                    root_node.source_id
+                ));
+                if let Some(fields) = live_user_fields {
+                    if !fields.entries.is_empty() {
+                        if let Ok(mut entity_mut) = world.get_entity_mut(plan.root) {
+                            entity_mut.insert(fields);
+                        }
+                    }
+                }
+            }
+            install_root_cells(world, plan.root, root_node.cells.as_ref());
+            if let Some(mut meta) = world.get_mut::<SceneNodeMeta>(plan.root) {
+                meta.name.clone_from(&root_node.name);
+                meta.order = root_node.order;
+                meta.visible = root_node.visible;
+                meta.locked = root_node.locked;
+                meta.source_asset = plan.root_meta.source_asset;
+                meta.source_id = plan.root_meta.source_id;
+                meta.local_id = plan.root_meta.local_id;
+                meta.instance_of = Some(guid);
+            }
+
+            let old_prefab = prefab_owned_descendants(world, plan.root, scene_asset);
+            let old_set: BTreeSet<Entity> = old_prefab.iter().copied().collect();
+            let mut top_old: Vec<Entity> = old_prefab
+                .into_iter()
+                .filter(|entity| {
+                    !world
+                        .get::<ChildOf>(*entity)
+                        .map(ChildOf::parent)
+                        .is_some_and(|parent| old_set.contains(&parent))
+                })
+                .collect();
+            top_old.sort_by_key(|entity| entity.to_bits());
+            detach_scene_descendants(world, &top_old, plan.root, scene_asset);
+            for entity in top_old {
+                if world.get_entity(entity).is_ok() {
+                    if let Ok(entity_mut) = world.get_entity_mut(entity) {
+                        entity_mut.despawn();
+                    }
+                }
+            }
+
+            let top_children: Vec<u32> = plan
+                .resolved
+                .nodes
+                .iter()
+                .filter(|node| node.parent == Some(plan.root_local))
+                .map(|node| node.local_id)
+                .collect();
+            for child_local in top_children {
+                let Some(scene) = resolved_subtree(
+                    &plan.resolved.nodes,
+                    child_local,
+                    plan.root_local,
+                    &BTreeSet::new(),
+                ) else {
+                    continue;
+                };
+                let root_local = scene.roots.first().copied().unwrap_or(1);
+                let added = AddedSubtree {
+                    parent: plan.root,
+                    scene,
+                    root_local,
+                };
+                let (spawned, root_entity) =
+                    spawn_added_subtree(world, plan.root, added, &mut next_local_id, &mut serials);
+                if root_entity.is_some() {
+                    spawned_any = true;
+                }
+                for warning in spawned.warnings {
+                    warnings.push(warning.to_string());
+                }
+            }
+            crate::edit::refresh_node_visibility(world, plan.root);
+            any_changed = true;
+            rebuilt += 1;
+        }
+        world.insert_resource(serials);
+        if spawned_any {
+            raise_local_id_allocator(world, next_local_id);
+        }
+        if any_changed {
+            propagate_transforms(world);
+        }
+        PrefabMergeReport {
+            instances: rebuilt,
+            warnings,
+        }
+    }
+
+    /// Merge one prefab definition change into the authoring world.
+    ///
+    /// For every live instance root whose `instance_of` is `guid` (nested
+    /// inside another prefab included), nodes pair old and new definitions by
+    /// prefab-local id: matched nodes take each new leaf default unless the
+    /// live leaf differs from the old baseline, matched nodes move under their
+    /// new definition's parent, added nodes are spawned under their matched
+    /// parents, removed nodes are despawned, and scene-declared children of an
+    /// instance root are left untouched. A removed node with a scene-declared
+    /// descendant is kept with one English warning. When the old definition is
+    /// missing and the new one exists, live instances are rebuilt from their
+    /// declaring row's recorded overrides on top of the new definition. A
+    /// missing new or unresolvable definition leaves the world unchanged; input
+    /// never panics.
+    pub fn merge_prefab_instances(
+        &mut self,
+        registry: &ComponentRegistry,
+        guid: AssetGuid,
+        old_library: &PrefabLibrary,
+        new_library: &PrefabLibrary,
+    ) -> PrefabMergeReport {
+        let Some(new_prefab) = new_library.get(guid) else {
+            return PrefabMergeReport::default();
+        };
+        let Some(old_prefab) = old_library.get(guid) else {
+            return self.rebuild_missing_prefab_instances(guid, old_library, new_library);
+        };
+        if old_prefab == new_prefab {
+            return PrefabMergeReport::default();
+        }
+        let scene_asset = self.scene_asset();
+        let mut roots: Vec<(Entity, SceneNodeMeta)> = Vec::new();
+        if let Some(query) = QueryState::<(Entity, &SceneNodeMeta)>::try_new(self.world()) {
+            for (entity, meta) in query.iter_manual(self.world()) {
+                if meta.instance_of == Some(guid) {
+                    roots.push((entity, meta.clone()));
+                }
+            }
+        }
+        if roots.is_empty() {
+            return PrefabMergeReport::default();
+        }
+        roots.sort_by_key(|(entity, _)| entity.to_bits());
+
+        // Plan every instance before mutating anything: an unresolvable
+        // baseline leaves the world byte-for-byte unchanged.
+        let mut plans = Vec::with_capacity(roots.len());
+        for (root, root_meta) in &roots {
+            let root = *root;
+            let old_base = declaring_row_components(
+                self.scene_source(),
+                scene_asset,
+                old_library,
+                root_meta,
+                guid,
+            );
+            let new_base = declaring_row_components(
+                self.scene_source(),
+                scene_asset,
+                new_library,
+                root_meta,
+                guid,
+            );
+            let Some(old_res) = resolve_instance_definition(
+                old_library,
+                guid,
+                root_meta.source_id,
+                &root_meta.name,
+                &old_base,
+            ) else {
+                return PrefabMergeReport {
+                    instances: 0,
+                    warnings: vec![format!(
+                        "prefab {guid}: old definition for instance node {} cannot be resolved; live instances kept",
+                        root_meta.source_id
+                    )],
+                };
+            };
+            let Some(new_res) = resolve_instance_definition(
+                new_library,
+                guid,
+                root_meta.source_id,
+                &root_meta.name,
+                &new_base,
+            ) else {
+                return PrefabMergeReport {
+                    instances: 0,
+                    warnings: vec![format!(
+                        "prefab {guid}: new definition for instance node {} cannot be resolved; live instances kept",
+                        root_meta.source_id
+                    )],
+                };
+            };
+            let mut live = BTreeMap::new();
+            collect_instance_candidates(self.world(), root, guid, &mut live);
+            let nodes_by_local: BTreeMap<u32, &ResolvedNode> = new_res
+                .all_nodes
+                .iter()
+                .map(|node| (node.local_id, node))
+                .collect();
+            let added_sources: BTreeSet<u32> = new_res
+                .eligible
+                .keys()
+                .copied()
+                .filter(|source_id| !live.contains_key(source_id))
+                .collect();
+            let depths = resolved_depths(&new_res.all_nodes);
+            let mut updates = Vec::new();
+            updates.push(MatchedUpdate {
+                entity: root,
+                old: Some(old_res.root_node.clone()),
+                new: new_res.root_node.clone(),
+                internal: false,
+            });
+            let mut reparent = Vec::new();
+            let mut removed = Vec::new();
+            for (&source_id, &entity) in &live {
+                if let Some(new_node) = new_res.eligible.get(&source_id) {
+                    if let Some(target) = merge_parent_target(
+                        guid,
+                        new_node,
+                        new_res.root_local_id,
+                        &nodes_by_local,
+                        &live,
+                        &added_sources,
+                    ) {
+                        reparent.push(ReparentTask {
+                            entity,
+                            source_id,
+                            target,
+                            depth: depths.get(&new_node.local_id).copied().unwrap_or(0),
+                        });
+                    }
+                    updates.push(MatchedUpdate {
+                        entity,
+                        old: old_res.eligible.get(&source_id).cloned(),
+                        new: new_node.clone(),
+                        internal: true,
+                    });
+                } else {
+                    removed.push((entity, source_id));
+                }
+            }
+            reparent.sort_by_key(|task| (task.depth, task.entity.to_bits(), task.source_id));
+            // Nodes backed by live candidates are updated in place, never
+            // spawned again as part of an added subtree.
+            let matched_locals: BTreeSet<u32> = new_res
+                .all_nodes
+                .iter()
+                .filter(|node| node.source_asset == guid && live.contains_key(&node.source_id))
+                .map(|node| node.local_id)
+                .collect();
+            // Added definition nodes not backed by a live candidate; keep only
+            // the topmost added node of each new subtree.
+            let mut added = Vec::new();
+            for (&source_id, new_node) in &new_res.eligible {
+                if live.contains_key(&source_id) {
+                    continue;
+                }
+                let mut current = new_node.parent;
+                let mut ancestor_added = false;
+                let mut seen = BTreeSet::new();
+                while let Some(local) = current {
+                    if !seen.insert(local) {
+                        break;
+                    }
+                    if local == new_res.root_local_id {
+                        break;
+                    }
+                    if let Some(ancestor) = nodes_by_local.get(&local) {
+                        if ancestor.source_asset == guid {
+                            if live.contains_key(&ancestor.source_id) {
+                                break;
+                            }
+                            if added_sources.contains(&ancestor.source_id) {
+                                ancestor_added = true;
+                                break;
+                            }
+                        }
+                        current = ancestor.parent;
+                    } else {
+                        break;
+                    }
+                }
+                if ancestor_added {
+                    continue;
+                }
+                let parent_local = new_node.parent;
+                let parent_entity = match parent_local {
+                    Some(local) if local == new_res.root_local_id => Some(root),
+                    Some(local) => nodes_by_local.get(&local).and_then(|parent_node| {
+                        if parent_node.source_asset == guid {
+                            live.get(&parent_node.source_id).copied()
+                        } else {
+                            None
+                        }
+                    }),
+                    None => Some(root),
+                };
+                let Some(parent_entity) = parent_entity else {
+                    continue;
+                };
+                let Some(scene) = resolved_subtree(
+                    &new_res.all_nodes,
+                    new_node.local_id,
+                    new_res.root_local_id,
+                    &matched_locals,
+                ) else {
+                    continue;
+                };
+                let root_local = scene.roots.first().copied().unwrap_or(1);
+                added.push(AddedSubtree {
+                    parent: parent_entity,
+                    scene,
+                    root_local,
+                });
+            }
+            // Removed candidates: only the topmost entity of each removed
+            // subtree is despawned.
+            let removed_entities: BTreeSet<Entity> =
+                removed.iter().map(|(entity, _)| *entity).collect();
+            let mut top_removed: Vec<(Entity, u32)> = removed
+                .into_iter()
+                .filter(|(entity, _)| {
+                    !self
+                        .world()
+                        .get::<ChildOf>(*entity)
+                        .map(ChildOf::parent)
+                        .is_some_and(|parent| removed_entities.contains(&parent))
+                })
+                .collect();
+            top_removed.sort_by_key(|(entity, _)| entity.to_bits());
+            plans.push(InstancePlan {
+                root,
+                updates,
+                reparent,
+                added,
+                removed: top_removed,
+            });
+        }
+
+        let mut report = PrefabMergeReport {
+            instances: plans.len(),
+            warnings: Vec::new(),
+        };
+        let world = self.world_mut();
+        let mut next_local_id = {
+            let world_ref: &World = world;
+            QueryState::<&SceneNodeMeta>::try_new(world_ref)
+                .map(|query| {
+                    query
+                        .iter_manual(world_ref)
+                        .map(|meta| meta.local_id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                })
+                .unwrap_or(1)
+        };
+        let mut serials = world
+            .get_resource_mut::<OrderSerialAllocator>()
+            .map(|mut allocator| std::mem::take(&mut *allocator))
+            .unwrap_or_default();
+        let mut any_changed = false;
+        let mut spawned_any = false;
+        for plan in plans {
+            let mut changed = false;
+            // Added nodes first: matched nodes can be reparented under them.
+            let mut added_by_source: BTreeMap<u32, Entity> = BTreeMap::new();
+            for added in plan.added {
+                if world.get_entity(added.parent).is_err() {
+                    continue;
+                }
+                let (spawned, root_entity) = spawn_added_subtree(
+                    world,
+                    added.parent,
+                    added,
+                    &mut next_local_id,
+                    &mut serials,
+                );
+                if root_entity.is_some() {
+                    changed = true;
+                    spawned_any = true;
+                }
+                for entity in spawned.by_local_id.values() {
+                    if let Some(meta) = world.get::<SceneNodeMeta>(*entity) {
+                        if meta.source_asset == guid {
+                            added_by_source.insert(meta.source_id, *entity);
+                        }
+                    }
+                }
+                for warning in spawned.warnings {
+                    report.warnings.push(warning.to_string());
+                }
+            }
+            // Matched nodes take their new definition's parent before any
+            // removed ancestor is despawned.
+            for task in &plan.reparent {
+                if world.get_entity(task.entity).is_err() {
+                    continue;
+                }
+                let target = match task.target {
+                    ParentTarget::Root => Some(plan.root),
+                    ParentTarget::Entity(entity) => Some(entity),
+                    ParentTarget::AddedSource(source_id) => {
+                        added_by_source.get(&source_id).copied()
+                    }
+                };
+                let Some(target) = target else {
+                    continue;
+                };
+                if target == task.entity || is_descendant_of(world, task.entity, target) {
+                    report.warnings.push(format!(
+                        "prefab {guid}: node {} parent change would create a cycle; kept in place",
+                        task.source_id
+                    ));
+                    continue;
+                }
+                let current_parent = world.get::<ChildOf>(task.entity).map(ChildOf::parent);
+                if current_parent == Some(target) {
+                    continue;
+                }
+                if let Ok(mut entity_mut) = world.get_entity_mut(task.entity) {
+                    entity_mut.insert(ChildOf(target));
+                    changed = true;
+                }
+            }
+            for update in &plan.updates {
+                changed |= apply_matched_node(world, registry, update, guid, &mut report.warnings);
+            }
+            // Removals last: children moved out by the reparent step survive.
+            for (entity, source_id) in plan.removed {
+                if world.get_entity(entity).is_err() {
+                    continue;
+                }
+                if owns_scene_declared_descendant(world, entity, scene_asset) {
+                    report.warnings.push(format!(
+                        "prefab {guid}: node {source_id} kept because it owns scene-declared children"
+                    ));
+                    continue;
+                }
+                if let Ok(entity_mut) = world.get_entity_mut(entity) {
+                    entity_mut.despawn();
+                    changed = true;
+                }
+            }
+            if changed {
+                any_changed = true;
+                crate::edit::refresh_node_visibility(world, plan.root);
+            }
+        }
+        world.insert_resource(serials);
+        if spawned_any {
+            raise_local_id_allocator(world, next_local_id);
+        }
+        if any_changed {
+            propagate_transforms(world);
+        }
+        report
+    }
 }

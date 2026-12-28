@@ -807,6 +807,117 @@ impl LoadedNode {
     pub(crate) fn warnings(&self) -> &[SceneWarning] {
         &self.warnings
     }
+
+    /// Whether the node's `UserFields` block was declared but malformed and
+    /// degraded to an empty map at load time.
+    pub(crate) fn user_fields_degraded(&self) -> bool {
+        self.warnings.iter().any(|warning| {
+            matches!(
+                warning,
+                SceneWarning::MalformedComponent { component, .. } if component == USER_FIELDS_ID
+            )
+        })
+    }
+}
+
+/// Replace every authoring component on `entity` with the loaded state of one
+/// node, mirroring what spawning that node would install. Derived components
+/// (`GlobalTransform`, `OrderSerial`, metadata, relationships) stay untouched.
+pub(crate) fn reset_entity_to_loaded(entity_mut: &mut EntityWorldMut, loaded: &LoadedNode) {
+    let bundle = &loaded.bundle;
+    entity_mut.insert(bundle.local);
+    entity_mut.insert(bundle.render_order);
+    entity_mut.insert(bundle.visibility_layer);
+    if let Some(anchor) = bundle.sprite_anchor {
+        entity_mut.insert(anchor);
+    } else {
+        entity_mut.remove::<SpriteAnchor>();
+    }
+    if let Some(color) = bundle.sprite_color {
+        entity_mut.insert(color);
+    } else {
+        entity_mut.remove::<SpriteColor>();
+    }
+    if let Some(team) = bundle.team {
+        entity_mut.insert(team);
+    } else {
+        entity_mut.remove::<Team>();
+    }
+    if let Some(health) = bundle.health {
+        entity_mut.insert(health);
+    } else {
+        entity_mut.remove::<Health>();
+    }
+    if let Some(velocity) = bundle.velocity {
+        entity_mut.insert(velocity);
+    } else {
+        entity_mut.remove::<Velocity>();
+    }
+    if let Some(texture) = bundle.sprite_texture {
+        entity_mut.insert(texture);
+    } else {
+        entity_mut.remove::<SpriteTexture>();
+    }
+    if let Some(animator) = bundle.animator {
+        entity_mut.insert(animator);
+    } else {
+        entity_mut.remove::<Animator>();
+    }
+    if let Some(collider) = bundle.collider {
+        entity_mut.insert(collider);
+    } else {
+        entity_mut.remove::<Collider>();
+    }
+    if let Some(wrap) = bundle.world_wrap {
+        entity_mut.insert(wrap);
+    } else {
+        entity_mut.remove::<WorldWrap>();
+    }
+    if let Some(profile) = bundle.swarm_profile {
+        entity_mut.insert(profile);
+    } else {
+        entity_mut.remove::<SwarmProfile>();
+    }
+    if let Some(tilemap) = bundle.tilemap {
+        entity_mut.insert(tilemap);
+    } else {
+        entity_mut.remove::<Tilemap>();
+    }
+    if let Some(tile_layer) = &bundle.tile_layer {
+        entity_mut.insert(tile_layer.clone());
+    } else {
+        entity_mut.remove::<TileLayer>();
+    }
+    if bundle.collision_layer {
+        entity_mut.insert(CollisionLayer);
+    } else {
+        entity_mut.remove::<CollisionLayer>();
+    }
+    entity_mut.remove::<TileCells>();
+    entity_mut.remove::<CollisionCells>();
+    match &bundle.user_fields {
+        Some(fields) if !fields.entries.is_empty() => {
+            entity_mut.insert(fields.clone());
+        }
+        _ => {
+            entity_mut.remove::<UserFields>();
+        }
+    }
+    if bundle.player {
+        entity_mut.insert(Player);
+    } else {
+        entity_mut.remove::<Player>();
+    }
+    if bundle.monster {
+        entity_mut.insert(Monster);
+    } else {
+        entity_mut.remove::<Monster>();
+    }
+    if bundle.hitbox {
+        entity_mut.insert(Hitbox);
+    } else {
+        entity_mut.remove::<Hitbox>();
+    }
 }
 
 /// Parse one authoring component map the way the spawner does, recording what

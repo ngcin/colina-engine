@@ -234,7 +234,7 @@ fn boot_package_emit(
         .iter()
         .map(|row| json!({ "path": &row.key, "guid": &row.guid, "text": &row.text }))
         .collect();
-    let report = runtime.load_prefabs(&Value::Array(rows).to_string());
+    let report = runtime.load_prefabs(&Value::Array(rows).to_string(), false);
     report_errors(&report, "prefabs", "prefabs failed", emit);
     let rows: Vec<Value> = manifest
         .tilesets

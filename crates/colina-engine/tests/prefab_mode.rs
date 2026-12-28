@@ -864,7 +864,7 @@ fn entity_prefab_state_covers_root_internal_plain_and_placeholder() {
 
     let prefab_guid = guid(PREFAB_GUID).to_string();
     let state = world
-        .entity_prefab_state(&registry, EntityHandle::Local(2), None)
+        .entity_prefab_state(&registry, EntityHandle::Local(2))
         .expect("clean root state");
     assert!(!state.internal && state.instance_root && state.overridable);
     assert_eq!(state.prefab_guid.as_deref(), Some(prefab_guid.as_str()));
@@ -909,7 +909,7 @@ fn entity_prefab_state_covers_root_internal_plain_and_placeholder() {
     assert_eq!(state.locked_user_fields, vec!["a.b.c".to_owned()]);
 
     let child_state = world
-        .entity_prefab_state(&registry, child_handle, None)
+        .entity_prefab_state(&registry, child_handle)
         .expect("child state");
     assert!(child_state.internal && !child_state.instance_root && child_state.overridable);
     assert_eq!(
@@ -941,7 +941,7 @@ fn entity_prefab_state_covers_root_internal_plain_and_placeholder() {
     );
 
     let locked_state = world
-        .entity_prefab_state(&registry, EntityHandle::Local(1), None)
+        .entity_prefab_state(&registry, EntityHandle::Local(1))
         .expect("locked root state");
     assert!(locked_state.instance_root && locked_state.overridable);
     assert!(locked_state.overridden.is_empty());
@@ -956,7 +956,7 @@ fn entity_prefab_state_covers_root_internal_plain_and_placeholder() {
     );
 
     let plain_state = world
-        .entity_prefab_state(&registry, EntityHandle::Local(3), None)
+        .entity_prefab_state(&registry, EntityHandle::Local(3))
         .expect("plain state");
     assert!(!plain_state.internal && !plain_state.instance_root && plain_state.overridable);
     assert_eq!(plain_state.prefab_guid, None);
@@ -968,7 +968,7 @@ fn entity_prefab_state_covers_root_internal_plain_and_placeholder() {
     assert!(plain_state.locked_user_fields.is_empty());
 
     let placeholder_state = world
-        .entity_prefab_state(&registry, EntityHandle::Local(4), None)
+        .entity_prefab_state(&registry, EntityHandle::Local(4))
         .expect("placeholder state");
     assert!(!placeholder_state.internal);
     assert!(placeholder_state.instance_root);
@@ -993,13 +993,13 @@ fn entity_prefab_state_covers_root_internal_plain_and_placeholder() {
     assert!(json_state.get("instance_root").is_none());
 
     let err = world
-        .entity_prefab_state(&registry, EntityHandle::Local(99), None)
+        .entity_prefab_state(&registry, EntityHandle::Local(99))
         .expect_err("a missing handle is an error");
     assert!(err.contains("no live entity"), "{err}");
 }
 
 #[test]
-fn entity_prefab_state_reports_nested_guids_and_converges_across_libraries() {
+fn entity_prefab_state_reports_nested_guids_and_converges_after_merge() {
     let registry = registry();
     let library = nested_library();
     let scene = scene_with_instance(1, guid(PREFAB_GUID), Vec::new());
@@ -1029,7 +1029,7 @@ fn entity_prefab_state_reports_nested_guids_and_converges_across_libraries() {
     let inner_guid = guid(INNER_GUID).to_string();
 
     let outer_child_state = world
-        .entity_prefab_state(&registry, handle_of(world.world(), outer_child), None)
+        .entity_prefab_state(&registry, handle_of(world.world(), outer_child))
         .expect("outer child state");
     assert!(outer_child_state.internal && outer_child_state.overridable);
     assert_eq!(
@@ -1045,7 +1045,7 @@ fn entity_prefab_state_reports_nested_guids_and_converges_across_libraries() {
     assert_eq!(outer_child_state.live_overrides.len(), 1);
 
     let nested_state = world
-        .entity_prefab_state(&registry, handle_of(world.world(), nested_root), None)
+        .entity_prefab_state(&registry, handle_of(world.world(), nested_root))
         .expect("nested root state");
     assert!(nested_state.internal && nested_state.overridable);
     assert_eq!(
@@ -1055,7 +1055,7 @@ fn entity_prefab_state_reports_nested_guids_and_converges_across_libraries() {
     assert_eq!(nested_state.live_overrides.len(), 1);
 
     let inner_state = world
-        .entity_prefab_state(&registry, handle_of(world.world(), inner_child), None)
+        .entity_prefab_state(&registry, handle_of(world.world(), inner_child))
         .expect("inner child state");
     assert!(inner_state.internal);
     assert!(!inner_state.overridable);
@@ -1077,8 +1077,9 @@ fn entity_prefab_state_reports_nested_guids_and_converges_across_libraries() {
     assert!(inner_state.locked_components.is_empty());
     assert!(inner_state.locked_user_fields.is_empty());
 
-    // Host library convergence: the host library adopted the root's live
-    // value, so only leaves still different under both libraries stay.
+    // The authoring world carries the adopted definition after a merge: the
+    // root leaf no longer differs from the new baseline and drops out of the
+    // state without any second library.
     let author_library = Arc::new(library_with(&[(guid(PREFAB_GUID), clean_prefab())]));
     let clean_scene = scene_with_instance(1, guid(PREFAB_GUID), Vec::new());
     let mut clean_world = spawn(&clean_scene, &author_library);
@@ -1113,35 +1114,35 @@ fn entity_prefab_state_reports_nested_guids_and_converges_across_libraries() {
         .expect("prefab root row")
         .components
         .insert("Transform".to_owned(), json!({ "translation": [5.0, 0.0] }));
-    let host_library = library_with(&[(guid(PREFAB_GUID), adopted)]);
+    let merged_library = Arc::new(library_with(&[(guid(PREFAB_GUID), adopted)]));
 
     let author_state = clean_world
-        .entity_prefab_state(&registry, EntityHandle::Local(1), None)
+        .entity_prefab_state(&registry, EntityHandle::Local(1))
         .expect("author state");
     assert_eq!(author_state.live_overrides.len(), 2);
-    let same_state = clean_world
-        .entity_prefab_state(
-            &registry,
-            EntityHandle::Local(1),
-            Some(author_library.as_ref()),
-        )
-        .expect("same-library state");
-    assert_eq!(
-        same_state.live_overrides, author_state.live_overrides,
-        "the authoring library itself is not filtered"
+    let report = clean_world.merge_prefab_instances(
+        &registry,
+        guid(PREFAB_GUID),
+        author_library.as_ref(),
+        merged_library.as_ref(),
     );
-
-    let filtered = clean_world
-        .entity_prefab_state(&registry, EntityHandle::Local(1), Some(&host_library))
-        .expect("filtered state");
-    assert_eq!(filtered.live_overrides.len(), 1);
-    assert_eq!(filtered.live_overrides[0].node, 2);
-    assert_eq!(filtered.live_overrides[0].field, "translation.x");
-    assert_eq!(filtered.live_overrides[0].value, json!(20.0));
-    assert_eq!(filtered.live_overrides[0].base, json!(10.0));
+    assert_eq!(report.instances, 1);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    clean_world.world_mut().insert_resource(store_for(
+        &merged_library,
+        &[("prefabs/clean.prefab", guid(PREFAB_GUID))],
+    ));
+    let merged_state = clean_world
+        .entity_prefab_state(&registry, EntityHandle::Local(1))
+        .expect("merged state");
+    assert_eq!(merged_state.live_overrides.len(), 1);
+    assert_eq!(merged_state.live_overrides[0].node, 2);
+    assert_eq!(merged_state.live_overrides[0].field, "translation.x");
+    assert_eq!(merged_state.live_overrides[0].value, json!(20.0));
+    assert_eq!(merged_state.live_overrides[0].base, json!(10.0));
     assert!(
-        filtered.overridden.is_empty(),
-        "the adopted root leaf drops out of the badges"
+        merged_state.overridden.is_empty(),
+        "the adopted root leaf drops out of the badges after the merge"
     );
 }
 

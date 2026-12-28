@@ -432,8 +432,9 @@ pub struct Runtime {
     tilesets: TileSetStore,
     /// The prefabs the host loaded; host-owned like the tables. A world
     /// snapshot receives a [`PrefabStore`] over this library when it is built,
-    /// and `load_prefabs` replaces this library without touching a running
-    /// session or a live authoring world.
+    /// and `load_prefabs` replaces this library; with the merge flag set it
+    /// first merges changed definitions into the open authoring world, while a
+    /// running session keeps its snapshot.
     prefabs: Arc<PrefabLibrary>,
     /// Project-relative path to GUID of the prefabs that entered the library
     /// on the last `load_prefabs` call (`ok` entries only).
@@ -2093,10 +2094,17 @@ impl Runtime {
     /// `guid` is not a GUID is refused on its own with a nil GUID status.
     /// Returns `{"prefabs":[{path,guid,ok,error}],"errors":[...]}`. A payload
     /// that is not a JSON array of rows carrying all three string fields is
-    /// refused whole and the previous library stays. The running world's
-    /// [`PrefabStore`] is never modified: the next scene load, session or
-    /// sandbox validation takes the new library. Never throws.
-    pub fn load_prefabs(&mut self, entries_json: &str) -> String {
+    /// refused whole and the previous library stays.
+    ///
+    /// With `merge_live` set, every prefab whose definition changed is merged
+    /// into the open authoring world before the new library becomes its
+    /// [`PrefabStore`]: live instances follow in place and nested instances
+    /// included. A running play session keeps its snapshot and is never
+    /// touched. Merge warnings are queued on the authoring world's warning
+    /// sink as English lines. With `merge_live` false the authoring world's
+    /// store is left alone, so the next scene load, session or sandbox
+    /// validation takes the new library. Never throws.
+    pub fn load_prefabs(&mut self, entries_json: &str, merge_live: bool) -> String {
         let rows: Vec<PrefabsPayloadRow> = match serde_json::from_str(entries_json) {
             Ok(rows) => rows,
             Err(_) => return INVALID_LOAD_PREFABS_REPORT.to_owned(),
@@ -2137,12 +2145,50 @@ impl Runtime {
                 .filter_map(|status| status.error.clone())
                 .collect(),
         };
-        self.prefab_paths = statuses
+        let new_paths: BTreeMap<String, AssetGuid> = statuses
             .iter()
             .filter(|status| status.ok)
             .map(|status| (status.path.clone(), status.guid))
             .collect();
-        self.prefabs = Arc::new(library);
+        let new_library = Arc::new(library);
+        if merge_live {
+            let old_library = Arc::clone(&self.prefabs);
+            let changed: Vec<AssetGuid> = new_library
+                .iter()
+                .filter_map(|(guid, file)| {
+                    let changed = old_library.get(guid).is_none_or(|old| old != file);
+                    changed.then_some(guid)
+                })
+                .collect();
+            let mut warnings = Vec::new();
+            let (parked, author) = (&mut self.parked, &mut self.sim);
+            let target = match parked {
+                Some(parked) => &mut parked.sim,
+                None => author,
+            };
+            {
+                let mut engine = target.engine.borrow_mut();
+                for guid in changed {
+                    let outcome = engine.merge_prefab_instances(
+                        &self.registry,
+                        guid,
+                        &old_library,
+                        &new_library,
+                    );
+                    warnings.extend(outcome.warnings);
+                }
+                engine.world_mut().insert_resource(PrefabStore {
+                    library: Arc::clone(&new_library),
+                    paths: new_paths.clone(),
+                });
+                for line in warnings {
+                    engine.push_script_warning(&line);
+                }
+            }
+            target.sync_after_edit();
+        }
+        self.prefab_paths = new_paths;
+        self.prefabs = new_library;
         serde_json::to_string(&report).unwrap_or_else(|_| {
             r#"{"prefabs":[],"errors":["prefab report failed to serialize"]}"#.to_owned()
         })
@@ -3631,6 +3677,85 @@ function update(dt) {
         .to_string()
     }
 
+    fn prefab_text_with_child(root_x: f32, child_x: f32) -> String {
+        serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "prefab",
+            "next_local_id": 3,
+            "nodes": [
+                {
+                    "id": 1,
+                    "parent": null,
+                    "order": 0,
+                    "name": "Turret",
+                    "components": { "Transform": { "translation": [root_x, 0.0] } }
+                },
+                {
+                    "id": 2,
+                    "parent": 1,
+                    "order": 0,
+                    "name": "Barrel",
+                    "components": { "Transform": { "translation": [child_x, 0.0] } }
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    fn prefab_runtime() -> Runtime {
+        Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        )
+    }
+
+    fn author_store(runtime: &Runtime) -> (usize, usize) {
+        runtime
+            .sim()
+            .engine
+            .borrow()
+            .world()
+            .get_resource::<PrefabStore>()
+            .map(|store| (store.library.len(), store.paths.len()))
+            .expect("the authoring world has a store")
+    }
+
+    fn author_library_files(runtime: &Runtime) -> BTreeMap<String, String> {
+        runtime
+            .sim()
+            .engine
+            .borrow()
+            .world()
+            .get_resource::<PrefabStore>()
+            .map(|store| {
+                store
+                    .paths
+                    .iter()
+                    .map(|(path, guid)| {
+                        (
+                            path.clone(),
+                            store
+                                .library
+                                .get(*guid)
+                                .map(|file| file.to_json_string_pretty().unwrap_or_default())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            })
+            .expect("the authoring world has a store")
+    }
+
+    fn author_hashes(runtime: &Runtime) -> std::collections::HashMap<String, String> {
+        let engine = runtime.sim().engine.borrow();
+        colina_engine::entity_hashes(engine.world())
+            .expect("world hashes")
+            .into_iter()
+            .map(|row: EntityHash| (row.handle, row.hash))
+            .collect()
+    }
+
     fn runtime_test_view() -> RecordingView {
         RecordingView {
             log: Rc::new(RefCell::new(Vec::new())),
@@ -3646,13 +3771,15 @@ function update(dt) {
             Box::new(SilentSink::new()),
         );
         let guid = AssetGuid::parse(PREFAB_RUNTIME_GUID).expect("guid parses");
-        let report: serde_json::Value =
-            serde_json::from_str(&runtime.load_prefabs(&prefab_payload(&[(
+        let report: serde_json::Value = serde_json::from_str(&runtime.load_prefabs(
+            &prefab_payload(&[(
                 "prefabs/turret.prefab",
                 PREFAB_RUNTIME_GUID,
                 prefab_text("Turret", 0.0),
-            )])))
-            .expect("report is JSON");
+            )]),
+            true,
+        ))
+        .expect("report is JSON");
         assert_eq!(report["errors"], serde_json::json!([]));
         assert_eq!(report["prefabs"][0]["ok"], serde_json::json!(true));
         assert_eq!(
@@ -3664,14 +3791,19 @@ function update(dt) {
             runtime.prefab_paths.get("prefabs/turret.prefab"),
             Some(&guid)
         );
-
-        let live_store_before = runtime
+        let live_store_after_load = runtime
             .sim()
             .engine
             .borrow()
             .world()
             .get_resource::<PrefabStore>()
             .map(|store| (store.library.len(), store.paths.len()));
+        assert_eq!(
+            live_store_after_load,
+            Some((1, 1)),
+            "the merged authoring store receives the new library and paths"
+        );
+
         for bad in [
             "not json".to_owned(),
             "{}".to_owned(),
@@ -3684,7 +3816,7 @@ function update(dt) {
             r#"[42]"#.to_owned(),
         ] {
             assert_eq!(
-                runtime.load_prefabs(&bad),
+                runtime.load_prefabs(&bad, true),
                 r#"{"prefabs":[],"errors":["load_prefabs: invalid entries payload"]}"#,
                 "{bad}"
             );
@@ -3701,20 +3833,22 @@ function update(dt) {
                 .world()
                 .get_resource::<PrefabStore>()
                 .map(|store| (store.library.len(), store.paths.len())),
-            live_store_before,
-            "load_prefabs never touches the live world's store"
+            live_store_after_load,
+            "a refused payload leaves the live world's store unchanged"
         );
 
-        let report: serde_json::Value =
-            serde_json::from_str(&runtime.load_prefabs(&prefab_payload(&[
+        let report: serde_json::Value = serde_json::from_str(&runtime.load_prefabs(
+            &prefab_payload(&[
                 (
                     "prefabs/zz.prefab",
                     PREFAB_RUNTIME_GUID,
                     prefab_text("Turret", 4.0),
                 ),
                 ("prefabs/bad.prefab", "not-a-guid", "{ not json".to_owned()),
-            ])))
-            .expect("report is JSON");
+            ]),
+            true,
+        ))
+        .expect("report is JSON");
         let rows = report["prefabs"].as_array().expect("prefab rows");
         assert_eq!(rows.len(), 2, "{report}");
         assert_eq!(rows[0]["path"], serde_json::json!("prefabs/bad.prefab"));
@@ -3744,10 +3878,27 @@ function update(dt) {
             .and_then(|translation| translation.get(0))
             .and_then(serde_json::Value::as_f64);
         assert_eq!(translation_x, Some(4.0), "the new default replaced the old");
+        let live_translation_x = runtime
+            .sim()
+            .engine
+            .borrow()
+            .world()
+            .get_resource::<PrefabStore>()
+            .and_then(|store| store.library.get(guid))
+            .and_then(|file| file.nodes.first())
+            .and_then(|node| node.components.get("Transform"))
+            .and_then(|transform| transform.get("translation"))
+            .and_then(|translation| translation.get(0))
+            .and_then(serde_json::Value::as_f64);
+        assert_eq!(
+            live_translation_x,
+            Some(4.0),
+            "the authoring world's store follows the new library"
+        );
     }
 
     #[test]
-    fn start_session_resolves_with_the_host_library_while_the_author_world_keeps_its_snapshot() {
+    fn load_prefabs_merges_the_open_author_world_and_keeps_running_sessions_stable() {
         use colina_engine::pick::resolve_handle_in;
         use colina_engine::{EntityHandle, LocalTransform};
 
@@ -3756,11 +3907,14 @@ function update(dt) {
             Box::new(RecordingServices::new(1_000.0)),
             Box::new(SilentSink::new()),
         );
-        runtime.load_prefabs(&prefab_payload(&[(
-            "prefabs/turret.prefab",
-            PREFAB_RUNTIME_GUID,
-            prefab_text("Turret", 0.0),
-        )]));
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 0.0),
+            )]),
+            true,
+        );
         let report: serde_json::Value = serde_json::from_str(
             &runtime
                 .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
@@ -3769,13 +3923,15 @@ function update(dt) {
         .expect("report is JSON");
         assert_eq!(report["ok"], serde_json::json!(true), "{report}");
         assert_eq!(report["warnings"], serde_json::json!([]));
-        // load_prefabs replaces the host library only: the authoring snapshot
-        // still holds the old default.
-        runtime.load_prefabs(&prefab_payload(&[(
-            "prefabs/turret.prefab",
-            PREFAB_RUNTIME_GUID,
-            prefab_text("Turret", 5.0),
-        )]));
+        // A definition change merges into the open authoring world in place.
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 5.0),
+            )]),
+            true,
+        );
         {
             let engine = runtime.sim().engine.borrow();
             let root = resolve_handle_in(engine.world(), AssetGuid::nil(), EntityHandle::Local(1))
@@ -3787,8 +3943,23 @@ function update(dt) {
                     .expect("author local")
                     .translation
                     .x,
-                0.0,
-                "the authoring world keeps its snapshot"
+                5.0,
+                "the authoring world follows the new default in place"
+            );
+            assert_eq!(
+                engine
+                    .world()
+                    .get_resource::<PrefabStore>()
+                    .expect("authoring store")
+                    .library
+                    .get(guid_from_text(PREFAB_RUNTIME_GUID))
+                    .and_then(|file| file.nodes.first())
+                    .and_then(|node| node.components.get("Transform"))
+                    .and_then(|transform| transform.get("translation"))
+                    .and_then(|translation| translation.get(0))
+                    .and_then(serde_json::Value::as_f64),
+                Some(5.0),
+                "the authoring store holds the new library"
             );
         }
 
@@ -3797,33 +3968,39 @@ function update(dt) {
             .map_err(|failure| failure.error)
             .expect("session starts");
         assert!(enter.warnings.is_empty(), "{:?}", enter.warnings);
-        let (root_x, spawn) = {
-            let mut engine = runtime.sim().engine.borrow_mut();
+        let session_root_x = {
+            let engine = runtime.sim().engine.borrow();
             let root = resolve_handle_in(engine.world(), AssetGuid::nil(), EntityHandle::Local(1))
                 .expect("session root");
-            let root_x = engine
+            engine
                 .world()
                 .get::<LocalTransform>(root)
                 .expect("session local")
                 .translation
-                .x;
-            let spawn = engine.api_prefab_spawn("prefabs/turret.prefab", 30.0, 40.0);
-            (root_x, spawn)
+                .x
         };
         assert_eq!(
-            root_x, 5.0,
-            "the session resolves with the host's new library while the difference uses the author snapshot"
+            session_root_x, 5.0,
+            "the session starts from the merged world"
         );
-        assert_ne!(spawn.0, 0);
-        assert_eq!(spawn.1, 1, "one prefab root spawned");
+        let session_hash = runtime.state_hash().expect("the session hashes");
 
-        // A mid-session load_prefabs never reaches the running session's store.
-        runtime.load_prefabs(&prefab_payload(&[(
-            "prefabs/turret.prefab",
-            PREFAB_RUNTIME_GUID,
-            prefab_text("Turret", 9.0),
-        )]));
-        let (second_spawn_ok, session_root_x) = {
+        // A mid-session load_prefabs never reaches the running session's
+        // world; the parked authoring world takes the change for after Stop.
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 9.0),
+            )]),
+            true,
+        );
+        assert_eq!(
+            runtime.state_hash().expect("the session hashes"),
+            session_hash,
+            "a running session's hash does not move on load_prefabs"
+        );
+        {
             let mut engine = runtime.sim().engine.borrow_mut();
             let spawn = engine.api_prefab_spawn("prefabs/turret.prefab", 0.0, 0.0);
             let _ = engine.drain_script_log();
@@ -3835,18 +4012,33 @@ function update(dt) {
                 .expect("session local")
                 .translation
                 .x;
-            (spawn.0, root_x)
-        };
-        assert_ne!(second_spawn_ok, 0, "the session keeps its path table");
-        assert_eq!(
-            session_root_x, 5.0,
-            "load_prefabs never edits the live session store"
-        );
+            assert_ne!(spawn.0, 0, "the session keeps its path table");
+            assert_eq!(
+                root_x, 5.0,
+                "load_prefabs never edits the live session store"
+            );
+        }
 
         runtime
             .end_session(&mut view)
             .map_err(|failure| failure.error)
             .expect("session ends");
+        {
+            let engine = runtime.sim().engine.borrow();
+            let root = resolve_handle_in(engine.world(), AssetGuid::nil(), EntityHandle::Local(1))
+                .expect("author root");
+            assert_eq!(
+                engine
+                    .world()
+                    .get::<LocalTransform>(root)
+                    .expect("author local")
+                    .translation
+                    .x,
+                9.0,
+                "the parked authoring world followed the merge for after Stop"
+            );
+        }
+
         let (enter, _readings) = runtime
             .start_session(false, &view, None)
             .map_err(|failure| failure.error)
@@ -3865,8 +4057,389 @@ function update(dt) {
         };
         assert_eq!(
             next_root_x, 9.0,
-            "the next session reads the new host library"
+            "the next session reads the merged authoring world"
         );
+    }
+
+    #[test]
+    fn load_prefabs_refuses_hostile_payloads_whole_and_leaves_the_authoring_world_untouched() {
+        let mut runtime = prefab_runtime();
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 0.0),
+            )]),
+            true,
+        );
+        runtime
+            .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
+            .expect("scene loads");
+        let store_before = author_store(&runtime);
+        let library_before = author_library_files(&runtime);
+        let hash_before = author_hashes(&runtime);
+
+        let deep_nesting = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let truncated = prefab_payload(&[(
+            "prefabs/turret.prefab",
+            PREFAB_RUNTIME_GUID,
+            prefab_text("Turret", 5.0),
+        )]);
+        let truncated = &truncated[..truncated.len() / 2];
+        for payload in [
+            "not json",
+            "{}",
+            "null",
+            "[42]",
+            r#"[{"path":1,"guid":2,"text":3}]"#,
+            r#"[{"path":"a","guid":"0189a000-0000-7000-8000-0000000000aa"}]"#,
+            truncated,
+            deep_nesting.as_str(),
+        ] {
+            let report = runtime.load_prefabs(payload, true);
+            assert!(
+                report.contains("\"errors\":[") && !report.contains("\"errors\":[]"),
+                "payload {payload:?} was accepted whole: {report}"
+            );
+            assert_eq!(
+                author_store(&runtime),
+                store_before,
+                "store moved on {payload:?}"
+            );
+            assert_eq!(
+                author_library_files(&runtime),
+                library_before,
+                "authoring library moved on {payload:?}"
+            );
+            assert_eq!(
+                author_hashes(&runtime),
+                hash_before,
+                "world moved on {payload:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_prefabs_refuses_broken_prefab_text_and_merges_nothing() {
+        let mut runtime = prefab_runtime();
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 0.0),
+            )]),
+            true,
+        );
+        runtime
+            .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
+            .expect("scene loads");
+        let library_before = author_library_files(&runtime);
+        let hash_before = author_hashes(&runtime);
+
+        let cyclic = serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "prefab",
+            "next_local_id": 3,
+            "nodes": [
+                { "id": 1, "parent": 2, "order": 0, "name": "A", "components": {} },
+                { "id": 2, "parent": 1, "order": 0, "name": "B", "components": {} }
+            ]
+        })
+        .to_string();
+        let orphan_parent = serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "prefab",
+            "next_local_id": 3,
+            "nodes": [
+                { "id": 1, "parent": 99, "order": 0, "name": "A", "components": {} }
+            ]
+        })
+        .to_string();
+        let wrong_kind = serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "scene",
+            "next_local_id": 2,
+            "nodes": [
+                { "id": 1, "parent": null, "order": 0, "name": "NotAPrefab", "components": {} }
+            ]
+        })
+        .to_string();
+        let report_text = runtime.load_prefabs(
+            &prefab_payload(&[
+                (
+                    "prefabs/turret.prefab",
+                    PREFAB_RUNTIME_GUID,
+                    prefab_text("Turret", 0.0),
+                ),
+                (
+                    "prefabs/cyclic.prefab",
+                    "0189a000-0000-7000-8000-000000000032",
+                    cyclic,
+                ),
+                (
+                    "prefabs/orphan.prefab",
+                    "0189a000-0000-7000-8000-000000000033",
+                    orphan_parent,
+                ),
+                (
+                    "prefabs/scene.prefab",
+                    "0189a000-0000-7000-8000-000000000034",
+                    wrong_kind,
+                ),
+            ]),
+            true,
+        );
+        let report: serde_json::Value = serde_json::from_str(&report_text).expect("report is JSON");
+        let errors = report["errors"].as_array().expect("error list");
+        assert!(
+            errors.iter().any(|line| line.to_string().contains("cycle")),
+            "the cyclic file was not refused with a cycle reason: {report}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|line| line.to_string().contains("parent")),
+            "the orphan-parent file was not refused: {report}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|line| line.to_string().contains("prefab")),
+            "a scene-kind file was not refused: {report}"
+        );
+        assert_eq!(
+            author_library_files(&runtime),
+            library_before,
+            "a broken file replaced a library entry"
+        );
+        assert_eq!(author_hashes(&runtime), hash_before, "the world moved");
+    }
+
+    #[test]
+    fn load_prefabs_refuses_duplicate_rows_per_row_and_first_entry_wins() {
+        let mut runtime = prefab_runtime();
+        runtime
+            .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
+            .expect("scene loads");
+        let report_text = runtime.load_prefabs(
+            &prefab_payload(&[
+                (
+                    "prefabs/turret.prefab",
+                    PREFAB_RUNTIME_GUID,
+                    prefab_text("Second", 2.0),
+                ),
+                (
+                    "prefabs/turret.prefab",
+                    "0189a000-0000-7000-8000-000000000033",
+                    prefab_text("First", 1.0),
+                ),
+                (
+                    "prefabs/other.prefab",
+                    PREFAB_RUNTIME_GUID,
+                    prefab_text("Third", 3.0),
+                ),
+            ]),
+            true,
+        );
+        let report: serde_json::Value = serde_json::from_str(&report_text).expect("report is JSON");
+        let rows = report["prefabs"].as_array().expect("prefab rows");
+        assert_eq!(rows.len(), 3, "{report}");
+        assert_eq!(rows[0]["path"], serde_json::json!("prefabs/other.prefab"));
+        assert_eq!(rows[1]["path"], serde_json::json!("prefabs/turret.prefab"));
+        assert_eq!(rows[2]["path"], serde_json::json!("prefabs/turret.prefab"));
+        assert_eq!(rows[0]["ok"], serde_json::json!(true), "{report}");
+        // `prefabs/other.prefab` sorts first and owns the GUID, so the first
+        // turret row is the duplicate that is refused.
+        assert_eq!(rows[1]["ok"], serde_json::json!(false), "{report}");
+        assert_eq!(rows[2]["ok"], serde_json::json!(true), "{report}");
+        assert_eq!(author_store(&runtime), (2, 2), "{report}");
+        let x = runtime
+            .sim()
+            .engine
+            .borrow()
+            .world()
+            .get_resource::<PrefabStore>()
+            .and_then(|store| {
+                store
+                    .library
+                    .get(guid_from_text("0189a000-0000-7000-8000-000000000033"))
+            })
+            .and_then(|file| file.nodes.first())
+            .and_then(|node| node.components.get("Transform"))
+            .and_then(|transform| transform.get("translation"))
+            .and_then(|translation| translation.get(0))
+            .and_then(serde_json::Value::as_f64);
+        assert_eq!(x, Some(1.0), "the later duplicate row replaced the first");
+    }
+
+    #[test]
+    fn load_prefabs_keeps_a_running_session_hash_when_a_mixed_payload_merges() {
+        let mut runtime = prefab_runtime();
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text_with_child(0.0, 10.0),
+            )]),
+            true,
+        );
+        runtime
+            .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
+            .expect("scene loads");
+        let mut view = runtime_test_view();
+        let (enter, _readings) = runtime
+            .start_session(false, &view, None)
+            .map_err(|failure| failure.error)
+            .expect("session starts");
+        assert!(enter.warnings.is_empty(), "{:?}", enter.warnings);
+        let session_hash = runtime.state_hash().expect("the session hashes");
+
+        let report_text = runtime.load_prefabs(
+            &prefab_payload(&[
+                (
+                    "prefabs/turret.prefab",
+                    PREFAB_RUNTIME_GUID,
+                    prefab_text_with_child(9.0, 10.0),
+                ),
+                ("prefabs/bad.prefab", "not-a-guid", "{ not json".to_owned()),
+            ]),
+            true,
+        );
+        let report: serde_json::Value = serde_json::from_str(&report_text).expect("report is JSON");
+        assert_eq!(
+            report["errors"].as_array().expect("errors").len(),
+            1,
+            "{report}"
+        );
+        assert_eq!(
+            runtime.state_hash().expect("the session hashes"),
+            session_hash,
+            "the running session moved on a merged payload"
+        );
+
+        runtime
+            .end_session(&mut view)
+            .map_err(|failure| failure.error)
+            .expect("session ends");
+        let engine = runtime.sim().engine.borrow();
+        let root = colina_engine::pick::resolve_handle(
+            engine.world(),
+            colina_engine::EntityHandle::Local(1),
+        )
+        .expect("author root");
+        let x = engine
+            .world()
+            .get::<colina_engine::LocalTransform>(root)
+            .expect("author local")
+            .translation
+            .x;
+        assert_eq!(x, 9.0, "the parked authoring world missed the merge");
+    }
+
+    #[test]
+    fn load_prefabs_repeated_identical_loads_are_idempotent_on_the_authoring_world() {
+        let mut runtime = prefab_runtime();
+        let payload = prefab_payload(&[(
+            "prefabs/turret.prefab",
+            PREFAB_RUNTIME_GUID,
+            prefab_text_with_child(3.0, 10.0),
+        )]);
+        runtime
+            .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
+            .expect("scene loads");
+        let first = runtime.load_prefabs(&payload, true);
+        let hash_after_first = author_hashes(&runtime);
+        let second = runtime.load_prefabs(&payload, true);
+        assert_eq!(first, second, "the reports diverged for equal payloads");
+        assert_eq!(
+            author_hashes(&runtime),
+            hash_after_first,
+            "a repeated identical load moved the authoring world"
+        );
+    }
+
+    #[test]
+    fn load_prefabs_rebuilds_instances_when_a_guid_returns_to_the_payload() {
+        let mut runtime = prefab_runtime();
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 0.0),
+            )]),
+            true,
+        );
+        runtime
+            .load_scene(&instance_scene_json(PREFAB_RUNTIME_GUID))
+            .expect("scene loads");
+
+        // The payload drops the turret (file deleted): the library loses it.
+        let report_text = runtime.load_prefabs(&prefab_payload(&[]), true);
+        let report: serde_json::Value = serde_json::from_str(&report_text).expect("report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]), "{report}");
+        assert_eq!(author_store(&runtime), (0, 0), "{report}");
+
+        // The file comes back with a changed default (file restored with edits).
+        runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 5.0),
+            )]),
+            true,
+        );
+        let engine = runtime.sim().engine.borrow();
+        let root = colina_engine::pick::resolve_handle(
+            engine.world(),
+            colina_engine::EntityHandle::Local(1),
+        )
+        .expect("author root");
+        let x = engine
+            .world()
+            .get::<colina_engine::LocalTransform>(root)
+            .expect("author local")
+            .translation
+            .x;
+        drop(engine);
+        let store_x = runtime
+            .sim()
+            .engine
+            .borrow()
+            .world()
+            .get_resource::<PrefabStore>()
+            .and_then(|store| store.library.get(guid_from_text(PREFAB_RUNTIME_GUID)))
+            .and_then(|file| file.nodes.first())
+            .and_then(|node| node.components.get("Transform"))
+            .and_then(|transform| transform.get("translation"))
+            .and_then(|translation| translation.get(0))
+            .and_then(serde_json::Value::as_f64);
+        assert_eq!(
+            x, 5.0,
+            "the live instance stayed at {x:?} while the re-added store says {store_x:?}"
+        );
+    }
+
+    #[test]
+    fn load_prefabs_merges_live_on_a_fresh_runtime() {
+        let mut runtime = prefab_runtime();
+        let report_text = runtime.load_prefabs(
+            &prefab_payload(&[(
+                "prefabs/turret.prefab",
+                PREFAB_RUNTIME_GUID,
+                prefab_text("Turret", 0.0),
+            )]),
+            true,
+        );
+        let report: serde_json::Value = serde_json::from_str(&report_text).expect("report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]), "{report}");
+        assert_eq!(author_store(&runtime), (1, 1));
+    }
+
+    fn guid_from_text(text: &str) -> AssetGuid {
+        AssetGuid::parse(text).expect("fixed guid literal parses")
     }
 
     #[test]

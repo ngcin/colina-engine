@@ -119,7 +119,7 @@ pub use scene::{
 pub use scene_export::{
     apply_overrides_to_prefab, compute_instance_overrides, export_scene_file,
     export_scene_file_with_deleted, instance_override_leaves, is_prefab_node_locked, ApplyLeaf,
-    EntityPrefabState, OverrideLeaf, PrefabOverrideRow,
+    EntityPrefabState, OverrideLeaf, PrefabMergeReport, PrefabOverrideRow,
 };
 pub use scene_runtime::{
     apply_property_override, is_prefab_component_locked, is_prefab_internal, SceneAsset,

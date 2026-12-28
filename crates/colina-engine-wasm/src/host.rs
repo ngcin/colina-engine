@@ -620,9 +620,8 @@ impl EngineHost {
     }
 
     /// Prefab ownership and override state of the entity behind a handle, as
-    /// JSON text (`EntityPrefabState`). The host's current prefab library is
-    /// passed alongside the authoring world's store so the badge difference
-    /// can settle after a host library reload. Refused while a play session
+    /// JSON text (`EntityPrefabState`). The authoring world's own store is the
+    /// one library after a live prefab merge. Refused while a play session
     /// runs; an unresolved handle is English error text.
     pub fn entity_prefab_state(
         &self,
@@ -633,10 +632,9 @@ impl EngineHost {
             .require_authoring("entity_prefab_state")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
-        let host_library = self.runtime.prefab_library_snapshot();
         let engine = self.runtime.sim().engine.borrow();
         let state = engine
-            .entity_prefab_state(self.runtime.registry(), handle, Some(&host_library))
+            .entity_prefab_state(self.runtime.registry(), handle)
             .map_err(|error| JsValue::from_str(&error))?;
         serde_json::to_string(&state).map_err(|error| {
             JsValue::from_str(&format!(
@@ -1477,8 +1475,8 @@ impl EngineHost {
         self.runtime.load_tilesets(entries_json)
     }
 
-    pub fn load_prefabs(&mut self, entries_json: &str) -> String {
-        self.runtime.load_prefabs(entries_json)
+    pub fn load_prefabs(&mut self, entries_json: &str, merge_live: bool) -> String {
+        self.runtime.load_prefabs(entries_json, merge_live)
     }
 
     pub fn load_scenes(&mut self, entries_json: &str) -> String {

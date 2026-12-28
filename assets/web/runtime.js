@@ -1453,6 +1453,7 @@ export async function boot(options) {
   try {
     const text = host.load_prefabs(
       JSON.stringify(build.prefabs.map((row) => ({ path: row.key, guid: row.guid, text: row.text }))),
+      false,
     );
     const report = JSON.parse(text);
     if (Array.isArray(report?.errors)) {
