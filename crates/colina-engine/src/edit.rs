@@ -14,6 +14,9 @@ use bevy_ecs::prelude::*;
 use serde_json::Map;
 
 use crate::component::{ComponentDescriptor, ComponentError, ComponentRegistry, FieldValue};
+use crate::components::{
+    CollisionCells, CollisionLayer, TileCells, TileLayer, Tilemap, MAX_TILE_KEY,
+};
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::pick::{resolve_handle, resolve_handle_in};
 use crate::scene::{PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, SceneNode};
@@ -141,6 +144,10 @@ pub fn add_component(
             .map_err(|_| EditError::NoLiveEntity(handle))?;
         insert(&mut entity_mut).map_err(EditError::Write)?;
     }
+    if component == "Tilemap" {
+        let warnings = scene_runtime::degrade_mismatched_layers(world, entity);
+        scene_runtime::push_edit_warnings(world, &warnings);
+    }
     bump_structure(world);
     propagate_transforms(world);
     Ok(())
@@ -172,6 +179,81 @@ pub fn remove_component(
     bump_structure(world);
     propagate_transforms(world);
     Ok(())
+}
+
+/// Replace the dense cells of one tile layer after checking the length
+/// against its nearest ancestor Tilemap and the tile-key range.
+pub fn set_tile_cells(
+    world: &mut World,
+    handle: EntityHandle,
+    cells: &[u32],
+) -> Result<(), EditError> {
+    let entity = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+    if world.get::<TileLayer>(entity).is_none() {
+        return Err(EditError::ComponentAbsent("TileLayer".to_owned()));
+    }
+    let tilemap = nearest_tilemap_of(world, entity)
+        .ok_or_else(|| EditError::Write("tile layer has no ancestor Tilemap".to_owned()))?;
+    let expected = tilemap.cell_count();
+    if cells.len() != expected {
+        return Err(EditError::Write(format!(
+            "tile cells length {} does not match the Tilemap's {expected} cells",
+            cells.len()
+        )));
+    }
+    if let Some((index, &cell)) = cells
+        .iter()
+        .enumerate()
+        .find(|(_, cell)| **cell > MAX_TILE_KEY)
+    {
+        return Err(EditError::Write(format!(
+            "tile cell {index} value {cell} is outside 0..={MAX_TILE_KEY}"
+        )));
+    }
+    world.entity_mut(entity).insert(TileCells(cells.to_vec()));
+    Ok(())
+}
+
+/// Replace the dense cells of one collision layer after checking the length
+/// against its nearest ancestor Tilemap.
+pub fn set_collision_cells(
+    world: &mut World,
+    handle: EntityHandle,
+    cells: &[u8],
+) -> Result<(), EditError> {
+    let entity = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+    if world.get::<CollisionLayer>(entity).is_none() {
+        return Err(EditError::ComponentAbsent("CollisionLayer".to_owned()));
+    }
+    let tilemap = nearest_tilemap_of(world, entity)
+        .ok_or_else(|| EditError::Write("collision layer has no ancestor Tilemap".to_owned()))?;
+    let expected = tilemap.cell_count();
+    if cells.len() != expected {
+        return Err(EditError::Write(format!(
+            "collision cells length {} does not match the Tilemap's {expected} cells",
+            cells.len()
+        )));
+    }
+    world
+        .entity_mut(entity)
+        .insert(CollisionCells(cells.to_vec()));
+    Ok(())
+}
+
+/// Nearest ancestor Tilemap of one live entity; cycle guarded.
+fn nearest_tilemap_of(world: &World, entity: Entity) -> Option<Tilemap> {
+    let mut current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    let mut seen = BTreeSet::new();
+    while let Some(ancestor) = current {
+        if !seen.insert(ancestor) {
+            return None;
+        }
+        if let Some(tilemap) = world.get::<Tilemap>(ancestor) {
+            return Some(*tilemap);
+        }
+        current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+    }
+    None
 }
 
 /// Spawn one generated root node through the scene resolver, so prefab
@@ -257,6 +339,7 @@ pub fn spawn_prefab(
         visible: true,
         locked: false,
         components,
+        cells: None,
         prefab: Some(PrefabRef {
             guid,
             overrides: Vec::new(),
@@ -364,8 +447,32 @@ pub fn move_node(
         siblings
     });
 
+    let moved_subtree = node_subtree(world, node);
     reparent_preserving_world(world, node, parent_entity)
         .map_err(|error| EditError::Write(error.to_string()))?;
+
+    let mut layer_maps = BTreeSet::new();
+    let mut orphan_layers = Vec::new();
+    for entity in moved_subtree {
+        if world.get::<TileLayer>(entity).is_none() && world.get::<CollisionLayer>(entity).is_none()
+        {
+            continue;
+        }
+        match scene_runtime::nearest_tilemap_entity(world, entity) {
+            Some(tilemap) => {
+                layer_maps.insert(tilemap);
+            }
+            None => orphan_layers.push(entity),
+        }
+    }
+    let mut warnings = Vec::new();
+    for tilemap in layer_maps {
+        warnings.extend(scene_runtime::degrade_mismatched_layers(world, tilemap));
+    }
+    for layer in orphan_layers {
+        warnings.extend(scene_runtime::degrade_layer_cells(world, layer, None));
+    }
+    scene_runtime::push_edit_warnings(world, &warnings);
 
     if let Some(old_siblings) = old_siblings {
         for (order, sibling) in old_siblings.into_iter().enumerate() {
@@ -445,6 +552,7 @@ fn single_root_scene(node: &NewNode, order: u32) -> SceneFile {
         visible: true,
         locked: false,
         components: Map::new(),
+        cells: None,
         prefab: node.prefab.map(|guid| PrefabRef {
             guid,
             overrides: Vec::new(),
@@ -716,6 +824,7 @@ pub fn duplicate_node(
                 visible: meta.visible,
                 locked: meta.locked,
                 components,
+                cells: crate::scene_export::live_cells_value(&entity_ref),
                 prefab: Some(PrefabRef {
                     guid,
                     overrides,
@@ -732,6 +841,7 @@ pub fn duplicate_node(
                 visible: meta.visible,
                 locked: meta.locked,
                 components: crate::scene_export::canonical_components(world, registry, &entity_ref),
+                cells: crate::scene_export::live_cells_value(&entity_ref),
                 prefab: None,
                 extra: row_extra,
             }
@@ -955,7 +1065,8 @@ fn spawn_scene_rows(
         .get_resource_mut::<OrderSerialAllocator>()
         .map(|mut allocator| std::mem::take(&mut *allocator))
         .unwrap_or_default();
-    let spawned = scene_runtime::spawn_resolved_scene(world, &resolved, &mut serials);
+    let spawned =
+        scene_runtime::spawn_resolved_scene_with_parent(world, &resolved, &mut serials, parent);
     world.insert_resource(serials);
     observe_local_id(world, last.saturating_add(1));
 

@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::component::{ComponentRegistry, FieldValue};
-use crate::components::{UserFields, UserValue};
+use crate::components::{
+    parse_collision_cells, parse_tile_cells, CollisionCells, CollisionLayer, DenseCells, LayerKind,
+    TileCells, TileLayer, Tilemap, UserFields, UserValue,
+};
 use crate::edit::EditError;
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial};
 use crate::pick::{handle_of, resolve_handle, resolve_handle_in};
@@ -157,6 +160,7 @@ pub(crate) fn export_scene_file_with_report(
                     ));
                 }
             }
+            export_cells(world, entity, &entity_ref, node);
             continue;
         }
         // A node whose entity is gone (despawned or never spawned) keeps its
@@ -181,6 +185,7 @@ pub(crate) fn export_scene_file_with_report(
         let loaded = scene_runtime::load_node_state(&node.components, node.id);
         export_components(world, registry, &entity_ref, &loaded, &mut node.components);
         export_user_fields(&entity_ref, &loaded, &mut node.components);
+        export_cells(world, entity, &entity_ref, node);
     }
 
     for row in new_nodes {
@@ -225,6 +230,7 @@ pub(crate) fn export_scene_file_with_report(
                 visible: meta.visible,
                 locked: meta.locked,
                 components,
+                cells: live_cells_value(&entity_ref),
                 prefab: Some(PrefabRef {
                     guid,
                     overrides,
@@ -241,6 +247,7 @@ pub(crate) fn export_scene_file_with_report(
                 visible: meta.visible,
                 locked: meta.locked,
                 components: canonical_components(world, registry, &entity_ref),
+                cells: live_cells_value(&entity_ref),
                 prefab: None,
                 extra: Map::new(),
             });
@@ -405,6 +412,7 @@ pub fn export_subtree(
                 visible: meta.visible,
                 locked: meta.locked,
                 components,
+                cells: live_cells_value(&entity_ref),
                 prefab: Some(PrefabRef {
                     guid,
                     overrides,
@@ -421,6 +429,7 @@ pub fn export_subtree(
                 visible: meta.visible,
                 locked: meta.locked,
                 components: canonical_components(world, registry, &entity_ref),
+                cells: live_cells_value(&entity_ref),
                 prefab: None,
                 extra: row_extra,
             }
@@ -738,6 +747,7 @@ fn resolve_prefab_baseline_with_overrides(
         visible: true,
         locked: false,
         components: base_row_components.clone(),
+        cells: None,
         prefab: Some(PrefabRef {
             guid,
             overrides: overrides.to_vec(),
@@ -1620,6 +1630,114 @@ fn json_values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(left), Value::Number(right)) => left.as_f64() == right.as_f64(),
         _ => a == b,
+    }
+}
+
+/// Layer kind of one live entity from the layer component it carries.
+fn live_layer_kind(entity: &EntityRef) -> Option<LayerKind> {
+    if entity.get::<TileLayer>().is_some() {
+        Some(LayerKind::Tile)
+    } else if entity.get::<CollisionLayer>().is_some() {
+        Some(LayerKind::Collision)
+    } else {
+        None
+    }
+}
+
+/// Dense cells of one live layer entity, paired with their layer kind.
+fn live_dense_cells(entity: &EntityRef) -> Option<(LayerKind, DenseCells)> {
+    match live_layer_kind(entity)? {
+        LayerKind::Tile => entity
+            .get::<TileCells>()
+            .map(|cells| (LayerKind::Tile, DenseCells::Tile(cells.0.clone()))),
+        LayerKind::Collision => entity
+            .get::<CollisionCells>()
+            .map(|cells| (LayerKind::Collision, DenseCells::Collision(cells.0.clone()))),
+    }
+}
+
+/// Canonical RLE text of one live layer entity's cells as the authoring
+/// `cells` value; `None` when the entity is not a layer or its cells degraded.
+pub(crate) fn live_cells_value(entity: &EntityRef) -> Option<Value> {
+    live_dense_cells(entity).map(|(_, cells)| Value::String(cells.to_rle()))
+}
+
+/// Decode a source row's `cells` field against the layer kind and cell count.
+/// An absent field is an all-empty layer; a bad value answers `None`.
+fn source_dense_cells(
+    source: Option<&Value>,
+    kind: LayerKind,
+    expected: usize,
+) -> Option<DenseCells> {
+    match source {
+        None => Some(DenseCells::empty(kind, expected)),
+        Some(Value::String(text)) => match kind {
+            LayerKind::Tile => parse_tile_cells(text, expected).ok().map(DenseCells::Tile),
+            LayerKind::Collision => parse_collision_cells(text, expected)
+                .ok()
+                .map(DenseCells::Collision),
+        },
+        Some(_) => None,
+    }
+}
+
+/// Nearest ancestor Tilemap of a live layer entity; cycle guarded.
+fn nearest_tilemap(world: &World, entity: Entity) -> Option<Tilemap> {
+    let mut current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    let mut seen = BTreeSet::new();
+    while let Some(ancestor) = current {
+        if !seen.insert(ancestor) {
+            return None;
+        }
+        if let Some(tilemap) = world.get::<Tilemap>(ancestor) {
+            return Some(*tilemap);
+        }
+        current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+    }
+    None
+}
+
+/// Number of cells in one decoded dense layer array.
+fn dense_cells_len(cells: &DenseCells) -> usize {
+    match cells {
+        DenseCells::Tile(cells) => cells.len(),
+        DenseCells::Collision(cells) => cells.len(),
+    }
+}
+
+/// Rewrite one node's node-level `cells` field from the live dense cells.
+///
+/// A live value is written only when its length matches the nearest Tilemap's
+/// cell count; otherwise the field is absent, so an exported document never
+/// carries a `cells` text its own loader would drop.
+fn export_cells(world: &World, entity: Entity, entity_ref: &EntityRef, node: &mut SceneNode) {
+    let Some(kind) = live_layer_kind(entity_ref) else {
+        return;
+    };
+    let expected = nearest_tilemap(world, entity).map(|tilemap| tilemap.cell_count());
+    match live_dense_cells(entity_ref) {
+        Some((_, live)) => {
+            let Some(expected) = expected else {
+                node.cells = None;
+                return;
+            };
+            if dense_cells_len(&live) != expected {
+                node.cells = None;
+                return;
+            }
+            let loaded = source_dense_cells(node.cells.as_ref(), kind, expected);
+            if loaded.as_ref() == Some(&live) {
+                // Untouched: keep the author's text verbatim (a hand-written
+                // canonical string or an absent field stays byte for byte).
+                return;
+            }
+            node.cells = Some(Value::String(live.to_rle()));
+        }
+        None => {
+            // No live dense cells: the layer is degraded, so the field is
+            // absent rather than a text the loader would drop on reload.
+            node.cells = None;
+        }
     }
 }
 

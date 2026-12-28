@@ -70,7 +70,7 @@ pub use components::{
 };
 pub use data::{
     empty_table_digest, table_entries_digest, DataColumn, DataColumnType, DataRow, DataTable,
-    DataValue, TableStore, TABLE_FORMAT, TABLE_VERSION,
+    DataValue, TableStore, TileSetEntry, TileSetStore, TABLE_FORMAT, TABLE_VERSION,
 };
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
@@ -158,4 +158,4 @@ pub use user::{
     UserFieldSchema, UserSchema, UserSchemas, MAX_ENTITY_SCHEMAS, MAX_USER_DECLARE_BYTES,
     MAX_USER_FIELDS, MAX_USER_NAME_BYTES, MAX_USER_SCHEMAS, MAX_USER_STRING_BYTES,
 };
-pub use world::{EngineWorld, LocalIdAllocator, SpawnCounter};
+pub use world::{EngineWorld, LocalIdAllocator, SpawnCounter, UiViewport};

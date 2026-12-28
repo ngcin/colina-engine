@@ -29,6 +29,8 @@ pub const KIND_AUDIO: &str = "audio";
 pub const KIND_TABLE: &str = "table";
 /// `kind` of a prefab asset.
 pub const KIND_PREFAB: &str = "prefab";
+/// `kind` of a tile set asset.
+pub const KIND_TILESET: &str = "tileset";
 /// Largest `.meta` text a host may hand over, in bytes. A sidecar carries
 /// identity and small importer settings; the bound keeps a hostile file from
 /// turning into a large JSON tree.
@@ -350,6 +352,18 @@ impl AssetMeta {
         }
     }
 
+    /// A tile set sidecar: identity only, no importer settings.
+    pub fn tileset(guid: AssetGuid) -> Self {
+        Self {
+            format: META_FORMAT.to_owned(),
+            version: META_VERSION,
+            guid,
+            kind: KIND_TILESET.to_owned(),
+            import: None,
+            extra: Map::new(),
+        }
+    }
+
     /// The importer's filter choice; `None` for anything but a texture.
     pub fn texture_filter(&self) -> Option<TextureFilterSetting> {
         (self.kind == KIND_TEXTURE).then(|| {
@@ -643,6 +657,21 @@ mod tests {
         assert_eq!(
             write_meta(&AssetMeta::table(guid(17))),
             "{\n  \"format\": \"colina\",\n  \"version\": 1,\n  \"guid\": \"00000000-0000-0000-0000-000000000011\",\n  \"kind\": \"table\"\n}"
+        );
+    }
+
+    #[test]
+    fn a_tileset_sidecar_carries_identity_only() {
+        let meta = AssetMeta::tileset(guid(19));
+        let parsed = parse_meta(&write_meta(&meta)).expect("round trip parses");
+        assert_eq!(parsed, meta);
+        assert_eq!(parsed.kind, KIND_TILESET);
+        assert_eq!(parsed.import, None);
+        assert!(parsed.extra.is_empty());
+        assert_eq!(parsed.texture_filter(), None);
+        assert_eq!(
+            write_meta(&AssetMeta::tileset(guid(19))),
+            "{\n  \"format\": \"colina\",\n  \"version\": 1,\n  \"guid\": \"00000000-0000-0000-0000-000000000013\",\n  \"kind\": \"tileset\"\n}"
         );
     }
 

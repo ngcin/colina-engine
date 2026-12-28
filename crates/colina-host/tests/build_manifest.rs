@@ -315,3 +315,59 @@ fn file_refs_accept_relative_paths_and_refuse_escapes() {
         assert!(!is_safe_file_ref(value), "expected to be rejected: {value}");
     }
 }
+
+#[test]
+fn tileset_rows_validate_like_text_rows_and_missing_is_empty() {
+    let raw = serde_json::json!({
+        "format": "colina",
+        "kind": "web",
+        "version": 1,
+        "project": {"name": "tilesets"},
+        "entryScene": {"file": "main.scene"},
+        "script": {"file": "game.js"},
+        "font": {"file": "font.otf"},
+        "tilesets": [
+            {"key": "tilesets/good.tileset", "guid": "g-good", "text": "{\"format\":\"colina\"}"},
+            {"key": "tilesets/bad.tileset", "guid": "g-bad", "text": 42},
+            {"key": "tilesets/no-guid.tileset", "text": "{}"}
+        ]
+    });
+    let check = validate_manifest(&raw);
+    assert!(check.fatal.is_empty(), "{:?}", check.fatal);
+    let manifest = check.manifest.expect("the manifest validates");
+    assert_eq!(
+        manifest.tilesets,
+        vec![TextRow {
+            key: "tilesets/good.tileset".to_owned(),
+            guid: "g-good".to_owned(),
+            text: "{\"format\":\"colina\"}".to_owned(),
+        }]
+    );
+    assert_eq!(check.errors.len(), 2, "{:?}", check.errors);
+    assert!(
+        check.errors[0].contains("manifest tilesets[1]"),
+        "{:?}",
+        check.errors
+    );
+    assert!(
+        check.errors[1].contains("manifest tilesets[2]"),
+        "{:?}",
+        check.errors
+    );
+
+    let mut missing = raw.clone();
+    missing
+        .as_object_mut()
+        .expect("manifest object")
+        .remove("tilesets");
+    let check = validate_manifest(&missing);
+    assert!(check.errors.is_empty(), "{:?}", check.errors);
+    assert!(
+        check
+            .manifest
+            .expect("an old manifest validates")
+            .tilesets
+            .is_empty(),
+        "missing tilesets is an empty list, not an error"
+    );
+}

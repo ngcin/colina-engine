@@ -12,7 +12,7 @@
 use colina_binding::AppSim;
 use colina_engine::{
     ComponentRegistry, EngineWorld, PrefabLibrary, PrefabStore, SceneFile, SceneStore, ScriptState,
-    SpriteKeyTable, TableStore, BOOT_SCENE,
+    SpriteKeyTable, TableStore, TileSetStore, BOOT_SCENE,
 };
 
 use crate::ui_state::UiState;
@@ -88,13 +88,15 @@ pub fn check(engine: EngineWorld, src: &str) -> ScriptCheck {
 /// Validate `src` against the document `world` exports. The authoring world is
 /// only read (an export walks the ECS and the source document); the sandbox
 /// world is assembled from that export with `prefabs`, receives the host table
-/// snapshot, the authoring world's [`PrefabStore`] and the host scene library
-/// before the script top level runs, and is dropped before this returns.
+/// and tile set snapshots, the authoring world's [`PrefabStore`] and the host
+/// scene library before the script top level runs, and is dropped before this
+/// returns.
 pub fn check_world(
     world: &EngineWorld,
     registry: &ComponentRegistry,
     src: &str,
     tables: &TableStore,
+    tilesets: &TileSetStore,
     prefabs: &PrefabLibrary,
     scenes: &SceneStore,
 ) -> ScriptCheck {
@@ -108,6 +110,7 @@ pub fn check_world(
     match EngineWorld::from_scene_document(document, world.seed(), world.layer_mask(), prefabs) {
         Ok((mut sandbox, _report)) => {
             sandbox.world_mut().insert_resource(tables.clone());
+            sandbox.world_mut().insert_resource(tilesets.clone());
             sandbox.world_mut().insert_resource(scenes.clone());
             if let Some(store) = author_store {
                 sandbox.world_mut().insert_resource(store);
@@ -298,6 +301,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             src,
             &TableStore::default(),
+            &TileSetStore::default(),
             &PrefabLibrary::new(),
             &SceneStore::default(),
         );
@@ -330,6 +334,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             r#"throw new Error("sandbox boom");"#,
             &TableStore::default(),
+            &TileSetStore::default(),
             &PrefabLibrary::new(),
             &SceneStore::default(),
         );
@@ -349,6 +354,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             "while (true) {}",
             &TableStore::default(),
+            &TileSetStore::default(),
             &PrefabLibrary::new(),
             &SceneStore::default(),
         );
@@ -369,6 +375,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             r##"engine.ui.panel(0, { bgg: "#FFFFFF" });"##,
             &TableStore::default(),
+            &TileSetStore::default(),
             &PrefabLibrary::new(),
             &SceneStore::default(),
         );
@@ -388,6 +395,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             "var ok = 1;",
             &TableStore::default(),
+            &TileSetStore::default(),
             &PrefabLibrary::new(),
             &SceneStore::default(),
         );
@@ -420,6 +428,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             src,
             &tables,
+            &TileSetStore::default(),
             &PrefabLibrary::new(),
             &SceneStore::default(),
         );
@@ -437,6 +446,7 @@ mod tests {
             &ComponentRegistry::with_builtins(),
             missing,
             &TableStore::default(),
+            &TileSetStore::default(),
             &PrefabLibrary::new(),
             &SceneStore::default(),
         );
@@ -574,6 +584,7 @@ mod tests {
             &registry,
             src,
             &TableStore::default(),
+            &TileSetStore::default(),
             &library,
             &SceneStore::default(),
         );

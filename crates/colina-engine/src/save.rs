@@ -25,9 +25,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SwarmMember, SwarmProfile, SwarmStatus, SwarmStatusSlot, SwarmTally, SwarmVariant, Team,
-    UserFields, UserValue, Velocity, WorldWrap,
+    Collider, ColliderShape, CollisionCells, CollisionLayer, Health, Hitbox, Monster, Player,
+    SpriteAnchor, SpriteColor, SwarmMember, SwarmProfile, SwarmStatus, SwarmStatusSlot, SwarmTally,
+    SwarmVariant, Team, TileCells, TileLayer, Tilemap, UserFields, UserValue, Velocity, WorldWrap,
+    MAX_TILE_KEY,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -181,6 +182,10 @@ pub enum SaveError {
     BadSwarmStatus {
         row: u32,
     },
+    /// A tilemap or tile layer record is out of range or unpaired.
+    BadTileLayer {
+        row: u32,
+    },
     /// A row carries more user schemas than an entity may hold.
     TooManyUserSchemas {
         row: u32,
@@ -315,6 +320,10 @@ impl std::fmt::Display for SaveError {
             Self::BadSwarmStatus { row } => write!(
                 f,
                 "save row {row} has a swarm status record without a swarm member, with an empty slot before a used slot, with no used slot or with duplicate states"
+            ),
+            Self::BadTileLayer { row } => write!(
+                f,
+                "save row {row} has an invalid tilemap or layer record"
             ),
             Self::TooManyUserSchemas { row, count, limit } => write!(
                 f,
@@ -748,6 +757,81 @@ enum SavedExtension {
     /// slot is used and only beside a [`SavedExtension::SwarmMember`] record of
     /// the same row.
     SwarmStatus(SavedSwarmStatus),
+    /// The tilemap grid dimensions.
+    Tilemap(SavedTilemap),
+    /// The tile layer's tileset binding and collision switch.
+    TileLayer(SavedTileLayer),
+    /// The dense tile keys of one tile layer.
+    TileCells(SavedTileCells),
+    /// The collision layer marker.
+    CollisionLayer,
+    /// The dense collision cells of one collision layer.
+    CollisionCells(SavedCollisionCells),
+}
+
+/// The tilemap dimensions in wire form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedTilemap {
+    width: u32,
+    height: u32,
+    tile_size: u32,
+}
+
+impl From<Tilemap> for SavedTilemap {
+    fn from(tilemap: Tilemap) -> Self {
+        Self {
+            width: tilemap.width,
+            height: tilemap.height,
+            tile_size: tilemap.tile_size,
+        }
+    }
+}
+
+impl From<SavedTilemap> for Tilemap {
+    fn from(saved: SavedTilemap) -> Self {
+        Self {
+            width: saved.width,
+            height: saved.height,
+            tile_size: saved.tile_size,
+        }
+    }
+}
+
+/// The tile layer in wire form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedTileLayer {
+    tileset: String,
+    collision: bool,
+}
+
+impl From<TileLayer> for SavedTileLayer {
+    fn from(layer: TileLayer) -> Self {
+        Self {
+            tileset: layer.tileset,
+            collision: layer.collision,
+        }
+    }
+}
+
+impl From<SavedTileLayer> for TileLayer {
+    fn from(saved: SavedTileLayer) -> Self {
+        Self {
+            tileset: saved.tileset,
+            collision: saved.collision,
+        }
+    }
+}
+
+/// The dense tile keys in wire form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedTileCells {
+    cells: Vec<u32>,
+}
+
+/// The dense collision cells in wire form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedCollisionCells {
+    cells: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1868,6 +1952,31 @@ impl SavedEntity {
                     .has_any()
                     .then(|| SavedExtension::SwarmStatus(SavedSwarmStatus::from(*status)))
             }))
+            .chain(
+                world
+                    .get::<Tilemap>(entity)
+                    .map(|tilemap| SavedExtension::Tilemap(SavedTilemap::from(*tilemap))),
+            )
+            .chain(
+                world
+                    .get::<TileLayer>(entity)
+                    .map(|layer| SavedExtension::TileLayer(SavedTileLayer::from(layer.clone()))),
+            )
+            .chain(world.get::<TileCells>(entity).map(|cells| {
+                SavedExtension::TileCells(SavedTileCells {
+                    cells: cells.0.clone(),
+                })
+            }))
+            .chain(
+                world
+                    .get::<CollisionLayer>(entity)
+                    .map(|_| SavedExtension::CollisionLayer),
+            )
+            .chain(world.get::<CollisionCells>(entity).map(|cells| {
+                SavedExtension::CollisionCells(SavedCollisionCells {
+                    cells: cells.0.clone(),
+                })
+            }))
             .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
@@ -1973,6 +2082,44 @@ impl SavedEntity {
                     }
                     saved.validate(row)?;
                 }
+                SavedExtension::Tilemap(saved) => {
+                    if !(1..=Tilemap::MAX_DIM).contains(&saved.width)
+                        || !(1..=Tilemap::MAX_DIM).contains(&saved.height)
+                        || !(Tilemap::MIN_TILE_SIZE..=Tilemap::MAX_TILE_SIZE)
+                            .contains(&saved.tile_size)
+                    {
+                        return Err(SaveError::BadTileLayer { row });
+                    }
+                }
+                SavedExtension::TileLayer(saved) => {
+                    if AssetGuid::parse(&saved.tileset).is_err() {
+                        return Err(SaveError::BadTileLayer { row });
+                    }
+                }
+                SavedExtension::TileCells(saved) => {
+                    let paired = self
+                        .extensions
+                        .iter()
+                        .any(|other| matches!(other, SavedExtension::TileLayer(_)));
+                    let limit = (Tilemap::MAX_DIM * Tilemap::MAX_DIM) as usize;
+                    if !paired
+                        || saved.cells.len() > limit
+                        || saved.cells.iter().any(|&cell| cell > MAX_TILE_KEY)
+                    {
+                        return Err(SaveError::BadTileLayer { row });
+                    }
+                }
+                SavedExtension::CollisionLayer => {}
+                SavedExtension::CollisionCells(saved) => {
+                    let paired = self
+                        .extensions
+                        .iter()
+                        .any(|other| matches!(other, SavedExtension::CollisionLayer));
+                    let limit = (Tilemap::MAX_DIM * Tilemap::MAX_DIM) as usize;
+                    if !paired || saved.cells.len() > limit {
+                        return Err(SaveError::BadTileLayer { row });
+                    }
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -2026,6 +2173,21 @@ impl SavedEntity {
                 }
                 SavedExtension::SwarmStatus(saved) => {
                     entity.insert(SwarmStatus::from(*saved));
+                }
+                SavedExtension::Tilemap(saved) => {
+                    entity.insert(Tilemap::from(*saved));
+                }
+                SavedExtension::TileLayer(saved) => {
+                    entity.insert(TileLayer::from(saved.clone()));
+                }
+                SavedExtension::TileCells(saved) => {
+                    entity.insert(TileCells(saved.cells.clone()));
+                }
+                SavedExtension::CollisionLayer => {
+                    entity.insert(CollisionLayer);
+                }
+                SavedExtension::CollisionCells(saved) => {
+                    entity.insert(CollisionCells(saved.cells.clone()));
                 }
             }
         }
@@ -3823,5 +3985,55 @@ mod tests {
             ),
             "a malformed table digest block must be refused without panicking"
         );
+    }
+
+    #[test]
+    fn save_rejects_bad_tilemap_and_layer_records() {
+        let row_with = |extensions: Vec<SavedExtension>| {
+            let mut row = row(Some(1), Vec::new());
+            row.extensions = extensions;
+            row
+        };
+        let cases: Vec<SavedEntity> = vec![
+            row_with(vec![SavedExtension::Tilemap(SavedTilemap {
+                width: 0,
+                height: 4,
+                tile_size: 16,
+            })]),
+            row_with(vec![SavedExtension::Tilemap(SavedTilemap {
+                width: 4,
+                height: 4,
+                tile_size: 2,
+            })]),
+            row_with(vec![SavedExtension::TileLayer(SavedTileLayer {
+                tileset: "not-a-guid".to_owned(),
+                collision: true,
+            })]),
+            row_with(vec![SavedExtension::TileCells(SavedTileCells {
+                cells: vec![1, 2],
+            })]),
+            row_with(vec![
+                SavedExtension::TileLayer(SavedTileLayer {
+                    tileset: AssetGuid::nil().to_string(),
+                    collision: true,
+                }),
+                SavedExtension::TileCells(SavedTileCells {
+                    cells: vec![MAX_TILE_KEY + 1],
+                }),
+            ]),
+            row_with(vec![SavedExtension::CollisionCells(SavedCollisionCells {
+                cells: vec![1],
+            })]),
+        ];
+        for row in cases {
+            let mut save = empty_save();
+            save.entities.push(row);
+            save.head.next_serial = 2;
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::BadTileLayer { row: 0 }),
+                "a damaged tile record is refused"
+            );
+        }
     }
 }

@@ -94,8 +94,8 @@ fn report_errors(report: &str, label: &str, failure: &str, emit: &mut dyn FnMut(
 pub(crate) struct Booted;
 
 /// Steps 1 and 3..9 of the boot sequence over the package files: the
-/// manifest, font, asset index, textures, packs, clips, tables and sets,
-/// audio, entry scene and project script. An `Err` is one fatal boot line; the
+/// manifest, font, asset index, textures, packs, clips, tables, prefabs and
+/// tile sets, sets, audio, entry scene and project script. An `Err` is one fatal boot line; the
 /// non-fatal lines are printed here as they are met.
 pub(crate) fn boot_package(
     runtime: &mut Runtime,
@@ -236,6 +236,13 @@ fn boot_package_emit(
         .collect();
     let report = runtime.load_prefabs(&Value::Array(rows).to_string());
     report_errors(&report, "prefabs", "prefabs failed", emit);
+    let rows: Vec<Value> = manifest
+        .tilesets
+        .iter()
+        .map(|row| json!({ "path": &row.key, "guid": &row.guid, "text": &row.text }))
+        .collect();
+    let report = runtime.load_tilesets(&Value::Array(rows).to_string());
+    report_errors(&report, "tilesets", "tilesets failed", emit);
     let mut scene_rows: Vec<Value> = Vec::with_capacity(manifest.scenes.len());
     for row in &manifest.scenes {
         match read_package_text(dir, &row.file) {

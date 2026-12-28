@@ -10,7 +10,7 @@ use colina_engine::{
     empty_table_digest, script_digest, state_hash, unpack_save, AnimSetTable, CameraTarget,
     ClipTable, EngineWorld, PrefabLibrary, PrefabStore, Refresh, SceneStore, ScriptApi,
     ScriptState, SpriteCols, SpriteKeyTable, StateDigest, StateHashError, TableStore, TextureSlots,
-    UiCommand, UiEdit, UiHover, UiOp, UiPointerKind, UiScroll, DEFAULT_SEED,
+    TileSetStore, UiCommand, UiEdit, UiHover, UiOp, UiPointerKind, UiScroll, DEFAULT_SEED,
 };
 
 use crate::quickjs::{QuickJsVm, ScriptCounters, ScriptError};
@@ -896,7 +896,7 @@ impl AppSim {
             self.log_save("world swap failed: no script source");
             return;
         };
-        let (keys, textures, clips, sets, tables, prefabs, scenes) = {
+        let (keys, textures, clips, sets, tables, tilesets, prefabs, scenes) = {
             let old = self.engine.borrow();
             let world = old.world();
             (
@@ -905,6 +905,7 @@ impl AppSim {
                 world.get_resource::<ClipTable>().cloned(),
                 world.get_resource::<AnimSetTable>().cloned(),
                 world.get_resource::<TableStore>().cloned(),
+                world.get_resource::<TileSetStore>().cloned(),
                 world.get_resource::<PrefabStore>().cloned(),
                 world.get_resource::<SceneStore>().cloned(),
             )
@@ -912,12 +913,15 @@ impl AppSim {
         let pending_logs = self.engine.borrow_mut().drain_script_log();
         let pending_warnings = self.engine.borrow_mut().drain_script_warnings();
         let mut loaded = loaded;
-        // The loaded world reads the table snapshot this session ran with,
-        // resolves prefabs and scenes from the same snapshots, and keeps one
-        // red line per missing table path across the swap; all are installed
-        // before the loaded top level runs.
+        // The loaded world reads the table and tile set snapshots this session
+        // ran with, resolves prefabs and scenes from the same snapshots, and
+        // keeps one red line per missing table path across the swap; all are
+        // installed before the loaded top level runs.
         if let Some(tables) = tables {
             loaded.world_mut().insert_resource(tables);
+        }
+        if let Some(tilesets) = tilesets {
+            loaded.world_mut().insert_resource(tilesets);
         }
         if let Some(prefabs) = prefabs {
             loaded.world_mut().insert_resource(prefabs);

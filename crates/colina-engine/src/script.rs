@@ -15,7 +15,7 @@ use crate::anim::{AnimSetTable, Animator, ClipDef, ClipTable};
 use crate::assets::SpriteTexture;
 use crate::audio::{AudioBus, AudioCommand, AudioCommands, AudioPlayOptions};
 use crate::camera::ScriptCamera;
-use crate::components::{SpriteColor, SwarmTally, Team, UserValue};
+use crate::components::{SpriteColor, SwarmTally, Team, Tilemap, UserValue};
 use crate::data::TableStore;
 use crate::fx::{validate_burst, FxBurst, FxBurstOptions, FxCommands, FX_BURST_CAPACITY};
 use crate::identity::{AssetGuid, OrderSerial};
@@ -29,7 +29,7 @@ use crate::swarm::{
 };
 use crate::transform::GlobalTransform;
 use crate::ui::{UiCommands, UiEdit, UiEvents};
-use crate::world::EngineWorld;
+use crate::world::{EngineWorld, UiViewport};
 
 /// Bounded sink for `engine.log(msg)`. Hosts without a stdout (the wasm build) <!-- libm-exempt: script API doc line, not a math call -->
 /// read the script's lines from here instead; a line is kept as written.
@@ -468,6 +468,17 @@ pub trait ScriptApi {
     /// `engine.data.table: table <path> is not loaded` log line per path per
     /// session.
     fn api_data_table(&mut self, path: &str) -> String;
+    /// `engine.tile.blocked(id, x, y) -> bool`: whether the Tilemap at `id`
+    /// blocks cell `(x, y)`. An unknown or non-Tilemap entity answers `false`;
+    /// a cell outside the map answers `true`; a degraded or unbound layer
+    /// contributes nothing.
+    fn api_tile_blocked(&self, id: i64, x: i64, y: i64) -> bool;
+    /// `engine.tile.size(id) -> [w, h] | null`: the Tilemap's grid width and
+    /// height in tiles; `None` for an unknown entity or a non-Tilemap.
+    fn api_tile_size(&self, id: i64) -> Option<(u32, u32)>;
+    /// `engine.ui.viewport() -> {w, h}`: the panel-layer viewport in UI
+    /// pixels. Display-only host data; `(0, 0)` until the first host frame.
+    fn api_ui_viewport(&self) -> (f32, f32);
     /// `engine.positions()` column-store lending channel: current column-store generation; empty
     /// scene -> `None` (empty column vs "byteLength==0 invalid" is ambiguous, so the precheck rejects).
     fn api_soa_generation(&self) -> Option<u64>;
@@ -1003,6 +1014,21 @@ impl ScriptApi for EngineWorld {
         "null".to_owned()
     }
 
+    fn api_tile_blocked(&self, id: i64, x: i64, y: i64) -> bool {
+        let Some(entity) = script_entity(id) else {
+            return false;
+        };
+        self.blocked(entity, x, y)
+    }
+
+    fn api_tile_size(&self, id: i64) -> Option<(u32, u32)> {
+        let entity = script_entity(id)?;
+        let entity_ref = self.world().get_entity(entity).ok()?;
+        entity_ref
+            .get::<Tilemap>()
+            .map(|tilemap| (tilemap.width, tilemap.height))
+    }
+
     fn api_soa_generation(&self) -> Option<u64> {
         (!self.sprites().is_empty()).then(|| self.sprites().generation())
     }
@@ -1032,6 +1058,12 @@ impl ScriptApi for EngineWorld {
             .get_resource_mut::<UiEvents>()
             .map(|mut events| events.report(tick))
             .unwrap_or_default()
+    }
+
+    fn api_ui_viewport(&self) -> (f32, f32) {
+        self.world()
+            .get_resource::<UiViewport>()
+            .map_or((0.0, 0.0), |viewport| (viewport.w, viewport.h))
     }
 
     fn api_state_declare(&mut self, json: &str) -> Result<String, String> {

@@ -18,15 +18,16 @@ use ts_rs::TS;
 use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SwarmProfile, Team, Velocity, WorldWrap,
+    Collider, ColliderShape, CollisionLayer, Health, Hitbox, Monster, Player, SpriteAnchor,
+    SpriteColor, SwarmProfile, Team, TileLayer, Tilemap, Velocity, WorldWrap,
 };
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
     parse_animator, parse_collider, parse_health, parse_sprite_anchor, parse_sprite_color,
-    parse_swarm_profile, parse_team, parse_velocity, parse_world_wrap, SceneNodeMeta,
+    parse_swarm_profile, parse_team, parse_tile_layer, parse_tilemap, parse_velocity,
+    parse_world_wrap, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -231,6 +232,9 @@ impl ComponentRegistry {
             collider_descriptor(),
             world_wrap_descriptor(),
             swarm_profile_descriptor(),
+            tilemap_descriptor(),
+            tile_layer_descriptor(),
+            collision_layer_descriptor(),
             sprite_texture_descriptor(),
             animator_descriptor(),
             tag_descriptor::<Player>("Player"),
@@ -849,6 +853,108 @@ fn swarm_profile_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// Tilemap grid: the map dimensions and tile size. All three fields are
+/// integers; out-of-range values clamp to the nearest legal value on load
+/// (with one warning) and on the write plane.
+fn tilemap_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "Tilemap",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "width": 64,
+                "height": 64,
+                "tile_size": 16,
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "width",
+                    kind: FieldKind::I32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "height",
+                    kind: FieldKind::I32,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "tile_size",
+                    kind: FieldKind::I32,
+                    required: true,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Gameplay,
+        read: read_tilemap,
+        write: write_tilemap,
+        insert: Some(insert_tilemap),
+        remove: Some(remove_tilemap),
+        migrate: None,
+    }
+}
+
+/// Tile layer: the bound tileset GUID text and the collision flag. The dense
+/// cell data is the node-level `cells` field, not a component leaf.
+fn tile_layer_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "TileLayer",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "tileset": "00000000-0000-0000-0000-000000000000",
+                "collision": true,
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "tileset",
+                    kind: FieldKind::String,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "collision",
+                    kind: FieldKind::Bool,
+                    required: false,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Gameplay,
+        read: read_tile_layer,
+        write: write_tile_layer,
+        insert: Some(insert_tile_layer),
+        remove: Some(remove_tile_layer),
+        migrate: None,
+    }
+}
+
+/// Collision layer marker: presence only, no authoring payload and no
+/// writable leaf. The dense cells are the node-level `cells` field.
+fn collision_layer_descriptor() -> ComponentDescriptor {
+    static NO_FIELDS: &[FieldSchema] = &[];
+    ComponentDescriptor {
+        id: "CollisionLayer",
+        version: 1,
+        default: || Value::Null,
+        schema: || NO_FIELDS,
+        category: ComponentCategory::Gameplay,
+        read: read_tag::<CollisionLayer>,
+        write: write_label,
+        insert: Some(insert_tag::<CollisionLayer>),
+        remove: Some(remove_collision_layer),
+        migrate: None,
+    }
+}
+
 /// Texture binding: the asset GUID and the sliced-atlas region index. Both
 /// fields are writable (the asset browser journals them through the writing
 /// plane); a fresh component is the nil GUID, which draws the white default.
@@ -1129,6 +1235,34 @@ fn read_swarm_profile(
             ("armor", FieldValue::U8(profile.armor)),
             ("leak_damage", FieldValue::F32(profile.leak_damage)),
             ("leak_x", FieldValue::F32(profile.leak_x)),
+        ]
+    })
+}
+
+fn read_tilemap(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<Tilemap>().map(|tilemap| {
+        vec![
+            (
+                "width",
+                FieldValue::I32(i32::try_from(tilemap.width).unwrap_or(i32::MAX)),
+            ),
+            (
+                "height",
+                FieldValue::I32(i32::try_from(tilemap.height).unwrap_or(i32::MAX)),
+            ),
+            (
+                "tile_size",
+                FieldValue::I32(i32::try_from(tilemap.tile_size).unwrap_or(i32::MAX)),
+            ),
+        ]
+    })
+}
+
+fn read_tile_layer(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<TileLayer>().map(|layer| {
+        vec![
+            ("tileset", FieldValue::String(layer.tileset.clone())),
+            ("collision", FieldValue::Bool(layer.collision)),
         ]
     })
 }
@@ -1490,6 +1624,85 @@ fn write_world_wrap(
     Ok(())
 }
 
+/// `Tilemap`: every leaf is an integer that clamps into its documented range,
+/// so the component invariant holds after any write.
+fn write_tilemap(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&tilemap_descriptor(), field)?;
+    let raw = expect_i32("Tilemap", field, value)? as i64;
+    let current = entity
+        .get::<Tilemap>()
+        .copied()
+        .ok_or_else(|| absent_component("Tilemap"))?;
+    let (tilemap, _) = Tilemap::clamped(
+        if field == "width" {
+            raw
+        } else {
+            i64::from(current.width)
+        },
+        if field == "height" {
+            raw
+        } else {
+            i64::from(current.height)
+        },
+        if field == "tile_size" {
+            raw
+        } else {
+            i64::from(current.tile_size)
+        },
+    );
+    if !matches!(field, "width" | "height" | "tile_size") {
+        return Err(unknown_leaf("Tilemap", field));
+    }
+    let changed = tilemap.width != current.width || tilemap.height != current.height;
+    {
+        let mut stored = entity
+            .get_mut::<Tilemap>()
+            .ok_or_else(|| absent_component("Tilemap"))?;
+        *stored = tilemap;
+    }
+    if changed {
+        let tilemap_entity = entity.id();
+        entity.world_scope(|world| {
+            let warnings = crate::scene_runtime::degrade_mismatched_layers(world, tilemap_entity);
+            crate::scene_runtime::push_edit_warnings(world, &warnings);
+        });
+    }
+    Ok(())
+}
+
+/// `TileLayer`: the tileset leaf must be GUID text and the collision leaf a
+/// bool; a refused write leaves the component untouched.
+fn write_tile_layer(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&tile_layer_descriptor(), field)?;
+    let mut layer = entity
+        .get::<TileLayer>()
+        .cloned()
+        .ok_or_else(|| absent_component("TileLayer"))?;
+    match field {
+        "tileset" => {
+            let text = expect_string("TileLayer", field, value)?;
+            layer.tileset = AssetGuid::parse(&text)
+                .map_err(|err| format!("tileset {text:?} is not a UUID: {err}"))?
+                .to_string();
+        }
+        "collision" => layer.collision = expect_bool("TileLayer", field, value)?,
+        other => return Err(unknown_leaf("TileLayer", other)),
+    }
+    let mut stored = entity
+        .get_mut::<TileLayer>()
+        .ok_or_else(|| absent_component("TileLayer"))?;
+    *stored = layer;
+    Ok(())
+}
+
 /// `SwarmProfile`: every leaf must stay inside the profile's documented range;
 /// a refused write leaves the component untouched.
 fn write_swarm_profile(
@@ -1768,6 +1981,18 @@ fn insert_swarm_profile(entity: &mut EntityWorldMut) -> Result<(), String> {
     Ok(())
 }
 
+fn insert_tilemap(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let (tilemap, _) = parse_tilemap(&(tilemap_descriptor().default)())?;
+    entity.insert(tilemap);
+    Ok(())
+}
+
+fn insert_tile_layer(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let layer = parse_tile_layer(&(tile_layer_descriptor().default)())?;
+    entity.insert(layer);
+    Ok(())
+}
+
 fn insert_collider(entity: &mut EntityWorldMut) -> Result<(), String> {
     let collider = parse_collider(&(collider_descriptor().default)())?;
     entity.insert(collider);
@@ -1820,6 +2045,22 @@ fn remove_world_wrap(entity: &mut EntityWorldMut) {
 
 fn remove_swarm_profile(entity: &mut EntityWorldMut) {
     entity.remove::<SwarmProfile>();
+}
+
+fn remove_tilemap(entity: &mut EntityWorldMut) {
+    entity.remove::<Tilemap>();
+}
+
+/// Removing a tile layer drops its dense cells with it.
+fn remove_tile_layer(entity: &mut EntityWorldMut) {
+    entity.remove::<TileLayer>();
+    entity.remove::<crate::components::TileCells>();
+}
+
+/// Removing a collision layer drops its dense cells with it.
+fn remove_collision_layer(entity: &mut EntityWorldMut) {
+    entity.remove::<CollisionLayer>();
+    entity.remove::<crate::components::CollisionCells>();
 }
 
 fn remove_collider(entity: &mut EntityWorldMut) {

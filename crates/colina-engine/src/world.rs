@@ -17,7 +17,7 @@ use crate::anim::{animate, ClipTable};
 use crate::assets::{SpriteKeyTable, SpriteTexture};
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::*;
-use crate::data::TableStore;
+use crate::data::{TableStore, TileSetStore};
 use crate::edit::{EditError, NewNode};
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::layers::{layer_mask_of, layer_visible, LayerMask, VisibilityLayer};
@@ -52,6 +52,15 @@ use crate::ui::{
 pub struct SpawnCounter {
     pub monsters: u64,
     pub players: u64,
+}
+
+/// The panel layer viewport in UI pixels: display-only data the host writes
+/// once per frame before the simulation step. Never hashed, saved or copied
+/// into a play snapshot; its default is `(0, 0)` until the first host frame.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiViewport {
+    pub w: f32,
+    pub h: f32,
 }
 
 /// Marks the lifecycle observers the engine installs itself; `engine.kill`
@@ -195,6 +204,22 @@ pub struct EngineWorld {
     pub(crate) pending_scene: Option<String>,
 }
 
+/// Nearest ancestor `Tilemap` on `entity`'s `ChildOf` chain; cycle guarded.
+fn nearest_tilemap_ancestor(world: &World, entity: Entity) -> Option<Entity> {
+    let mut current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    let mut seen = BTreeSet::new();
+    while let Some(ancestor) = current {
+        if !seen.insert(ancestor) {
+            return None;
+        }
+        if world.get::<Tilemap>(ancestor).is_some() {
+            return Some(ancestor);
+        }
+        current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+    }
+    None
+}
+
 impl Default for EngineWorld {
     fn default() -> Self {
         Self::new()
@@ -224,6 +249,7 @@ impl EngineWorld {
         app.init_resource::<ScriptWarnings>();
         app.init_resource::<ScriptEvents>();
         app.init_resource::<ScriptState>();
+        app.init_resource::<UiViewport>();
         app.init_resource::<crate::user::UserSchemas>();
         app.init_resource::<crate::input::InputState>();
         app.init_resource::<crate::camera::ScriptCamera>();
@@ -366,12 +392,27 @@ impl EngineWorld {
         &mut self,
         resolved: &ResolvedScene,
     ) -> crate::scene_runtime::SpawnedScene {
+        self.spawn_resolved_scene_under(resolved, None)
+    }
+
+    /// Spawn a resolved scene with a live parent context for its root, so a
+    /// restored or pasted layer under an existing Tilemap resolves the map
+    /// for its cell count and layer cap.
+    fn spawn_resolved_scene_under(
+        &mut self,
+        resolved: &ResolvedScene,
+        root_parent: Option<Entity>,
+    ) -> crate::scene_runtime::SpawnedScene {
         // The allocator resource is taken out so the free function can borrow
         // the world mutably while still handing out unique serials.
         let mut serials =
             std::mem::take(&mut *self.world_mut().resource_mut::<OrderSerialAllocator>());
-        let report =
-            crate::scene_runtime::spawn_resolved_scene(self.world_mut(), resolved, &mut serials);
+        let report = crate::scene_runtime::spawn_resolved_scene_with_parent(
+            self.world_mut(),
+            resolved,
+            &mut serials,
+            root_parent,
+        );
         *self.world_mut().resource_mut::<OrderSerialAllocator>() = serials;
         report
     }
@@ -618,20 +659,24 @@ impl EngineWorld {
         let resolved = file
             .resolve(self.scene_asset, prefabs)
             .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
-        let spawned = self.spawn_resolved_scene(&resolved);
-        self.observe_local_id(max_id.saturating_add(1));
-
-        if let Some(parent_id) = root_parent_id {
-            // The restored subtree was spawned from the scene document, so its
-            // rows are the ones this file declares, not a colliding prefab node.
-            let parent = resolve_handle_in(
+        // Resolve the live parent before spawning so a restored layer under an
+        // existing Tilemap resolves the map for its cells and layer cap.
+        let root_parent = root_parent_id.and_then(|parent_id| {
+            resolve_handle_in(
                 self.world(),
                 self.scene_asset,
                 EntityHandle::Local(parent_id),
-            );
+            )
+        });
+        let spawned = self.spawn_resolved_scene_under(&resolved, root_parent);
+        self.observe_local_id(max_id.saturating_add(1));
+
+        if let Some(parent) = root_parent {
+            // The restored subtree was spawned from the scene document, so its
+            // rows are the ones this file declares, not a colliding prefab node.
             let root =
                 resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(root_id));
-            if let (Some(parent), Some(root)) = (parent, root) {
+            if let Some(root) = root {
                 self.world_mut().entity_mut(root).insert(ChildOf(parent));
                 crate::edit::refresh_node_visibility(self.world_mut(), root);
             }
@@ -691,6 +736,83 @@ impl EngineWorld {
             .copied()
             .unwrap_or_default()
             .next
+    }
+
+    /// Whether the map cell `(x, y)` under `tilemap` is blocked.
+    ///
+    /// The sources present today are OR-ed: a collision-enabled `TileLayer`
+    /// with a bound tile set whose tile key is solid in the world's
+    /// [`TileSetStore`], and a `CollisionLayer` cell equal to 1. A degraded
+    /// or unbound layer contributes nothing, and so does a layer whose dense
+    /// cells length differs from the map's cell count; a cell outside the map
+    /// is blocked. A non-Tilemap entity has no map and answers `false`.
+    pub fn blocked(&self, tilemap: Entity, x: i64, y: i64) -> bool {
+        let world = self.world();
+        let Ok(tilemap_ref) = world.get_entity(tilemap) else {
+            return false;
+        };
+        let Some(map) = tilemap_ref.get::<Tilemap>() else {
+            return false;
+        };
+        if x < 0 || y < 0 || x >= i64::from(map.width) || y >= i64::from(map.height) {
+            return true;
+        }
+        let index = y as usize * map.width as usize + x as usize;
+        let expected = map.cell_count();
+        let store = world.get_resource::<TileSetStore>();
+        let layer_blocks = |entity: Entity| -> bool {
+            if entity == tilemap || nearest_tilemap_ancestor(world, entity) != Some(tilemap) {
+                return false;
+            }
+            if let Some(layer) = world.get::<TileLayer>(entity) {
+                if !layer.collision || !layer.is_bound() {
+                    return false;
+                }
+                let Some(cells) = world.get::<TileCells>(entity) else {
+                    return false;
+                };
+                if cells.0.len() != expected {
+                    return false;
+                }
+                let Some(&key) = cells.0.get(index) else {
+                    return false;
+                };
+                if key == 0 {
+                    return false;
+                }
+                let Some(entry) = store.and_then(|store| store.lookup_text(&layer.tileset)) else {
+                    return false;
+                };
+                if entry.is_solid(key) {
+                    return true;
+                }
+            }
+            if world.get::<CollisionLayer>(entity).is_some() {
+                if let Some(cells) = world.get::<CollisionCells>(entity) {
+                    if cells.0.len() == expected && cells.0.get(index) == Some(&1) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        // Hordes call this per monster per tick: visit only the layer entities
+        // rather than every entity in the world.
+        if let Some(query) = QueryState::<Entity, With<TileLayer>>::try_new(world) {
+            for entity in query.iter_manual(world) {
+                if layer_blocks(entity) {
+                    return true;
+                }
+            }
+        }
+        if let Some(query) = QueryState::<Entity, With<CollisionLayer>>::try_new(world) {
+            for entity in query.iter_manual(world) {
+                if layer_blocks(entity) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Write one writable component leaf; globals are recomputed on success.

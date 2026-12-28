@@ -221,6 +221,7 @@ fn failure_world(issue: bool) -> AppSim {
             visible: true,
             locked: false,
             components: serde_json::Map::new(),
+            cells: None,
             prefab: None,
             extra: serde_json::Map::new(),
         });

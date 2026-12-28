@@ -467,6 +467,7 @@ fn deep_chain_scene(depth: usize) -> SceneFile {
             visible: true,
             locked: false,
             components: Map::new(),
+            cells: None,
             prefab: None,
             extra: Map::new(),
         })

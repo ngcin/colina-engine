@@ -15,8 +15,8 @@ use colina_engine::component::{
     FieldSchema, FieldValue,
 };
 use colina_engine::components::{
-    Collider, ColliderShape, Health, Hitbox, Player, SpriteAnchor, SpriteColor, SwarmProfile, Team,
-    Velocity, WorldWrap,
+    Collider, ColliderShape, CollisionLayer, Health, Hitbox, Player, SpriteAnchor, SpriteColor,
+    SwarmProfile, Team, TileLayer, Tilemap, Velocity, WorldWrap,
 };
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
@@ -278,6 +278,17 @@ fn builtin_defaults_are_stable() {
         }))
     );
     assert_eq!(
+        registry.default_value("Tilemap"),
+        Some(json!({ "width": 64, "height": 64, "tile_size": 16 }))
+    );
+    assert_eq!(
+        registry.default_value("TileLayer"),
+        Some(json!({
+            "tileset": "00000000-0000-0000-0000-000000000000",
+            "collision": true,
+        }))
+    );
+    assert_eq!(
         registry.default_value("Collider"),
         Some(json!({
             "shape": "box",
@@ -293,7 +304,7 @@ fn builtin_defaults_are_stable() {
         }))
     );
     assert_eq!(registry.default_value("SceneNode"), Some(json!({})));
-    for id in ["Player", "Monster", "Hitbox"] {
+    for id in ["Player", "Monster", "Hitbox", "CollisionLayer"] {
         assert_eq!(
             registry.default_value(id),
             Some(Value::Null),
@@ -314,6 +325,9 @@ fn builtin_defaults_are_stable() {
         "SpriteColor",
         "WorldWrap",
         "SwarmProfile",
+        "Tilemap",
+        "TileLayer",
+        "CollisionLayer",
         "Player",
         "Monster",
         "Hitbox",
@@ -425,12 +439,15 @@ fn ordered_puts_categories_first_then_ids() {
             ("render", "SpriteTexture"),
             ("render", "VisibilityLayer"),
             ("physics", "Collider"),
+            ("gameplay", "CollisionLayer"),
             ("gameplay", "Health"),
             ("gameplay", "Hitbox"),
             ("gameplay", "Monster"),
             ("gameplay", "Player"),
             ("gameplay", "SwarmProfile"),
             ("gameplay", "Team"),
+            ("gameplay", "TileLayer"),
+            ("gameplay", "Tilemap"),
             ("gameplay", "Velocity"),
             ("gameplay", "WorldWrap"),
             ("editor_meta", "SceneNode"),
@@ -516,9 +533,12 @@ fn builtin_reads_match_their_field_tables() {
         },
         WorldWrap::default(),
         SwarmProfile::default(),
+        Tilemap::default(),
+        TileLayer::default(),
+        CollisionLayer,
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 17, "all builtins take part");
+    assert_eq!(descriptors.len(), 20, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -950,6 +970,25 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
                 ("leak_x", FieldValue::F32(0.0)),
             ],
         ),
+        (
+            "Tilemap",
+            vec![
+                ("width", FieldValue::I32(64)),
+                ("height", FieldValue::I32(64)),
+                ("tile_size", FieldValue::I32(16)),
+            ],
+        ),
+        (
+            "TileLayer",
+            vec![
+                (
+                    "tileset",
+                    FieldValue::String("00000000-0000-0000-0000-000000000000".to_owned()),
+                ),
+                ("collision", FieldValue::Bool(true)),
+            ],
+        ),
+        ("CollisionLayer", Vec::new()),
         ("Player", Vec::new()),
         ("Monster", Vec::new()),
         ("Hitbox", Vec::new()),
@@ -1010,6 +1049,9 @@ fn builtin_descriptors_agree_on_attachable() {
         ("Collider", true),
         ("WorldWrap", true),
         ("SwarmProfile", true),
+        ("Tilemap", true),
+        ("TileLayer", true),
+        ("CollisionLayer", true),
         ("SpriteTexture", true),
         ("SceneNode", false),
     ];
@@ -1334,6 +1376,11 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("SwarmProfile", "armor", FieldKind::U8),
         ("SwarmProfile", "leak_damage", FieldKind::F32),
         ("SwarmProfile", "leak_x", FieldKind::F32),
+        ("Tilemap", "width", FieldKind::I32),
+        ("Tilemap", "height", FieldKind::I32),
+        ("Tilemap", "tile_size", FieldKind::I32),
+        ("TileLayer", "tileset", FieldKind::String),
+        ("TileLayer", "collision", FieldKind::Bool),
         ("SpriteTexture", "guid", FieldKind::String),
         ("SpriteTexture", "region", FieldKind::I32),
         ("SceneNode", "name", FieldKind::String),
@@ -1414,6 +1461,8 @@ fn write_rejects_an_absent_component_without_touching_the_world() {
         ("SpriteColor", "a", FieldValue::U8(3)),
         ("WorldWrap", "width", FieldValue::F32(1.0)),
         ("SwarmProfile", "speed", FieldValue::F32(1.0)),
+        ("Tilemap", "width", FieldValue::I32(8)),
+        ("TileLayer", "collision", FieldValue::Bool(false)),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;
         let mut entity_mut = world.world_mut().entity_mut(entity);

@@ -14,7 +14,7 @@
 //! is not part of the simulation state hash; saves carry it in their own
 //! container block.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bevy_ecs::prelude::Resource;
@@ -22,6 +22,7 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
+use crate::identity::AssetGuid;
 use crate::state_hash::{StateDigest, StateHasher};
 
 /// Root `format` value of a data table file.
@@ -189,6 +190,73 @@ impl Default for TableStore {
     }
 }
 
+/// One loaded tile set as the simulation reads it: the pixel edge of its grid
+/// and the packed solid cells of every atlas source.
+///
+/// A tile key (`TileCells`) is `1 + (source << 16 | row << 8 | col)`; the
+/// solid set stores those packed triples directly (the tile key minus one),
+/// so a collision query is one lookup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TileSetEntry {
+    /// Square tile edge in pixels declared by the `.tileset` file.
+    pub tile_size: [u32; 2],
+    /// Packed `source << 16 | row << 8 | col` solid cells.
+    pub solid: BTreeSet<u32>,
+}
+
+impl TileSetEntry {
+    /// One packed solid cell key for a source index and grid coordinate.
+    pub fn solid_key(source: u8, col: u8, row: u8) -> u32 {
+        (u32::from(source) << 16) | (u32::from(row) << 8) | u32::from(col)
+    }
+
+    /// Whether a tile key names a solid cell of this tile set; zero is the
+    /// empty cell and never solid.
+    pub fn is_solid(&self, tile_key: u32) -> bool {
+        tile_key != 0 && self.solid.contains(&(tile_key - 1))
+    }
+}
+
+/// The loaded tile sets a session reads, as one world resource keyed by the
+/// GUID of each `.tileset.meta` sidecar.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct TileSetStore {
+    entries: BTreeMap<AssetGuid, Arc<TileSetEntry>>,
+}
+
+impl TileSetStore {
+    pub fn new(entries: BTreeMap<AssetGuid, Arc<TileSetEntry>>) -> Self {
+        Self { entries }
+    }
+
+    /// The parsed tile set bound to `guid`.
+    pub fn get(&self, guid: AssetGuid) -> Option<&TileSetEntry> {
+        self.entries.get(&guid).map(|entry| &**entry)
+    }
+
+    /// Look up one tile layer's GUID text; malformed text or an unloaded set
+    /// answers `None`.
+    pub fn lookup_text(&self, guid_text: &str) -> Option<&TileSetEntry> {
+        AssetGuid::parse(guid_text)
+            .ok()
+            .and_then(|guid| self.get(guid))
+    }
+
+    /// A copy a world can read: the host keeps updating its own store while a
+    /// running world keeps the snapshot it entered with.
+    pub fn snapshot(&self) -> Self {
+        self.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +328,39 @@ mod tests {
             Some("{\"path\":\"data/demo.asset\"}")
         );
         assert_eq!(store.lookup_json("data/other.asset"), None);
+    }
+
+    #[test]
+    fn a_tile_set_entry_answers_solid_keys_and_the_store_looks_up_guids() {
+        let mut entry = TileSetEntry {
+            tile_size: [16, 16],
+            ..TileSetEntry::default()
+        };
+        entry.solid.insert(TileSetEntry::solid_key(0, 4, 0));
+        entry.solid.insert(TileSetEntry::solid_key(1, 255, 255));
+        assert!(entry.is_solid(1 + TileSetEntry::solid_key(0, 4, 0)));
+        assert!(entry.is_solid(1 + TileSetEntry::solid_key(1, 255, 255)));
+        assert!(!entry.is_solid(0), "the empty cell is never solid");
+        assert!(!entry.is_solid(2), "an unlisted cell is not solid");
+
+        let guid = AssetGuid::parse("0193c0de-0000-7000-8000-000000000001").expect("guid");
+        let mut entries = BTreeMap::new();
+        entries.insert(guid, Arc::new(entry));
+        let store = TileSetStore::new(entries);
+        assert_eq!(store.len(), 1);
+        assert!(!store.is_empty());
+        assert!(store.get(guid).is_some());
+        assert!(
+            store
+                .lookup_text("0193C0DE-0000-7000-8000-000000000001")
+                .is_some(),
+            "GUID text is normalized before lookup"
+        );
+        assert!(store.lookup_text("not-a-guid").is_none());
+        assert!(store
+            .lookup_text("00000000-0000-0000-0000-000000000000")
+            .is_none());
+        assert!(TileSetStore::default().is_empty());
     }
 
     #[test]

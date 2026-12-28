@@ -3,10 +3,10 @@
 //! `View` is the surface a frame draws into and `Services` holds the platform
 //! calls the runtime makes; each host shell implements both.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use colina_asset::{TableEntry, TableLibrary, TextureFilterSetting, TextureLibrary};
+use colina_asset::{parse_tileset, TableEntry, TableLibrary, TextureFilterSetting, TextureLibrary};
 use colina_audio::AudioSink;
 use colina_binding::app::{
     valid_prefs_key, PrefValue, PrefWrite, SaveRequest, SaveSlotInfo, MAX_PREFS_ENTRIES,
@@ -21,7 +21,8 @@ use colina_engine::{
     EntityHash, Fit, GpuCounts, OverlayQuad, ParticleCols, PrefabEntryStatus, PrefabLibrary,
     PrefabLibraryEntry, PrefabStore, ScaleCols, SceneFile, SceneKind, SceneStore, ScriptApi,
     ScriptEvent, SpriteCols, SpriteFlashTable, StatsPayload, SwarmMeters, TextCols, TextureBinding,
-    TextureSlots, UiCols, UiHover, UiPointerKind, UiScroll, DEFAULT_SEED,
+    TextureSlots, TileSetEntry, TileSetStore, UiCols, UiHover, UiPointerKind, UiScroll, UiViewport,
+    DEFAULT_SEED,
 };
 use colina_ui::{UiImage, UiImageRef};
 use glam::Vec2;
@@ -270,6 +271,37 @@ struct TablesPayloadRow {
 const INVALID_LOAD_TABLES_REPORT: &str =
     r#"{"tables":[],"errors":["load_tables: invalid entries payload"]}"#;
 
+/// One row of the `load_tilesets` payload: the project-relative path, the
+/// sidecar GUID and the raw `.tileset` file text. Unknown keys are ignored.
+#[derive(Deserialize)]
+struct TilesetsPayloadRow {
+    path: String,
+    guid: String,
+    text: String,
+}
+
+/// One row of a `load_tilesets` report.
+#[derive(Serialize)]
+struct TilesetReportRow {
+    path: String,
+    guid: String,
+    ok: bool,
+    error: Option<String>,
+}
+
+/// What `load_tilesets` answers: every entry in path order and the problems of
+/// the refused ones.
+#[derive(Serialize)]
+struct TilesetsReport {
+    tilesets: Vec<TilesetReportRow>,
+    errors: Vec<String>,
+}
+
+/// The answer a `load_tilesets` call gives when its outer payload cannot be
+/// read; the kept store stays as it was.
+const INVALID_LOAD_TILESETS_REPORT: &str =
+    r#"{"tilesets":[],"errors":["load_tilesets: invalid entries payload"]}"#;
+
 /// One row of the `load_prefabs` payload: the project-relative path, the
 /// sidecar GUID and the `.prefab` file text. Unknown keys are ignored.
 #[derive(Deserialize)]
@@ -375,6 +407,11 @@ pub struct Runtime {
     /// level runs, and `load_tables` replaces this library without touching a
     /// running session.
     tables: TableLibrary,
+    /// The tile sets the host loaded, keyed by sidecar GUID; host-owned like
+    /// the tables. A world snapshot receives a [`TileSetStore`] before its
+    /// script runs, and `load_tilesets` replaces this store without touching a
+    /// running session.
+    tilesets: TileSetStore,
     /// The prefabs the host loaded; host-owned like the tables. A world
     /// snapshot receives a [`PrefabStore`] over this library when it is built,
     /// and `load_prefabs` replaces this library without touching a running
@@ -472,6 +509,7 @@ impl Runtime {
             library: Arc::clone(&prefabs),
             paths: prefab_paths.clone(),
         });
+        engine.world_mut().insert_resource(TileSetStore::default());
         let mut runtime = Runtime {
             sim: AppSim::without_script(engine),
             script: ScriptSource::Boot,
@@ -484,6 +522,7 @@ impl Runtime {
             textures: TextureLibrary::new(),
             clips: ClipState::default(),
             tables: TableLibrary::new(),
+            tilesets: TileSetStore::default(),
             prefabs,
             prefab_paths,
             scenes: SceneStore::default(),
@@ -656,11 +695,17 @@ impl Runtime {
             let (commands, dropped) = sim.drain_ui_commands();
             let (width, height) = view.size();
             let scale = ui.scale();
-            ui.apply(
-                commands,
-                dropped,
-                (width as f32 / scale, height as f32 / scale),
-            );
+            let viewport = UiViewport {
+                w: width as f32 / scale,
+                h: height as f32 / scale,
+            };
+            // Display-only: the next simulation step's `engine.ui.viewport()`
+            // reads this; the world starts with the default `(0, 0)`.
+            sim.engine
+                .borrow_mut()
+                .world_mut()
+                .insert_resource(viewport);
+            ui.apply(commands, dropped, (viewport.w, viewport.h));
             let started = self.services.now_ms();
             ui.frame(text, &mut |image| resolve_ui_image(textures, image));
             // The hover is state, not a queued event: the world mirrors it
@@ -910,6 +955,7 @@ impl Runtime {
     fn validate_script(&self, src: &str) -> ScriptCheck {
         let engine = self.sim.engine.borrow();
         let tables = self.tables.snapshot();
+        let tilesets = self.tilesets.snapshot();
         // The sandbox resolves against the authoring world's prefab snapshot
         // and receives the same [`PrefabStore`] before its script runs.
         let prefabs = engine
@@ -922,6 +968,7 @@ impl Runtime {
             &self.registry,
             src,
             &tables,
+            &tilesets,
             &prefabs,
             &self.scenes,
         )
@@ -1172,6 +1219,7 @@ impl Runtime {
         // The session script's top level reads the table snapshot the host
         // holds now; a later `load_tables` replaces the host library only.
         world.world_mut().insert_resource(self.tables.snapshot());
+        world.world_mut().insert_resource(self.tilesets.snapshot());
         // The session's prefab snapshot is fixed at entry too; a later
         // `load_prefabs` never reaches this session's store.
         world.world_mut().insert_resource(PrefabStore {
@@ -1411,6 +1459,7 @@ impl Runtime {
             library: Arc::clone(&self.prefabs),
             paths: self.prefab_paths.clone(),
         });
+        engine.world_mut().insert_resource(self.tilesets.snapshot());
         // The load succeeded: the old document is gone, and the new one never
         // runs a script.
         self.sim = AppSim::without_script(engine);
@@ -1459,6 +1508,7 @@ impl Runtime {
             library: Arc::clone(&self.prefabs),
             paths: self.prefab_paths.clone(),
         });
+        engine.world_mut().insert_resource(self.tilesets.snapshot());
         self.sim = AppSim::without_script(engine);
         self.script = ScriptSource::Boot;
         self.ui.reset();
@@ -1793,6 +1843,110 @@ impl Runtime {
         });
         self.tables.load(entries);
         self.tables.report()
+    }
+
+    /// Load every tile set of the project at once: a JSON array of
+    /// `{path, guid, text}` rows (the project-relative path, the GUID of the
+    /// `.tileset.meta` sidecar and the raw `.tileset` text; other keys are
+    /// ignored). The store is rebuilt from exactly this list in stable path
+    /// order: a bad path or GUID and a `.tileset` the parser refuses are
+    /// refused in isolation, while every other row enters. Returns
+    /// `{"tilesets":[{path,guid,ok,error}],"errors":[...]}`. A payload that is
+    /// not a JSON array of rows carrying all three string fields is refused
+    /// whole: one English error line back and the previous store stays. The
+    /// running world's [`TileSetStore`] is never modified; the next session or
+    /// sandbox validation takes a fresh snapshot. Never throws.
+    pub fn load_tilesets(&mut self, entries_json: &str) -> String {
+        let mut rows: Vec<TilesetsPayloadRow> = match serde_json::from_str(entries_json) {
+            Ok(rows) => rows,
+            Err(_) => return INVALID_LOAD_TILESETS_REPORT.to_owned(),
+        };
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut entries = BTreeMap::new();
+        let mut seen_paths: BTreeMap<String, AssetGuid> = BTreeMap::new();
+        let mut seen_guids: BTreeMap<AssetGuid, String> = BTreeMap::new();
+        let mut statuses = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut status = TilesetReportRow {
+                path: row.path.clone(),
+                guid: row.guid.clone(),
+                ok: false,
+                error: None,
+            };
+            if let Err(reason) = colina_asset::validate_table_path(&row.path) {
+                status.error = Some(reason);
+                statuses.push(status);
+                continue;
+            }
+            let guid = match AssetGuid::parse(&row.guid) {
+                Ok(guid) if guid != AssetGuid::nil() => guid,
+                Ok(_) => {
+                    status.error = Some(format!("tileset path {:?} has a nil GUID", row.path));
+                    statuses.push(status);
+                    continue;
+                }
+                Err(error) => {
+                    status.error = Some(format!("invalid GUID {}: {error}", row.guid));
+                    statuses.push(status);
+                    continue;
+                }
+            };
+            status.guid = guid.to_string();
+            if let Some(first) = seen_paths.get(&row.path) {
+                status.error = Some(format!(
+                    "tileset path {:?} conflicts with the earlier entry for GUID {first}",
+                    row.path
+                ));
+                statuses.push(status);
+                continue;
+            }
+            if let Some(first_path) = seen_guids.get(&guid) {
+                status.error = Some(format!(
+                    "tileset path {:?} has GUID {} already loaded from {first_path:?}",
+                    row.path, guid
+                ));
+                statuses.push(status);
+                continue;
+            }
+            match parse_tileset(&row.text) {
+                Ok(tileset) => {
+                    let mut entry = TileSetEntry {
+                        tile_size: tileset.tile_size,
+                        solid: BTreeSet::new(),
+                    };
+                    for (index, source) in tileset.sources.iter().enumerate() {
+                        let Ok(source_index) = u8::try_from(index) else {
+                            continue;
+                        };
+                        for [col, row] in &source.solid {
+                            entry
+                                .solid
+                                .insert(TileSetEntry::solid_key(source_index, *col, *row));
+                        }
+                    }
+                    entries.insert(guid, Arc::new(entry));
+                    seen_paths.insert(row.path.clone(), guid);
+                    seen_guids.insert(guid, row.path.clone());
+                    status.ok = true;
+                }
+                Err(error) => {
+                    status.error = Some(format!("tileset path {:?}: {error}", row.path));
+                }
+            }
+            statuses.push(status);
+        }
+        let errors = statuses
+            .iter()
+            .filter_map(|status| status.error.clone())
+            .collect();
+        self.tilesets = TileSetStore::new(entries);
+        let report = TilesetsReport {
+            tilesets: statuses,
+            errors,
+        };
+        serde_json::to_string(&report).unwrap_or_else(|_| {
+            r#"{"tilesets":[],"errors":["tileset report failed to serialize"]}"#.to_owned()
+        })
     }
 
     /// Load every project scene at once: a JSON array of `{path, text}` rows
@@ -2949,6 +3103,332 @@ function update(dt) {}
             runtime.drain_logs(),
             vec!["rows 3".to_owned()],
             "the next session reads the new library"
+        );
+    }
+
+    const TILESET_GUID_TEXT: &str = "0193c0de-0000-7000-8000-000000000001";
+    const TILESET_SOLID_TEXT: &str = r#"{"format":"colina","version":1,"kind":"tileset","tile_size":[16,16],"sources":[{"texture":"0193c0de-0000-7000-8000-000000000002","solid":[[4,0]]}],"terrains":[]}"#;
+
+    fn tileset_payload(rows: &[(&str, &str, &str)]) -> String {
+        serde_json::json!(rows
+            .iter()
+            .map(
+                |(path, guid, text)| serde_json::json!({ "path": path, "guid": guid, "text": text })
+            )
+            .collect::<Vec<_>>())
+        .to_string()
+    }
+
+    fn tilemap_scene_text() -> String {
+        serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "scene",
+            "next_local_id": 3,
+            "nodes": [
+                {
+                    "id": 1,
+                    "parent": null,
+                    "order": 0,
+                    "name": "Map",
+                    "components": {
+                        "Transform": { "translation": [0, 0] },
+                        "Tilemap": { "width": 4, "height": 2, "tile_size": 16 }
+                    }
+                },
+                {
+                    "id": 2,
+                    "parent": 1,
+                    "order": 0,
+                    "name": "Ground",
+                    "cells": "3x5;0;4x2",
+                    "components": {
+                        "Transform": { "translation": [0, 0] },
+                        "TileLayer": { "tileset": TILESET_GUID_TEXT, "collision": true }
+                    }
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn load_tilesets_reports_rows_and_keeps_the_old_store_on_bad_payload() {
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .map(TileSetStore::is_empty),
+            Some(true),
+            "author init installs an empty tile set store"
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.load_tilesets(&tileset_payload(&[(
+                "tilesets/demo.tileset",
+                TILESET_GUID_TEXT,
+                TILESET_SOLID_TEXT,
+            )])))
+            .expect("the report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]));
+        assert_eq!(report["tilesets"][0]["ok"], serde_json::json!(true));
+        assert_eq!(
+            report["tilesets"][0]["guid"],
+            serde_json::json!(TILESET_GUID_TEXT)
+        );
+        assert_eq!(runtime.tilesets.len(), 1);
+
+        for bad in [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            r#"{"path":"tilesets/demo.tileset","guid":"x"}"#.to_owned(),
+            r#"[{"path":"tilesets/demo.tileset","guid":"x"}]"#.to_owned(),
+            r#"[{"path":7,"guid":"x","text":"x"}]"#.to_owned(),
+            r#"[{"path":"tilesets/demo.tileset","guid":"x","text":7}]"#.to_owned(),
+        ] {
+            assert_eq!(
+                runtime.load_tilesets(&bad),
+                r#"{"tilesets":[],"errors":["load_tilesets: invalid entries payload"]}"#,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            runtime.tilesets.len(),
+            1,
+            "a bad outer payload leaves the store as it was"
+        );
+
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.load_tilesets(&tileset_payload(&[
+                ("tilesets/bad.tileset", TILESET_GUID_TEXT, "not a tileset"),
+                (
+                    "tilesets/demo.tileset",
+                    TILESET_GUID_TEXT,
+                    TILESET_SOLID_TEXT,
+                ),
+            ])))
+            .expect("the report is JSON");
+        assert_eq!(
+            report["errors"].as_array().map(Vec::len),
+            Some(1),
+            "{report}"
+        );
+        assert_eq!(report["tilesets"][0]["ok"], serde_json::json!(false));
+        assert_eq!(report["tilesets"][1]["ok"], serde_json::json!(true));
+        assert_eq!(
+            runtime.tilesets.len(),
+            1,
+            "a refused row is skipped and the valid row still enters"
+        );
+    }
+
+    #[test]
+    fn load_tilesets_refuses_over_cap_rows_in_isolation_and_quickly() {
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let bomb = " ".repeat(300 * 1024);
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.load_tilesets(&tileset_payload(&[
+                ("tilesets/ok.tileset", TILESET_GUID_TEXT, TILESET_SOLID_TEXT),
+                (
+                    "tilesets/huge.tileset",
+                    "0193c0de-0000-7000-8000-000000000002",
+                    &bomb,
+                ),
+            ])))
+            .expect("the report is JSON");
+        assert_eq!(report["tilesets"][0]["ok"], serde_json::json!(false));
+        assert_eq!(report["tilesets"][1]["ok"], serde_json::json!(true));
+        assert_eq!(report["errors"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            runtime.tilesets.len(),
+            1,
+            "the refused row is skipped and the valid row enters"
+        );
+
+        let started = std::time::Instant::now();
+        let huge = format!(
+            "{}{}",
+            r#"{"format":"colina","version":1,"#,
+            " ".repeat(512 * 1024)
+        );
+        let report: serde_json::Value = serde_json::from_str(&runtime.load_tilesets(
+            &tileset_payload(&[("tilesets/huge.tileset", TILESET_GUID_TEXT, &huge)]),
+        ))
+        .expect("the report is JSON");
+        let elapsed = started.elapsed();
+        assert_eq!(report["tilesets"][0]["ok"], serde_json::json!(false));
+        assert_eq!(
+            runtime.tilesets.len(),
+            0,
+            "the refused row leaves the rebuilt store empty"
+        );
+        assert!(
+            elapsed.as_secs() < 10,
+            "an over-cap row is refused on the cap, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_tilemap_scene_reads_the_host_tile_set_store_in_validation_and_play() {
+        let mut view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        runtime.load_tilesets(&tileset_payload(&[(
+            "tilesets/demo.tileset",
+            TILESET_GUID_TEXT,
+            TILESET_SOLID_TEXT,
+        )]));
+        let report = runtime
+            .load_scene(&tilemap_scene_text())
+            .expect("the scene loads");
+        assert!(report.contains(r#""ok":true"#), "{report}");
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .map(TileSetStore::len),
+            Some(1),
+            "load_scene installs the host tile set snapshot"
+        );
+        let script = r#"
+const map = engine.find("Map");
+const size = engine.tile.size(map);
+const S = engine.state.declare({ w: 0, h: 0, blocked: 0 });
+S.w = size === null ? -1 : size[0];
+S.h = size === null ? -1 : size[1];
+S.blocked = engine.tile.blocked(map, 0, 0) ? 1 : 0;
+globalThis.S = S;
+function update(dt) {}
+"#;
+        runtime
+            .set_script(script)
+            .expect("the sandbox reads the tile set snapshot");
+        runtime
+            .start_session(false, &view, None)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        assert_eq!(runtime.sim().script_error_count(), 0);
+        runtime
+            .eval(
+                r#"engine.log("tile " + globalThis.S.w + "x" + globalThis.S.h + " " + globalThis.S.blocked); /* libm-exempt: a script call, not a math call */"#,
+            )
+            .expect("the session evaluates");
+        assert_eq!(
+            runtime.drain_logs(),
+            vec!["tile 4x2 1".to_owned()],
+            "the session top level sees the installed tile set store"
+        );
+
+        runtime
+            .end_session(&mut view)
+            .unwrap_or_else(|failure| panic!("the session ends: {}", failure.error));
+        runtime.reset_scene().expect("reset loads the boot scene");
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .map(TileSetStore::len),
+            Some(1),
+            "reset_scene installs the host tile set snapshot too"
+        );
+    }
+
+    #[test]
+    fn a_frame_writes_the_ui_viewport_from_the_surface_and_scale() {
+        let mut view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let script = r#"
+const S = engine.state.declare({ w: 0, h: 0 });
+globalThis.S = S;
+function update(dt) {
+    const v = engine.ui.viewport();
+    S.w = v.w;
+    S.h = v.h;
+}
+"#;
+        runtime.set_script(script).expect("the script validates");
+        runtime
+            .start_session(false, &view, None)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        let mut overlay = |_: &EngineWorld, _: f32| None;
+        let read = |runtime: &mut Runtime| {
+            runtime
+                .eval(r#"engine.log(globalThis.S.w + "x" + globalThis.S.h); /* libm-exempt: a script call, not a math call */"#)
+                .expect("the session evaluates");
+            runtime.drain_logs().pop().expect("one viewport log line")
+        };
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut overlay,
+                },
+            )
+            .expect("the first frame draws");
+        assert_eq!(
+            read(&mut runtime),
+            "0x0",
+            "the first step sees the default viewport before any frame measured the surface"
+        );
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut overlay,
+                },
+            )
+            .expect("the second frame draws");
+        assert_eq!(read(&mut runtime), "1280x720");
+        runtime.set_ui_scale(2.0);
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut overlay,
+                },
+            )
+            .expect("the third frame draws");
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut overlay,
+                },
+            )
+            .expect("the fourth frame draws");
+        assert_eq!(
+            read(&mut runtime),
+            "640x360",
+            "the host divides the surface by the UI scale"
         );
     }
 

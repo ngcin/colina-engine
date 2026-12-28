@@ -20,6 +20,7 @@ pub mod pack;
 pub mod project;
 pub mod table;
 pub mod texture;
+pub mod tileset;
 
 pub use ani::{
     parse_set, write_set, AnimSet, SetEntry, SetError, SetLibrary, SetSegment, SetStatus,
@@ -43,8 +44,8 @@ pub use loader::{LoadState, TextureLibrary};
 pub use meta::{
     meta_path, parse_meta, validate_pack_name, validate_region_names, write_meta, AssetMeta,
     AtlasGrid, AtlasSettings, MetaError, TextureFilterSetting, TextureImportSettings, KIND_ANI,
-    KIND_AUDIO, KIND_CLIP, KIND_TABLE, KIND_TEXTURE, MAX_META_TEXT_BYTES, MAX_PACK_NAME,
-    MAX_REGION_NAME, META_FORMAT, META_SUFFIX, META_VERSION,
+    KIND_AUDIO, KIND_CLIP, KIND_TABLE, KIND_TEXTURE, KIND_TILESET, MAX_META_TEXT_BYTES,
+    MAX_PACK_NAME, MAX_REGION_NAME, META_FORMAT, META_SUFFIX, META_VERSION,
 };
 pub use pack::{
     bake_pack, pack_textures, PackError, PackPng, PackSource, MAX_PACK_SOURCES, MAX_SOURCE_DIM,
@@ -61,6 +62,11 @@ pub use table::{
 };
 pub use texture::{
     atlas_regions, import_png, ImportError, TextureImage, MAX_TEXTURE_DIM, MAX_TEXTURE_PIXELS,
+};
+pub use tileset::{
+    parse_tileset, TileSet, TileSetError, TileSetSource, MAX_TILESET_COORD, MAX_TILESET_SOLID,
+    MAX_TILESET_SOURCES, MAX_TILESET_TEXT_BYTES, MAX_TILESET_TILE_SIZE, MIN_TILESET_TILE_SIZE,
+    TILESET_FORMAT, TILESET_KIND, TILESET_VERSION,
 };
 
 /// A fresh asset identity: UUID v7 (millisecond timestamp first, random tail).

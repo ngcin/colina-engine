@@ -635,9 +635,10 @@ fn export_never_panics_and_returns_a_valid_document() {
         name: "Twice".to_owned(),
         visible: true,
         locked: false,
-        components: Map::new(),
+        components: serde_json::Map::new(),
+        cells: None,
         prefab: None,
-        extra: Map::new(),
+        extra: serde_json::Map::new(),
     };
     duplicate.nodes.push(row.clone());
     duplicate.nodes.push(row);

@@ -13,7 +13,7 @@
 //! records the loaded value shape, so the exporter can compare live leaves with
 //! the state each node had right after loading.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy_ecs::prelude::*;
 use glam::Vec2;
@@ -23,8 +23,10 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SwarmProfile, Team, UserFields, Velocity, WorldWrap,
+    parse_collision_cells, parse_tile_cells, Collider, ColliderShape, CollisionCells,
+    CollisionLayer, DenseCells, Health, Hitbox, LayerKind, Monster, Player, SpriteAnchor,
+    SpriteColor, SwarmProfile, Team, TileCells, TileLayer, Tilemap, UserFields, Velocity,
+    WorldWrap, MAX_TILEMAP_LAYERS,
 };
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
@@ -116,11 +118,35 @@ pub fn spawn_resolved_scene(
     resolved: &ResolvedScene,
     serials: &mut OrderSerialAllocator,
 ) -> SpawnedScene {
+    spawn_resolved_scene_with_parent(world, resolved, serials, None)
+}
+
+/// [`spawn_resolved_scene`] with a live parent context for the subtree root:
+/// duplicate and paste spawn rows as roots before reattaching them, so a layer
+/// root under an existing Tilemap still resolves its nearest ancestor for the
+/// cell count and the 16-layer cap.
+pub(crate) fn spawn_resolved_scene_with_parent(
+    world: &mut World,
+    resolved: &ResolvedScene,
+    serials: &mut OrderSerialAllocator,
+    root_parent: Option<Entity>,
+) -> SpawnedScene {
     let mut report = SpawnedScene {
         roots: Vec::new(),
         by_local_id: BTreeMap::new(),
         warnings: resolved.warnings.clone(),
     };
+    let resolved_index: BTreeMap<u32, &crate::scene::ResolvedNode> = resolved
+        .nodes
+        .iter()
+        .map(|node| (node.local_id, node))
+        .collect();
+    let mut layer_counts: BTreeMap<Entity, usize> = BTreeMap::new();
+    if let Some(root_parent) = root_parent {
+        if let Some(tilemap) = tilemap_in_ancestors(world, Some(root_parent)) {
+            layer_counts.insert(tilemap, count_live_layers_below(world, tilemap));
+        }
+    }
 
     // `resolved.nodes` is parent-before-child, so a node's parent entity is
     // already in `by_local_id` when its own node is spawned.
@@ -128,6 +154,78 @@ pub fn spawn_resolved_scene(
         let loaded = load_node_state(&node.components, node.source_id);
         report.warnings.extend(loaded.warnings().iter().cloned());
         let bundle = loaded.bundle();
+        let layer_kind = if bundle.tile_layer.is_some() {
+            Some(LayerKind::Tile)
+        } else if bundle.collision_layer {
+            Some(LayerKind::Collision)
+        } else {
+            None
+        };
+        let mut spawn_cells: Option<DenseCells> = None;
+        if let Some(kind) = layer_kind {
+            let component_id = match kind {
+                LayerKind::Tile => TILE_LAYER_ID,
+                LayerKind::Collision => COLLISION_LAYER_ID,
+            };
+            let push_warning = |report: &mut SpawnedScene, message: String| {
+                report.warnings.push(SceneWarning::MalformedComponent {
+                    node: node.source_id,
+                    component: component_id.to_owned(),
+                    message,
+                });
+            };
+            match resolved_nearest_tilemap(
+                world,
+                &resolved_index,
+                &report.by_local_id,
+                root_parent,
+                node,
+            ) {
+                None => push_warning(
+                    &mut report,
+                    "cells dropped: layer has no ancestor Tilemap".to_owned(),
+                ),
+                Some(tilemap_entity) => {
+                    let count = layer_counts.entry(tilemap_entity).or_insert(0);
+                    if *count >= MAX_TILEMAP_LAYERS {
+                        push_warning(
+                            &mut report,
+                            format!(
+                                "cells dropped: Tilemap has more than {MAX_TILEMAP_LAYERS} layers"
+                            ),
+                        );
+                    } else {
+                        *count += 1;
+                        let expected = world
+                            .get::<Tilemap>(tilemap_entity)
+                            .map_or(0, Tilemap::cell_count);
+                        match &node.cells {
+                            None => spawn_cells = Some(DenseCells::empty(kind, expected)),
+                            Some(Value::String(text)) => {
+                                let parsed = match kind {
+                                    LayerKind::Tile => {
+                                        parse_tile_cells(text, expected).map(DenseCells::Tile)
+                                    }
+                                    LayerKind::Collision => parse_collision_cells(text, expected)
+                                        .map(DenseCells::Collision),
+                                };
+                                match parsed {
+                                    Ok(cells) => spawn_cells = Some(cells),
+                                    Err(message) => push_warning(
+                                        &mut report,
+                                        format!("cells dropped: {message}"),
+                                    ),
+                                }
+                            }
+                            Some(other) => push_warning(
+                                &mut report,
+                                format!("cells dropped: cells must be a string, got {other}"),
+                            ),
+                        }
+                    }
+                }
+            }
+        }
         // A hidden ancestor hides the whole subtree; the node's own eye state
         // is what the hierarchy shows, the derived flag is what drawing reads.
         let parent_hidden = node
@@ -186,6 +284,25 @@ pub fn spawn_resolved_scene(
         if let Some(swarm_profile) = bundle.swarm_profile {
             entity.insert(swarm_profile);
         }
+        if let Some(tilemap) = bundle.tilemap {
+            entity.insert(tilemap);
+        }
+        if let Some(tile_layer) = &bundle.tile_layer {
+            entity.insert(tile_layer.clone());
+        }
+        if bundle.collision_layer {
+            entity.insert(CollisionLayer);
+        }
+        if let Some(cells) = spawn_cells {
+            match cells {
+                DenseCells::Tile(cells) => {
+                    entity.insert(TileCells(cells));
+                }
+                DenseCells::Collision(cells) => {
+                    entity.insert(CollisionCells(cells));
+                }
+            }
+        }
         // The user component is data-plane state: only a block that loaded at
         // least one value attaches it, so an empty or degraded block leaves no
         // component behind.
@@ -228,6 +345,205 @@ pub fn spawn_resolved_scene(
     report
 }
 
+/// Nearest ancestor Tilemap of a row being spawned: resolved rows first, then
+/// the live ancestor chain of the subtree's external root parent.
+fn resolved_nearest_tilemap(
+    world: &World,
+    resolved_index: &BTreeMap<u32, &crate::scene::ResolvedNode>,
+    by_local_id: &BTreeMap<u32, Entity>,
+    root_parent: Option<Entity>,
+    node: &crate::scene::ResolvedNode,
+) -> Option<Entity> {
+    let mut current = node;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(current.local_id) {
+            return None;
+        }
+        match current.parent {
+            Some(parent_local) => {
+                let parent_entity = *by_local_id.get(&parent_local)?;
+                if world.get::<Tilemap>(parent_entity).is_some() {
+                    return Some(parent_entity);
+                }
+                current = *resolved_index.get(&parent_local)?;
+            }
+            None => return tilemap_in_ancestors(world, root_parent),
+        }
+    }
+}
+
+/// Nearest live entity on `start`'s `ChildOf` chain (inclusive) carrying a
+/// Tilemap; cycle guarded.
+fn tilemap_in_ancestors(world: &World, start: Option<Entity>) -> Option<Entity> {
+    let mut current = start;
+    let mut seen = BTreeSet::new();
+    while let Some(entity) = current {
+        if !seen.insert(entity) {
+            return None;
+        }
+        if world.get::<Tilemap>(entity).is_some() {
+            return Some(entity);
+        }
+        current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    }
+    None
+}
+
+/// Live layer entities below one Tilemap, for the 16-layer cap when a paste or
+/// duplicate adds layers beside existing ones.
+fn count_live_layers_below(world: &World, tilemap: Entity) -> usize {
+    let mut count = 0usize;
+    for entity in world.iter_entities() {
+        if entity.id() == tilemap {
+            continue;
+        }
+        if !entity.contains::<TileLayer>() && !entity.contains::<CollisionLayer>() {
+            continue;
+        }
+        let mut current = world.get::<ChildOf>(entity.id()).map(ChildOf::parent);
+        let mut seen = BTreeSet::new();
+        while let Some(ancestor) = current {
+            if ancestor == tilemap {
+                count += 1;
+                break;
+            }
+            if !seen.insert(ancestor) {
+                break;
+            }
+            current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+        }
+    }
+    count
+}
+
+/// Nearest live ancestor entity carrying a `Tilemap`; cycle guarded.
+pub(crate) fn nearest_tilemap_entity(world: &World, entity: Entity) -> Option<Entity> {
+    let mut current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    let mut seen = BTreeSet::new();
+    while let Some(ancestor) = current {
+        if !seen.insert(ancestor) {
+            return None;
+        }
+        if world.get::<Tilemap>(ancestor).is_some() {
+            return Some(ancestor);
+        }
+        current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
+    }
+    None
+}
+
+/// Warning label naming one live layer node: authoring id and name when the
+/// node carries scene metadata, else the entity bits.
+fn layer_node_label(world: &World, entity: Entity) -> String {
+    match world.get::<SceneNodeMeta>(entity) {
+        Some(meta) => format!("node {} ({})", meta.source_id, meta.name),
+        None => format!("layer entity {}", entity.to_bits()),
+    }
+}
+
+/// Remove the dense cells a layer can no longer use and return one English
+/// warning naming the node. `expected` is the owning map's cell count, or
+/// `None` when the layer has no `Tilemap` ancestor. A layer whose cells
+/// already agree produces no warning and keeps its cells.
+pub(crate) fn degrade_layer_cells(
+    world: &mut World,
+    entity: Entity,
+    expected: Option<usize>,
+) -> Vec<String> {
+    let label = layer_node_label(world, entity);
+    let mut problems = Vec::new();
+    let mut drop_tile = false;
+    let mut drop_collision = false;
+    if world.get::<TileLayer>(entity).is_some() {
+        if let Some(cells) = world.get::<TileCells>(entity) {
+            let len = cells.0.len();
+            if expected != Some(len) {
+                drop_tile = true;
+                problems.push(match expected {
+                    Some(expected) => format!(
+                        "tile cells length {len} do not match the Tilemap's {expected} cells"
+                    ),
+                    None => "layer has no ancestor Tilemap".to_owned(),
+                });
+            }
+        }
+    }
+    if world.get::<CollisionLayer>(entity).is_some() {
+        if let Some(cells) = world.get::<CollisionCells>(entity) {
+            let len = cells.0.len();
+            if expected != Some(len) {
+                drop_collision = true;
+                let problem = match expected {
+                    Some(expected) => format!(
+                        "collision cells length {len} do not match the Tilemap's {expected} cells"
+                    ),
+                    None => "layer has no ancestor Tilemap".to_owned(),
+                };
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+            }
+        }
+    }
+    if drop_tile {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.remove::<TileCells>();
+        }
+    }
+    if drop_collision {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.remove::<CollisionCells>();
+        }
+    }
+    if problems.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("{label}: cells dropped: {}", problems.join("; "))]
+    }
+}
+
+/// For every live layer whose nearest ancestor `Tilemap` is `tilemap_entity`
+/// and whose dense cells length differs from that map's cell count, remove
+/// the dense cells and return one English warning naming the node.
+pub(crate) fn degrade_mismatched_layers(world: &mut World, tilemap_entity: Entity) -> Vec<String> {
+    let Some(tilemap) = world.get::<Tilemap>(tilemap_entity).copied() else {
+        return Vec::new();
+    };
+    let expected = tilemap.cell_count();
+    let mut layers = Vec::new();
+    for entity in world.iter_entities() {
+        let id = entity.id();
+        if id == tilemap_entity {
+            continue;
+        }
+        if !entity.contains::<TileLayer>() && !entity.contains::<CollisionLayer>() {
+            continue;
+        }
+        if nearest_tilemap_entity(world, id) == Some(tilemap_entity) {
+            layers.push(id);
+        }
+    }
+    let mut warnings = Vec::new();
+    for layer in layers {
+        warnings.extend(degrade_layer_cells(world, layer, Some(expected)));
+    }
+    warnings
+}
+
+/// Queue edit warnings on the engine's warning sink (`engine.warn`), the
+/// channel hosts drain for edit-time messages; never prints.
+pub(crate) fn push_edit_warnings(world: &mut World, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    if let Some(mut sink) = world.get_resource_mut::<crate::script::ScriptWarnings>() {
+        for warning in warnings {
+            sink.push(warning);
+        }
+    }
+}
+
 /// Runtime patch harvested from one node's authoring component map. Not
 /// `Copy`: the user-component block carries maps.
 #[derive(Clone, Default)]
@@ -245,7 +561,13 @@ struct NodeBundle {
     collider: Option<Collider>,
     world_wrap: Option<WorldWrap>,
     swarm_profile: Option<SwarmProfile>,
+    tilemap: Option<Tilemap>,
+    tile_layer: Option<TileLayer>,
+    collision_layer: bool,
     user_fields: Option<UserFields>,
+    /// Warnings produced by an accepted apply (a clamped Tilemap); drained
+    /// into the loader report right after the component is recorded.
+    pending_warnings: Vec<String>,
     player: bool,
     monster: bool,
     hitbox: bool,
@@ -289,6 +611,9 @@ const ANIMATOR_ID: &str = "Animator";
 const COLLIDER_ID: &str = "Collider";
 const WORLD_WRAP_ID: &str = "WorldWrap";
 const SWARM_PROFILE_ID: &str = "SwarmProfile";
+const TILEMAP_ID: &str = "Tilemap";
+const TILE_LAYER_ID: &str = "TileLayer";
+const COLLISION_LAYER_ID: &str = "CollisionLayer";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
 const HITBOX_ID: &str = "Hitbox";
@@ -389,6 +714,27 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_swarm_profile,
         leaves: swarm_profile_leaves,
         write_leaf: write_swarm_profile_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: TILEMAP_ID,
+        apply: apply_tilemap,
+        leaves: tilemap_leaves,
+        write_leaf: write_tilemap_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: TILE_LAYER_ID,
+        apply: apply_tile_layer,
+        leaves: tile_layer_leaves,
+        write_leaf: write_tile_layer_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: COLLISION_LAYER_ID,
+        apply: apply_collision_layer,
+        leaves: empty_leaves,
+        write_leaf: write_no_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -505,9 +851,17 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
             });
             continue;
         };
+        bundle.pending_warnings.clear();
         match (spec.apply)(value, &mut bundle) {
             Ok(()) => {
                 states.insert(spec.id, LoadedState::Parsed((spec.leaves)(&bundle)));
+                for message in bundle.pending_warnings.drain(..) {
+                    warnings.push(SceneWarning::MalformedComponent {
+                        node,
+                        component: spec.id.to_owned(),
+                        message,
+                    });
+                }
             }
             // A malformed recognized component keeps its default (or is
             // skipped) and is reported; the node still spawns.
@@ -578,6 +932,22 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         bundle.swarm_profile = Some(SwarmProfile::default());
         let leaves = swarm_profile_leaves(&bundle);
         states.insert(SWARM_PROFILE_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
+    // A malformed tilemap degrades to the default 64 x 64 grid, so the node
+    // stays a map and an edit can repair it.
+    if let Some(LoadedState::Degraded(_)) = states.get(TILEMAP_ID) {
+        bundle.tilemap = Some(Tilemap::default());
+        let leaves = tilemap_leaves(&bundle);
+        states.insert(TILEMAP_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
+    // A malformed tile layer degrades to an unbound collision layer, so the
+    // node stays a layer and an edit can repair it.
+    if let Some(LoadedState::Degraded(_)) = states.get(TILE_LAYER_ID) {
+        bundle.tile_layer = Some(TileLayer::default());
+        let leaves = tile_layer_leaves(&bundle);
+        states.insert(TILE_LAYER_ID, LoadedState::Degraded(Some(leaves)));
     }
 
     // An animator shows its frames through a sprite texture. A node with the
@@ -698,6 +1068,25 @@ fn apply_world_wrap(value: &Value, bundle: &mut NodeBundle) -> Result<(), String
 
 fn apply_swarm_profile(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.swarm_profile = Some(parse_swarm_profile(value)?);
+    Ok(())
+}
+
+fn apply_tilemap(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    let (tilemap, warning) = parse_tilemap(value)?;
+    bundle.tilemap = Some(tilemap);
+    if let Some(warning) = warning {
+        bundle.pending_warnings.push(warning);
+    }
+    Ok(())
+}
+
+fn apply_tile_layer(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.tile_layer = Some(parse_tile_layer(value)?);
+    Ok(())
+}
+
+fn apply_collision_layer(_value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.collision_layer = true;
     Ok(())
 }
 
@@ -868,6 +1257,36 @@ fn swarm_profile_leaves(bundle: &NodeBundle) -> ComponentLeaves {
             ("armor", FieldValue::U8(profile.armor)),
             ("leak_damage", FieldValue::F32(profile.leak_damage)),
             ("leak_x", FieldValue::F32(profile.leak_x)),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn tilemap_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match bundle.tilemap {
+        Some(tilemap) => vec![
+            (
+                "width",
+                FieldValue::I32(i32::try_from(tilemap.width).unwrap_or(i32::MAX)),
+            ),
+            (
+                "height",
+                FieldValue::I32(i32::try_from(tilemap.height).unwrap_or(i32::MAX)),
+            ),
+            (
+                "tile_size",
+                FieldValue::I32(i32::try_from(tilemap.tile_size).unwrap_or(i32::MAX)),
+            ),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn tile_layer_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match &bundle.tile_layer {
+        Some(layer) => vec![
+            ("tileset", FieldValue::String(layer.tileset.clone())),
+            ("collision", FieldValue::Bool(layer.collision)),
         ],
         None => Vec::new(),
     }
@@ -1303,6 +1722,75 @@ fn write_swarm_profile_leaf(
     }
 }
 
+/// `Tilemap`: one integer leaf per field, clamped into its legal range so the
+/// component invariant holds after any write.
+fn write_tilemap_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    if !matches!(path, "width" | "height" | "tile_size") {
+        return false;
+    }
+    let FieldValue::I32(raw) = value else {
+        return false;
+    };
+    let raw = *raw;
+    let clamped = match path {
+        "width" => raw.clamp(Tilemap::MIN_DIM as i32, Tilemap::MAX_DIM as i32),
+        "height" => raw.clamp(Tilemap::MIN_DIM as i32, Tilemap::MAX_DIM as i32),
+        _ => raw.clamp(Tilemap::MIN_TILE_SIZE as i32, Tilemap::MAX_TILE_SIZE as i32),
+    };
+    match target {
+        Value::Object(map) => {
+            map.insert(path.to_owned(), Value::from(clamped));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `TileLayer`: the bound tileset GUID text and the collision flag; a tileset
+/// string that is not a UUID is refused.
+fn write_tile_layer_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    match path {
+        "tileset" => {
+            let FieldValue::String(text) = value else {
+                return false;
+            };
+            let Ok(guid) = AssetGuid::parse(text) else {
+                return false;
+            };
+            match target {
+                Value::Object(map) => {
+                    map.insert(path.to_owned(), Value::from(guid.to_string()));
+                    true
+                }
+                _ => false,
+            }
+        }
+        "collision" => {
+            let FieldValue::Bool(flag) = value else {
+                return false;
+            };
+            match target {
+                Value::Object(map) => {
+                    map.insert(path.to_owned(), Value::from(*flag));
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Writes one collider leaf. The geometry keys are shape-exclusive: writing
 /// `shape` converts the other side and drops its key, so an exported file never
 /// carries both `half` and `radius`.
@@ -1677,6 +2165,50 @@ pub(crate) fn parse_world_wrap(value: &Value) -> Result<WorldWrap, String> {
         width: extent("width")?,
         height: extent("height")?,
     })
+}
+
+/// `{ "width": 64, "height": 64, "tile_size": 16 }`: all three fields are
+/// required integers; an out-of-range value clamps to the nearest legal value
+/// and the returned warning names the clamped fields. Unknown fields stay
+/// with the file.
+pub(crate) fn parse_tilemap(value: &Value) -> Result<(Tilemap, Option<String>), String> {
+    let map = value.as_object().ok_or_else(|| {
+        format!("expected an object with width, height and tile_size, got {value}")
+    })?;
+    let integer = |name: &str| -> Result<i64, String> {
+        let raw = map
+            .get(name)
+            .ok_or_else(|| format!("Tilemap is missing \"{name}\""))?;
+        raw.as_i64()
+            .ok_or_else(|| format!("Tilemap.{name} expects an integer, got {raw}"))
+    };
+    let (tilemap, notes) =
+        Tilemap::clamped(integer("width")?, integer("height")?, integer("tile_size")?);
+    let warning = (!notes.is_empty()).then(|| format!("Tilemap {}", notes.join("; ")));
+    Ok((tilemap, warning))
+}
+
+/// `{ "tileset": "<uuid>", "collision": true }`: `tileset` is required GUID
+/// text (the nil GUID means unbound) and `collision` a bool defaulting to
+/// true. Unknown fields stay with the file.
+pub(crate) fn parse_tile_layer(value: &Value) -> Result<TileLayer, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with tileset and collision, got {value}"))?;
+    let tileset_text = map
+        .get("tileset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "TileLayer.tileset must be a GUID string".to_owned())?;
+    let tileset = AssetGuid::parse(tileset_text)
+        .map_err(|err| format!("TileLayer.tileset {tileset_text:?} is not a UUID: {err}"))?
+        .to_string();
+    let collision = match map.get("collision") {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "TileLayer.collision must be a bool".to_owned())?,
+    };
+    Ok(TileLayer { tileset, collision })
 }
 
 /// `{ "speed": 60, "health": 10, "damage": 1, "reach": 16, "attack_ticks": 10,

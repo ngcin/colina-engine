@@ -30,9 +30,9 @@ use bevy_ecs::resource::IsResource;
 use crate::anim::Animator;
 use crate::assets::SpriteTexture;
 use crate::components::{
-    Collider, ColliderShape, Health, Hitbox, Monster, Player, SpriteAnchor, SpriteColor,
-    SpriteRect, SwarmMember, SwarmProfile, SwarmStatus, SwarmTally, SwarmVariant, Team, UserFields,
-    UserValue, Velocity, WorldWrap,
+    Collider, ColliderShape, CollisionCells, CollisionLayer, Health, Hitbox, Monster, Player,
+    SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmStatus, SwarmTally,
+    SwarmVariant, Team, TileCells, TileLayer, Tilemap, UserFields, UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -238,7 +238,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 10] = [
+const TAGGED_BLOCKS: [TaggedEntry; 15] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -289,6 +289,31 @@ const TAGGED_BLOCKS: [TaggedEntry; 10] = [
         type_id: TypeId::of::<SwarmStatus>(),
         hash: hash_swarm_status,
     },
+    TaggedEntry {
+        name: "Tilemap",
+        type_id: TypeId::of::<Tilemap>(),
+        hash: hash_tilemap,
+    },
+    TaggedEntry {
+        name: "TileLayer",
+        type_id: TypeId::of::<TileLayer>(),
+        hash: hash_tile_layer,
+    },
+    TaggedEntry {
+        name: "TileCells",
+        type_id: TypeId::of::<TileCells>(),
+        hash: hash_tile_cells,
+    },
+    TaggedEntry {
+        name: "CollisionLayer",
+        type_id: TypeId::of::<CollisionLayer>(),
+        hash: hash_collision_layer,
+    },
+    TaggedEntry {
+        name: "CollisionCells",
+        type_id: TypeId::of::<CollisionCells>(),
+        hash: hash_collision_cells,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -334,6 +359,17 @@ const SWARM_COMBAT_TAG: u8 = 0xC8;
 /// Opens the swarm status block; distinct from the existence flags and every
 /// tag above.
 const SWARM_STATUS_TAG: u8 = 0xC9;
+
+/// Opens the tilemap block; continues the tag sequence after the swarm blocks.
+const TILEMAP_TAG: u8 = 0xCA;
+/// Opens the tile layer block (kind, collision flag, tileset text).
+const TILE_LAYER_TAG: u8 = 0xCB;
+/// Opens the dense tile cell block.
+const TILE_CELLS_TAG: u8 = 0xCC;
+/// Opens the collision layer marker block.
+const COLLISION_LAYER_TAG: u8 = 0xCD;
+/// Opens the dense collision cell block.
+const COLLISION_CELLS_TAG: u8 = 0xCE;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -539,6 +575,66 @@ fn hash_swarm_status(entity: &EntityRef, hasher: &mut StateHasher) {
         }
         hasher.write_u8(slot.state);
         hasher.write_u32(slot.expires);
+    }
+}
+
+/// `[TILEMAP_TAG, width, height, tile_size]`: the map grid dimensions. A world
+/// without a tilemap writes nothing, so every digest taken before it existed
+/// is unchanged.
+fn hash_tilemap(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(tilemap) = entity.get::<Tilemap>() else {
+        return;
+    };
+    hasher.write_u8(TILEMAP_TAG);
+    hasher.write_u32(tilemap.width);
+    hasher.write_u32(tilemap.height);
+    hasher.write_u32(tilemap.tile_size);
+}
+
+/// `[TILE_LAYER_TAG, collision, tileset text]`: the layer's kind is the tag,
+/// its switch and bound tileset text follow. A world without a tile layer
+/// writes nothing.
+fn hash_tile_layer(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(layer) = entity.get::<TileLayer>() else {
+        return;
+    };
+    hasher.write_u8(TILE_LAYER_TAG);
+    hasher.write_bool(layer.collision);
+    hasher.write_str(&layer.tileset);
+}
+
+/// `[TILE_CELLS_TAG, count, per cell: key]`: the dense tile keys as written,
+/// zero cells included. A world without the block writes nothing.
+fn hash_tile_cells(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(cells) = entity.get::<TileCells>() else {
+        return;
+    };
+    hasher.write_u8(TILE_CELLS_TAG);
+    hasher.write_usize(cells.0.len());
+    for &cell in &cells.0 {
+        hasher.write_u32(cell);
+    }
+}
+
+/// `[COLLISION_LAYER_TAG]`: the marker's kind alone; the dense cells follow in
+/// their own block. A world without the layer writes nothing.
+fn hash_collision_layer(entity: &EntityRef, hasher: &mut StateHasher) {
+    if entity.get::<CollisionLayer>().is_none() {
+        return;
+    }
+    hasher.write_u8(COLLISION_LAYER_TAG);
+}
+
+/// `[COLLISION_CELLS_TAG, count, per cell: byte]`: the dense collision bytes
+/// as written. A world without the block writes nothing.
+fn hash_collision_cells(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(cells) = entity.get::<CollisionCells>() else {
+        return;
+    };
+    hasher.write_u8(COLLISION_CELLS_TAG);
+    hasher.write_usize(cells.0.len());
+    for &cell in &cells.0 {
+        hasher.write_u8(cell);
     }
 }
 
@@ -1214,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tagged_block_table_appends_the_swarm_blocks() {
+    fn the_tagged_block_table_appends_the_swarm_and_tile_blocks() {
         let names: Vec<&str> = TAGGED_BLOCKS.iter().map(|entry| entry.name).collect();
         assert_eq!(
             names,
@@ -1229,15 +1325,25 @@ mod tests {
                 "SwarmTally",
                 "SwarmVariant",
                 "SwarmStatus",
+                "Tilemap",
+                "TileLayer",
+                "TileCells",
+                "CollisionLayer",
+                "CollisionCells",
             ],
             "tagged blocks are append-only: the digest order is the table order"
         );
-        assert_eq!(TAGGED_BLOCKS.len(), 10);
+        assert_eq!(TAGGED_BLOCKS.len(), 15);
         assert_eq!(SWARM_PROFILE_TAG, 0xC4);
         assert_eq!(SWARM_MEMBER_TAG, 0xC5);
         assert_eq!(SWARM_TALLY_TAG, 0xC6);
         assert_eq!(SWARM_VARIANT_TAG, 0xC7);
         assert_eq!(SWARM_STATUS_TAG, 0xC9);
+        assert_eq!(TILEMAP_TAG, 0xCA);
+        assert_eq!(TILE_LAYER_TAG, 0xCB);
+        assert_eq!(TILE_CELLS_TAG, 0xCC);
+        assert_eq!(COLLISION_LAYER_TAG, 0xCD);
+        assert_eq!(COLLISION_CELLS_TAG, 0xCE);
         let tags: BTreeSet<u8> = [
             ANIM_TAG,
             COLLIDER_TAG,
@@ -1249,11 +1355,16 @@ mod tests {
             SWARM_TALLY_TAG,
             SWARM_VARIANT_TAG,
             SWARM_STATUS_TAG,
+            TILEMAP_TAG,
+            TILE_LAYER_TAG,
+            TILE_CELLS_TAG,
+            COLLISION_LAYER_TAG,
+            COLLISION_CELLS_TAG,
             SET_TAG,
         ]
         .into_iter()
         .collect();
-        assert_eq!(tags.len(), 11, "every block tag is distinct");
+        assert_eq!(tags.len(), 16, "every block tag is distinct");
         assert_eq!(SWARM_COMBAT_TAG, 0xC8);
         assert!(
             !tags.contains(&SWARM_COMBAT_TAG),

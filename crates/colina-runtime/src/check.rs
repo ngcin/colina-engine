@@ -313,6 +313,38 @@ mod tests {
     }
 
     #[test]
+    fn check_accepts_and_rejects_tileset_rows_in_the_manifest() {
+        let package = good_package();
+        let tileset = r#"{"format":"colina","version":1,"kind":"tileset","tile_size":[16,16],"sources":[],"terrains":[]}"#;
+        let manifest_with = |text: &str| {
+            serde_json::json!({
+                "format": "colina",
+                "kind": "desktop",
+                "version": 1,
+                "project": {"name": "check-tilesets"},
+                "entryScene": {"file": "scene.scene"},
+                "script": {"file": "boot.js"},
+                "font": {"file": "font.ttf"},
+                "tilesets": [
+                    {"key": "tilesets/demo.tileset", "guid": "0193c0de-0000-7000-8000-000000000001", "text": text}
+                ]
+            })
+            .to_string()
+        };
+        write_file(&package.dir, "build.cln", manifest_with(tileset).as_bytes());
+        assert_eq!(check_package(&package.dir), Ok(4));
+
+        write_file(
+            &package.dir,
+            "build.cln",
+            manifest_with("not a tileset").as_bytes(),
+        );
+        let problems = check_package(&package.dir).expect_err("a broken tileset fails the check");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("tilesets: "), "{problems:?}");
+    }
+
+    #[test]
     fn check_reports_one_line_for_a_bad_manifest_root_field() {
         let package = good_package();
         let manifest = GOOD_MANIFEST.replace("\"format\": \"colina\"", "\"format\": \"other\"");

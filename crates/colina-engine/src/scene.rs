@@ -85,6 +85,12 @@ pub struct SceneNode {
     pub locked: bool,
     #[serde(default)]
     pub components: Map<String, Value>,
+    /// Node-level RLE cell text of a tile or collision layer. A known field
+    /// (never kept in `extra`) so the loader parses it and the export can
+    /// write the live cells; kept as raw JSON so a malformed value degrades
+    /// instead of rejecting the whole scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab: Option<PrefabRef>,
     #[serde(flatten)]
@@ -147,6 +153,7 @@ impl SceneFile {
             visible: true,
             locked: false,
             components: Map::new(),
+            cells: None,
             prefab: None,
             extra: Map::new(),
         });
@@ -169,6 +176,7 @@ impl SceneFile {
             visible: true,
             locked: false,
             components: Map::new(),
+            cells: None,
             prefab: None,
             extra: Map::new(),
         });
@@ -693,6 +701,9 @@ pub struct ResolvedNode {
     pub visible: bool,
     pub locked: bool,
     pub components: Map<String, Value>,
+    /// Node-level `cells` field carried into the spawner, where a layer parses
+    /// it against its nearest ancestor Tilemap.
+    pub cells: Option<Value>,
     /// Prefab instance chain from the scene down to this node (empty = scene-owned).
     pub prefab_path: Vec<AssetGuid>,
     /// Prefab GUID when this node is an expanded instance root or a
@@ -1122,6 +1133,7 @@ impl Resolver<'_> {
             visible: node.visible,
             locked: node.locked,
             components: node.components.clone(),
+            cells: node.cells.clone(),
             prefab_path: chain.to_vec(),
             instance_of: None,
         });
@@ -1173,6 +1185,7 @@ impl Resolver<'_> {
             visible: node.visible,
             locked: node.locked,
             components: node.components.clone(),
+            cells: node.cells.clone(),
             prefab_path: chain.to_vec(),
             instance_of: node.prefab.as_ref().map(|prefab| prefab.guid),
         });
@@ -1293,6 +1306,9 @@ impl Resolver<'_> {
             root.locked = node.locked;
             root.parent = parent;
             root.order = node.order;
+            if node.cells.is_some() {
+                root.cells = node.cells.clone();
+            }
             root.prefab_path = nested_chain;
             root.instance_of = Some(target);
         }

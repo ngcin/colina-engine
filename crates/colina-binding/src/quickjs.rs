@@ -375,9 +375,11 @@ const EMIT_SHIM: &str = r#"{
 const UI_SHIM: &str = r#"{
     const ui = engine.ui;
     const add = ui._add, edit = ui._set, takeEvents = ui._events;
+    const viewportNative = ui._viewport;
     delete ui._add;
     delete ui._set;
     delete ui._events;
+    delete ui._viewport;
     const EMPTY = Object.freeze([]);
     const STYLE = 0, TEXT = 1, IMAGE = 2, REMOVE = 3;
     const id = (value, call, name) => {
@@ -413,6 +415,10 @@ const UI_SHIM: &str = r#"{
     ui.events = () => {
         const json = takeEvents();
         return json === "" ? EMPTY : JSON.parse(json);
+    };
+    ui.viewport = () => {
+        const size = viewportNative();
+        return { w: size[0], h: size[1] };
     };
 }
 "#;
@@ -1169,6 +1175,32 @@ const SCENE_SHIM: &str = r#"{
     scene.load = (path) => {
         if (typeof path !== "string") throw new Error("engine.scene.load: path must be a string");
         return loadNative(path);
+    };
+}
+"#;
+
+/// `engine.tile.*`: the read-only tilemap queries over two natives. Argument
+/// types are English throws; a non-Tilemap entity answers `false` (blocked)
+/// or `null` (size), and a cell outside the map is blocked.
+const TILE_SHIM: &str = r#"{
+    const tile = engine.tile;
+    const blockedNative = tile._blocked, sizeNative = tile._size;
+    delete tile._blocked;
+    delete tile._size;
+    const coord = (value, call, name) => {
+        if (typeof value !== "number" || !Number.isFinite(value) || Math.trunc(value) !== value) {
+            throw new Error("engine.tile." + call + ": " + name + " must be an integer");
+        }
+        return value;
+    };
+    tile.blocked = (id, x, y) => {
+        if (typeof id !== "number") throw new Error("engine.tile.blocked: id must be a number");
+        return blockedNative(id, coord(x, "blocked", "x"), coord(y, "blocked", "y"));
+    };
+    tile.size = (id) => {
+        if (typeof id !== "number") throw new Error("engine.tile.size: id must be a number");
+        const size = sizeNative(id);
+        return size === undefined || size === null ? null : size;
     };
 }
 "#;
@@ -2118,6 +2150,16 @@ impl QuickJsVm {
                     api.borrow_mut().api_ui_events()
                 })?;
                 ui.set("_events", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(ctx.clone(), move || -> Vec<f64> {
+                    steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                    let (w, h) = api.borrow().api_ui_viewport();
+                    vec![f64::from(w), f64::from(h)]
+                })?;
+                ui.set("_viewport", f)?;
             }
             table.set("ui", ui)?;
             {
@@ -3197,6 +3239,43 @@ impl QuickJsVm {
             }
             table.set("scene", scene)?;
 
+            // `engine.tile.*`: two read-only queries over the live Tilemap and
+            // the world's tile set store; the shim owns the public shapes and
+            // checks every argument type.
+            let tile = Object::new(ctx.clone())?;
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64, x: f64, y: f64| -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.tile.blocked")?;
+                        let x = swarm_integer(&ctx, x, "engine.tile.blocked", "x")?;
+                        let y = swarm_integer(&ctx, y, "engine.tile.blocked", "y")?;
+                        Ok(api.borrow().api_tile_blocked(id, x, y))
+                    },
+                )?;
+                tile.set("_blocked", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>, id: f64| -> Result<Option<Vec<f64>>, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.tile.size")?;
+                        Ok(api
+                            .borrow()
+                            .api_tile_size(id)
+                            .map(|(w, h)| vec![f64::from(w), f64::from(h)]))
+                    },
+                )?;
+                tile.set("_size", f)?;
+            }
+            table.set("tile", tile)?;
+
             ctx.globals().set("engine", table.clone())?;
             crate::soa::install_shim(&ctx)?;
             ctx.eval::<(), _>(EMIT_SHIM)?;
@@ -3217,6 +3296,7 @@ impl QuickJsVm {
             ctx.eval::<(), _>(DATA_SHIM)?;
             ctx.eval::<(), _>(PREFAB_SHIM)?;
             ctx.eval::<(), _>(SCENE_SHIM)?;
+            ctx.eval::<(), _>(TILE_SHIM)?;
             // Every shim has built its table: an unbound string member names
             // itself in a TypeError at the call site, while existing members
             // and symbol lookups pass through to the table unchanged.
