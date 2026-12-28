@@ -3,6 +3,7 @@
 //! `colina-asset`.
 
 use bevy_ecs::prelude::{ChildOf, Entity};
+use glam::Vec2;
 use serde_json::{json, Value};
 
 use colina_engine::component::{ComponentRegistry, FieldValue};
@@ -10,6 +11,7 @@ use colina_engine::components::{CollisionCells, CollisionLayer, TileCells, TileL
 use colina_engine::edit::{set_collision_cells, set_tile_cells};
 use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind, SceneNode};
+use colina_engine::transform::GlobalTransform;
 use colina_engine::{
     state_hash, AssetGuid, EngineWorld, EntityHandle, TileSetEntry, TileSetStore, UiViewport,
     WORLD_SAVE_VERSION,
@@ -1481,5 +1483,145 @@ fn capped_and_huge_rle_runs_decode_linearly_and_drop_the_layer() {
     assert!(
         elapsed.as_secs() < 10,
         "the 2M-cell decode must stay linear, took {elapsed:?}"
+    );
+}
+
+fn transformed_tilemap_world(
+    translation: [f32; 2],
+    rotation: f32,
+    scale: [f32; 2],
+) -> (EngineWorld, Entity) {
+    let scene = scene_json(vec![
+        node(
+            10,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": {
+                    "translation": translation,
+                    "rotation": rotation,
+                    "scale": scale,
+                },
+                "Tilemap": { "width": 4, "height": 4, "tile_size": 16 },
+            }),
+        ),
+        node(
+            11,
+            Some(10),
+            0,
+            "Ground",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TileLayer": { "tileset": TILESET_GUID, "collision": true },
+            }),
+        ),
+    ])
+    .replace(
+        "\"name\":\"Ground\"",
+        "\"name\":\"Ground\",\"cells\":\"9x0;5;6x0\"",
+    );
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    world.world_mut().insert_resource(solid_tileset_store());
+    let map = live(&world, 10);
+    (world, map)
+}
+
+fn transformed_cell_point(
+    world: &EngineWorld,
+    map: Entity,
+    cell: (f32, f32),
+    fraction: (f32, f32),
+) -> (f32, f32) {
+    let global = *world
+        .world()
+        .get::<GlobalTransform>(map)
+        .expect("map global");
+    let local = Vec2::new((cell.0 + fraction.0) * 16.0, (cell.1 + fraction.1) * 16.0);
+    let world_point = global.transform_point(local);
+    (world_point.x, world_point.y)
+}
+
+#[test]
+fn blocked_at_follows_rotation_scale_and_mirror() {
+    let solid_cell = (1.0_f32, 2.0_f32);
+    let hollow_cells = [(0.0_f32, 0.0_f32), (3.0, 3.0), (2.0, 1.0)];
+    let transforms = [
+        (
+            [32.0_f32, -8.0],
+            std::f32::consts::FRAC_PI_2,
+            [1.0_f32, 1.0],
+        ),
+        ([10.0, 20.0], 0.0, [2.0, 2.0]),
+        ([10.0, 20.0], 0.0, [-1.0, 1.0]),
+        ([10.0, 20.0], 0.0, [1.0, -1.0]),
+        ([40.0, 10.0], std::f32::consts::FRAC_PI_2, [2.0, -2.0]),
+    ];
+    for (translation, rotation, scale) in transforms {
+        let (world, map) = transformed_tilemap_world(translation, rotation, scale);
+        for fraction in [(0.1_f32, 0.1_f32), (0.5, 0.5), (0.9, 0.9)] {
+            let (x, y) = transformed_cell_point(&world, map, solid_cell, fraction);
+            assert!(
+                world.blocked_at(map, x, y),
+                "solid cell {solid_cell:?} point {fraction:?} under {translation:?}/{rotation}/{scale:?} maps to ({x}, {y})"
+            );
+        }
+        for cell in hollow_cells {
+            let (x, y) = transformed_cell_point(&world, map, cell, (0.5, 0.5));
+            assert!(
+                !world.blocked_at(map, x, y),
+                "hollow cell {cell:?} under {translation:?}/{rotation}/{scale:?} maps to ({x}, {y})"
+            );
+        }
+        assert!(
+            world.blocked(map, 1, 2),
+            "blocked keeps cell coordinates under a transformed map"
+        );
+        assert!(!world.blocked(map, 0, 0));
+    }
+}
+
+#[test]
+fn blocked_at_answers_false_for_a_non_invertible_or_missing_transform() {
+    let (world, map) = transformed_tilemap_world([10.0, 20.0], 0.3, [0.0, 2.0]);
+    let (solid_x, solid_y) = transformed_cell_point(&world, map, (1.0, 2.0), (0.5, 0.5));
+    assert!(
+        !world.blocked_at(map, solid_x, solid_y),
+        "a determinant-zero transform answers false"
+    );
+
+    let (world, map) = transformed_tilemap_world([10.0, 20.0], 0.0, [1e-5, 1e-5]);
+    let (solid_x, solid_y) = transformed_cell_point(&world, map, (1.0, 2.0), (0.5, 0.5));
+    assert!(
+        !world.blocked_at(map, solid_x, solid_y),
+        "a determinant below 1e-9 answers false"
+    );
+
+    let (mut world, map) = transformed_tilemap_world([10.0, 20.0], 0.0, [1.0, 1.0]);
+    let (solid_x, solid_y) = transformed_cell_point(&world, map, (1.0, 2.0), (0.5, 0.5));
+    assert!(
+        !world.blocked_at(map, f32::NAN, solid_y),
+        "NaN x answers false"
+    );
+    assert!(
+        !world.blocked_at(map, solid_x, f32::INFINITY),
+        "infinite y answers false"
+    );
+    let bare = world
+        .world_mut()
+        .spawn(Tilemap {
+            width: 4,
+            height: 4,
+            tile_size: 16,
+        })
+        .id();
+    assert!(
+        !world.blocked_at(bare, solid_x, solid_y),
+        "a missing transform answers false"
+    );
+    assert!(
+        world.blocked_at(map, solid_x, solid_y),
+        "the intact map still answers true"
     );
 }

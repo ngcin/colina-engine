@@ -1179,13 +1179,16 @@ const SCENE_SHIM: &str = r#"{
 }
 "#;
 
-/// `engine.tile.*`: the read-only tilemap queries over two natives. Argument
-/// types are English throws; a non-Tilemap entity answers `false` (blocked)
-/// or `null` (size), and a cell outside the map is blocked.
+/// `engine.tile.*`: the read-only tilemap queries over three natives. Argument
+/// types are English throws; a non-Tilemap entity answers `false` (blocked,
+/// blockedAt) or `null` (size), and a cell outside the map is blocked.
+/// `blocked` takes cell coordinates while `blockedAt` takes world units.
 const TILE_SHIM: &str = r#"{
     const tile = engine.tile;
-    const blockedNative = tile._blocked, sizeNative = tile._size;
+    const blockedNative = tile._blocked, blockedAtNative = tile._blockedAt,
+        sizeNative = tile._size;
     delete tile._blocked;
+    delete tile._blockedAt;
     delete tile._size;
     const coord = (value, call, name) => {
         if (typeof value !== "number" || !Number.isFinite(value) || Math.trunc(value) !== value) {
@@ -1196,6 +1199,16 @@ const TILE_SHIM: &str = r#"{
     tile.blocked = (id, x, y) => {
         if (typeof id !== "number") throw new Error("engine.tile.blocked: id must be a number");
         return blockedNative(id, coord(x, "blocked", "x"), coord(y, "blocked", "y"));
+    };
+    tile.blockedAt = (id, worldX, worldY) => {
+        if (typeof id !== "number") throw new Error("engine.tile.blockedAt: id must be a number");
+        if (typeof worldX !== "number") {
+            throw new Error("engine.tile.blockedAt: worldX must be a number");
+        }
+        if (typeof worldY !== "number") {
+            throw new Error("engine.tile.blockedAt: worldY must be a number");
+        }
+        return blockedAtNative(id, worldX, worldY);
     };
     tile.size = (id) => {
         if (typeof id !== "number") throw new Error("engine.tile.size: id must be a number");
@@ -3239,9 +3252,9 @@ impl QuickJsVm {
             }
             table.set("scene", scene)?;
 
-            // `engine.tile.*`: two read-only queries over the live Tilemap and
-            // the world's tile set store; the shim owns the public shapes and
-            // checks every argument type.
+            // `engine.tile.*`: three read-only queries over the live Tilemap
+            // and the world's tile set store; the shim owns the public shapes
+            // and checks every argument type.
             let tile = Object::new(ctx.clone())?;
             {
                 let api = Rc::clone(&api);
@@ -3257,6 +3270,27 @@ impl QuickJsVm {
                     },
                 )?;
                 tile.set("_blocked", f)?;
+            }
+            {
+                let api = Rc::clone(&api);
+                let steps = Rc::clone(&self.steps_used);
+                let f = Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'_>,
+                          id: f64,
+                          world_x: f64,
+                          world_y: f64|
+                          -> Result<bool, JsError> {
+                        steps.set(steps.get() + STRUCTURAL_CALL_STEPS);
+                        let id = entity_id(&ctx, id, "engine.tile.blockedAt")?;
+                        Ok(api.borrow().api_tile_blocked_at(
+                            id,
+                            world_x as f32,
+                            world_y as f32,
+                        ))
+                    },
+                )?;
+                tile.set("_blockedAt", f)?;
             }
             {
                 let api = Rc::clone(&api);

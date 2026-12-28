@@ -12,8 +12,10 @@
 //! through the same budget. A cells change marks only the chunks it touches
 //! dirty (the touched chunk's cells are compared against the last seen cells),
 //! and a layer whose geometry changed (width, height or another Tilemap) resets
-//! to a fresh budgeted fill. An origin or tile-size change keeps the rows,
-//! re-places their quads and bounds about the new origin the same frame and
+//! to a fresh budgeted fill. A Tilemap transform or tile-size change keeps the
+//! rows and re-places every quad centre, the row linear part and the chunk
+//! bounds the same frame through one cell-space delta (`T_new * T_old^-1`);
+//! a transform-only change marks no chunk dirty, while a tile-size change
 //! marks every chunk dirty; a tileset, atlas grid or binding change keeps the
 //! rows and marks every chunk dirty, with stale quads left until the budgeted
 //! rebuild replaces them. Key-only changes (`RenderOrder.z`, a y-sorted
@@ -23,14 +25,15 @@
 //! The plane is a world resource and display data only: it enters no state
 //! hash, save or snapshot. A layer that cannot be resolved (no dense cells, no
 //! tileset binding, unloaded tile set, a key naming no source, a length
-//! mismatch or no ancestor `Tilemap`) bakes zero instances and queues one
-//! English warning naming the node.
+//! mismatch, no ancestor `Tilemap` or a singular or non-finite Tilemap
+//! transform) bakes zero instances and queues one English warning naming the
+//! node.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bevy_ecs::prelude::*;
-use glam::Vec2;
+use glam::{Affine2, Mat2, Vec2};
 
 use crate::assets::{TextureBinding, TextureSlots};
 use crate::components::{TileCells, TileLayer, Tilemap, MAX_TILE_KEY};
@@ -41,7 +44,7 @@ use crate::ordering::{RenderKey, RenderOrder};
 use crate::scene_runtime::SceneNodeMeta;
 use crate::script::ScriptWarnings;
 use crate::soa::SpriteSoa;
-use crate::transform::{GlobalTransform, LocalTransform};
+use crate::transform::{try_invert, GlobalTransform, LocalTransform};
 
 /// Chunk edge in tiles.
 pub const TILE_CHUNK: u32 = 16;
@@ -66,7 +69,11 @@ pub struct TileChunk {
     pub first_quad: u32,
     /// Number of quads this chunk owns.
     pub quad_count: u32,
-    /// World-space rectangle `[min_x, min_y, max_x, max_y]` covering the chunk.
+    /// Linear part of the layer's `Tilemap` transform (rotation, scale,
+    /// mirror); every quad in the row is drawn through it.
+    pub linear: Mat2,
+    /// World-space axis-aligned rectangle `[min_x, min_y, max_x, max_y]`
+    /// covering the chunk's transformed corners.
     pub bounds: [f32; 4],
 }
 
@@ -126,6 +133,7 @@ struct LayerState {
     height: u32,
     tile_size: u32,
     origin: Vec2,
+    linear: Mat2,
     render_key: RenderKey,
     tileset: String,
     set_tile_size: [u32; 2],
@@ -141,9 +149,12 @@ impl LayerState {
         self.tilemap != plan.tilemap || self.width != plan.width || self.height != plan.height
     }
 
-    /// An origin or tile-size change keeps the rows and re-places them.
+    /// A Tilemap transform or tile-size change keeps the rows and re-places
+    /// them.
     fn placement_differs(&self, plan: &PlanInputs) -> bool {
-        origin_differs(self.origin, plan.origin) || self.tile_size != plan.tile_size
+        origin_differs(self.origin, plan.origin)
+            || linear_differs(self.linear, plan.linear)
+            || self.tile_size != plan.tile_size
     }
 
     /// A tileset, atlas grid or texture binding change keeps the rows and
@@ -160,6 +171,13 @@ fn origin_differs(a: Vec2, b: Vec2) -> bool {
     a.x.to_bits() != b.x.to_bits() || a.y.to_bits() != b.y.to_bits()
 }
 
+fn linear_differs(a: Mat2, b: Mat2) -> bool {
+    a.to_cols_array()
+        .iter()
+        .zip(b.to_cols_array().iter())
+        .any(|(left, right)| left.to_bits() != right.to_bits())
+}
+
 /// Validated inputs of one layer before any chunk bake.
 struct PlanInputs {
     order_key: (u32, u64, u64),
@@ -168,6 +186,7 @@ struct PlanInputs {
     height: u32,
     tile_size: u32,
     origin: Vec2,
+    linear: Mat2,
     render_key: RenderKey,
     tileset: String,
     set_tile_size: [u32; 2],
@@ -353,6 +372,7 @@ impl TileSoa {
                                     height: inputs.height,
                                     tile_size: inputs.tile_size,
                                     origin: inputs.origin,
+                                    linear: inputs.linear,
                                     render_key: inputs.render_key,
                                     tileset: inputs.tileset,
                                     set_tile_size: inputs.set_tile_size,
@@ -372,13 +392,14 @@ impl TileSoa {
                     continue;
                 }
 
-                let (old_origin, old_tile, placement_changed, tileset_changed) = {
+                let (old_origin, old_linear, old_tile, placement_changed, tileset_changed) = {
                     let state = self
                         .layers
                         .get(&entity)
                         .expect("a layer without geometry drift keeps its state");
                     (
                         state.origin,
+                        state.linear,
                         state.tile_size,
                         state.placement_differs(&inputs),
                         state.tileset_differs(&inputs),
@@ -422,44 +443,55 @@ impl TileSoa {
                         .map(|row| row.chunk_index)
                         .collect();
                     let new_origin = inputs.origin;
+                    let new_linear = inputs.linear;
                     let new_tile = inputs.tile_size;
-                    if old_tile != 0 {
-                        let ratio = new_tile as f32 / old_tile as f32;
-                        let new_tile_f = new_tile as f32;
-                        for row in self.rows.iter_mut().filter(|row| row.layer == entity) {
-                            let [min_x, min_y, max_x, max_y] = row.bounds;
-                            row.bounds = [
-                                new_origin.x + (min_x - old_origin.x) * ratio,
-                                new_origin.y + (min_y - old_origin.y) * ratio,
-                                new_origin.x + (max_x - old_origin.x) * ratio,
-                                new_origin.y + (max_y - old_origin.y) * ratio,
-                            ];
+                    let old_space = cell_space_transform(old_origin, old_linear, old_tile as f32);
+                    let new_space = cell_space_transform(new_origin, new_linear, new_tile as f32);
+                    match try_invert(old_space) {
+                        Some(inverse) => {
+                            let delta = new_space * inverse;
+                            let new_tile_f = new_tile as f32;
+                            for index in 0..self.rows.len() {
+                                let row = self.rows[index];
+                                if row.layer != entity {
+                                    continue;
+                                }
+                                let start = row.first_quad as usize;
+                                let end = start.saturating_add(row.quad_count as usize);
+                                if let Some(quads) = self.quads.get_mut(start..end) {
+                                    for quad in quads {
+                                        let centre =
+                                            delta.transform_point2(Vec2::new(quad.x, quad.y));
+                                        quad.x = centre.x;
+                                        quad.y = centre.y;
+                                        quad.size = new_tile_f;
+                                    }
+                                }
+                                self.rows[index].linear = new_linear;
+                                self.rows[index].bounds = chunk_bounds(
+                                    &geometry,
+                                    row.chunk_index,
+                                    new_origin,
+                                    new_linear,
+                                    new_tile_f,
+                                );
+                            }
                         }
-                        let ranges: Vec<(u32, u32)> = self
-                            .rows
-                            .iter()
-                            .filter(|row| row.layer == entity)
-                            .map(|row| (row.first_quad, row.quad_count))
-                            .collect();
-                        for (first, count) in ranges {
-                            let start = first as usize;
-                            let Some(quads) = self
-                                .quads
-                                .get_mut(start..start.saturating_add(count as usize))
-                            else {
-                                continue;
-                            };
-                            for quad in quads {
-                                quad.x = new_origin.x + (quad.x - old_origin.x) * ratio;
-                                quad.y = new_origin.y + (quad.y - old_origin.y) * ratio;
-                                quad.size = new_tile_f;
+                        None => {
+                            // A degenerate previous placement has no inverse;
+                            // rebuild the rows under the new transform instead.
+                            if let Some(state) = self.layers.get_mut(&entity) {
+                                state.dirty.extend(row_chunks.iter().copied());
                             }
                         }
                     }
                     if let Some(state) = self.layers.get_mut(&entity) {
                         state.origin = new_origin;
+                        state.linear = new_linear;
                         state.tile_size = new_tile;
-                        state.dirty.extend(row_chunks);
+                        if old_tile != new_tile {
+                            state.dirty.extend(row_chunks);
+                        }
                     }
                 }
 
@@ -538,13 +570,14 @@ impl TileSoa {
 
             let mut rebuilt = 0u32;
             for (_, entity, chunk_index) in dirty_candidates.into_iter().take(TILE_CHUNK_BUDGET) {
-                let Some((width, height, tile_size, origin, tileset, render_key)) =
+                let Some((width, height, tile_size, origin, linear, tileset, render_key)) =
                     self.layers.get(&entity).map(|state| {
                         (
                             state.width,
                             state.height,
                             state.tile_size,
                             state.origin,
+                            state.linear,
                             state.tileset.clone(),
                             state.render_key,
                         )
@@ -582,11 +615,19 @@ impl TileSoa {
                     &geometry,
                     &cells.0,
                     origin,
+                    linear,
                     tile_size as f32,
                     chunk_index,
                 ) {
                     Ok((quads, bounds)) => {
-                        self.write_chunk_row(entity, chunk_index, bounds, quads, render_key);
+                        self.write_chunk_row(
+                            entity,
+                            chunk_index,
+                            bounds,
+                            linear,
+                            quads,
+                            render_key,
+                        );
                         if let Some(state) = self.layers.get_mut(&entity) {
                             state.dirty.remove(&chunk_index);
                         }
@@ -722,6 +763,7 @@ impl TileSoa {
         entity: Entity,
         chunk_index: u32,
         bounds: [f32; 4],
+        linear: Mat2,
         quads: Vec<TileQuad>,
         key: RenderKey,
     ) {
@@ -739,6 +781,7 @@ impl TileSoa {
             }
             let old = self.rows[row_index];
             self.rows[row_index].bounds = bounds;
+            self.rows[row_index].linear = linear;
             if quads.len() == old.quad_count as usize {
                 let first = old.first_quad as usize;
                 self.quads[first..first + quads.len()].copy_from_slice(&quads);
@@ -767,6 +810,7 @@ impl TileSoa {
             chunk_index,
             first_quad: first,
             quad_count: quads.len() as u32,
+            linear,
             bounds,
         });
         self.row_keys.push(key);
@@ -949,17 +993,22 @@ fn plan_layer(
         .map(|global| global.translation().y)
         .unwrap_or(0.0);
     let render_key = RenderKey::for_row(order, global_y, serial);
-    let origin = world
+    let map_affine = world
         .get::<GlobalTransform>(tilemap_entity)
-        .map(|global| global.translation())
+        .map(|global| global.affine())
         .or_else(|| {
             world
                 .get::<LocalTransform>(tilemap_entity)
-                .map(|local| local.translation)
+                .map(|local| local.to_affine())
         })
-        .unwrap_or(Vec2::ZERO);
-    if !origin.is_finite() {
+        .unwrap_or(Affine2::IDENTITY);
+    let origin = map_affine.translation;
+    let linear = map_affine.matrix2;
+    if !origin.is_finite() || !linear.is_finite() {
         return LayerPlan::Degraded("Tilemap transform is not finite".to_owned());
+    }
+    if linear.determinant() == 0.0 {
+        return LayerPlan::Degraded("Tilemap transform is not invertible".to_owned());
     }
     let set_sources = entry.sources.clone();
     let set_tile_size = entry.tile_size;
@@ -978,6 +1027,7 @@ fn plan_layer(
         height: map.height,
         tile_size: map.tile_size,
         origin,
+        linear,
         render_key,
         tileset: tile_layer.tileset.clone(),
         set_tile_size,
@@ -1234,11 +1284,44 @@ impl<'a> TileKeyChecker<'a> {
     }
 }
 
+/// The affine from cell-space coordinates to world space: a cell point `c`
+/// lands at `origin + linear * (tile * c)`.
+fn cell_space_transform(origin: Vec2, linear: Mat2, tile: f32) -> Affine2 {
+    Affine2::from_mat2_translation(linear * tile, origin)
+}
+
+/// Axis-aligned world box of a chunk's four cell-space corners under the
+/// Tilemap transform.
+fn chunk_bounds(
+    geometry: &ChunkGeometry,
+    chunk_index: u32,
+    origin: Vec2,
+    linear: Mat2,
+    tile: f32,
+) -> [f32; 4] {
+    let (x0, y0, x1, y1) = geometry.bounds(chunk_index);
+    let corners = [
+        Vec2::new(x0 as f32, y0 as f32),
+        Vec2::new(x1 as f32, y0 as f32),
+        Vec2::new(x0 as f32, y1 as f32),
+        Vec2::new(x1 as f32, y1 as f32),
+    ];
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for corner in corners {
+        let world = origin + linear * (corner * tile);
+        min = min.min(world);
+        max = max.max(world);
+    }
+    [min.x, min.y, max.x, max.y]
+}
+
 fn bake_chunk(
     checker: &mut TileKeyChecker<'_>,
     geometry: &ChunkGeometry,
     cells: &[u32],
     origin: Vec2,
+    linear: Mat2,
     tile: f32,
     chunk_index: u32,
 ) -> Result<(Vec<TileQuad>, [f32; 4]), String> {
@@ -1252,21 +1335,18 @@ fn bake_chunk(
                 continue;
             }
             let (slot, uv) = checker.resolve_key(key)?;
+            let world =
+                origin + linear * Vec2::new((x as f32 + 0.5) * tile, (y as f32 + 0.5) * tile);
             quads.push(TileQuad {
-                x: origin.x + (x as f32 + 0.5) * tile,
-                y: origin.y + (y as f32 + 0.5) * tile,
+                x: world.x,
+                y: world.y,
                 size: tile,
                 texture: slot,
                 uv,
             });
         }
     }
-    let bounds = [
-        origin.x + x0 as f32 * tile,
-        origin.y + y0 as f32 * tile,
-        origin.x + x1 as f32 * tile,
-        origin.y + y1 as f32 * tile,
-    ];
+    let bounds = chunk_bounds(geometry, chunk_index, origin, linear, tile);
     Ok((quads, bounds))
 }
 
@@ -1464,6 +1544,9 @@ mod tests {
             bytes.extend_from_slice(&row.first_quad.to_le_bytes());
             bytes.extend_from_slice(&row.quad_count.to_le_bytes());
             for value in row.bounds {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in row.linear.to_cols_array() {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -1732,10 +1815,10 @@ mod tests {
         assert_eq!(tiles.len(), 6, "an origin move keeps every row");
         assert_eq!(
             tiles.pending_dirty(),
-            2,
-            "all six chunks were dirtied and the budget rebuilt four"
+            0,
+            "a transform-only change does not queue a rebake"
         );
-        assert_eq!(tiles.meters().dirty, 4);
+        assert_eq!(tiles.meters().dirty, 0);
         for (index, (after, before)) in tiles.quads().iter().zip(&before_quads).enumerate() {
             assert_eq!(
                 after.x,
@@ -1785,6 +1868,218 @@ mod tests {
             assert_eq!(after.y, 20.0 + (before.y - 20.0) * 2.0);
             assert_eq!(after.size, 32.0, "quads take the new tile size");
         }
+    }
+
+    #[test]
+    fn rotated_tilemap_places_cell_zero_center_and_row_linear_by_the_transform() {
+        let mut setup = fixture(2, 2, vec![1; 4], TILESET_GUID);
+        let local = LocalTransform {
+            translation: Vec2::new(10.0, 20.0),
+            rotation: std::f32::consts::FRAC_PI_2,
+            scale: Vec2::ONE,
+        };
+        let global = GlobalTransform::from_local(local);
+        setup.world.world_mut().entity_mut(setup.map).insert(global);
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.rows().len(), 1, "the layer bakes one chunk row");
+        let row = tiles.rows()[0];
+        assert_eq!(row.linear, global.linear(), "the row carries the rotation");
+        assert!(
+            (row.linear.x_axis - Vec2::new(0.0, 1.0)).length() < 1e-4,
+            "the x axis turns clockwise: {:?}",
+            row.linear.x_axis
+        );
+        assert!(
+            (row.linear.y_axis - Vec2::new(-1.0, 0.0)).length() < 1e-4,
+            "the y axis turns clockwise: {:?}",
+            row.linear.y_axis
+        );
+        let quad = tiles.quads()[0];
+        let expected = global.transform_point(Vec2::new(8.0, 8.0));
+        assert!(
+            (quad.x - expected.x).abs() < 1e-3,
+            "cell (0, 0) centre x {} vs {}",
+            quad.x,
+            expected.x
+        );
+        assert!(
+            (quad.y - expected.y).abs() < 1e-3,
+            "cell (0, 0) centre y {} vs {}",
+            quad.y,
+            expected.y
+        );
+        assert!(
+            (quad.x - 2.0).abs() < 1e-3 && (quad.y - 28.0).abs() < 1e-3,
+            "cell (0, 0) lands on the rotated side: ({}, {})",
+            quad.x,
+            quad.y
+        );
+        assert_eq!(quad.size, 16.0);
+    }
+
+    #[test]
+    fn mirrored_tilemap_gives_a_negative_determinant() {
+        let mut setup = fixture(2, 2, vec![1; 4], TILESET_GUID);
+        let local = LocalTransform {
+            translation: Vec2::new(10.0, 20.0),
+            rotation: 0.0,
+            scale: Vec2::new(-1.0, 1.0),
+        };
+        let global = GlobalTransform::from_local(local);
+        setup.world.world_mut().entity_mut(setup.map).insert(global);
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.rows().len(), 1);
+        let row = tiles.rows()[0];
+        assert_eq!(row.linear, global.linear());
+        assert!(
+            row.linear.determinant() < 0.0,
+            "a mirrored map has a negative determinant: {}",
+            row.linear.determinant()
+        );
+        assert_eq!(row.linear.determinant(), -1.0);
+        let quad = tiles.quads()[0];
+        assert!(
+            (quad.x - 2.0).abs() < 1e-4 && (quad.y - 28.0).abs() < 1e-4,
+            "the mirrored cell centre lands on the flipped side: ({}, {})",
+            quad.x,
+            quad.y
+        );
+    }
+
+    #[test]
+    fn transform_change_replaces_quads_same_frame_without_dirtying() {
+        let mut setup = fixture(32, 32, vec![1; 32 * 32], TILESET_GUID);
+        setup.world.refresh_tiles();
+        let (before_quads, before_bounds) = {
+            let tiles = setup.world.tiles().expect("tile plane");
+            assert_eq!(tiles.len(), 4);
+            assert_eq!(tiles.pending_dirty(), 0);
+            assert_eq!(tiles.quad_count(), 4 * 256);
+            (
+                tiles.quads().to_vec(),
+                tiles
+                    .rows()
+                    .iter()
+                    .map(|row| row.bounds)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let old_space =
+            Affine2::from_mat2_translation(Mat2::IDENTITY * 16.0, Vec2::new(10.0, 20.0));
+        let local = LocalTransform {
+            translation: Vec2::new(26.0, 30.0),
+            rotation: std::f32::consts::FRAC_PI_2,
+            scale: Vec2::new(2.0, 1.0),
+        };
+        let global = GlobalTransform::from_local(local);
+        setup.world.world_mut().entity_mut(setup.map).insert(global);
+        setup.world.refresh_tiles();
+        let tiles = setup.world.tiles().expect("tile plane");
+        assert_eq!(tiles.len(), 4, "a transform change keeps every row");
+        assert_eq!(
+            tiles.pending_dirty(),
+            0,
+            "a transform-only change does not queue a rebake"
+        );
+        assert_eq!(tiles.meters().dirty, 0);
+        let new_space =
+            Affine2::from_mat2_translation(global.linear() * 16.0, global.translation());
+        let delta = new_space * old_space.inverse();
+        for (after, before) in tiles.quads().iter().zip(&before_quads) {
+            let expected = delta.transform_point2(Vec2::new(before.x, before.y));
+            assert!(
+                (after.x - expected.x).abs() < 1e-3,
+                "quad centre x {} vs {}",
+                after.x,
+                expected.x
+            );
+            assert!(
+                (after.y - expected.y).abs() < 1e-3,
+                "quad centre y {} vs {}",
+                after.y,
+                expected.y
+            );
+            assert_eq!(after.size, before.size);
+            assert_eq!(after.texture, before.texture);
+            assert_eq!(after.uv, before.uv);
+        }
+        let geometry = ChunkGeometry::new(32, 32);
+        for (row, before) in tiles.rows().iter().zip(&before_bounds) {
+            assert_eq!(
+                row.linear,
+                global.linear(),
+                "the row linear follows the transform"
+            );
+            let expected = chunk_bounds(
+                &geometry,
+                row.chunk_index,
+                global.translation(),
+                global.linear(),
+                16.0,
+            );
+            for (got, want) in row.bounds.iter().zip(expected) {
+                assert!((got - want).abs() < 1e-3, "bounds {got} vs {want}");
+            }
+            assert_ne!(row.bounds, *before, "bounds follow the transform");
+        }
+    }
+
+    #[test]
+    fn singular_or_non_finite_tilemap_linear_bakes_zero_rows_and_warns_once() {
+        let cells = vec![1u32; 16];
+        let mut singular = fixture(4, 4, cells.clone(), TILESET_GUID);
+        singular.world.refresh_tiles();
+        assert!(
+            !singular.world.tiles().expect("tile plane").is_empty(),
+            "the layer bakes under the identity transform first"
+        );
+        let zero_local = LocalTransform {
+            translation: Vec2::new(10.0, 20.0),
+            rotation: 0.0,
+            scale: Vec2::ZERO,
+        };
+        singular
+            .world
+            .world_mut()
+            .entity_mut(singular.map)
+            .insert(GlobalTransform::from_local(zero_local));
+        singular.world.refresh_tiles();
+        singular.world.refresh_tiles();
+        {
+            let tiles = singular.world.tiles().expect("tile plane");
+            assert!(tiles.is_empty(), "a singular linear bakes zero rows");
+            assert_eq!(tiles.quad_count(), 0);
+            assert_eq!(tiles.pending_dirty(), 0);
+        }
+        let warnings = singular.world.drain_script_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Ground"), "{warnings:?}");
+        assert!(warnings[0].contains("not invertible"), "{warnings:?}");
+
+        let mut non_finite = fixture(4, 4, cells, TILESET_GUID);
+        let nan_local = LocalTransform {
+            translation: Vec2::new(10.0, 20.0),
+            rotation: 0.0,
+            scale: Vec2::new(f32::NAN, 1.0),
+        };
+        non_finite
+            .world
+            .world_mut()
+            .entity_mut(non_finite.map)
+            .insert(GlobalTransform::from_local(nan_local));
+        non_finite.world.refresh_tiles();
+        non_finite.world.refresh_tiles();
+        {
+            let tiles = non_finite.world.tiles().expect("tile plane");
+            assert!(tiles.is_empty(), "a non-finite linear bakes zero rows");
+            assert_eq!(tiles.quad_count(), 0);
+        }
+        let warnings = non_finite.world.drain_script_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Ground"), "{warnings:?}");
+        assert!(warnings[0].contains("not finite"), "{warnings:?}");
     }
 
     #[test]

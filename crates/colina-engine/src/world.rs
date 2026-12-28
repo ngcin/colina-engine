@@ -221,6 +221,66 @@ fn nearest_tilemap_ancestor(world: &World, entity: Entity) -> Option<Entity> {
     None
 }
 
+/// Whether the in-range cell at `index` of the map with `expected` cells is
+/// blocked: a collision-enabled bound `TileLayer` tile solid in the world's
+/// [`TileSetStore`], or a `CollisionLayer` cell equal to 1.
+fn tilemap_cell_blocks(world: &World, tilemap: Entity, expected: usize, index: usize) -> bool {
+    let store = world.get_resource::<TileSetStore>();
+    let layer_blocks = |entity: Entity| -> bool {
+        if entity == tilemap || nearest_tilemap_ancestor(world, entity) != Some(tilemap) {
+            return false;
+        }
+        if let Some(layer) = world.get::<TileLayer>(entity) {
+            if !layer.collision || !layer.is_bound() {
+                return false;
+            }
+            let Some(cells) = world.get::<TileCells>(entity) else {
+                return false;
+            };
+            if cells.0.len() != expected {
+                return false;
+            }
+            let Some(&key) = cells.0.get(index) else {
+                return false;
+            };
+            if key == 0 {
+                return false;
+            }
+            let Some(entry) = store.and_then(|store| store.lookup_text(&layer.tileset)) else {
+                return false;
+            };
+            if entry.is_solid(key) {
+                return true;
+            }
+        }
+        if world.get::<CollisionLayer>(entity).is_some() {
+            if let Some(cells) = world.get::<CollisionCells>(entity) {
+                if cells.0.len() == expected && cells.0.get(index) == Some(&1) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    // Hordes call this per monster per tick: visit only the layer entities
+    // rather than every entity in the world.
+    if let Some(query) = QueryState::<Entity, With<TileLayer>>::try_new(world) {
+        for entity in query.iter_manual(world) {
+            if layer_blocks(entity) {
+                return true;
+            }
+        }
+    }
+    if let Some(query) = QueryState::<Entity, With<CollisionLayer>>::try_new(world) {
+        for entity in query.iter_manual(world) {
+            if layer_blocks(entity) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl Default for EngineWorld {
     fn default() -> Self {
         Self::new()
@@ -760,61 +820,62 @@ impl EngineWorld {
             return true;
         }
         let index = y as usize * map.width as usize + x as usize;
-        let expected = map.cell_count();
-        let store = world.get_resource::<TileSetStore>();
-        let layer_blocks = |entity: Entity| -> bool {
-            if entity == tilemap || nearest_tilemap_ancestor(world, entity) != Some(tilemap) {
-                return false;
-            }
-            if let Some(layer) = world.get::<TileLayer>(entity) {
-                if !layer.collision || !layer.is_bound() {
-                    return false;
-                }
-                let Some(cells) = world.get::<TileCells>(entity) else {
-                    return false;
-                };
-                if cells.0.len() != expected {
-                    return false;
-                }
-                let Some(&key) = cells.0.get(index) else {
-                    return false;
-                };
-                if key == 0 {
-                    return false;
-                }
-                let Some(entry) = store.and_then(|store| store.lookup_text(&layer.tileset)) else {
-                    return false;
-                };
-                if entry.is_solid(key) {
-                    return true;
-                }
-            }
-            if world.get::<CollisionLayer>(entity).is_some() {
-                if let Some(cells) = world.get::<CollisionCells>(entity) {
-                    if cells.0.len() == expected && cells.0.get(index) == Some(&1) {
-                        return true;
-                    }
-                }
-            }
-            false
+        tilemap_cell_blocks(world, tilemap, map.cell_count(), index)
+    }
+
+    /// Whether the map cell containing world point `(world_x, world_y)` under
+    /// `tilemap` is blocked.
+    ///
+    /// The Tilemap's own [`GlobalTransform`] maps cell-local pixels to world;
+    /// the offset of any layer entity is not applied, matching the renderer.
+    /// The point is mapped back through the inverse transform and floor-divided
+    /// by `tile_size` to a cell, then answered like [`Self::blocked`]. A
+    /// non-finite point, a missing transform, or a transform whose linear part
+    /// is non-finite or has a determinant magnitude below `1e-9` answers
+    /// `false`, as does a non-Tilemap entity.
+    pub fn blocked_at(&self, tilemap: Entity, world_x: f32, world_y: f32) -> bool {
+        if !world_x.is_finite() || !world_y.is_finite() {
+            return false;
+        }
+        let world = self.world();
+        let Ok(tilemap_ref) = world.get_entity(tilemap) else {
+            return false;
         };
-        // Hordes call this per monster per tick: visit only the layer entities
-        // rather than every entity in the world.
-        if let Some(query) = QueryState::<Entity, With<TileLayer>>::try_new(world) {
-            for entity in query.iter_manual(world) {
-                if layer_blocks(entity) {
-                    return true;
-                }
-            }
+        let Some(map) = tilemap_ref.get::<Tilemap>().copied() else {
+            return false;
+        };
+        let Some(global) = tilemap_ref.get::<GlobalTransform>().copied() else {
+            return false;
+        };
+        let linear = global.linear();
+        let translation = global.translation();
+        let finite = linear.x_axis.x.is_finite()
+            && linear.x_axis.y.is_finite()
+            && linear.y_axis.x.is_finite()
+            && linear.y_axis.y.is_finite()
+            && translation.x.is_finite()
+            && translation.y.is_finite();
+        if !finite {
+            return false;
         }
-        if let Some(query) = QueryState::<Entity, With<CollisionLayer>>::try_new(world) {
-            for entity in query.iter_manual(world) {
-                if layer_blocks(entity) {
-                    return true;
-                }
-            }
+        let determinant = linear.determinant();
+        if !determinant.is_finite() || determinant.abs() < 1e-9 {
+            return false;
         }
-        false
+        let Some(inverse) = crate::transform::try_invert(global.affine()) else {
+            return false;
+        };
+        if map.tile_size == 0 {
+            return false;
+        }
+        let size = map.tile_size as f32;
+        let local = inverse.transform_point2(Vec2::new(world_x, world_y));
+        let cell_x = (local.x / size).floor();
+        let cell_y = (local.y / size).floor();
+        if !cell_x.is_finite() || !cell_y.is_finite() {
+            return false;
+        }
+        self.blocked(tilemap, cell_x as i64, cell_y as i64)
     }
 
     /// Write one writable component leaf; globals are recomputed on success.

@@ -824,7 +824,7 @@ impl Renderer {
                             &mut self.pack,
                             quad.x,
                             quad.y,
-                            Mat2::IDENTITY,
+                            row.linear,
                             Vec2::splat(quad.size),
                             WHITE_TINT,
                             quad.uv,
@@ -2044,6 +2044,7 @@ mod tests {
                 chunk_index: 0,
                 first_quad: 0,
                 quad_count: 1,
+                linear: Mat2::IDENTITY,
                 bounds: [0.0, 0.0, 16.0, 16.0],
             },
             TileChunk {
@@ -2051,6 +2052,7 @@ mod tests {
                 chunk_index: 1,
                 first_quad: 1,
                 quad_count: 1,
+                linear: Mat2::IDENTITY,
                 bounds: [200.0, 0.0, 216.0, 16.0],
             },
         ];

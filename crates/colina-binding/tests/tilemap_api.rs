@@ -88,6 +88,36 @@ fn tilemap_scene() -> String {
     ])
 }
 
+fn rotated_tilemap_scene() -> String {
+    scene_json(vec![
+        json!({
+            "id": 10,
+            "parent": null,
+            "order": 0,
+            "name": "Map",
+            "components": {
+                "Transform": {
+                    "translation": [0, 0],
+                    "rotation": std::f64::consts::FRAC_PI_2,
+                    "scale": [1, 1],
+                },
+                "Tilemap": { "width": 4, "height": 4, "tile_size": 16 },
+            },
+        }),
+        json!({
+            "id": 11,
+            "parent": 10,
+            "order": 0,
+            "name": "Blockers",
+            "cells": "9x0;1;6x0",
+            "components": {
+                "Transform": { "translation": [0, 0] },
+                "CollisionLayer": null,
+            },
+        }),
+    ])
+}
+
 fn tile_set_store() -> TileSetStore {
     let mut solid = TileSetEntry {
         tile_size: [16, 16],
@@ -158,6 +188,44 @@ fn tile_queried_through_the_shim_reads_the_map_and_store() {
 }
 
 #[test]
+fn blocked_at_queries_a_rotated_map_from_script() {
+    let file = SceneFile::from_json_str(&rotated_tilemap_scene()).expect("scene parses");
+    let (world, report) =
+        EngineWorld::from_scene_document(file, DEFAULT_SEED, u32::MAX, &PrefabLibrary::new())
+            .expect("the scene loads");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let script = r#"
+globalThis.mapId = engine.find("Map");
+function update(dt) {}
+"#;
+    let mut sim = AppSim::resume(world, script);
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+    for (expr, expected) in [
+        (
+            "engine.tile.blockedAt(globalThis.mapId, -40, 24) ? 1 : 0",
+            1.0,
+        ),
+        (
+            "engine.tile.blockedAt(globalThis.mapId, -39.5, 24.5) ? 1 : 0",
+            1.0,
+        ),
+        (
+            "engine.tile.blockedAt(globalThis.mapId, -8, 8) ? 1 : 0",
+            0.0,
+        ),
+        ("engine.tile.blocked(globalThis.mapId, 1, 2) ? 1 : 0", 1.0),
+        ("engine.tile.blocked(globalThis.mapId, 0, 0) ? 1 : 0", 0.0),
+    ] {
+        assert_eq!(
+            sim.eval_script_f64(expr).expect("the query evaluates"),
+            expected,
+            "{expr}"
+        );
+    }
+    assert_eq!(sim.script_error_count(), 0, "{:?}", sim.last_script_error());
+}
+
+#[test]
 fn tile_arguments_throw_english_errors_and_bad_values_are_refused() {
     let mut sim = AppSim::resume(world_with_map(), QUERY_SCRIPT);
     for (expr, message) in [
@@ -180,6 +248,22 @@ fn tile_arguments_throw_english_errors_and_bad_values_are_refused() {
         (
             "engine.tile.blocked(globalThis.mapId, 0, 'y')",
             "engine.tile.blocked: y must be an integer",
+        ),
+        (
+            "engine.tile.blockedAt('x', 0, 0)",
+            "engine.tile.blockedAt: id must be a number",
+        ),
+        (
+            "engine.tile.blockedAt(globalThis.mapId, 'x', 0)",
+            "engine.tile.blockedAt: worldX must be a number",
+        ),
+        (
+            "engine.tile.blockedAt(globalThis.mapId, 0, 'y')",
+            "engine.tile.blockedAt: worldY must be a number",
+        ),
+        (
+            "engine.tile.blockedAt(1.5, 0, 0)",
+            "engine.tile.blockedAt: id must be an integer",
         ),
     ] {
         let probe = format!(

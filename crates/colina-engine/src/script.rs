@@ -473,6 +473,12 @@ pub trait ScriptApi {
     /// a cell outside the map answers `true`; a degraded or unbound layer
     /// contributes nothing.
     fn api_tile_blocked(&self, id: i64, x: i64, y: i64) -> bool;
+    /// `engine.tile.blockedAt(id, worldX, worldY) -> bool`: whether the map
+    /// cell containing world point `(worldX, worldY)` is blocked through the
+    /// Tilemap's `GlobalTransform`. A non-finite point, a missing or
+    /// non-invertible transform, and an unknown or non-Tilemap entity answer
+    /// `false`.
+    fn api_tile_blocked_at(&self, id: i64, world_x: f32, world_y: f32) -> bool;
     /// `engine.tile.size(id) -> [w, h] | null`: the Tilemap's grid width and
     /// height in tiles; `None` for an unknown entity or a non-Tilemap.
     fn api_tile_size(&self, id: i64) -> Option<(u32, u32)>;
@@ -1019,6 +1025,13 @@ impl ScriptApi for EngineWorld {
             return false;
         };
         self.blocked(entity, x, y)
+    }
+
+    fn api_tile_blocked_at(&self, id: i64, world_x: f32, world_y: f32) -> bool {
+        let Some(entity) = script_entity(id) else {
+            return false;
+        };
+        self.blocked_at(entity, world_x, world_y)
     }
 
     fn api_tile_size(&self, id: i64) -> Option<(u32, u32)> {

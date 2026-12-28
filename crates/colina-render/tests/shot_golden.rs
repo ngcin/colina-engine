@@ -767,6 +767,7 @@ fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
             chunk_index: 0,
             first_quad: 0,
             quad_count: 1,
+            linear: Mat2::IDENTITY,
             bounds: [0.0, 0.0, 48.0, 48.0],
         },
         TileChunk {
@@ -774,6 +775,7 @@ fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
             chunk_index: 0,
             first_quad: 1,
             quad_count: 1,
+            linear: Mat2::IDENTITY,
             bounds: [16.0, 16.0, 48.0, 48.0],
         },
         TileChunk {
@@ -781,6 +783,7 @@ fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
             chunk_index: 1,
             first_quad: 2,
             quad_count: 1,
+            linear: Mat2::IDENTITY,
             bounds: [80.0, 0.0, 96.0, 16.0],
         },
     ];
@@ -859,6 +862,79 @@ fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
             .iter()
             .any(|pixel| close(*pixel, blue)),
         "the off-view chunk paints nothing"
+    );
+}
+
+/// The chunk row's linear part reaches the pixels: a mirrored row draws the
+/// left half of its atlas region on the world's right side and the right half
+/// on the left, the opposite of an identity row.
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_mirrored_tile_row_paints_the_transformed_side() {
+    use colina_engine::Entity;
+
+    let (device, queue) = native_device();
+    let target_device = device.clone();
+    let mut renderer = Renderer::new(device, queue.clone(), wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    renderer.set_view(0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 64.0, 64.0);
+    let red = [255u8, 0, 0, 255];
+    let green = [0u8, 255, 0, 255];
+    renderer
+        .upload_texture(
+            1,
+            2,
+            1,
+            &[
+                red[0], red[1], red[2], red[3], green[0], green[1], green[2], green[3],
+            ],
+            colina_render::TextureFilter::Nearest,
+        )
+        .expect("upload the side texture");
+
+    let layer = Entity::try_from_bits(1).expect("a layer entity");
+    let rows = [TileChunk {
+        layer,
+        chunk_index: 0,
+        first_quad: 0,
+        quad_count: 1,
+        linear: Mat2::from_cols(Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0)),
+        bounds: [16.0, 16.0, 48.0, 48.0],
+    }];
+    let quads = [TileQuad {
+        x: 32.0,
+        y: 32.0,
+        size: 32.0,
+        texture: 1,
+        uv: [0.0, 0.0, 1.0, 1.0],
+    }];
+    let draw_index = [TILE_ROW_FLAG];
+    let tiles = TileCols {
+        rows: &rows,
+        quads: &quads,
+        draw_index: &draw_index,
+    };
+    let shot = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        empty_cols(),
+        Some(tiles),
+        None,
+        None,
+        None,
+    );
+    assert!(
+        close(pixel_at(&shot, 40, 32), red),
+        "the mirrored left half lands on the right side: {:?}",
+        pixel_at(&shot, 40, 32)
+    );
+    assert!(
+        close(pixel_at(&shot, 24, 32), green),
+        "the mirrored right half lands on the left side: {:?}",
+        pixel_at(&shot, 24, 32)
     );
 }
 
