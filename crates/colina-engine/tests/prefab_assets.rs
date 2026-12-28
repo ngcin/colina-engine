@@ -48,6 +48,9 @@ fn prefab_ref(guid: AssetGuid) -> PrefabRef {
     PrefabRef {
         guid,
         overrides: Vec::new(),
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::new(),
     }
 }

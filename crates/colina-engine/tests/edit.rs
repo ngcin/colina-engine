@@ -1527,6 +1527,9 @@ fn branchy_prefab_expansion_stops_at_the_resolved_node_limit() {
             prefab.node_mut(child).expect("the child row exists").prefab = Some(PrefabRef {
                 guid: guids[level + 1],
                 overrides: Vec::new(),
+                added_components: Vec::new(),
+                removed_components: Vec::new(),
+                added_nodes: Vec::new(),
                 extra: Map::new(),
             });
         }
@@ -1545,6 +1548,9 @@ fn branchy_prefab_expansion_stops_at_the_resolved_node_limit() {
     scene.node_mut(root).expect("the root row exists").prefab = Some(PrefabRef {
         guid: guids[0],
         overrides: Vec::new(),
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::new(),
     });
 
@@ -2343,36 +2349,51 @@ fn paste_nodes_refuses_every_bad_document_and_target_and_keeps_the_world() {
         "locked parent keeps the world"
     );
 
-    // A prefab-internal parent refuses too.
+    // A prefab-internal parent is allowed now: the pasted row is a scene
+    // child added under the internal node.
     let (library, prefab_guid) = prefab_library();
+    let library = std::sync::Arc::new(library);
     let mut prefab_scene = r#"{"format":"colina","version":1,"kind":"scene","next_local_id":2,"nodes":[{"id":1,"parent":null,"order":0,"name":"Inst","components":{},"prefab":{"guid":"__GUID__"}}]}"#.to_owned();
     prefab_scene = prefab_scene.replace("__GUID__", &prefab_guid.to_string());
     let mut prefab_world = EngineWorld::new();
     prefab_world
         .spawn_scene_file(&prefab_scene, AssetGuid::nil(), &library)
         .expect("the instance scene loads");
+    prefab_world.world_mut().insert_resource(PrefabStore {
+        library: std::sync::Arc::clone(&library),
+        paths: BTreeMap::new(),
+    });
     let root_entity = resolve_handle(prefab_world.world(), EntityHandle::Local(1))
         .expect("the instance root is live");
-    let internal = prefab_world
+    let internal = *prefab_world
         .world()
         .get::<Children>(root_entity)
         .and_then(|children| children.iter().next())
         .expect("the prefab child is live");
-    let internal_handle = handle_of(prefab_world.world(), *internal);
+    let internal_handle = handle_of(prefab_world.world(), internal);
     let prefab_before = state_hash(prefab_world.world()).expect("the prefab world hashes");
-    let internal_refusal = prefab_world
+    let report = prefab_world
         .paste_nodes(&registry, one_root, Some(internal_handle), 0, 50)
-        .expect_err("a prefab-internal parent refuses");
-    assert!(
-        internal_refusal
-            .to_string()
-            .contains("prefab node structure is read-only"),
-        "{internal_refusal}"
-    );
+        .expect("a prefab-internal parent accepts a scene child");
+    assert_eq!(report.nodes, 1);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let pasted = resolve_handle_in(
+        prefab_world.world(),
+        AssetGuid::nil(),
+        EntityHandle::Local(50),
+    )
+    .expect("the pasted row is live");
     assert_eq!(
+        prefab_world
+            .world()
+            .get::<ChildOf>(pasted)
+            .map(ChildOf::parent),
+        Some(internal)
+    );
+    assert_ne!(
         state_hash(prefab_world.world()).expect("the prefab world hashes"),
         prefab_before,
-        "a prefab-internal refusal keeps the world"
+        "the pasted child changes the live world"
     );
 }
 
@@ -2812,17 +2833,23 @@ fn extra_base_components_on_a_pasted_instance_survive_save_reload_and_duplicate(
     let exported = SceneFile::from_json_str(&text).expect("the exported text parses");
     for id in [10, 11] {
         let row = exported.node(id).expect("the exported row is present");
-        assert_eq!(
-            row.components.get("Team"),
-            Some(&json!(4)),
-            "the exported row keeps Team in its base components"
+        let prefab = row.prefab.as_ref().expect("the row stays an instance");
+        assert!(
+            row.components.is_empty(),
+            "components added over the prefab baseline stay out of the base row"
         );
-        assert_eq!(
-            row.components.get("UserFields"),
-            Some(&json!({ "hero": { "score": 7.0 } })),
-            "the exported row keeps UserFields in its base components"
+        assert!(
+            prefab.added_components.iter().any(|entry| entry.node == 1
+                && entry.component == "Team"
+                && entry.value == json!(4)),
+            "Team is exported as an added component override"
         );
-        assert!(row.prefab.is_some(), "the row stays an instance");
+        assert!(
+            prefab.added_components.iter().any(|entry| entry.node == 1
+                && entry.component == "UserFields"
+                && entry.value == json!({ "hero": { "score": 7.0 } })),
+            "UserFields is exported as an added component override"
+        );
     }
     let mut reloaded = EngineWorld::new();
     reloaded

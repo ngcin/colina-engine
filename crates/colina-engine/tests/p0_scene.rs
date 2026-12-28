@@ -39,6 +39,9 @@ fn prefab_ref(asset: &str, overrides: Vec<PropertyOverride>) -> PrefabRef {
     PrefabRef {
         guid: guid(asset),
         overrides,
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::new(),
     }
 }

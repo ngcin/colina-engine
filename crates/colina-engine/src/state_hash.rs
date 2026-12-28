@@ -38,7 +38,7 @@ use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
 use crate::ordering::RenderOrder;
 use crate::rng::{SimRng, SimTick};
-use crate::scene_runtime::SceneNodeMeta;
+use crate::scene_runtime::{PrefabRemovedComponents, SceneNodeMeta};
 use crate::script_state::ScriptState;
 use crate::sim::SimTime;
 use crate::transform::{GlobalTransform, LocalTransform};
@@ -669,12 +669,16 @@ fn hash_field<T: Component>(
 /// simulation never reads; `SpriteAnchor` and `SpriteRect` are presentation
 /// placement and shape the renderer and the pick read, never a simulation
 /// input.
-const EXEMPT: [(&str, TypeId); 5] = [
+const EXEMPT: [(&str, TypeId); 6] = [
     ("Children", TypeId::of::<Children>()),
     ("SceneNodeMeta", TypeId::of::<SceneNodeMeta>()),
     ("SpriteTexture", TypeId::of::<SpriteTexture>()),
     ("SpriteAnchor", TypeId::of::<SpriteAnchor>()),
     ("SpriteRect", TypeId::of::<SpriteRect>()),
+    (
+        "PrefabRemovedComponents",
+        TypeId::of::<PrefabRemovedComponents>(),
+    ),
 ];
 
 /// The per-entity component table. A component added here changes every digest

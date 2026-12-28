@@ -393,6 +393,13 @@
           ],
           "description": "Prefab role and declaring GUID; `null` for scene-owned nodes."
         },
+        "removed_components": {
+          "description": "Authoring-only removed prefab component ids (the restore records);\nempty for a node without structural removals.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "visible": {
           "description": "The node's own eye state; a generated entity is visible.",
           "type": "boolean"
@@ -404,7 +411,8 @@
         "order",
         "visible",
         "locked",
-        "children"
+        "children",
+        "removed_components"
       ],
       "type": "object"
     },

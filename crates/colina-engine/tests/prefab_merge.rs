@@ -15,11 +15,11 @@ use colina_engine::inspect;
 use colina_engine::pick::handle_of;
 use colina_engine::scene::{
     prefab_library, PrefabLibrary, PrefabLibraryEntry, PrefabRef, PrefabStore, PropertyOverride,
-    SceneFile, SceneKind, SceneNode,
+    RemovedComponent, SceneFile, SceneKind, SceneNode,
 };
 use colina_engine::{
     entity_hashes, AssetGuid, EngineWorld, EntityHandle, GlobalTransform, LocalTransform,
-    OrderSerialAllocator, SceneNodeMeta, UserFields, UserValue,
+    OrderSerial, OrderSerialAllocator, SceneNodeMeta, UserFields, UserValue,
 };
 
 const PREFAB_GUID: &str = "018f0000-0000-7000-8000-0000000000aa";
@@ -38,6 +38,9 @@ fn prefab_ref(guid: AssetGuid, overrides: Vec<PropertyOverride>) -> PrefabRef {
     PrefabRef {
         guid,
         overrides,
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::new(),
     }
 }
@@ -526,7 +529,7 @@ fn merge_adds_and_removes_nodes_and_keeps_scene_children() {
 }
 
 #[test]
-fn merge_keeps_a_removed_node_with_scene_children_and_warns() {
+fn merge_promotes_scene_children_of_a_removed_node_to_the_instance_root() {
     let old_prefab = base_prefab(0.0, 1.0, 10.0, 1.0);
     let mut new_prefab = base_prefab(0.0, 1.0, 10.0, 1.0);
     // Remove child id 2 by keeping only the root.
@@ -567,20 +570,20 @@ fn merge_keeps_a_removed_node_with_scene_children_and_warns() {
     let report = world.merge_prefab_instances(&registry(), guid(PREFAB_GUID), &old_lib, &new_lib);
     assert_eq!(report.instances, 1);
     assert!(
-        report
-            .warnings
-            .iter()
-            .any(|line| line.contains("scene-declared children")),
-        "{:?}",
-        report.warnings
-    );
-    assert!(
-        world.world().get_entity(barrel).is_ok(),
-        "node kept with its child"
+        world.world().get_entity(barrel).is_err(),
+        "the removed prefab node is despawned"
     );
     assert!(
         world.world().get_entity(scene_child).is_ok(),
-        "scene child kept"
+        "the scene child survives"
+    );
+    assert_eq!(
+        world
+            .world()
+            .get::<ChildOf>(scene_child)
+            .map(ChildOf::parent),
+        Some(root),
+        "the scene child moves up to the instance root"
     );
 }
 
@@ -783,6 +786,9 @@ fn plain_instance_row(
         prefab: Some(PrefabRef {
             guid,
             overrides,
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
             extra: Map::new(),
         }),
         extra: Map::new(),
@@ -1063,6 +1069,9 @@ fn merge_keeps_a_nested_instance_moved_out_of_a_removed_parent() {
         prefab: Some(PrefabRef {
             guid: guid(INNER_GUID),
             overrides: Vec::new(),
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
             extra: Map::new(),
         }),
         extra: Map::new(),
@@ -1281,6 +1290,9 @@ fn merge_renames_a_nested_instance_row_without_rewriting_its_transform() {
         prefab.node_mut(nested).expect("nested row").prefab = Some(PrefabRef {
             guid: guid(INNER_GUID),
             overrides: Vec::new(),
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
             extra: Map::new(),
         });
         prefab
@@ -1295,6 +1307,9 @@ fn merge_renames_a_nested_instance_row_without_rewriting_its_transform() {
         prefab.node_mut(nested).expect("nested row").prefab = Some(PrefabRef {
             guid: guid(INNER_GUID),
             overrides: Vec::new(),
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
             extra: Map::new(),
         });
         prefab
@@ -2405,4 +2420,478 @@ fn merge_never_unwinds_on_hostile_inputs() {
         let outcome = catch_unwind(AssertUnwindSafe(|| attack(&mut world)));
         assert!(outcome.is_ok(), "hostile case {name} panicked");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Structural overrides across live merge
+// ---------------------------------------------------------------------------
+
+const STRUCTURAL_CLIP: &str = "018f0000-0000-7000-8000-0000000000c1";
+
+fn structural_p_prefab() -> SceneFile {
+    let mut prefab = SceneFile::new(SceneKind::Prefab);
+    let root = prefab.add_root("PRoot");
+    prefab
+        .set_component(root, "Transform", json!({ "translation": [1.0, 2.0] }))
+        .expect("root transform");
+    prefab
+        .set_component(
+            root,
+            "Animator",
+            json!({ "clip": STRUCTURAL_CLIP, "speed": 1, "playing": true }),
+        )
+        .expect("root animator");
+    let child = prefab.add_child(root, "PChild");
+    prefab
+        .set_component(child, "Transform", json!({ "translation": [10.0, 0.0] }))
+        .expect("child transform");
+    prefab
+        .set_component(child, "Health", json!({ "current": 5.0, "max": 5.0 }))
+        .expect("child health");
+    prefab
+}
+
+fn structural_node(
+    id: u32,
+    parent: Option<u32>,
+    name: &str,
+    components: Map<String, Value>,
+) -> SceneNode {
+    SceneNode {
+        id,
+        parent,
+        order: 0,
+        name: name.to_owned(),
+        visible: true,
+        locked: false,
+        components,
+        cells: None,
+        prefab: None,
+        extra: Map::new(),
+    }
+}
+
+fn structural_instance_row(
+    added_nodes: Vec<SceneNode>,
+    removed: Vec<RemovedComponent>,
+) -> SceneNode {
+    let mut prefab = prefab_ref(guid(PREFAB_GUID), Vec::new());
+    prefab.added_nodes = added_nodes;
+    prefab.removed_components = removed;
+    SceneNode {
+        id: 1,
+        parent: None,
+        order: 0,
+        name: "Inst".to_owned(),
+        visible: true,
+        locked: false,
+        components: Map::new(),
+        cells: None,
+        prefab: Some(prefab),
+        extra: Map::new(),
+    }
+}
+
+#[test]
+fn merge_reclassifies_an_added_component_the_prefab_now_declares() {
+    let registry = registry();
+    let old_lib = library_with(&[(guid(PREFAB_GUID), structural_p_prefab())]);
+    let scene = scene_with_rows(&[plain_instance_row(
+        1,
+        0,
+        "Inst",
+        guid(PREFAB_GUID),
+        Vec::new(),
+    )]);
+    let mut world = spawn_scene(&scene, &old_lib);
+    world
+        .add_component(&registry, EntityHandle::Local(1), "SpriteColor")
+        .expect("SpriteColor added");
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(1),
+            "SpriteColor",
+            "r",
+            FieldValue::U8(7),
+        )
+        .expect("r set");
+
+    let mut new_prefab = structural_p_prefab();
+    new_prefab
+        .set_component(
+            1,
+            "SpriteColor",
+            json!({ "r": 1, "g": 2, "b": 3, "a": 255 }),
+        )
+        .expect("prefab declares SpriteColor");
+    let new_lib = library_with(&[(guid(PREFAB_GUID), new_prefab)]);
+    let report = world.merge_prefab_instances(&registry, guid(PREFAB_GUID), &old_lib, &new_lib);
+    assert_eq!(report.instances, 1, "{:?}", report.warnings);
+    let root = entity_of(&world, EntityHandle::Local(1));
+    assert_eq!(
+        world
+            .world()
+            .get::<colina_engine::components::SpriteColor>(root)
+            .map(|color| color.r),
+        Some(7),
+        "the added component keeps its live value across the merge"
+    );
+
+    world.world_mut().insert_resource(store_of(&new_lib));
+    let (exported, export_warnings) = world
+        .export_scene_file_with_warnings(&registry)
+        .expect("exports");
+    assert!(
+        export_warnings.is_empty(),
+        "export warnings: {export_warnings:?}"
+    );
+    let prefab = exported.node(1).unwrap().prefab.clone().unwrap();
+    assert!(
+        prefab
+            .added_components
+            .iter()
+            .all(|entry| entry.component != "SpriteColor"),
+        "the prefab-declared component is no longer an added override: {:?}",
+        prefab.added_components
+    );
+    assert!(
+        prefab
+            .overrides
+            .iter()
+            .any(|entry| entry.component == "SpriteColor" && entry.field == "r"),
+        "the live value becomes a property override: {:?}",
+        prefab.overrides
+    );
+    let mut text = exported.to_json_string_pretty().expect("serializes");
+    text.push('\n');
+    let mut reloaded = EngineWorld::new();
+    let reload_warnings = reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &new_lib)
+        .expect("reloads")
+        .warnings;
+    assert!(reload_warnings.is_empty(), "{reload_warnings:?}");
+    let root_after = entity_of(&reloaded, EntityHandle::Local(1));
+    assert_eq!(
+        reloaded
+            .world()
+            .get::<colina_engine::components::SpriteColor>(root_after)
+            .map(|color| color.r),
+        Some(7),
+        "the value survives reload as an override"
+    );
+    reloaded.world_mut().insert_resource(store_of(&new_lib));
+    let again = reloaded.export_scene_text(&registry).expect("re-exports");
+    assert_eq!(text, again, "reclassified export round-trips");
+}
+
+#[test]
+fn merge_keeps_a_fresh_prefab_component_removed_by_the_scene() {
+    let registry = registry();
+    let old_lib = library_with(&[(guid(PREFAB_GUID), structural_p_prefab())]);
+    let scene = scene_with_rows(&[structural_instance_row(
+        Vec::new(),
+        vec![RemovedComponent {
+            node: 2,
+            component: "SpriteColor".to_owned(),
+            extra: Map::new(),
+        }],
+    )]);
+    let mut world = spawn_scene(&scene, &old_lib);
+    let child = internal_entity(&world, entity_of(&world, EntityHandle::Local(1)), 2);
+    assert!(
+        world
+            .world()
+            .get::<colina_engine::components::SpriteColor>(child)
+            .is_none(),
+        "the removal applies at load even though the old prefab does not declare the component"
+    );
+
+    let mut new_prefab = structural_p_prefab();
+    new_prefab
+        .set_component(
+            2,
+            "SpriteColor",
+            json!({ "r": 9, "g": 9, "b": 9, "a": 255 }),
+        )
+        .expect("prefab adds SpriteColor fresh");
+    let new_lib = library_with(&[(guid(PREFAB_GUID), new_prefab)]);
+    let report = world.merge_prefab_instances(&registry, guid(PREFAB_GUID), &old_lib, &new_lib);
+    assert_eq!(report.instances, 1, "{:?}", report.warnings);
+    assert!(
+        world
+            .world()
+            .get::<colina_engine::components::SpriteColor>(child)
+            .is_none(),
+        "the removed component is not re-inserted by the merge"
+    );
+    assert!(
+        world
+            .world()
+            .get::<colina_engine::PrefabRemovedComponents>(child)
+            .is_some_and(|marker| marker.0.contains("SpriteColor")),
+        "the restore record stays"
+    );
+
+    world.world_mut().insert_resource(store_of(&new_lib));
+    let text = world.export_scene_text(&registry).expect("exports");
+    let mut reloaded = EngineWorld::new();
+    let reload_warnings = reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &new_lib)
+        .expect("reloads")
+        .warnings;
+    assert!(reload_warnings.is_empty(), "{reload_warnings:?}");
+    let root_after = entity_of(&reloaded, EntityHandle::Local(1));
+    let child_after = internal_entity(&reloaded, root_after, 2);
+    assert!(
+        reloaded
+            .world()
+            .get::<colina_engine::components::SpriteColor>(child_after)
+            .is_none(),
+        "the removal survives save/reload"
+    );
+    reloaded.world_mut().insert_resource(store_of(&new_lib));
+    let again = reloaded.export_scene_text(&registry).expect("re-exports");
+    assert_eq!(text, again, "export round-trips");
+}
+
+#[test]
+fn merge_moves_an_added_node_with_its_moved_internal_parent() {
+    let registry = registry();
+    let old_lib = library_with(&[(guid(PREFAB_GUID), structural_p_prefab())]);
+    let scene = scene_with_rows(&[structural_instance_row(
+        vec![structural_node(3, Some(2), "Visitor", Map::new())],
+        Vec::new(),
+    )]);
+    let mut world = spawn_scene(&scene, &old_lib);
+
+    let mut new_prefab = structural_p_prefab();
+    let pivot = new_prefab.add_child(1, "Pivot");
+    assert_eq!(pivot, 3, "the pivot takes id 3");
+    {
+        let node = new_prefab.node_mut(2).expect("node 2");
+        node.name = "PChildRenamed".to_owned();
+        node.parent = Some(pivot);
+        node.order = 0;
+    }
+    let new_lib = library_with(&[(guid(PREFAB_GUID), new_prefab)]);
+    let report = world.merge_prefab_instances(&registry, guid(PREFAB_GUID), &old_lib, &new_lib);
+    assert_eq!(report.instances, 1, "{:?}", report.warnings);
+
+    let root = entity_of(&world, EntityHandle::Local(1));
+    let visitor = entity_of(&world, EntityHandle::Local(3));
+    let p_child = internal_entity(&world, root, 2);
+    assert_eq!(
+        world.world().get::<ChildOf>(visitor).map(ChildOf::parent),
+        Some(p_child),
+        "the added node still hangs under its (moved) internal parent"
+    );
+
+    world.world_mut().insert_resource(store_of(&new_lib));
+    let (exported, export_warnings) = world
+        .export_scene_file_with_warnings(&registry)
+        .expect("exports");
+    assert!(
+        export_warnings
+            .iter()
+            .any(|line| line.contains("collides with a prefab node id")),
+        "{export_warnings:?}"
+    );
+    let prefab = exported.node(1).unwrap().prefab.clone().unwrap();
+    assert_eq!(prefab.added_nodes.len(), 1, "{:?}", prefab.added_nodes);
+    let exported_id = prefab.added_nodes[0].id;
+    assert_ne!(exported_id, 3, "the colliding id is renumbered");
+    assert_eq!(
+        prefab.added_nodes[0].parent,
+        Some(2),
+        "the parent key stays the moved prefab node id"
+    );
+    let mut text = exported.to_json_string_pretty().expect("serializes");
+    text.push('\n');
+    let mut reloaded = EngineWorld::new();
+    let reload_warnings = reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &new_lib)
+        .expect("reloads")
+        .warnings;
+    assert!(reload_warnings.is_empty(), "{reload_warnings:?}");
+    let visitor_after = entity_of(&reloaded, EntityHandle::Local(exported_id));
+    let root_after = entity_of(&reloaded, EntityHandle::Local(1));
+    assert_eq!(
+        reloaded
+            .world()
+            .get::<ChildOf>(visitor_after)
+            .map(ChildOf::parent),
+        Some(internal_entity(&reloaded, root_after, 2)),
+        "the added node reloads under the moved internal node"
+    );
+    reloaded.world_mut().insert_resource(store_of(&new_lib));
+    let again = reloaded.export_scene_text(&registry).expect("re-exports");
+    assert_eq!(text, again, "moved-parent export round-trips");
+}
+
+#[test]
+fn merge_lifts_an_added_node_preserving_identity_and_round_trips() {
+    let registry = registry();
+    let old_lib = library_with(&[(guid(PREFAB_GUID), structural_p_prefab())]);
+    let mut components = Map::new();
+    components.insert("Transform".to_owned(), json!({ "translation": [7.0, 8.0] }));
+    components.insert(
+        "SpriteColor".to_owned(),
+        json!({ "r": 5, "g": 6, "b": 7, "a": 255 }),
+    );
+    let scene = scene_with_rows(&[structural_instance_row(
+        vec![structural_node(3, Some(2), "Visitor", components)],
+        Vec::new(),
+    )]);
+    let mut world = spawn_scene(&scene, &old_lib);
+
+    let visitor = entity_of(&world, EntityHandle::Local(3));
+    let handle_before = handle_of(world.world(), visitor);
+    let serial_before = world
+        .world()
+        .get::<OrderSerial>(visitor)
+        .map(|serial| serial.0)
+        .expect("visitor has an order serial");
+    assert_eq!(
+        world.world().get::<ChildOf>(visitor).map(ChildOf::parent),
+        Some(internal_entity(
+            &world,
+            entity_of(&world, EntityHandle::Local(1)),
+            2
+        )),
+    );
+
+    let mut new_prefab = SceneFile::new(SceneKind::Prefab);
+    let root = new_prefab.add_root("PRoot");
+    new_prefab
+        .set_component(root, "Transform", json!({ "translation": [1.0, 2.0] }))
+        .expect("root transform");
+    new_prefab
+        .set_component(
+            root,
+            "Animator",
+            json!({ "clip": STRUCTURAL_CLIP, "speed": 1, "playing": true }),
+        )
+        .expect("root animator");
+    let new_lib = library_with(&[(guid(PREFAB_GUID), new_prefab)]);
+    let report = world.merge_prefab_instances(&registry, guid(PREFAB_GUID), &old_lib, &new_lib);
+    assert_eq!(report.instances, 1, "{:?}", report.warnings);
+    let root_entity = entity_of(&world, EntityHandle::Local(1));
+    assert!(
+        world.world().get_entity(visitor).is_ok(),
+        "the lifted visitor survives the merge"
+    );
+    assert_eq!(
+        world.world().get::<ChildOf>(visitor).map(ChildOf::parent),
+        Some(root_entity),
+        "the visitor is lifted to the instance root"
+    );
+    assert_eq!(
+        handle_of(world.world(), visitor),
+        handle_before,
+        "the selection handle survives the lift"
+    );
+    assert_eq!(
+        world
+            .world()
+            .get::<OrderSerial>(visitor)
+            .map(|serial| serial.0),
+        Some(serial_before),
+        "the sibling serial survives the lift"
+    );
+    let color = world
+        .world()
+        .get::<colina_engine::components::SpriteColor>(visitor)
+        .expect("visitor keeps its components");
+    assert_eq!(color.r, 5, "the visitor keeps its component values");
+
+    let rows = inspect::node_rows(world.world());
+    let root_handle = handle_of(world.world(), root_entity).to_text();
+    let root_row = rows
+        .iter()
+        .find(|row| row.handle == root_handle)
+        .expect("root row");
+    let visitor_row = rows
+        .iter()
+        .find(|row| row.handle == handle_before.to_text())
+        .expect("visitor row");
+    assert_eq!(
+        visitor_row.parent.as_deref(),
+        Some(root_row.handle.as_str()),
+        "the lifted visitor sits under the instance root in the node table"
+    );
+
+    world.world_mut().insert_resource(store_of(&new_lib));
+    let text = world.export_scene_text(&registry).expect("exports");
+    let mut reloaded = EngineWorld::new();
+    let reload_warnings = reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &new_lib)
+        .expect("reloads")
+        .warnings;
+    assert!(reload_warnings.is_empty(), "{reload_warnings:?}");
+    let visitor_after = entity_of(&reloaded, EntityHandle::Local(3));
+    let root_after = entity_of(&reloaded, EntityHandle::Local(1));
+    assert_eq!(
+        reloaded
+            .world()
+            .get::<ChildOf>(visitor_after)
+            .map(ChildOf::parent),
+        Some(root_after),
+        "the visitor reloads under the instance root"
+    );
+    let again = reloaded.export_scene_text(&registry).expect("re-exports");
+    assert_eq!(text, again, "lifted-child export round-trips");
+}
+
+#[test]
+fn merge_lift_recomputes_effective_visibility() {
+    let registry = registry();
+    let mut old_prefab = SceneFile::new(SceneKind::Prefab);
+    let root = old_prefab.add_root("PRoot");
+    old_prefab
+        .set_component(root, "Transform", json!({ "translation": [1.0, 2.0] }))
+        .expect("root transform");
+    let child = old_prefab.add_child(root, "PChild");
+    old_prefab
+        .set_component(child, "Transform", json!({ "translation": [10.0, 0.0] }))
+        .expect("child transform");
+    old_prefab.node_mut(child).expect("child node").visible = false;
+    let old_lib = library_with(&[(guid(PREFAB_GUID), old_prefab)]);
+    let scene = scene_with_rows(&[structural_instance_row(
+        vec![structural_node(3, Some(2), "Visitor", Map::new())],
+        Vec::new(),
+    )]);
+    let mut world = spawn_scene(&scene, &old_lib);
+    let visitor = entity_of(&world, EntityHandle::Local(3));
+    assert!(
+        world
+            .world()
+            .get::<SceneNodeMeta>(visitor)
+            .expect("visitor meta")
+            .hidden,
+        "precondition: the visitor sits under a hidden prefab node"
+    );
+
+    let mut new_prefab = SceneFile::new(SceneKind::Prefab);
+    let root = new_prefab.add_root("PRoot");
+    new_prefab
+        .set_component(root, "Transform", json!({ "translation": [1.0, 2.0] }))
+        .expect("root transform");
+    let new_lib = library_with(&[(guid(PREFAB_GUID), new_prefab)]);
+    let report = world.merge_prefab_instances(&registry, guid(PREFAB_GUID), &old_lib, &new_lib);
+    assert_eq!(report.instances, 1, "{:?}", report.warnings);
+    let root_entity = entity_of(&world, EntityHandle::Local(1));
+    assert_eq!(
+        world.world().get::<ChildOf>(visitor).map(ChildOf::parent),
+        Some(root_entity),
+        "the visitor is lifted to the instance root"
+    );
+    let meta = world
+        .world()
+        .get::<SceneNodeMeta>(visitor)
+        .expect("visitor meta after lift");
+    assert!(
+        !meta.hidden,
+        "a lifted node under the visible instance root must stop reporting hidden"
+    );
 }

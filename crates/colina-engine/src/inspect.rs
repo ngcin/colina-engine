@@ -19,7 +19,7 @@ use crate::identity::{EntityHandle, EntityId, OrderSerial};
 use crate::layers::LAYERS;
 use crate::pick;
 use crate::scene::SceneError;
-use crate::scene_runtime::{SceneAsset, SceneLoadReport, SceneNodeMeta};
+use crate::scene_runtime::{PrefabRemovedComponents, SceneAsset, SceneLoadReport, SceneNodeMeta};
 use crate::soa::StructureRev;
 
 /// Which prefab role a node row plays in the open scene.
@@ -66,6 +66,9 @@ pub struct NodeRow {
     pub children: u32,
     /// Prefab role and declaring GUID; `null` for scene-owned nodes.
     pub prefab: Option<NodePrefab>,
+    /// Authoring-only removed prefab component ids (the restore records);
+    /// empty for a node without structural removals.
+    pub removed_components: Vec<String>,
 }
 
 /// One component's field values as read from a live entity.
@@ -347,6 +350,10 @@ fn node_row(
             })
         }
     });
+    let removed_components = world
+        .get::<PrefabRemovedComponents>(entity)
+        .map(|marker| marker.0.iter().cloned().collect())
+        .unwrap_or_default();
     NodeRow {
         handle: pick::handle_of(world, entity).to_text(),
         parent: parent_of
@@ -362,6 +369,7 @@ fn node_row(
             .map(|children| u32::try_from(children.len()).unwrap_or(u32::MAX))
             .unwrap_or(0),
         prefab,
+        removed_components,
     }
 }
 

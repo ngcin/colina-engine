@@ -15,7 +15,7 @@ use colina_engine::scene::{
 };
 use colina_engine::{
     apply_property_override, compute_instance_overrides, entity_hashes, is_prefab_component_locked,
-    is_prefab_internal, spawn_prefab, state_hash, AssetGuid, EngineWorld, EntityHandle,
+    is_prefab_internal, spawn_prefab, state_hash, AssetGuid, EngineWorld, EntityHandle, EntityId,
     GlobalTransform, LocalTransform, NewNode, OrderSerial, SceneNodeMeta, ScriptApi, UserFields,
     UserValue,
 };
@@ -32,6 +32,9 @@ fn prefab_ref(guid: AssetGuid, overrides: Vec<PropertyOverride>) -> PrefabRef {
     PrefabRef {
         guid,
         overrides,
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::new(),
     }
 }
@@ -1617,19 +1620,12 @@ fn prefab_gates_classify_scene_rows_instances_and_internal_nodes() {
         );
     }
 
-    // Engine move_node refuses internal nodes on both ends of the move.
+    // Engine move_node still refuses moving a prefab-internal node, while a
+    // scene node may parent under an internal node as a structural override.
     let internal_handle = handle_of(world.world(), internal_entity);
     let err = world
         .move_node(internal_handle, Some(EntityHandle::Local(2)), 0)
         .expect_err("moving an internal node is refused");
-    assert!(
-        err.to_string()
-            .contains("prefab node structure is read-only; open the prefab asset"),
-        "{err}"
-    );
-    let err = world
-        .move_node(EntityHandle::Local(2), Some(internal_handle), 0)
-        .expect_err("parenting under an internal node is refused");
     assert!(
         err.to_string()
             .contains("prefab node structure is read-only; open the prefab asset"),
@@ -1641,8 +1637,45 @@ fn prefab_gates_classify_scene_rows_instances_and_internal_nodes() {
             .get::<ChildOf>(internal_entity)
             .map(ChildOf::parent),
         Some(instance_entity),
-        "the refused moves leave the hierarchy untouched"
+        "the refused move leaves the internal node under its instance root"
     );
+    // Parenting a scene node under an internal node is allowed; use an
+    // identity-transform prefab so the world-preserving reparent decomposes.
+    let simple_guid = guid("018f0000-0000-7000-8000-0000000000cc");
+    let mut simple = SceneFile::new(SceneKind::Prefab);
+    let simple_root = simple.add_root("Simple");
+    simple.add_child(simple_root, "Child");
+    let simple_library = library_with(&[(simple_guid, simple)]);
+    let mut simple_scene = SceneFile::new(SceneKind::Scene);
+    let simple_instance = simple_scene.add_root("SimpleInstance");
+    let simple_plain = simple_scene.add_root("Plain");
+    simple_scene
+        .node_mut(simple_instance)
+        .expect("row exists")
+        .prefab = Some(prefab_ref(simple_guid, Vec::new()));
+    assert_eq!((simple_instance, simple_plain), (1, 2));
+    let mut simple_world = EngineWorld::new();
+    simple_world
+        .spawn_scene_file(
+            &scene_text(&simple_scene),
+            AssetGuid::nil(),
+            &simple_library,
+        )
+        .expect("simple scene loads");
+    let simple_root_entity = entity_of_handle(&simple_world, EntityHandle::Local(1));
+    let simple_internal = internal_child_under(&simple_world, simple_root_entity, simple_guid);
+    let simple_internal_handle = handle_of(simple_world.world(), simple_internal);
+    simple_world
+        .move_node(EntityHandle::Local(2), Some(simple_internal_handle), 0)
+        .expect("parenting a scene node under an internal node is allowed");
+    assert_eq!(
+        simple_world
+            .world()
+            .get::<ChildOf>(entity_of_handle(&simple_world, EntityHandle::Local(2)))
+            .map(ChildOf::parent),
+        Some(simple_internal)
+    );
+    let _ = plain_entity;
 }
 
 #[test]
@@ -2024,4 +2057,159 @@ fn restore_node_restores_an_instance_row_from_the_library() {
     let root = entity_of_handle(&world, EntityHandle::Local(1));
     let child = internal_child_under(&world, root, guid(PREFAB_GUID));
     assert_eq!(x_of(&world, handle_of(world.world(), child)), 10.0);
+}
+
+fn gate_p_prefab() -> SceneFile {
+    let mut prefab = SceneFile::new(SceneKind::Prefab);
+    let root = prefab.add_root("PRoot");
+    prefab
+        .set_component(root, "Transform", json!({ "translation": [1.0, 2.0] }))
+        .expect("root transform");
+    prefab
+        .set_component(
+            root,
+            "Animator",
+            json!({ "clip": "018f0000-0000-7000-8000-0000000000c1", "speed": 1, "playing": true }),
+        )
+        .expect("root animator");
+    let child = prefab.add_child(root, "PChild");
+    prefab
+        .set_component(child, "Transform", json!({ "translation": [10.0, 0.0] }))
+        .expect("child transform");
+    prefab
+        .set_component(child, "Health", json!({ "current": 5.0, "max": 5.0 }))
+        .expect("child health");
+    prefab
+}
+
+fn gate_q_prefab() -> SceneFile {
+    let mut prefab = SceneFile::new(SceneKind::Prefab);
+    let root = prefab.add_root("QRoot");
+    prefab
+        .set_component(root, "Transform", json!({ "translation": [0.0, 0.0] }))
+        .expect("root transform");
+    let child = prefab.add_child(root, "QChild");
+    prefab
+        .set_component(child, "Transform", json!({ "translation": [4.0, 0.0] }))
+        .expect("child transform");
+    prefab
+}
+
+#[test]
+fn prefab_structure_gate_refuses_prefab_nodes_and_allows_structural_edits() {
+    let library = Arc::new(library_with(&[
+        (guid(PREFAB_GUID), gate_p_prefab()),
+        (guid(INNER_GUID), gate_q_prefab()),
+    ]));
+    let scene = format!(
+        r#"{{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 7,
+  "nodes": [
+    {{ "id": 1, "parent": null, "order": 0, "name": "Inst", "components": {{}},
+       "prefab": {{ "guid": "{p}", "overrides": [],
+         "addedNodes": [ {{ "id": 5, "parent": 2, "order": 0, "name": "Nest",
+            "components": {{ "Transform": {{ "translation": [3.0, 0.0] }} }},
+            "prefab": {{ "guid": "{q}", "overrides": [] }} }} ] }} }}
+  ]
+}}"#,
+        p = PREFAB_GUID,
+        q = INNER_GUID
+    );
+    let mut world = EngineWorld::new();
+    let warnings = world
+        .spawn_scene_file(&scene, AssetGuid::nil(), &library)
+        .expect("loads")
+        .warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    world.world_mut().insert_resource(store_for(&library, &[]));
+    let registry = ComponentRegistry::with_builtins();
+    let readonly = "prefab node structure is read-only; open the prefab asset";
+
+    let p_child =
+        resolve_handle_in(world.world(), guid(PREFAB_GUID), EntityHandle::Local(2)).unwrap();
+    let q_child =
+        resolve_handle_in(world.world(), guid(INNER_GUID), EntityHandle::Local(2)).unwrap();
+
+    let error = world
+        .despawn_node(handle_of(world.world(), p_child))
+        .expect_err("despawn of a prefab node is refused");
+    assert!(error.to_string().contains(readonly), "{error}");
+    let error = world
+        .despawn_node(handle_of(world.world(), q_child))
+        .expect_err("despawn of a nested prefab node is refused");
+    assert!(error.to_string().contains(readonly), "{error}");
+    let error = world
+        .move_node(handle_of(world.world(), p_child), None, 0)
+        .expect_err("re-parenting a prefab node is refused");
+    assert!(error.to_string().contains(readonly), "{error}");
+
+    world
+        .add_component(&registry, handle_of(world.world(), p_child), "SpriteColor")
+        .expect("component adds on an internal node");
+    world
+        .remove_component(&registry, handle_of(world.world(), p_child), "Health")
+        .expect("prefab component removes on an internal node");
+    let state = world
+        .entity_prefab_state(&registry, handle_of(world.world(), p_child))
+        .expect("prefab state reads");
+    assert_eq!(state.removed_components, vec!["Health".to_owned()]);
+    assert_eq!(state.added_components, vec!["SpriteColor".to_owned()]);
+    world
+        .add_component(&registry, handle_of(world.world(), q_child), "SpriteColor")
+        .expect("component adds on a nested instance's internal node");
+
+    let error = world
+        .add_component(&registry, handle_of(world.world(), p_child), "Transform")
+        .expect_err("Transform is not attachable");
+    assert!(
+        error.to_string().contains("cannot be added or removed"),
+        "{error}"
+    );
+    let error = world
+        .remove_component(&registry, handle_of(world.world(), p_child), "Transform")
+        .expect_err("Transform is not removable");
+    assert!(
+        error.to_string().contains("cannot be added or removed"),
+        "{error}"
+    );
+
+    world
+        .set_user_field(
+            handle_of(world.world(), p_child),
+            "stats",
+            "hp",
+            UserValue::Number(3.0),
+        )
+        .expect("user field writes on an internal node");
+
+    world
+        .spawn_node(
+            NewNode {
+                id: 6,
+                name: "Extra".to_owned(),
+                prefab: None,
+            },
+            &library,
+        )
+        .expect("Extra spawns");
+    world
+        .move_node(
+            EntityHandle::Local(6),
+            Some(EntityHandle::Runtime(EntityId::from_entity(p_child))),
+            0,
+        )
+        .expect("Extra moves under the internal node");
+    world
+        .move_node(EntityHandle::Local(6), None, 0)
+        .expect("the added node moves back out to the roots");
+
+    let text = world.export_scene_text(&registry).expect("exports");
+    let mut reloaded = EngineWorld::new();
+    let reload_warnings = reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &library)
+        .expect("reloads")
+        .warnings;
+    assert!(reload_warnings.is_empty(), "{reload_warnings:?}");
+    let again = reloaded.export_scene_text(&registry).expect("re-exports");
+    assert_eq!(text, again, "post-gate-probe export round-trips");
 }

@@ -25,7 +25,10 @@ use crate::ordering::RenderOrder;
 use crate::pick::{resolve_handle, resolve_handle_in};
 use crate::prefabs;
 use crate::rng::{mix, to_unit_f32, to_unit_f64, RngDomain, SimRng, SimTick, DEFAULT_SEED};
-use crate::scene::{PrefabLibrary, PrefabStore, ResolvedScene, SceneError, SceneFile, SceneKind};
+use crate::scene::{
+    PrefabLibrary, PrefabRef, PrefabStore, ResolvedScene, SceneError, SceneFile, SceneKind,
+    SceneNode,
+};
 use crate::scene_runtime::{SceneAsset, SceneLoadReport, SceneNodeMeta};
 use crate::script::{ScriptApi, ScriptEvent, ScriptEvents, ScriptLog, ScriptWarnings};
 use crate::script_state::ScriptState;
@@ -642,9 +645,12 @@ impl EngineWorld {
             ))
         })?;
         if source.node(root_id).is_none() {
-            return Err(EditError::Scene(SceneError::Json(format!(
-                "node {root_id} is not in the scene source"
-            ))));
+            let Some((owner_row_id, siblings)) = source_added_nodes_list(source, root_id) else {
+                return Err(EditError::Scene(SceneError::Json(format!(
+                    "node {root_id} is not in the scene source"
+                ))));
+            };
+            return self.restore_added_node(owner_row_id, siblings, root_id, prefabs);
         }
 
         // Source rows that vanished come back; live ones (moved-out children)
@@ -764,6 +770,186 @@ impl EngineWorld {
             nodes: spawned.by_local_id.len(),
             warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
         })
+    }
+
+    /// Re-spawn one deleted scene-declared node that lived inside a prefab
+    /// instance's structural `addedNodes` list, under its owning instance
+    /// (and its internal or added parent) exactly where it was.
+    fn restore_added_node(
+        &mut self,
+        owner_row_id: u32,
+        siblings: Vec<SceneNode>,
+        root_id: u32,
+        prefabs: &PrefabLibrary,
+    ) -> Result<SceneLoadReport, EditError> {
+        let Some(root_row) = siblings.iter().find(|node| node.id == root_id).cloned() else {
+            return Err(EditError::Scene(SceneError::Json(format!(
+                "node {root_id} is not in the scene source"
+            ))));
+        };
+        let Some(owner) = resolve_handle_in(
+            self.world(),
+            self.scene_asset,
+            EntityHandle::Local(owner_row_id),
+        ) else {
+            return Err(EditError::Write(format!(
+                "the owning instance row {owner_row_id} is not live"
+            )));
+        };
+        let owner_guid = self
+            .world()
+            .get::<SceneNodeMeta>(owner)
+            .and_then(|meta| meta.instance_of);
+        let Some(owner_guid) = owner_guid else {
+            return Err(EditError::Write(format!(
+                "the owning row {owner_row_id} is not a prefab instance"
+            )));
+        };
+
+        // Collect the added-node subtree by parent links inside its list.
+        let mut ids = vec![root_id];
+        let mut index = 0;
+        while index < ids.len() {
+            let parent = ids[index];
+            for node in &siblings {
+                if node.parent == Some(parent) && !ids.contains(&node.id) {
+                    ids.push(node.id);
+                }
+            }
+            index += 1;
+        }
+        let tombstone = self.deleted.get(&root_id).copied();
+        let mut file = SceneFile::new(SceneKind::Scene);
+        let max_id = ids.iter().copied().max().unwrap_or(root_id);
+        file.next_local_id = self.next_node_id().max(max_id.saturating_add(1));
+        let mut desired_orders: Vec<(u32, u32)> = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let Some(mut row) = siblings.iter().find(|node| node.id == *id).cloned() else {
+                continue;
+            };
+            let desired = if *id == root_id {
+                tombstone
+                    .map(|tombstone| tombstone.order)
+                    .unwrap_or(row.order)
+            } else {
+                row.order
+            };
+            desired_orders.push((*id, desired));
+            row.order = desired;
+            row.parent = if *id == root_id {
+                None
+            } else {
+                row.parent.filter(|parent| ids.contains(parent))
+            };
+            file.nodes.push(row);
+        }
+        file.validate()
+            .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+
+        // Resolve the live parent from the source row's parent key: another
+        // added node id first, then a prefab-local node id, else the root.
+        let parent_entity = root_row.parent.and_then(|parent_key| {
+            let added_parent = siblings
+                .iter()
+                .any(|node| node.id == parent_key)
+                .then_some(parent_key);
+            if let Some(added_id) = added_parent {
+                self.find_scene_descendant(owner, added_id)
+            } else {
+                self.find_instance_internal(owner, owner_guid, parent_key)
+            }
+        });
+        let attach_parent = parent_entity.unwrap_or(owner);
+        let resolved = file
+            .resolve(self.scene_asset, prefabs)
+            .map_err(|errors| EditError::Scene(first_scene_error(errors)))?;
+        let spawned = self.spawn_resolved_scene_under(&resolved, Some(attach_parent));
+        self.observe_local_id(max_id.saturating_add(1));
+        let restored_root =
+            resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(root_id))
+                .ok_or_else(|| EditError::Write("restore produced no root node".to_owned()))?;
+        if self
+            .world()
+            .get::<ChildOf>(restored_root)
+            .map(ChildOf::parent)
+            != Some(attach_parent)
+        {
+            self.world_mut()
+                .entity_mut(restored_root)
+                .insert(ChildOf(attach_parent));
+            crate::edit::refresh_node_visibility(self.world_mut(), restored_root);
+        }
+        let placed: Vec<(Entity, u32, u32)> = desired_orders
+            .iter()
+            .filter_map(|&(id, desired)| {
+                let entity =
+                    resolve_handle_in(self.world(), self.scene_asset, EntityHandle::Local(id))?;
+                Some((entity, id, desired))
+            })
+            .collect();
+        place_restored_orders(self.world_mut(), &placed);
+        propagate_transforms(self.world_mut());
+        for (id, _) in &desired_orders {
+            self.deleted.remove(id);
+        }
+        Ok(SceneLoadReport {
+            nodes: spawned.by_local_id.len(),
+            warnings: spawned.warnings.iter().map(ToString::to_string).collect(),
+        })
+    }
+
+    fn find_scene_descendant(&self, root: Entity, source_id: u32) -> Option<Entity> {
+        let mut stack: Vec<Entity> = self
+            .world()
+            .get::<Children>(root)
+            .map(|children| children.to_vec())
+            .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        while let Some(entity) = stack.pop() {
+            if !seen.insert(entity) {
+                continue;
+            }
+            if let Some(meta) = self.world().get::<SceneNodeMeta>(entity) {
+                if meta.source_asset == self.scene_asset && meta.source_id == source_id {
+                    return Some(entity);
+                }
+            }
+            if let Some(children) = self.world().get::<Children>(entity) {
+                stack.extend(children.iter());
+            }
+        }
+        None
+    }
+
+    fn find_instance_internal(
+        &self,
+        root: Entity,
+        guid: AssetGuid,
+        source_id: u32,
+    ) -> Option<Entity> {
+        let mut stack: Vec<Entity> = self
+            .world()
+            .get::<Children>(root)
+            .map(|children| children.to_vec())
+            .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        while let Some(entity) = stack.pop() {
+            if !seen.insert(entity) {
+                continue;
+            }
+            if let Some(meta) = self.world().get::<SceneNodeMeta>(entity) {
+                if meta.source_asset == guid && meta.source_id == source_id {
+                    return Some(entity);
+                }
+                if meta.instance_of.is_some() && entity != root {
+                    continue;
+                }
+            }
+            if let Some(children) = self.world().get::<Children>(entity) {
+                stack.extend(children.iter());
+            }
+        }
+        None
     }
 
     /// Raise the generated-node high-water mark to at least `used`.
@@ -1087,7 +1273,9 @@ impl EngineWorld {
             .into_iter()
             .filter_map(|entity| {
                 let meta = self.world().get::<SceneNodeMeta>(entity)?;
-                if meta.source_asset != self.scene_asset || source.node(meta.source_id).is_none() {
+                if meta.source_asset != self.scene_asset
+                    || source_find_node(source, meta.source_id).is_none()
+                {
                     return None;
                 }
                 let live_parent = self
@@ -1585,6 +1773,49 @@ fn place_restored_orders(world: &mut World, restored: &[(Entity, u32, u32)]) {
             }
         }
     }
+}
+
+/// One row in the source document, including rows inside prefab structural
+/// `addedNodes` lists.
+fn source_find_node(source: &SceneFile, id: u32) -> Option<&SceneNode> {
+    if let Some(node) = source.node(id) {
+        return Some(node);
+    }
+    source.nodes.iter().find_map(|row| {
+        row.prefab
+            .as_ref()
+            .and_then(|prefab| prefab_find_added_node(prefab, id))
+    })
+}
+
+fn prefab_find_added_node(prefab: &PrefabRef, id: u32) -> Option<&SceneNode> {
+    if let Some(node) = prefab.added_nodes.iter().find(|node| node.id == id) {
+        return Some(node);
+    }
+    prefab.added_nodes.iter().find_map(|node| {
+        node.prefab
+            .as_ref()
+            .and_then(|inner| prefab_find_added_node(inner, id))
+    })
+}
+
+/// The addedNodes list containing `id` and the id of the node row whose
+/// prefab reference owns that list (the scene row, or a nested added node).
+fn source_added_nodes_list(source: &SceneFile, id: u32) -> Option<(u32, Vec<SceneNode>)> {
+    fn find_in(owner_id: u32, prefab: &PrefabRef, id: u32) -> Option<(u32, Vec<SceneNode>)> {
+        if prefab.added_nodes.iter().any(|node| node.id == id) {
+            return Some((owner_id, prefab.added_nodes.clone()));
+        }
+        prefab.added_nodes.iter().find_map(|node| {
+            node.prefab
+                .as_ref()
+                .and_then(|inner| find_in(node.id, inner, id))
+        })
+    }
+    source.nodes.iter().find_map(|row| {
+        let prefab = row.prefab.as_ref()?;
+        find_in(row.id, prefab, id)
+    })
 }
 
 /// Ids of `root_id` and its declared descendants in a scene document.

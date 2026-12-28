@@ -66,6 +66,13 @@ pub struct SceneNodeMeta {
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SceneAsset(pub AssetGuid);
 
+/// Authoring-only marker listing the prefab-declared components removed from
+/// one prefab-owned entity by a structural override. Hierarchy and Inspector
+/// read it to draw the restore record; it never enters the state hash or a
+/// save, and play worlds only carry it as an inert marker.
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrefabRemovedComponents(pub BTreeSet<String>);
+
 /// Whether `entity` is a prefab-internal node: it carries [`SceneNodeMeta`]
 /// declared by an asset other than the open scene's asset. Such nodes are
 /// read-only structure in the scene editor; edits target the prefab asset.
@@ -319,6 +326,11 @@ pub(crate) fn spawn_resolved_scene_with_parent(
         }
         if bundle.hitbox {
             entity.insert(Hitbox);
+        }
+        if !node.removed_components.is_empty() {
+            entity.insert(PrefabRemovedComponents(
+                node.removed_components.iter().cloned().collect(),
+            ));
         }
 
         let entity_id = entity.id();
@@ -593,7 +605,7 @@ pub(crate) struct ComponentSpec {
     pub(crate) write_leaf: WriteLeafFn,
     /// The loader gives every spawned node this component even when the file
     /// omits it.
-    implicit: bool,
+    pub(crate) implicit: bool,
 }
 
 type WriteLeafFn = fn(&mut Value, &str, &FieldValue, &BTreeMap<&'static str, FieldValue>) -> bool;
@@ -918,6 +930,175 @@ pub(crate) fn reset_entity_to_loaded(entity_mut: &mut EntityWorldMut, loaded: &L
     } else {
         entity_mut.remove::<Hitbox>();
     }
+}
+
+/// Whether `components` declares `component` (an explicit block or an
+/// implicit component the loader always inserts). Used to decide whether a
+/// removed component is a prefab-declared override or a scene-added one.
+pub(crate) fn baseline_declares_component(
+    components: &Map<String, Value>,
+    component: &str,
+) -> bool {
+    if component == USER_FIELDS_ID {
+        return components.contains_key(USER_FIELDS_ID);
+    }
+    let Some(spec) = component_spec(component) else {
+        return false;
+    };
+    components.contains_key(component) || spec.implicit
+}
+
+fn insert_if_present<T: Component>(entity: &mut EntityWorldMut, present: bool, value: T) -> bool {
+    if present {
+        entity.insert(value);
+        true
+    } else {
+        false
+    }
+}
+
+/// Insert one component restored from a prefab baseline component map.
+/// Returns `Ok(false)` when the baseline does not declare the component (the
+/// caller only clears the removed marker); an unknown id or a missing
+/// component field is also `Ok(false)`.
+pub(crate) fn restore_component_from_components(
+    world: &mut World,
+    entity: Entity,
+    components: &Map<String, Value>,
+    component: &str,
+) -> Result<bool, String> {
+    let loaded = load_node_state(components, 0);
+    if component == USER_FIELDS_ID {
+        let Some(fields) = &loaded.user_fields else {
+            return Ok(false);
+        };
+        if fields.is_empty() {
+            return Ok(false);
+        }
+        let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
+            return Ok(false);
+        };
+        entity_mut.insert(UserFields {
+            entries: fields.clone(),
+        });
+        return Ok(true);
+    }
+    if !COMPONENT_SPECS.iter().any(|spec| spec.id == component) {
+        return Ok(false);
+    }
+    if loaded.state(component).is_none() {
+        return Ok(false);
+    }
+    let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
+        return Ok(false);
+    };
+    let bundle = &loaded.bundle;
+    let inserted = match component {
+        TRANSFORM_ID => {
+            entity_mut.insert(bundle.local);
+            true
+        }
+        SPRITE_ANCHOR_ID => match bundle.sprite_anchor {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        RENDER_ORDER_ID => {
+            entity_mut.insert(bundle.render_order);
+            true
+        }
+        VISIBILITY_LAYER_ID => {
+            entity_mut.insert(bundle.visibility_layer);
+            true
+        }
+        TEAM_ID => match bundle.team {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        SPRITE_COLOR_ID => match bundle.sprite_color {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        HEALTH_ID => match bundle.health {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        VELOCITY_ID => match bundle.velocity {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        SPRITE_TEXTURE_ID => match bundle.sprite_texture {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        ANIMATOR_ID => match bundle.animator {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        COLLIDER_ID => match bundle.collider {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        WORLD_WRAP_ID => match bundle.world_wrap {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        SWARM_PROFILE_ID => match bundle.swarm_profile {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        TILEMAP_ID => match bundle.tilemap {
+            Some(value) => {
+                entity_mut.insert(value);
+                true
+            }
+            None => false,
+        },
+        TILE_LAYER_ID => match &bundle.tile_layer {
+            Some(value) => {
+                entity_mut.insert(value.clone());
+                true
+            }
+            None => false,
+        },
+        COLLISION_LAYER_ID => {
+            insert_if_present(&mut entity_mut, bundle.collision_layer, CollisionLayer)
+        }
+        PLAYER_ID => insert_if_present(&mut entity_mut, bundle.player, Player),
+        MONSTER_ID => insert_if_present(&mut entity_mut, bundle.monster, Monster),
+        HITBOX_ID => insert_if_present(&mut entity_mut, bundle.hitbox, Hitbox),
+        _ => false,
+    };
+    Ok(inserted)
 }
 
 /// Parse one authoring component map the way the spawner does, recording what

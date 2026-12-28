@@ -1089,7 +1089,7 @@ fn move_node_export_reloads_with_the_same_parent_and_order() {
 }
 
 #[test]
-fn a_new_node_under_a_prefab_internal_parent_exports_as_a_root() {
+fn a_new_node_under_a_prefab_internal_parent_exports_in_added_nodes() {
     let registry = registry();
     let prefab_guid = AssetGuid::parse("018f0000-0000-7000-8000-0000000000aa")
         .expect("the fixed prefab guid parses");
@@ -1101,12 +1101,16 @@ fn a_new_node_under_a_prefab_internal_parent_exports_as_a_root() {
     library
         .insert(prefab_guid, prefab)
         .expect("the prefab registers");
+    let library = Arc::new(library);
 
     let mut scene = SceneFile::new(SceneKind::Scene);
     let instance = scene.add_root("Instance");
     scene.node_mut(instance).expect("instance row").prefab = Some(PrefabRef {
         guid: prefab_guid,
         overrides: Vec::new(),
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::new(),
     });
     let scene_row = scene.add_root("SceneRow");
@@ -1115,6 +1119,10 @@ fn a_new_node_under_a_prefab_internal_parent_exports_as_a_root() {
     world
         .spawn_scene_document(scene, AssetGuid::nil(), &library)
         .expect("the scene loads");
+    world.world_mut().insert_resource(PrefabStore {
+        library: Arc::clone(&library),
+        paths: BTreeMap::new(),
+    });
 
     // The prefab child declares source id 2, which collides with the scene
     // row id 2; the asset-aware lookup finds the prefab child behind it.
@@ -1127,39 +1135,66 @@ fn a_new_node_under_a_prefab_internal_parent_exports_as_a_root() {
                 name: "New".to_owned(),
                 prefab: None,
             },
-            &PrefabLibrary::new(),
+            &library,
         )
         .expect("the new root spawns");
-    let err = world
+    world
         .move_node(
             EntityHandle::Local(4),
             Some(EntityHandle::Runtime(EntityId::from_entity(prefab_parent))),
             0,
         )
-        .expect_err("a prefab-internal parent is read-only");
-    assert!(
-        err.to_string()
-            .contains("prefab node structure is read-only; open the prefab asset"),
-        "unexpected refusal: {err}"
-    );
-    // A legacy world can still hold such a link; the export treats the
-    // prefab-internal parent as outside this file.
+        .expect("a scene node parents under a prefab-internal node");
     let node4 = resolve_handle_in(world.world(), AssetGuid::nil(), EntityHandle::Local(4))
         .expect("the new node is live");
-    world
-        .world_mut()
-        .entity_mut(node4)
-        .insert(ChildOf(prefab_parent));
+    assert_eq!(
+        world.world().get::<ChildOf>(node4).map(ChildOf::parent),
+        Some(prefab_parent)
+    );
 
     let exported = world
         .export_scene_file(&registry)
         .expect("the export succeeds");
-    let row = node(&exported, 4);
-    assert_eq!(
-        row.parent, None,
-        "a prefab-internal parent is not a row of this file"
+    assert!(
+        exported.node(4).is_none(),
+        "an added node under an internal node leaves the top-level rows"
     );
-    assert_eq!(row.order, 2, "the generated root keeps its root order");
+    let instance_row = node(&exported, 1);
+    let prefab = instance_row
+        .prefab
+        .as_ref()
+        .expect("the root stays an instance");
+    let added = prefab
+        .added_nodes
+        .iter()
+        .find(|row| row.id == 4)
+        .expect("the new node is an added node of the instance");
+    assert_eq!(added.name, "New");
+    assert_eq!(
+        added.parent,
+        Some(2),
+        "the added node parent names the prefab-local internal node"
+    );
+    assert!(exported.node(2).is_some(), "the scene row stays top-level");
+
+    // The exported text reloads with the node under the internal child.
+    let text = exported.to_json_string_pretty().expect("export serializes");
+    let mut reloaded = EngineWorld::new();
+    reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &library)
+        .expect("the exported scene reloads");
+    let added_root = resolve_handle_in(reloaded.world(), AssetGuid::nil(), EntityHandle::Local(4))
+        .expect("the added node reloads as a scene row");
+    let reloaded_internal =
+        resolve_handle_in(reloaded.world(), prefab_guid, EntityHandle::Local(2))
+            .expect("the internal child reloads");
+    assert_eq!(
+        reloaded
+            .world()
+            .get::<ChildOf>(added_root)
+            .map(ChildOf::parent),
+        Some(reloaded_internal)
+    );
 }
 
 #[test]
@@ -1359,6 +1394,9 @@ fn export_subtree_keeps_instance_rows_and_refuses_internal_or_dead_handles() {
     row.prefab = Some(PrefabRef {
         guid: prefab_guid,
         overrides: Vec::new(),
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: prefab_extra,
     });
 
@@ -1515,6 +1553,9 @@ fn export_subtree_keeps_declared_overrides_when_the_prefab_is_missing() {
             value: json!(9.0),
             extra: override_extra,
         }],
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::from_iter([("prefab_tag".to_owned(), json!("keep2"))]),
     });
     let expected_components = row.components.clone();
@@ -1586,6 +1627,9 @@ fn untouched_instances_export_byte_identically_with_the_prefab_loaded() {
             value: json!(12.0),
             extra: Map::new(),
         }],
+        added_components: Vec::new(),
+        removed_components: Vec::new(),
+        added_nodes: Vec::new(),
         extra: Map::new(),
     });
     let pretty = source
@@ -1606,5 +1650,92 @@ fn untouched_instances_export_byte_identically_with_the_prefab_loaded() {
     assert_eq!(
         text, pretty,
         "an untouched instance exports byte-identically with its prefab loaded"
+    );
+}
+
+#[test]
+fn export_subtree_carries_recomputed_added_nodes_and_components() {
+    let registry = registry();
+    let prefab_guid = AssetGuid::parse("018f0000-0000-7000-8000-0000000000aa")
+        .expect("the fixed prefab guid parses");
+    let mut prefab = SceneFile::new(SceneKind::Prefab);
+    let root = prefab.add_root("PRoot");
+    prefab
+        .set_component(root, "Transform", json!({ "translation": [1.0, 2.0] }))
+        .expect("root transform");
+    let child = prefab.add_child(root, "PChild");
+    prefab
+        .set_component(child, "Transform", json!({ "translation": [10.0, 0.0] }))
+        .expect("child transform");
+    let mut library = PrefabLibrary::new();
+    library
+        .insert(prefab_guid, prefab)
+        .expect("the prefab registers");
+    let library = Arc::new(library);
+
+    let scene = format!(
+        r#"{{
+  "format": "colina", "version": 1, "kind": "scene", "next_local_id": 7,
+  "nodes": [
+    {{ "id": 1, "parent": null, "order": 0, "name": "Inst", "components": {{}},
+       "prefab": {{ "guid": "{p}", "overrides": [],
+         "addedNodes": [ {{ "id": 3, "parent": 2, "order": 0, "name": "Visitor",
+            "components": {{}} }} ],
+         "addedComponents": [ {{ "node": 1, "component": "SpriteColor",
+            "value": {{ "r": 1, "g": 2, "b": 3, "a": 255 }} }} ] }} }}
+  ]
+}}"#,
+        p = prefab_guid
+    );
+    let mut world = EngineWorld::new();
+    world
+        .spawn_scene_file(&scene, AssetGuid::nil(), &library)
+        .expect("loads");
+    world.world_mut().insert_resource(PrefabStore {
+        library: Arc::clone(&library),
+        paths: BTreeMap::new(),
+    });
+    let subtree = world
+        .export_subtree(&registry, EntityHandle::Local(1))
+        .expect("subtree exports");
+    let row = subtree.node(1).expect("instance row");
+    let prefab = row.prefab.as_ref().expect("instance stays an instance");
+    assert_eq!(prefab.added_nodes.len(), 1, "{:?}", prefab.added_nodes);
+    assert_eq!(prefab.added_nodes[0].name, "Visitor");
+    assert_eq!(prefab.added_nodes[0].parent, Some(2));
+    assert_eq!(
+        prefab.added_components.len(),
+        1,
+        "{:?}",
+        prefab.added_components
+    );
+    assert_eq!(prefab.added_components[0].component, "SpriteColor");
+    let text = subtree.to_json_string().expect("serializes");
+    let mut reloaded = EngineWorld::new();
+    let report = reloaded
+        .spawn_scene_file(&text, AssetGuid::nil(), &library)
+        .expect("subtree reloads");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let visitor = resolve_handle_in(reloaded.world(), AssetGuid::nil(), EntityHandle::Local(3))
+        .expect("Visitor reloads");
+    let root_after = resolve_handle(reloaded.world(), EntityHandle::Local(1)).expect("root");
+    let internal = reloaded
+        .world()
+        .get::<Children>(root_after)
+        .and_then(|children| {
+            children.iter().find(|child| {
+                reloaded
+                    .world()
+                    .get::<SceneNodeMeta>(*child)
+                    .is_some_and(|meta| meta.source_asset == prefab_guid)
+            })
+        })
+        .expect("internal child");
+    assert_eq!(
+        reloaded
+            .world()
+            .get::<ChildOf>(visitor)
+            .map(ChildOf::parent),
+        Some(internal)
     );
 }

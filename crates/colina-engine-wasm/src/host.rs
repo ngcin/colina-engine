@@ -929,12 +929,6 @@ impl EngineHost {
             .require_authoring("add_component")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
-        {
-            let engine = self.runtime.sim().engine.borrow();
-            if handle_is_prefab_component_locked(engine.world(), handle) {
-                return Err(prefab_refusal());
-            }
-        }
         let outcome = {
             let (sim, registry) = self.runtime.parts_mut();
             sim.engine
@@ -955,12 +949,6 @@ impl EngineHost {
             .require_authoring("remove_component")
             .map_err(|error| JsValue::from_str(&error))?;
         let handle = required_handle(local_id, entity_id)?;
-        {
-            let engine = self.runtime.sim().engine.borrow();
-            if handle_is_prefab_component_locked(engine.world(), handle) {
-                return Err(prefab_refusal());
-            }
-        }
         let outcome = {
             let (sim, registry) = self.runtime.parts_mut();
             sim.engine
@@ -1219,13 +1207,9 @@ impl EngineHost {
         let outcome = {
             let (sim, registry) = self.runtime.parts_mut();
             let mut engine = sim.engine.borrow_mut();
-            if parent.is_some_and(|parent| handle_is_prefab_internal(engine.world(), parent)) {
-                Err(EditError::Write(PREFAB_STRUCTURE_READ_ONLY.to_owned()))
-            } else {
-                engine
-                    .paste_nodes(registry, document, parent, index, root_id)
-                    .map(|_| ())
-            }
+            engine
+                .paste_nodes(registry, document, parent, index, root_id)
+                .map(|_| ())
         };
         self.after_edit(outcome)
     }
@@ -1286,8 +1270,9 @@ impl EngineHost {
 
     /// Move one authored node under `parent` (`None` is a root) at `index`
     /// among its new siblings, keeping its world transform. Refused while a
-    /// play session runs. A prefab-internal node or parent is refused: the
-    /// prefab asset owns that structure.
+    /// play session runs and for a prefab-internal node: the prefab asset owns
+    /// that structure. A prefab-internal parent is allowed; the node becomes an
+    /// added node of the owning instance.
     pub fn move_node(
         &mut self,
         local_id: Option<u32>,
@@ -1303,9 +1288,7 @@ impl EngineHost {
         let parent = optional_handle(parent_local_id, parent_entity_id)?;
         let outcome = {
             let mut engine = self.runtime.sim().engine.borrow_mut();
-            let blocked = handle_is_prefab_internal(engine.world(), handle)
-                || parent.is_some_and(|parent| handle_is_prefab_internal(engine.world(), parent));
-            if blocked {
+            if handle_is_prefab_internal(engine.world(), handle) {
                 Err(EditError::Write(PREFAB_STRUCTURE_READ_ONLY.to_owned()))
             } else {
                 engine.move_node(handle, parent, index)

@@ -23,7 +23,9 @@ use crate::data::TileSetStore;
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
 use crate::pick::{handle_of, resolve_handle, resolve_handle_in};
 use crate::scene::{PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, SceneNode};
-use crate::scene_runtime::{self, SceneAsset, SceneLoadReport, SceneNodeMeta};
+use crate::scene_runtime::{
+    self, PrefabRemovedComponents, SceneAsset, SceneLoadReport, SceneNodeMeta,
+};
 use crate::soa::StructureRev;
 use crate::tile_plane::check_tile_keys;
 use crate::transform::{propagate_transforms, reparent_preserving_world, GlobalTransform};
@@ -125,7 +127,39 @@ pub fn set_field(
     Ok(())
 }
 
-/// Add one attachable component, built from the registry default.
+/// Remove one component from the authoring-only removed marker; the marker
+/// component leaves the entity once its set is empty.
+fn clear_removed_marker(world: &mut World, entity: Entity, component: &str) {
+    let empty = match world.get_mut::<PrefabRemovedComponents>(entity) {
+        Some(mut marker) => {
+            marker.0.remove(component);
+            marker.0.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.remove::<PrefabRemovedComponents>();
+        }
+    }
+}
+
+/// Record one component in the authoring-only removed marker.
+fn mark_removed_component(world: &mut World, entity: Entity, component: &str) {
+    if let Some(mut marker) = world.get_mut::<PrefabRemovedComponents>(entity) {
+        marker.0.insert(component.to_owned());
+        return;
+    }
+    if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+        let mut set = BTreeSet::new();
+        set.insert(component.to_owned());
+        entity_mut.insert(PrefabRemovedComponents(set));
+    }
+}
+
+/// Add one attachable component, built from the registry default. On a
+/// prefab-owned node whose removed marker lists the component, this restores
+/// the prefab baseline component instead of the registry default.
 pub fn add_component(
     world: &mut World,
     registry: &ComponentRegistry,
@@ -142,6 +176,38 @@ pub fn add_component(
     if component_present(world, entity, descriptor) {
         return Err(EditError::ComponentPresent(component.to_owned()));
     }
+    let was_removed = world
+        .get::<PrefabRemovedComponents>(entity)
+        .is_some_and(|marker| marker.0.contains(component));
+    if was_removed {
+        let baseline = crate::scene_export::prefab_baseline_node_components(world, entity);
+        let from_baseline = baseline.as_ref().is_some_and(|components| {
+            scene_runtime::baseline_declares_component(components, component)
+        });
+        clear_removed_marker(world, entity, component);
+        if from_baseline {
+            if let Some(baseline) = baseline {
+                scene_runtime::restore_component_from_components(
+                    world, entity, &baseline, component,
+                )
+                .map_err(EditError::Write)?;
+            }
+        } else {
+            {
+                let mut entity_mut = world
+                    .get_entity_mut(entity)
+                    .map_err(|_| EditError::NoLiveEntity(handle))?;
+                insert(&mut entity_mut).map_err(EditError::Write)?;
+            }
+            if component == "Tilemap" {
+                let warnings = scene_runtime::degrade_mismatched_layers(world, entity);
+                scene_runtime::push_edit_warnings(world, &warnings);
+            }
+        }
+        bump_structure(world);
+        propagate_transforms(world);
+        return Ok(());
+    }
     {
         let mut entity_mut = world
             .get_entity_mut(entity)
@@ -157,7 +223,9 @@ pub fn add_component(
     Ok(())
 }
 
-/// Remove one attachable component the entity carries.
+/// Remove one attachable component the entity carries. Removing a
+/// prefab-declared component on a prefab-owned node records it in the
+/// authoring-only removed marker.
 pub fn remove_component(
     world: &mut World,
     registry: &ComponentRegistry,
@@ -179,6 +247,15 @@ pub fn remove_component(
             .get_entity_mut(entity)
             .map_err(|_| EditError::NoLiveEntity(handle))?;
         remove(&mut entity_mut);
+    }
+    let baseline = crate::scene_export::prefab_baseline_node_components(world, entity);
+    let prefab_declared = baseline.as_ref().is_some_and(|components| {
+        scene_runtime::baseline_declares_component(components, component)
+    });
+    if prefab_declared {
+        mark_removed_component(world, entity, component);
+    } else {
+        clear_removed_marker(world, entity, component);
     }
     bump_structure(world);
     propagate_transforms(world);
@@ -492,6 +569,9 @@ pub fn spawn_prefab(
         prefab: Some(PrefabRef {
             guid,
             overrides: Vec::new(),
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
             extra: Map::new(),
         }),
         extra: Map::new(),
@@ -547,11 +627,6 @@ pub fn move_node(
             let meta = world.get::<SceneNodeMeta>(entity).ok_or_else(|| {
                 EditError::Write("move_node parent must be an authoring scene node".to_owned())
             })?;
-            if crate::scene_runtime::is_prefab_internal(world, entity) {
-                return Err(EditError::Write(
-                    "prefab node structure is read-only; open the prefab asset".to_owned(),
-                ));
-            }
             if meta.locked {
                 return Err(EditError::Write("move_node parent is locked".to_owned()));
             }
@@ -705,6 +780,9 @@ fn single_root_scene(node: &NewNode, order: u32) -> SceneFile {
         prefab: node.prefab.map(|guid| PrefabRef {
             guid,
             overrides: Vec::new(),
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
             extra: Map::new(),
         }),
         extra: Map::new(),
@@ -940,27 +1018,56 @@ pub fn duplicate_node(
             let declared_overrides = declared
                 .map(|prefab| prefab.overrides.as_slice())
                 .unwrap_or(&[]);
-            let (components, overrides) = match crate::scene_export::instance_row_update(
-                world,
-                registry,
-                prefabs,
-                entity,
-                guid,
-                &base_components,
-                declared_overrides,
-            ) {
-                Some(update) => {
-                    let merged = if declared.is_some() {
-                        crate::scene_export::merge_overrides(declared_overrides, update.overrides)
-                    } else {
-                        update.overrides
-                    };
-                    (update.components, merged)
-                }
-                // Missing prefab: keep the base and the source row's declared
-                // overrides (matching GUID) instead of emptying them.
-                None => (base_components, declared_overrides.to_vec()),
-            };
+            let (components, overrides, added_components, removed_components) =
+                match crate::scene_export::instance_row_update(
+                    world,
+                    registry,
+                    prefabs,
+                    entity,
+                    guid,
+                    &base_components,
+                    declared_overrides,
+                ) {
+                    Some(update) => {
+                        let merged = if let Some(prefab) = declared {
+                            crate::scene_export::merge_overrides(
+                                &prefab.overrides,
+                                update.overrides,
+                            )
+                        } else {
+                            update.overrides
+                        };
+                        let merged_added = if let Some(prefab) = declared {
+                            crate::scene_export::merge_added_components(
+                                &prefab.added_components,
+                                update.added_components,
+                            )
+                        } else {
+                            update.added_components
+                        };
+                        let merged_removed = if let Some(prefab) = declared {
+                            crate::scene_export::merge_removed_components(
+                                &prefab.removed_components,
+                                update.removed_components,
+                            )
+                        } else {
+                            update.removed_components
+                        };
+                        (update.components, merged, merged_added, merged_removed)
+                    }
+                    // Missing prefab: keep the base and the source row's declared
+                    // overrides (matching GUID) instead of emptying them.
+                    None => (
+                        base_components,
+                        declared_overrides.to_vec(),
+                        declared
+                            .map(|prefab| prefab.added_components.clone())
+                            .unwrap_or_default(),
+                        declared
+                            .map(|prefab| prefab.removed_components.clone())
+                            .unwrap_or_default(),
+                    ),
+                };
             let prefab_extra = source_row
                 .and_then(|row| row.prefab.as_ref())
                 .map(|prefab| prefab.extra.clone())
@@ -977,6 +1084,9 @@ pub fn duplicate_node(
                 prefab: Some(PrefabRef {
                     guid,
                     overrides,
+                    added_components,
+                    removed_components,
+                    added_nodes: Vec::new(),
                     extra: prefab_extra,
                 }),
                 extra: row_extra,
@@ -1065,11 +1175,6 @@ pub fn paste_nodes(
             let meta = world.get::<SceneNodeMeta>(entity).ok_or_else(|| {
                 EditError::Write("paste_nodes parent must be an authoring scene node".to_owned())
             })?;
-            if crate::scene_runtime::is_prefab_internal(world, entity) {
-                return Err(EditError::Write(
-                    "prefab node structure is read-only; open the prefab asset".to_owned(),
-                ));
-            }
             if meta.locked {
                 return Err(EditError::Write("paste_nodes parent is locked".to_owned()));
             }

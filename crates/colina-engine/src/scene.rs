@@ -47,10 +47,42 @@ pub enum SceneKind {
 
 /// Prefab instance reference hung off a scene node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PrefabRef {
     pub guid: AssetGuid,
     #[serde(default)]
     pub overrides: Vec<PropertyOverride>,
+    /// Components added on a prefab instance or one of its internal nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_components: Vec<AddedComponent>,
+    /// Prefab-declared components removed from an instance or internal node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_components: Vec<RemovedComponent>,
+    /// Scene-declared nodes hung under prefab-internal nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_nodes: Vec<SceneNode>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One component added on a prefab instance or internal node; `node` is the
+/// prefab-local node id and `value` has the same shape as a node's component
+/// block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddedComponent {
+    pub node: u32,
+    pub component: String,
+    pub value: Value,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One prefab-declared component removed from an instance or internal node;
+/// `node` is the prefab-local node id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemovedComponent {
+    pub node: u32,
+    pub component: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -332,6 +364,7 @@ impl SceneFile {
             nodes: Vec::new(),
             warnings: Vec::new(),
             next_local_id: 1,
+            declared_ids: BTreeMap::new(),
         };
 
         let mut roots = Vec::new();
@@ -709,6 +742,9 @@ pub struct ResolvedNode {
     /// Prefab GUID when this node is an expanded instance root or a
     /// placeholder standing in for a missing prefab instance.
     pub instance_of: Option<AssetGuid>,
+    /// Authoring-only list of prefab-declared component ids removed by a
+    /// structural override; the spawner carries it as an inert marker.
+    pub removed_components: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -854,6 +890,13 @@ pub enum SceneWarning {
         node: u32,
         depth: usize,
     },
+    /// One structural override entry (added/removed component or added node)
+    /// was dropped: unknown target, unknown component, bad value or duplicate
+    /// id. The rest of the scene still loads.
+    StructuralOverride {
+        node: u32,
+        message: String,
+    },
 }
 
 impl fmt::Display for SceneWarning {
@@ -888,6 +931,9 @@ impl fmt::Display for SceneWarning {
                 f,
                 "node {node}: prefab expansion depth {depth} exceeds the limit of {MAX_RESOLVED_DEPTH}"
             ),
+            SceneWarning::StructuralOverride { node, message } => {
+                write!(f, "node {node}: structural override dropped: {message}")
+            }
         }
     }
 }
@@ -1073,6 +1119,8 @@ struct Resolver<'a> {
     nodes: Vec<ResolvedNode>,
     warnings: Vec<SceneWarning>,
     next_local_id: u32,
+    /// Scene-local node ids already claimed by added nodes, per declaring file.
+    declared_ids: BTreeMap<AssetGuid, BTreeSet<u32>>,
 }
 
 impl Resolver<'_> {
@@ -1119,7 +1167,7 @@ impl Resolver<'_> {
             return Ok(local_id);
         }
         if node.prefab.is_some() {
-            return self.expand_instance(file_guid, index, node, parent, chain, depth);
+            return self.expand_instance(file_guid, index, node, parent, chain, depth, true);
         }
 
         let local_id = self.alloc_local_id()?;
@@ -1136,6 +1184,7 @@ impl Resolver<'_> {
             cells: node.cells.clone(),
             prefab_path: chain.to_vec(),
             instance_of: None,
+            removed_components: Vec::new(),
         });
         self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
         Ok(local_id)
@@ -1188,10 +1237,12 @@ impl Resolver<'_> {
             cells: node.cells.clone(),
             prefab_path: chain.to_vec(),
             instance_of: node.prefab.as_ref().map(|prefab| prefab.guid),
+            removed_components: Vec::new(),
         });
         Ok(local_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expand_instance(
         &mut self,
         file_guid: AssetGuid,
@@ -1200,6 +1251,7 @@ impl Resolver<'_> {
         parent: Option<u32>,
         chain: &[AssetGuid],
         depth: usize,
+        expand_file_children: bool,
     ) -> Result<u32, SceneError> {
         let Some(prefab_ref) = node.prefab.as_ref() else {
             return self.expand_declared(file_guid, index, node, parent, chain, depth);
@@ -1214,7 +1266,9 @@ impl Resolver<'_> {
                 guid: target,
                 node: node.id,
             });
-            self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            if expand_file_children {
+                self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            }
             return Ok(local_id);
         }
 
@@ -1227,7 +1281,9 @@ impl Resolver<'_> {
                 guid: target,
                 node: node.id,
             });
-            self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            if expand_file_children {
+                self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            }
             return Ok(local_id);
         };
 
@@ -1244,7 +1300,9 @@ impl Resolver<'_> {
                 guid: target,
                 node: node.id,
             });
-            self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            if expand_file_children {
+                self.expand_declared_children(file_guid, index, node, local_id, chain, depth)?;
+            }
             return Ok(local_id);
         };
 
@@ -1269,6 +1327,27 @@ impl Resolver<'_> {
         for resolved in &self.nodes[start..] {
             if resolved.source_asset == target {
                 source_map.insert(resolved.source_id, resolved.local_id);
+            }
+        }
+        // Parent keys of added nodes may also name a nested prefab's internal
+        // node (a scene child hung under a nested instance's internal node).
+        // Nested internal ids win over a colliding nested-instance row id, while
+        // the outer prefab's own ordinary nodes still win over nested ids.
+        let mut added_parent_map: BTreeMap<u32, u32> = BTreeMap::new();
+        for resolved in &self.nodes[start..] {
+            if resolved.source_asset != target {
+                added_parent_map.insert(resolved.source_id, resolved.local_id);
+            }
+        }
+        for resolved in &self.nodes[start..] {
+            if resolved.source_asset == target {
+                if resolved.instance_of.is_some() {
+                    added_parent_map
+                        .entry(resolved.source_id)
+                        .or_insert(resolved.local_id);
+                } else {
+                    added_parent_map.insert(resolved.source_id, resolved.local_id);
+                }
             }
         }
 
@@ -1296,6 +1375,119 @@ impl Resolver<'_> {
             }
         }
 
+        // Structural overrides run after property overrides: removed
+        // components, then added components, then added nodes.
+        for removed in &prefab_ref.removed_components {
+            let Some(&local_id) = source_map.get(&removed.node) else {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: removed.node,
+                    message: format!(
+                        "removed component {:?}: target node is not in the prefab",
+                        removed.component
+                    ),
+                });
+                continue;
+            };
+            let Some(spec) = crate::scene_runtime::component_specs()
+                .iter()
+                .find(|spec| spec.id == removed.component)
+            else {
+                if removed.component == crate::scene_runtime::USER_FIELDS_ID {
+                    if let Some(resolved) = self.node_mut(local_id) {
+                        resolved.components.remove(&removed.component);
+                        if !resolved.removed_components.contains(&removed.component) {
+                            resolved.removed_components.push(removed.component.clone());
+                        }
+                    }
+                    continue;
+                }
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: removed.node,
+                    message: format!("unknown component {:?}", removed.component),
+                });
+                continue;
+            };
+            if spec.implicit {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: removed.node,
+                    message: format!(
+                        "component {:?} is implicit and cannot be removed",
+                        removed.component
+                    ),
+                });
+                continue;
+            }
+            let Some(resolved) = self.node_mut(local_id) else {
+                continue;
+            };
+            resolved.components.remove(&removed.component);
+            if !resolved.removed_components.contains(&removed.component) {
+                resolved.removed_components.push(removed.component.clone());
+            }
+        }
+
+        for added in &prefab_ref.added_components {
+            let Some(&local_id) = source_map.get(&added.node) else {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: added.node,
+                    message: format!(
+                        "added component {:?}: target node is not in the prefab",
+                        added.component
+                    ),
+                });
+                continue;
+            };
+            let is_user_fields = added.component == crate::scene_runtime::USER_FIELDS_ID;
+            let spec = crate::scene_runtime::component_specs()
+                .iter()
+                .find(|spec| spec.id == added.component);
+            if !is_user_fields && spec.is_none() {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: added.node,
+                    message: format!("unknown component {:?}", added.component),
+                });
+                continue;
+            }
+            let valid = if is_user_fields {
+                crate::user::parse_user_fields_block(&added.value).is_ok()
+            } else {
+                let mut probe = Map::new();
+                probe.insert(added.component.clone(), added.value.clone());
+                let loaded = crate::scene_runtime::load_node_state(&probe, added.node);
+                matches!(
+                    loaded.state(&added.component),
+                    Some(crate::scene_runtime::LoadedState::Parsed(_))
+                )
+            };
+            if !valid {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: added.node,
+                    message: format!(
+                        "component {:?} value does not match its schema",
+                        added.component
+                    ),
+                });
+                continue;
+            }
+            let Some(resolved) = self.node_mut(local_id) else {
+                continue;
+            };
+            let implicit_present = spec.is_some_and(|spec| spec.implicit);
+            if implicit_present || resolved.components.contains_key(&added.component) {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: added.node,
+                    message: format!(
+                        "component {:?} is already present on the node",
+                        added.component
+                    ),
+                });
+                continue;
+            }
+            resolved
+                .components
+                .insert(added.component.clone(), added.value.clone());
+        }
+
         if let Some(root) = self.node_mut(root_local) {
             // Instance components sit on top of the prefab defaults.
             merge_objects(&mut root.components, &node.components);
@@ -1313,10 +1505,219 @@ impl Resolver<'_> {
             root.instance_of = Some(target);
         }
 
+        self.expand_added_nodes(
+            file_guid,
+            index,
+            &prefab_ref.added_nodes,
+            root_local,
+            &added_parent_map,
+            chain,
+            depth,
+        )?;
+
         // Children declared on the instance node live in the current file, so
         // they keep the current chain (without the target guid).
-        self.expand_declared_children(file_guid, index, node, root_local, chain, depth)?;
+        if expand_file_children {
+            self.expand_declared_children(file_guid, index, node, root_local, chain, depth)?;
+        }
         Ok(root_local)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_added_nodes(
+        &mut self,
+        file_guid: AssetGuid,
+        index: &NodeIndex<'_>,
+        added_nodes: &[SceneNode],
+        root_local: u32,
+        source_map: &BTreeMap<u32, u32>,
+        chain: &[AssetGuid],
+        depth: usize,
+    ) -> Result<(), SceneError> {
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let mut accepted: Vec<&SceneNode> = Vec::new();
+        for added in added_nodes {
+            if !seen.insert(added.id) {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: added.id,
+                    message: "duplicate added node id; entry skipped".to_owned(),
+                });
+                continue;
+            }
+            if index.node(added.id).is_some()
+                || self
+                    .declared_ids
+                    .get(&file_guid)
+                    .is_some_and(|ids| ids.contains(&added.id))
+            {
+                self.warnings.push(SceneWarning::StructuralOverride {
+                    node: added.id,
+                    message: "added node id collides with a declared node id; entry skipped"
+                        .to_owned(),
+                });
+                continue;
+            }
+            accepted.push(added);
+        }
+        if accepted.is_empty() {
+            return Ok(());
+        }
+        for added in &accepted {
+            self.declared_ids
+                .entry(file_guid)
+                .or_default()
+                .insert(added.id);
+        }
+        let accepted_ids: BTreeSet<u32> = accepted.iter().map(|node| node.id).collect();
+        enum ParentRef {
+            Fixed(u32),
+            Added(u32),
+        }
+        // Classify every accepted entry by its parent in one pass so the
+        // resolution below is linear and array order cannot make it quadratic.
+        let mut parent_refs: BTreeMap<u32, ParentRef> = BTreeMap::new();
+        for added in &accepted {
+            let parent_ref = match added.parent {
+                None => ParentRef::Fixed(root_local),
+                Some(parent_id) => {
+                    if accepted_ids.contains(&parent_id) {
+                        ParentRef::Added(parent_id)
+                    } else if let Some(&local) = source_map.get(&parent_id) {
+                        ParentRef::Fixed(local)
+                    } else {
+                        self.warnings.push(SceneWarning::StructuralOverride {
+                            node: added.id,
+                            message: format!(
+                                "added node parent {parent_id} is not a prefab node or added node; attached to the instance root"
+                            ),
+                        });
+                        ParentRef::Fixed(root_local)
+                    }
+                }
+            };
+            parent_refs.insert(added.id, parent_ref);
+        }
+        let by_id: BTreeMap<u32, &SceneNode> =
+            accepted.iter().map(|node| (node.id, *node)).collect();
+        let mut added_locals: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut failed: BTreeSet<u32> = BTreeSet::new();
+        for added in &accepted {
+            if added_locals.contains_key(&added.id) || failed.contains(&added.id) {
+                continue;
+            }
+            // Walk the parent chain until a resolved parent or a fixed one is
+            // reached; each node is spawned on the way back, so a child listed
+            // before its parent spawns in the same linear walk.
+            let mut path: Vec<u32> = Vec::new();
+            let mut on_path: BTreeSet<u32> = BTreeSet::new();
+            let mut current = added.id;
+            let parent_local: Option<u32>;
+            loop {
+                if let Some(&local) = added_locals.get(&current) {
+                    parent_local = Some(local);
+                    break;
+                }
+                if failed.contains(&current)
+                    || !on_path.insert(current)
+                    || !by_id.contains_key(&current)
+                {
+                    parent_local = None;
+                    break;
+                }
+                path.push(current);
+                match parent_refs.get(&current) {
+                    Some(ParentRef::Fixed(local)) => {
+                        parent_local = Some(*local);
+                        break;
+                    }
+                    Some(ParentRef::Added(parent_id)) => {
+                        current = *parent_id;
+                    }
+                    None => {
+                        parent_local = None;
+                        break;
+                    }
+                }
+            }
+            let Some(mut carry_local) = parent_local else {
+                failed.extend(path);
+                continue;
+            };
+            for node_id in path.into_iter().rev() {
+                let Some(node) = by_id.get(&node_id).copied() else {
+                    break;
+                };
+                let local_id = if node.prefab.is_some() {
+                    self.expand_instance(
+                        file_guid,
+                        index,
+                        node,
+                        Some(carry_local),
+                        chain,
+                        depth,
+                        false,
+                    )?
+                } else {
+                    self.push_added_plain(file_guid, node, carry_local, chain)?
+                };
+                added_locals.insert(node_id, local_id);
+                carry_local = local_id;
+            }
+        }
+        // Entries left over (a parent cycle) degrade to the instance root with
+        // one warning each, in declaration order.
+        for added in &accepted {
+            if added_locals.contains_key(&added.id) {
+                continue;
+            }
+            self.warnings.push(SceneWarning::StructuralOverride {
+                node: added.id,
+                message:
+                    "added node parent chain cannot be resolved; attached to the instance root"
+                        .to_owned(),
+            });
+            let local_id = if added.prefab.is_some() {
+                self.expand_instance(
+                    file_guid,
+                    index,
+                    added,
+                    Some(root_local),
+                    chain,
+                    depth,
+                    false,
+                )?
+            } else {
+                self.push_added_plain(file_guid, added, root_local, chain)?
+            };
+            added_locals.insert(added.id, local_id);
+        }
+        Ok(())
+    }
+
+    fn push_added_plain(
+        &mut self,
+        file_guid: AssetGuid,
+        node: &SceneNode,
+        parent_local: u32,
+        chain: &[AssetGuid],
+    ) -> Result<u32, SceneError> {
+        let local_id = self.alloc_local_id()?;
+        self.nodes.push(ResolvedNode {
+            local_id,
+            source_id: node.id,
+            source_asset: file_guid,
+            parent: Some(parent_local),
+            order: node.order,
+            name: node.name.clone(),
+            visible: node.visible,
+            locked: node.locked,
+            components: node.components.clone(),
+            cells: node.cells.clone(),
+            prefab_path: chain.to_vec(),
+            instance_of: None,
+            removed_components: Vec::new(),
+        });
+        Ok(local_id)
     }
 }
 

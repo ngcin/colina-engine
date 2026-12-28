@@ -42,4 +42,9 @@ children: number,
 /**
  * Prefab role and declaring GUID; `null` for scene-owned nodes.
  */
-prefab: NodePrefab | null, };
+prefab: NodePrefab | null, 
+/**
+ * Authoring-only removed prefab component ids (the restore records);
+ * empty for a node without structural removals.
+ */
+removed_components: Array<string>, };

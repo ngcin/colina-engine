@@ -211,6 +211,9 @@ mod tests {
         scene.node_mut(row).expect("row exists").prefab = Some(colina_engine::PrefabRef {
             guid,
             overrides: Vec::new(),
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
             extra: serde_json::Map::new(),
         });
         scene

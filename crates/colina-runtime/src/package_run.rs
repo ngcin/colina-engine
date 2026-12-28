@@ -1360,6 +1360,40 @@ mod tests {
             "a package prefab loads before the entry scene resolves it"
         );
 
+        let broken_structural = serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "scene",
+            "next_local_id": 2,
+            "nodes": [{
+                "id": 1,
+                "parent": null,
+                "order": 0,
+                "name": "Instance",
+                "components": {},
+                "prefab": {
+                    "guid": PREFAB_GUID,
+                    "overrides": [],
+                    "addedComponents": [{"node": 99, "component": "SpriteColor", "value": {"r": 1, "g": 2, "b": 3, "a": 4}}]
+                }
+            }]
+        })
+        .to_string();
+        write_package_file(&dir, "scene.scene", broken_structural.as_bytes());
+        let problems = crate::check::check_package(&dir)
+            .expect_err("a broken structural override entry fails the check");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("entry scene: ")
+                && problems[0].contains("structural override dropped"),
+            "the bad structural entry is one entry scene problem: {problems:?}"
+        );
+        write_package_file(
+            &dir,
+            "scene.scene",
+            scene_with_prefab(PREFAB_GUID).as_bytes(),
+        );
+
         let broken_prefab = prefab.replace("\"kind\":\"prefab\"", "\"kind\":\"scene\"");
         assert_ne!(broken_prefab, prefab);
         write_package_file(
