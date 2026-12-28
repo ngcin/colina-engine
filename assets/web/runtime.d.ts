@@ -70,6 +70,7 @@ export interface BuildManifest {
   clips: ManifestTextRow[];
   tables: ManifestTextRow[];
   prefabs: ManifestTextRow[];
+  tilesets: ManifestTextRow[];
   sets: ManifestTextRow[];
   scenes: ManifestSceneRow[];
   audio: ManifestAudioRow[];

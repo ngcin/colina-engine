@@ -13,16 +13,20 @@ use std::fmt;
 use bevy_ecs::prelude::*;
 use serde_json::Map;
 
+use crate::assets::TextureSlots;
 use crate::component::{ComponentDescriptor, ComponentError, ComponentRegistry, FieldValue};
 use crate::components::{
+    encode_collision_cells, encode_tile_cells, parse_collision_cells, parse_tile_cells,
     CollisionCells, CollisionLayer, TileCells, TileLayer, Tilemap, MAX_TILE_KEY,
 };
+use crate::data::TileSetStore;
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
-use crate::pick::{resolve_handle, resolve_handle_in};
+use crate::pick::{handle_of, resolve_handle, resolve_handle_in};
 use crate::scene::{PrefabLibrary, PrefabRef, SceneError, SceneFile, SceneKind, SceneNode};
 use crate::scene_runtime::{self, SceneAsset, SceneLoadReport, SceneNodeMeta};
 use crate::soa::StructureRev;
-use crate::transform::{propagate_transforms, reparent_preserving_world};
+use crate::tile_plane::check_tile_keys;
+use crate::transform::{propagate_transforms, reparent_preserving_world, GlobalTransform};
 use crate::world::LocalIdAllocator;
 
 /// One generated root node. `id` comes from the host's node-id high-water mark
@@ -240,8 +244,148 @@ pub fn set_collision_cells(
     Ok(())
 }
 
-/// Nearest ancestor Tilemap of one live entity; cycle guarded.
-fn nearest_tilemap_of(world: &World, entity: Entity) -> Option<Tilemap> {
+/// One tile layer as a host reads it: the owning Tilemap handle, layer kind
+/// (`"tile"` or `"collision"`), the map's dimensions, canonical RLE cell text
+/// and the Tilemap's cell-space transform matrix.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileLayerInfo {
+    /// Handle of the nearest ancestor Tilemap.
+    pub map: EntityHandle,
+    /// `"tile"` for a `TileLayer`, `"collision"` for a `CollisionLayer`.
+    pub kind: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub tile_size: u32,
+    /// Canonical RLE text of the live dense cells; `None` when the engine
+    /// dropped the layer's cells or their length no longer matches the map.
+    pub cells: Option<String>,
+    /// `[x_axis.x, x_axis.y, y_axis.x, y_axis.y, tx, ty]` of the Tilemap's
+    /// `GlobalTransform`; `None` when any component is non-finite or the
+    /// determinant is below `1e-9` in magnitude.
+    pub matrix: Option<[f32; 6]>,
+}
+
+/// Read one layer entity's tile-layer state; `None` for a dead handle, a
+/// non-layer entity or a layer with no ancestor Tilemap.
+pub fn tile_layer_info(world: &World, handle: EntityHandle) -> Option<TileLayerInfo> {
+    let entity = resolve_handle(world, handle)?;
+    let is_tile = world.get::<TileLayer>(entity).is_some();
+    if !is_tile && world.get::<CollisionLayer>(entity).is_none() {
+        return None;
+    }
+    let (map_entity, tilemap) = nearest_tilemap_entity(world, entity)?;
+    let expected = tilemap.cell_count();
+    let cells = if is_tile {
+        world
+            .get::<TileCells>(entity)
+            .filter(|cells| cells.0.len() == expected)
+            .map(|cells| encode_tile_cells(&cells.0))
+    } else {
+        world
+            .get::<CollisionCells>(entity)
+            .filter(|cells| cells.0.len() == expected)
+            .map(|cells| encode_collision_cells(&cells.0))
+    };
+    let matrix = world
+        .get::<GlobalTransform>(map_entity)
+        .copied()
+        .and_then(tilemap_matrix);
+    Some(TileLayerInfo {
+        map: handle_of(world, map_entity),
+        kind: if is_tile { "tile" } else { "collision" },
+        width: tilemap.width,
+        height: tilemap.height,
+        tile_size: tilemap.tile_size,
+        cells,
+        matrix,
+    })
+}
+
+/// The cell-space transform matrix of one Tilemap global transform, or `None`
+/// when any component is non-finite or the linear determinant is singular.
+fn tilemap_matrix(global: GlobalTransform) -> Option<[f32; 6]> {
+    let linear = global.linear();
+    let translation = global.translation();
+    let matrix = [
+        linear.x_axis.x,
+        linear.x_axis.y,
+        linear.y_axis.x,
+        linear.y_axis.y,
+        translation.x,
+        translation.y,
+    ];
+    if !matrix.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let determinant = linear.determinant();
+    if !determinant.is_finite() || determinant.abs() < 1e-9 {
+        return None;
+    }
+    Some(matrix)
+}
+
+/// Replace one layer's whole dense cell plane from RLE text.
+///
+/// A tile layer's text must decode to the owning Tilemap's cell count, every
+/// key must be inside `0..=MAX_TILE_KEY`, and every non-zero key must resolve
+/// to a source and atlas cell of the layer's bound tile set (a missing tile
+/// set or unloaded source texture refuses any non-zero key). A collision layer
+/// accepts only `0` and `1`. Any refusal leaves the world untouched and
+/// returns English text.
+pub fn set_layer_cells(
+    world: &mut World,
+    handle: EntityHandle,
+    rle: &str,
+) -> Result<(), EditError> {
+    let entity = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+    if world.get::<TileLayer>(entity).is_some() {
+        let tilemap = nearest_tilemap_of(world, entity)
+            .ok_or_else(|| EditError::Write("tile layer has no ancestor Tilemap".to_owned()))?;
+        let expected = tilemap.cell_count();
+        let cells = parse_tile_cells(rle, expected).map_err(EditError::Write)?;
+        let layer = world
+            .get::<TileLayer>(entity)
+            .cloned()
+            .ok_or_else(|| EditError::ComponentAbsent("TileLayer".to_owned()))?;
+        if cells.iter().any(|&key| key != 0) {
+            let Some(entry) = world
+                .get_resource::<TileSetStore>()
+                .and_then(|store| store.lookup_text(&layer.tileset))
+            else {
+                return Err(EditError::Write(if layer.is_bound() {
+                    format!("tileset {} is not loaded", layer.tileset)
+                } else {
+                    "tile layer has no bound tileset".to_owned()
+                }));
+            };
+            let textures = world.get_resource::<TextureSlots>();
+            check_tile_keys(entry, textures, &cells).map_err(EditError::Write)?;
+        }
+        world.entity_mut(entity).insert(TileCells(cells));
+        Ok(())
+    } else if world.get::<CollisionLayer>(entity).is_some() {
+        let tilemap = nearest_tilemap_of(world, entity).ok_or_else(|| {
+            EditError::Write("collision layer has no ancestor Tilemap".to_owned())
+        })?;
+        let expected = tilemap.cell_count();
+        let cells = parse_collision_cells(rle, expected).map_err(EditError::Write)?;
+        if let Some((index, &cell)) = cells.iter().enumerate().find(|(_, &cell)| cell > 1) {
+            return Err(EditError::Write(format!(
+                "collision cell {index} value {cell} is not 0 or 1"
+            )));
+        }
+        world.entity_mut(entity).insert(CollisionCells(cells));
+        Ok(())
+    } else {
+        Err(EditError::Write(
+            "entity is not a tile or collision layer".to_owned(),
+        ))
+    }
+}
+
+/// Nearest ancestor Tilemap of one live entity as `(entity, tilemap)`; cycle
+/// guarded.
+fn nearest_tilemap_entity(world: &World, entity: Entity) -> Option<(Entity, Tilemap)> {
     let mut current = world.get::<ChildOf>(entity).map(ChildOf::parent);
     let mut seen = BTreeSet::new();
     while let Some(ancestor) = current {
@@ -249,11 +393,16 @@ fn nearest_tilemap_of(world: &World, entity: Entity) -> Option<Tilemap> {
             return None;
         }
         if let Some(tilemap) = world.get::<Tilemap>(ancestor) {
-            return Some(*tilemap);
+            return Some((ancestor, *tilemap));
         }
         current = world.get::<ChildOf>(ancestor).map(ChildOf::parent);
     }
     None
+}
+
+/// Nearest ancestor Tilemap of one live entity; cycle guarded.
+fn nearest_tilemap_of(world: &World, entity: Entity) -> Option<Tilemap> {
+    nearest_tilemap_entity(world, entity).map(|(_, tilemap)| tilemap)
 }
 
 /// Spawn one generated root node through the scene resolver, so prefab

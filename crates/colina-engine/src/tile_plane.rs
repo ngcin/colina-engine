@@ -977,7 +977,7 @@ fn plan_layer(
         ));
     }
     if !tile_layer.is_bound() {
-        return LayerPlan::Degraded("tileset is not bound".to_owned());
+        return LayerPlan::Skipped;
     }
     let Some(entry) = tilesets.and_then(|store| store.lookup_text(&tile_layer.tileset)) else {
         return LayerPlan::Degraded(format!("tileset {} is not loaded", tile_layer.tileset));
@@ -1093,7 +1093,7 @@ impl ChunkGeometry {
     }
 }
 
-struct ResolvedSource {
+pub(crate) struct ResolvedSource {
     binding: TextureBinding,
     slot: u32,
     columns: u32,
@@ -1102,20 +1102,20 @@ struct ResolvedSource {
 }
 
 #[derive(Clone, Copy)]
-struct FastSource {
+pub(crate) struct FastSource {
     columns: u32,
     rows: u32,
     regions: u32,
 }
 
-struct TileKeyChecker<'a> {
+pub(crate) struct TileKeyChecker<'a> {
     entry: &'a TileSetEntry,
     resolved: Vec<Result<ResolvedSource, String>>,
     fast: Vec<FastSource>,
 }
 
 impl<'a> TileKeyChecker<'a> {
-    fn new(entry: &'a TileSetEntry, textures: Option<&'a TextureSlots>) -> Self {
+    pub(crate) fn new(entry: &'a TileSetEntry, textures: Option<&'a TextureSlots>) -> Self {
         let mut resolved = Vec::with_capacity(entry.sources.len());
         let mut fast = Vec::with_capacity(entry.sources.len());
         for (index, source) in entry.sources.iter().enumerate() {
@@ -1169,7 +1169,7 @@ impl<'a> TileKeyChecker<'a> {
     /// Check one nonzero tile key against the tileset sources and grid, or
     /// answer the English reason the layer degrades.
     #[inline]
-    fn check_key(&self, key: u32) -> Result<(), String> {
+    pub(crate) fn check_key(&self, key: u32) -> Result<(), String> {
         if key == 0 {
             return Ok(());
         }
@@ -1284,6 +1284,24 @@ impl<'a> TileKeyChecker<'a> {
     }
 }
 
+/// Check every non-zero key of a whole cell slice against one tile set and
+/// its loaded texture bindings, answering the English reason of the first key
+/// the plane would refuse to bake. `set_layer_cells` shares this checker so a
+/// key it accepts can never degrade the layer a frame later.
+pub(crate) fn check_tile_keys(
+    entry: &TileSetEntry,
+    textures: Option<&TextureSlots>,
+    cells: &[u32],
+) -> Result<(), String> {
+    let checker = TileKeyChecker::new(entry, textures);
+    for &key in cells {
+        if key != 0 {
+            checker.check_key(key)?;
+        }
+    }
+    Ok(())
+}
+
 /// The affine from cell-space coordinates to world space: a cell point `c`
 /// lands at `origin + linear * (tile * c)`.
 fn cell_space_transform(origin: Vec2, linear: Mat2, tile: f32) -> Affine2 {
@@ -1350,7 +1368,7 @@ fn bake_chunk(
     Ok((quads, bounds))
 }
 
-fn resolve_source(
+pub(crate) fn resolve_source(
     index: usize,
     source: TileSetSourceEntry,
     textures: Option<&TextureSlots>,
@@ -1383,7 +1401,10 @@ fn resolve_source(
 
 /// The source's atlas grid: the declared grid when known, otherwise derived
 /// from the row-major region UVs of the loaded texture.
-fn source_grid(source: TileSetSourceEntry, binding: &TextureBinding) -> Option<(u32, u32)> {
+pub(crate) fn source_grid(
+    source: TileSetSourceEntry,
+    binding: &TextureBinding,
+) -> Option<(u32, u32)> {
     if source.columns > 0 && source.rows > 0 {
         return Some((source.columns, source.rows));
     }
@@ -1698,7 +1719,7 @@ mod tests {
     #[test]
     fn degraded_layers_bake_zero_instances_and_warn_once() {
         let cells: Vec<u32> = vec![1; 4];
-        // Unbound layer.
+        // Unbound layer: a neutral skipped state, no warning.
         let unbound_tileset = AssetGuid::nil().to_string();
         let mut unbound = fixture(2, 2, cells.clone(), &unbound_tileset);
         unbound.world.refresh_tiles();
@@ -1713,8 +1734,10 @@ mod tests {
             "an unbound layer bakes zero instances"
         );
         let warnings = unbound.world.drain_script_warnings();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("Ground"), "{warnings:?}");
+        assert!(
+            warnings.is_empty(),
+            "an unbound layer is skipped without a warning: {warnings:?}"
+        );
 
         // Length mismatch.
         let mut mismatch = fixture(2, 2, vec![1; 3], TILESET_GUID);

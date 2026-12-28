@@ -6,15 +6,16 @@ use bevy_ecs::prelude::{ChildOf, Entity};
 use glam::Vec2;
 use serde_json::{json, Value};
 
+use colina_engine::assets::{TextureBinding, TextureSlots};
 use colina_engine::component::{ComponentRegistry, FieldValue};
 use colina_engine::components::{CollisionCells, CollisionLayer, TileCells, TileLayer, Tilemap};
-use colina_engine::edit::{set_collision_cells, set_tile_cells};
+use colina_engine::edit::{set_collision_cells, set_layer_cells, set_tile_cells, tile_layer_info};
 use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind, SceneNode};
-use colina_engine::transform::GlobalTransform;
+use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::{
-    state_hash, AssetGuid, EngineWorld, EntityHandle, TileSetEntry, TileSetStore, UiViewport,
-    WORLD_SAVE_VERSION,
+    state_hash, AssetGuid, EngineWorld, EntityHandle, TileSetEntry, TileSetSourceEntry,
+    TileSetStore, UiViewport, WORLD_SAVE_VERSION,
 };
 
 const TILESET_GUID: &str = "0193c0de-0000-7000-8000-000000000001";
@@ -1623,5 +1624,423 @@ fn blocked_at_answers_false_for_a_non_invertible_or_missing_transform() {
     assert!(
         world.blocked_at(map, solid_x, solid_y),
         "the intact map still answers true"
+    );
+}
+
+/// A tile set store whose single source names a 4 x 4 atlas grid.
+fn grid_tileset_store() -> TileSetStore {
+    let entry = TileSetEntry {
+        tile_size: [16, 16],
+        solid: std::collections::BTreeSet::new(),
+        sources: vec![TileSetSourceEntry {
+            texture: AssetGuid::parse("0193c0de-0000-7000-8000-0000000000a1")
+                .expect("texture guid"),
+            columns: 4,
+            rows: 4,
+        }],
+    };
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(
+        AssetGuid::parse(TILESET_GUID).expect("tileset guid"),
+        std::sync::Arc::new(entry),
+    );
+    TileSetStore::new(entries)
+}
+
+fn grid_uvs(columns: u32, rows: u32) -> Vec<[f32; 4]> {
+    let mut uvs = Vec::new();
+    for row in 0..rows {
+        for col in 0..columns {
+            uvs.push([
+                col as f32 / columns as f32,
+                row as f32 / rows as f32,
+                (col + 1) as f32 / columns as f32,
+                (row + 1) as f32 / rows as f32,
+            ]);
+        }
+    }
+    uvs
+}
+
+/// Texture slots binding the source texture of `grid_tileset_store` to a
+/// 4 x 4 sliced atlas, as a loaded host world carries them.
+fn grid_texture_slots() -> TextureSlots {
+    let mut slots = TextureSlots::new();
+    slots.set_binding(
+        AssetGuid::parse("0193c0de-0000-7000-8000-0000000000a1").expect("texture guid"),
+        TextureBinding::with_regions(1, grid_uvs(4, 4)),
+    );
+    slots
+}
+
+#[test]
+fn tile_layer_info_matrix_matches_the_tilemap_axes() {
+    let cases = [
+        (
+            [32.0_f32, -8.0],
+            std::f32::consts::FRAC_PI_2,
+            [1.0_f32, 1.0],
+        ),
+        ([10.0, 20.0], 0.0, [-1.0, 1.0]),
+        ([40.0, 10.0], std::f32::consts::FRAC_PI_2, [2.0, -2.0]),
+    ];
+    for (translation, rotation, scale) in cases {
+        let (world, map) = transformed_tilemap_world(translation, rotation, scale);
+        let global = *world
+            .world()
+            .get::<GlobalTransform>(map)
+            .expect("map transform");
+        let linear = global.linear();
+        let origin = global.translation();
+        let info = tile_layer_info(world.world(), EntityHandle::Local(11))
+            .expect("Ground is a tile layer");
+        assert_eq!(info.map, EntityHandle::Local(10));
+        assert_eq!(info.kind, "tile");
+        assert_eq!((info.width, info.height, info.tile_size), (4, 4, 16));
+        assert_eq!(info.cells.as_deref(), Some("9x0;5;6x0"));
+        assert_eq!(
+            info.matrix,
+            Some([
+                linear.x_axis.x,
+                linear.x_axis.y,
+                linear.y_axis.x,
+                linear.y_axis.y,
+                origin.x,
+                origin.y,
+            ]),
+            "matrix follows GlobalTransform axes under {translation:?}/{rotation}/{scale:?}"
+        );
+    }
+}
+
+#[test]
+fn tile_layer_info_matrix_is_null_for_non_finite_and_singular_transforms() {
+    for scale in [[0.0_f32, 2.0], [1e-5, 1e-5]] {
+        let (world, _) = transformed_tilemap_world([10.0, 20.0], 0.3, scale);
+        let info = tile_layer_info(world.world(), EntityHandle::Local(11))
+            .expect("Ground is a tile layer");
+        assert_eq!(
+            info.matrix, None,
+            "a singular scale {scale:?} gives a null matrix"
+        );
+    }
+
+    let (mut world, map) = transformed_tilemap_world([10.0, 20.0], 0.0, [1.0, 1.0]);
+    let non_finite = GlobalTransform(
+        LocalTransform {
+            translation: Vec2::new(f32::NAN, 0.0),
+            ..LocalTransform::default()
+        }
+        .to_affine(),
+    );
+    world.world_mut().entity_mut(map).insert(non_finite);
+    let info =
+        tile_layer_info(world.world(), EntityHandle::Local(11)).expect("Ground is a tile layer");
+    assert_eq!(
+        info.matrix, None,
+        "a non-finite Tilemap transform gives a null matrix"
+    );
+}
+
+#[test]
+fn tile_layer_info_reads_layers_unbound_missing_and_dropped() {
+    let (world, warnings) = load(&tilemap_scene());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let blockers =
+        tile_layer_info(world.world(), EntityHandle::Local(12)).expect("Blockers is a layer");
+    assert_eq!(blockers.kind, "collision");
+    assert_eq!(blockers.map, EntityHandle::Local(10));
+    assert_eq!(blockers.cells.as_deref(), Some("2;3x1;4x0"));
+    assert_eq!(
+        blockers.matrix,
+        Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        "an identity Tilemap gives the identity matrix"
+    );
+    assert_eq!(
+        tile_layer_info(world.world(), EntityHandle::Local(10)),
+        None,
+        "a non-layer entity reads null"
+    );
+
+    let scene = scene_json(vec![
+        node(
+            10,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "Tilemap": { "width": 4, "height": 2, "tile_size": 16 },
+            }),
+        ),
+        node(
+            11,
+            Some(10),
+            0,
+            "Unbound",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TileLayer": { "tileset": NIL_GUID, "collision": true },
+            }),
+        ),
+        node(
+            12,
+            Some(10),
+            1,
+            "Missing",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TileLayer": { "tileset": OTHER_TILESET_GUID, "collision": true },
+            }),
+        ),
+        node(
+            13,
+            Some(10),
+            2,
+            "Broken",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TileLayer": { "tileset": TILESET_GUID, "collision": true },
+            }),
+        ),
+    ])
+    .replace(
+        "\"name\":\"Unbound\"",
+        "\"name\":\"Unbound\",\"cells\":\"8x0\"",
+    )
+    .replace(
+        "\"name\":\"Missing\"",
+        "\"name\":\"Missing\",\"cells\":\"8x0\"",
+    )
+    .replace(
+        "\"name\":\"Broken\"",
+        "\"name\":\"Broken\",\"cells\":\"3x1\"",
+    );
+    let (world, warnings) = load(&scene);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for id in [11u32, 12u32] {
+        let info = tile_layer_info(world.world(), EntityHandle::Local(id))
+            .unwrap_or_else(|| panic!("layer {id} is a layer"));
+        assert_eq!(
+            info.cells.as_deref(),
+            Some("8x0"),
+            "layer {id} still reports canonical RLE"
+        );
+    }
+    let broken =
+        tile_layer_info(world.world(), EntityHandle::Local(13)).expect("Broken is a layer");
+    assert_eq!(
+        broken.cells, None,
+        "a layer whose cells the engine dropped reads null cells"
+    );
+}
+
+#[test]
+fn set_layer_cells_refuses_every_bad_input_and_keeps_the_cells() {
+    let (mut world, warnings) = load(&tilemap_scene());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    world.world_mut().insert_resource(grid_tileset_store());
+    let ground = EntityHandle::Local(11);
+    let blockers = EntityHandle::Local(12);
+    let original_tile = world
+        .world()
+        .get::<TileCells>(live(&world, 11))
+        .expect("Ground cells")
+        .0
+        .clone();
+    let original_collision = world
+        .world()
+        .get::<CollisionCells>(live(&world, 12))
+        .expect("Blockers cells")
+        .0
+        .clone();
+    assert!(
+        set_layer_cells(world.world_mut(), ground, "8x1").is_err(),
+        "a key whose source texture is not loaded is refused"
+    );
+    assert_eq!(
+        world
+            .world()
+            .get::<TileCells>(live(&world, 11))
+            .map(|cells| cells.0.clone()),
+        Some(original_tile.clone()),
+        "the refused key leaves the tile cells untouched"
+    );
+    world.world_mut().insert_resource(grid_texture_slots());
+
+    let bad_tile = [
+        ("7x0", "length shorter than the map"),
+        ("9x0", "length longer than the map"),
+        ("", "empty text"),
+        ("8x", "missing value"),
+        ("2x;6x0", "empty run"),
+        ("eight", "not a number"),
+        ("8x16777217", "key above MAX_TILE_KEY"),
+        ("8x65537", "source past the tileset's sources"),
+        ("8x5", "atlas cell outside the source grid"),
+    ];
+    for (rle, label) in bad_tile {
+        assert!(
+            set_layer_cells(world.world_mut(), ground, rle).is_err(),
+            "{label}: {rle:?} is refused"
+        );
+        assert_eq!(
+            world
+                .world()
+                .get::<TileCells>(live(&world, 11))
+                .map(|cells| cells.0.clone()),
+            Some(original_tile.clone()),
+            "{label} leaves the tile cells untouched"
+        );
+    }
+
+    let bad_collision = [
+        ("8x2", "value 2"),
+        ("8x255", "value 255"),
+        ("7x0", "length mismatch"),
+        ("", "empty text"),
+        ("8x", "missing value"),
+    ];
+    for (rle, label) in bad_collision {
+        assert!(
+            set_layer_cells(world.world_mut(), blockers, rle).is_err(),
+            "{label}: {rle:?} is refused"
+        );
+        assert_eq!(
+            world
+                .world()
+                .get::<CollisionCells>(live(&world, 12))
+                .map(|cells| cells.0.clone()),
+            Some(original_collision.clone()),
+            "{label} leaves the collision cells untouched"
+        );
+    }
+
+    assert!(
+        set_layer_cells(world.world_mut(), EntityHandle::Local(10), "8x0").is_err(),
+        "a Tilemap is not a layer"
+    );
+    assert!(
+        set_layer_cells(world.world_mut(), EntityHandle::Local(999), "8x0").is_err(),
+        "a dead handle is refused"
+    );
+
+    let scene = scene_json(vec![
+        node(
+            1,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "Tilemap": { "width": 4, "height": 2, "tile_size": 16 },
+            }),
+        ),
+        node(
+            2,
+            Some(1),
+            0,
+            "Missing",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TileLayer": { "tileset": OTHER_TILESET_GUID, "collision": true },
+            }),
+        ),
+        node(
+            3,
+            Some(1),
+            1,
+            "Unbound",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TileLayer": { "tileset": NIL_GUID, "collision": true },
+            }),
+        ),
+    ]);
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    world.world_mut().insert_resource(grid_tileset_store());
+    world.world_mut().insert_resource(grid_texture_slots());
+    for id in [2u32, 3u32] {
+        assert!(
+            set_layer_cells(world.world_mut(), EntityHandle::Local(id), "8x1").is_err(),
+            "layer {id} has no loaded tileset for a non-zero key"
+        );
+        assert_eq!(
+            world.world().get::<TileCells>(live(&world, id)),
+            Some(&TileCells(vec![0; 8])),
+            "layer {id} keeps its all-empty cells"
+        );
+    }
+}
+
+#[test]
+fn set_layer_cells_replaces_valid_tile_and_collision_cells() {
+    let (mut world, warnings) = load(&tilemap_scene());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    world.world_mut().insert_resource(grid_tileset_store());
+    world.world_mut().insert_resource(grid_texture_slots());
+
+    set_layer_cells(world.world_mut(), EntityHandle::Local(11), "1;2;3;4;4x0")
+        .expect("keys resolve inside the 4x4 source grid");
+    assert_eq!(
+        world.world().get::<TileCells>(live(&world, 11)),
+        Some(&TileCells(vec![1, 2, 3, 4, 0, 0, 0, 0]))
+    );
+    let info =
+        tile_layer_info(world.world(), EntityHandle::Local(11)).expect("Ground is a tile layer");
+    assert_eq!(info.cells.as_deref(), Some("1;2;3;4;4x0"));
+
+    set_layer_cells(world.world_mut(), EntityHandle::Local(12), "2x1;6x0")
+        .expect("collision values 0 and 1 are accepted");
+    assert_eq!(
+        world.world().get::<CollisionCells>(live(&world, 12)),
+        Some(&CollisionCells(vec![1, 1, 0, 0, 0, 0, 0, 0]))
+    );
+    let info =
+        tile_layer_info(world.world(), EntityHandle::Local(12)).expect("Blockers is a layer");
+    assert_eq!(info.cells.as_deref(), Some("2x1;6x0"));
+
+    world.refresh_tiles();
+    assert!(
+        world.drain_script_warnings().is_empty(),
+        "the accepted keys bake without degrading the layer"
+    );
+
+    let scene = scene_json(vec![
+        node(
+            1,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "Tilemap": { "width": 4, "height": 2, "tile_size": 16 },
+            }),
+        ),
+        node(
+            2,
+            Some(1),
+            0,
+            "Broken",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TileLayer": { "tileset": TILESET_GUID, "collision": false },
+            }),
+        ),
+    ])
+    .replace(
+        "\"name\":\"Broken\"",
+        "\"name\":\"Broken\",\"cells\":\"3x1\"",
+    );
+    let (mut world, warnings) = load(&scene);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    world.world_mut().insert_resource(grid_tileset_store());
+    world.world_mut().insert_resource(grid_texture_slots());
+    set_layer_cells(world.world_mut(), EntityHandle::Local(2), "8x1")
+        .expect("a dropped layer accepts a valid replacement");
+    assert_eq!(
+        world.world().get::<TileCells>(live(&world, 2)),
+        Some(&TileCells(vec![1; 8]))
     );
 }

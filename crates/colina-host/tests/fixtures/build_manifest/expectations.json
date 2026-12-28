@@ -14,7 +14,8 @@
           "tables": 1,
           "sets": 1,
           "audio": 1,
-          "scenes": 1
+          "scenes": 1,
+          "tilesets": 0
         },
         "project": "demo",
         "kind": "web"
@@ -30,7 +31,8 @@
           "tables": 1,
           "sets": 1,
           "audio": 1,
-          "scenes": 1
+          "scenes": 1,
+          "tilesets": 0
         },
         "kind": "web"
       }
@@ -53,7 +55,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "kind": "desktop"
       }
@@ -76,7 +79,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -98,7 +102,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -120,7 +125,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -142,7 +148,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -164,7 +171,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -186,7 +194,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -208,7 +217,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -230,7 +240,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -252,7 +263,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -274,7 +286,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         }
       }
     },
@@ -294,7 +307,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "project": null,
         "kind": "web"
@@ -310,7 +324,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "kind": "web"
       }
@@ -331,7 +346,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "project": null,
         "kind": "web"
@@ -347,7 +363,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "kind": "web"
       }
@@ -375,7 +392,8 @@
           "tables": 1,
           "sets": 1,
           "audio": 1,
-          "scenes": 1
+          "scenes": 1,
+          "tilesets": 0
         },
         "project": "demo",
         "kind": "web"
@@ -391,7 +409,8 @@
           "tables": 1,
           "sets": 1,
           "audio": 1,
-          "scenes": 1
+          "scenes": 1,
+          "tilesets": 0
         },
         "kind": "web"
       }
@@ -410,7 +429,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "project": "demo",
         "kind": "web"
@@ -426,7 +446,8 @@
           "tables": 0,
           "sets": 0,
           "audio": 0,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "kind": "web"
       }
@@ -448,7 +469,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "project": "demo",
         "kind": "web"
@@ -464,7 +486,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "kind": "web"
       }
@@ -483,7 +506,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "project": "demo",
         "kind": "web"
@@ -499,7 +523,8 @@
           "tables": 0,
           "sets": 1,
           "audio": 1,
-          "scenes": 0
+          "scenes": 0,
+          "tilesets": 0
         },
         "kind": "web"
       }

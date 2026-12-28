@@ -117,6 +117,44 @@ enum PrefValueJs<'a> {
     Text(&'a str),
 }
 
+/// One entity handle in the two-slot shape the host's method arguments take:
+/// exactly one of `local_id` / `entity_id` is set.
+#[derive(Serialize)]
+struct HandleSlots {
+    local_id: Option<u32>,
+    entity_id: Option<EntityId>,
+}
+
+impl HandleSlots {
+    fn new(handle: EntityHandle) -> Self {
+        match handle {
+            EntityHandle::Local(id) => Self {
+                local_id: Some(id),
+                entity_id: None,
+            },
+            EntityHandle::Runtime(id) => Self {
+                local_id: None,
+                entity_id: Some(id),
+            },
+        }
+    }
+}
+
+/// One tile layer as JS reads it: the owning Tilemap's handle, layer kind,
+/// map dimensions, canonical RLE cells (`null` when the engine dropped them)
+/// and the Tilemap's cell-space transform matrix (`null` when non-finite or
+/// singular).
+#[derive(Serialize)]
+struct TileLayerPayload<'a> {
+    map: HandleSlots,
+    kind: &'a str,
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    cells: Option<&'a str>,
+    matrix: Option<[f32; 6]>,
+}
+
 /// One prefs row as the host's JS side receives it; `null` when it cannot be
 /// serialized (an unrepresentable row reads as no row, never a throw).
 fn pref_write_to_js(write: &PrefWrite) -> JsValue {
@@ -1194,6 +1232,60 @@ impl EngineHost {
         self.after_edit(outcome)
     }
 
+    /// Read one tile layer: `{ map, kind, width, height, tile_size, cells,
+    /// matrix }`. `map` is the owning Tilemap's two-slot handle, `kind` is
+    /// `"tile"` or `"collision"`, `cells` is the canonical RLE text (`null`
+    /// when the engine dropped the layer's cells) and `matrix` is
+    /// `[a, b, c, d, tx, ty]` of the Tilemap transform (`null` when any
+    /// component is non-finite or the determinant is below 1e-9). A non-layer
+    /// or a dead handle reads `null`. Refused while a play session runs.
+    pub fn tile_layer(
+        &self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+    ) -> Result<JsValue, JsValue> {
+        self.runtime
+            .require_authoring("tile_layer")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let handle = required_handle(local_id, entity_id)?;
+        let engine = self.runtime.sim().engine.borrow();
+        let Some(info) = colina_engine::edit::tile_layer_info(engine.world(), handle) else {
+            return Ok(JsValue::NULL);
+        };
+        let payload = TileLayerPayload {
+            map: HandleSlots::new(info.map),
+            kind: info.kind,
+            width: info.width,
+            height: info.height,
+            tile_size: info.tile_size,
+            cells: info.cells.as_deref(),
+            matrix: info.matrix,
+        };
+        to_js(&payload).ok_or_else(|| JsValue::from_str("tile_layer: layer did not serialize"))
+    }
+
+    /// Replace one layer's whole cell plane from RLE text. A collision layer
+    /// takes only 0 and 1; a tile layer's non-zero keys must resolve to a
+    /// source and atlas cell of its bound tile set. Any refusal leaves the
+    /// world untouched and throws English text. Refused while a play session
+    /// runs.
+    pub fn set_cells(
+        &mut self,
+        local_id: Option<u32>,
+        entity_id: Option<u64>,
+        rle: &str,
+    ) -> Result<(), JsValue> {
+        self.runtime
+            .require_authoring("set_cells")
+            .map_err(|error| JsValue::from_str(&error))?;
+        let handle = required_handle(local_id, entity_id)?;
+        let outcome = {
+            let mut engine = self.runtime.sim().engine.borrow_mut();
+            colina_engine::edit::set_layer_cells(engine.world_mut(), handle, rle)
+        };
+        self.after_edit(outcome)
+    }
+
     /// Move one authored node under `parent` (`None` is a root) at `index`
     /// among its new siblings, keeping its world transform. Refused while a
     /// play session runs. A prefab-internal node or parent is refused: the
@@ -1375,6 +1467,14 @@ impl EngineHost {
 
     pub fn load_tables(&mut self, entries_json: &str) -> String {
         self.runtime.load_tables(entries_json)
+    }
+
+    /// Load every tile set of the project at once: a JSON array of
+    /// `{path, guid, text}` rows. Returns the host's report JSON text; a
+    /// malformed payload is one English error line and keeps the previous
+    /// store, never a throw.
+    pub fn load_tilesets(&mut self, entries_json: &str) -> String {
+        self.runtime.load_tilesets(entries_json)
     }
 
     pub fn load_prefabs(&mut self, entries_json: &str) -> String {

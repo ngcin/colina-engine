@@ -426,8 +426,9 @@ pub struct Runtime {
     tables: TableLibrary,
     /// The tile sets the host loaded, keyed by sidecar GUID; host-owned like
     /// the tables. A world snapshot receives a [`TileSetStore`] before its
-    /// script runs, and `load_tilesets` replaces this store without touching a
-    /// running session.
+    /// script runs, and `load_tilesets` replaces this store and installs a
+    /// fresh snapshot into the authoring world; a running play session keeps
+    /// its own snapshot.
     tilesets: TileSetStore,
     /// The prefabs the host loaded; host-owned like the tables. A world
     /// snapshot receives a [`PrefabStore`] over this library when it is built,
@@ -1884,8 +1885,10 @@ impl Runtime {
     /// `{"tilesets":[{path,guid,ok,error}],"errors":[...]}`. A payload that is
     /// not a JSON array of rows carrying all three string fields is refused
     /// whole: one English error line back and the previous store stays. The
-    /// running world's [`TileSetStore`] is never modified; the next session or
-    /// sandbox validation takes a fresh snapshot. Never throws.
+    /// authoring world receives a fresh [`TileSetStore`] snapshot at once, so
+    /// an open scene sees the new tile sets without a reload; while a play
+    /// session runs only the host store changes, and the next session and
+    /// sandbox validation take a fresh snapshot. Never throws.
     pub fn load_tilesets(&mut self, entries_json: &str) -> String {
         let mut rows: Vec<TilesetsPayloadRow> = match serde_json::from_str(entries_json) {
             Ok(rows) => rows,
@@ -1978,6 +1981,13 @@ impl Runtime {
             .filter_map(|status| status.error.clone())
             .collect();
         self.tilesets = TileSetStore::new(entries);
+        if !self.in_session() {
+            {
+                let mut engine = self.sim.engine.borrow_mut();
+                engine.world_mut().insert_resource(self.tilesets.snapshot());
+            }
+            self.sim.sync_after_edit();
+        }
         let report = TilesetsReport {
             tilesets: statuses,
             errors,
@@ -3223,6 +3233,18 @@ function update(dt) {}
             serde_json::json!(TILESET_GUID_TEXT)
         );
         assert_eq!(runtime.tilesets.len(), 1);
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .and_then(|store| store.lookup_text(TILESET_GUID_TEXT))
+                .map(|entry| entry.tile_size),
+            Some([16, 16]),
+            "the open authoring world sees the loaded tile set at once"
+        );
 
         for bad in [
             "not json".to_owned(),
@@ -3242,6 +3264,17 @@ function update(dt) {}
             runtime.tilesets.len(),
             1,
             "a bad outer payload leaves the store as it was"
+        );
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .map(TileSetStore::len),
+            Some(1),
+            "a bad outer payload leaves the world's tile set store as it was"
         );
 
         let report: serde_json::Value =
@@ -3265,6 +3298,82 @@ function update(dt) {}
             runtime.tilesets.len(),
             1,
             "a refused row is skipped and the valid row still enters"
+        );
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .map(TileSetStore::len),
+            Some(1),
+            "the rebuilt store lands in the open authoring world"
+        );
+    }
+
+    #[test]
+    fn load_tilesets_leaves_a_running_session_store_alone() {
+        const OTHER_GUID: &str = "0193c0de-0000-7000-8000-000000000003";
+        let mut view = runtime_test_view();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        runtime.load_tilesets(&tileset_payload(&[(
+            "tilesets/demo.tileset",
+            TILESET_GUID_TEXT,
+            TILESET_SOLID_TEXT,
+        )]));
+        runtime
+            .start_session(false, &view, None)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        assert!(runtime.in_session());
+        let report: serde_json::Value =
+            serde_json::from_str(&runtime.load_tilesets(&tileset_payload(&[
+                (
+                    "tilesets/demo.tileset",
+                    TILESET_GUID_TEXT,
+                    TILESET_SOLID_TEXT,
+                ),
+                ("tilesets/other.tileset", OTHER_GUID, TILESET_SOLID_TEXT),
+            ])))
+            .expect("the report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]));
+        assert_eq!(
+            runtime.tilesets.len(),
+            2,
+            "the host store takes the new tile sets during a session"
+        );
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .map(|store| (store.len(), store.lookup_text(OTHER_GUID).is_some())),
+            Some((1, false)),
+            "the running session keeps the snapshot it entered with"
+        );
+        runtime
+            .end_session(&mut view)
+            .unwrap_or_else(|failure| panic!("the session ends: {}", failure.error));
+        runtime
+            .start_session(false, &view, None)
+            .map(|_| ())
+            .unwrap_or_else(|failure| panic!("the session starts: {}", failure.error));
+        assert_eq!(
+            runtime
+                .sim()
+                .engine
+                .borrow()
+                .world()
+                .get_resource::<TileSetStore>()
+                .map(TileSetStore::len),
+            Some(2),
+            "the next session takes the new host snapshot"
         );
     }
 

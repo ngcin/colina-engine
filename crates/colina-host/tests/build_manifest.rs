@@ -7,8 +7,8 @@ use colina_host::{
 };
 use serde_json::Value;
 
-const TABLES: [&str; 8] = [
-    "index", "textures", "packs", "clips", "tables", "sets", "scenes", "audio",
+const TABLES: [&str; 9] = [
+    "index", "textures", "packs", "clips", "tables", "sets", "scenes", "audio", "tilesets",
 ];
 
 fn fixtures_dir() -> PathBuf {
@@ -26,6 +26,7 @@ fn kept_count(manifest: Option<&BuildManifest>, table: &str) -> usize {
         (Some(manifest), "sets") => manifest.sets.len(),
         (Some(manifest), "scenes") => manifest.scenes.len(),
         (Some(manifest), "audio") => manifest.audio.len(),
+        (Some(manifest), "tilesets") => manifest.tilesets.len(),
         (Some(_), other) => panic!("unknown table in expectations: {other}"),
     }
 }
