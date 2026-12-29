@@ -682,6 +682,38 @@ pub fn prefab_text(mut file: SceneFile, guid: AssetGuid) -> Result<String, Scene
     Ok(text)
 }
 
+/// Canonical single-root `.prefab` text for a new variant of `base_guid`: one
+/// root node carrying an instance reference to the base with no overrides,
+/// plus one trailing newline. `guid` is the variant's own prefab GUID (from
+/// its sidecar). A nil GUID, a nil base GUID or an empty name returns `Err`.
+pub fn variant_prefab_text(
+    base_guid: AssetGuid,
+    name: &str,
+    guid: AssetGuid,
+) -> Result<String, SceneError> {
+    if base_guid == AssetGuid::nil() {
+        return Err(SceneError::Json(
+            "variant has a nil base prefab GUID".to_owned(),
+        ));
+    }
+    if name.trim().is_empty() {
+        return Err(SceneError::Json("variant root name is empty".to_owned()));
+    }
+    let mut file = SceneFile::new(SceneKind::Prefab);
+    let id = file.add_root(name);
+    if let Some(row) = file.node_mut(id) {
+        row.prefab = Some(PrefabRef {
+            guid: base_guid,
+            overrides: Vec::new(),
+            added_components: Vec::new(),
+            removed_components: Vec::new(),
+            added_nodes: Vec::new(),
+            extra: Map::new(),
+        });
+    }
+    prefab_text(file, guid)
+}
+
 /// The project scenes a session can switch to, as one world resource.
 ///
 /// Keys are project-relative paths and values are parsed, validated scene

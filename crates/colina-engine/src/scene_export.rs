@@ -1917,6 +1917,31 @@ fn baseline_leaf_value(base_node: &ResolvedNode, component: &str, field: &str) -
     }
 }
 
+/// Check every leaf against one resolved baseline: the target node must exist
+/// and its leaf must carry the recorded baseline value.
+fn validate_apply_leaves(
+    baseline: &BTreeMap<u32, ResolvedNode>,
+    leaves: &[ApplyLeaf],
+) -> Result<(), SceneError> {
+    for leaf in leaves {
+        let Some(base_node) = baseline.get(&leaf.node) else {
+            return Err(SceneError::Json(format!(
+                "node {} is not in the prefab: {PREFAB_CHANGED_ON_DISK}",
+                leaf.node
+            )));
+        };
+        let matches = baseline_leaf_value(base_node, &leaf.component, &leaf.field)
+            .is_some_and(|value| json_values_equal(&value, &leaf.base));
+        if !matches {
+            return Err(SceneError::Json(format!(
+                "node {} {}.{}: {PREFAB_CHANGED_ON_DISK}",
+                leaf.node, leaf.component, leaf.field
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Apply `leaves` to a `.prefab` document's text and return the new text
 /// (pretty JSON plus one trailing newline).
 ///
@@ -1925,8 +1950,11 @@ fn baseline_leaf_value(base_node: &ResolvedNode, component: &str, field: &str) -
 /// resolves to, and the changed leaf must be writable on its target row. A row
 /// carrying a `prefab` reference receives the leaf in its `prefab.overrides`
 /// targeting the referenced prefab's root node; any other row receives it in
-/// `row.components`. Any failure returns an English [`SceneError`] without
-/// changing the caller's text: the work happens on a parsed copy.
+/// `row.components`. A variant document (one root row that is an instance of a
+/// base prefab) receives leaves relative to the base prefab in its root row's
+/// `prefab.overrides`, targeting base-local node ids. Any failure returns an
+/// English [`SceneError`] without changing the caller's text: the work happens
+/// on a parsed copy.
 pub fn apply_overrides_to_prefab(
     prefab_text: &str,
     guid: AssetGuid,
@@ -1955,82 +1983,85 @@ pub fn apply_overrides_to_prefab(
     }
     check.insert(guid, file.clone())?;
     let empty = Map::new();
-    let Some((_, baseline)) = resolve_prefab_baseline(&check, guid, 1, "apply", &empty) else {
-        return Err(SceneError::Json(
-            "cannot resolve the prefab baseline".to_owned(),
-        ));
+    let roots: Vec<&SceneNode> = file
+        .nodes
+        .iter()
+        .filter(|node| node.parent.is_none())
+        .collect();
+    let variant_root = match roots.as_slice() {
+        [root] => root.prefab.as_ref().map(|prefab| (root.id, prefab.guid)),
+        _ => None,
     };
-    for leaf in leaves {
-        let Some(base_node) = baseline.get(&leaf.node) else {
-            return Err(SceneError::Json(format!(
-                "node {} is not in the prefab: {PREFAB_CHANGED_ON_DISK}",
-                leaf.node
-            )));
-        };
-        let matches = baseline_leaf_value(base_node, &leaf.component, &leaf.field)
-            .is_some_and(|value| json_values_equal(&value, &leaf.base));
-        if !matches {
-            return Err(SceneError::Json(format!(
-                "node {} {}.{}: {PREFAB_CHANGED_ON_DISK}",
-                leaf.node, leaf.component, leaf.field
-            )));
+
+    // A regular document validates against its own resolved baseline. A
+    // variant document also accepts leaves authored against the base prefab's
+    // pure baseline (the variant document root is an instance of the base);
+    // when the own-baseline check fails, fall back to the base baseline.
+    let regular =
+        resolve_prefab_baseline(&check, guid, 1, "apply", &empty).map(|(_, baseline)| baseline);
+    let mut baseline = None;
+    let mut variant_document_apply = false;
+    if let Some(regular_baseline) = &regular {
+        if variant_root.is_none() {
+            validate_apply_leaves(regular_baseline, leaves)?;
+            baseline = Some(regular_baseline.clone());
+        } else if validate_apply_leaves(regular_baseline, leaves).is_ok() {
+            baseline = Some(regular_baseline.clone());
         }
     }
+    if baseline.is_none() {
+        let base_error = variant_root.and_then(|(_, base_guid)| {
+            let (_, base_baseline) =
+                resolve_prefab_baseline(&check, base_guid, 1, "apply", &empty)?;
+            match validate_apply_leaves(&base_baseline, leaves) {
+                Ok(()) => {
+                    baseline = Some(base_baseline);
+                    variant_document_apply = true;
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        });
+        if baseline.is_none() {
+            if let Some(error) = base_error {
+                return Err(error);
+            }
+            let Some(regular_baseline) = &regular else {
+                return Err(SceneError::Json(
+                    "cannot resolve the prefab baseline".to_owned(),
+                ));
+            };
+            validate_apply_leaves(regular_baseline, leaves)?;
+        }
+    }
+    let baseline = baseline.expect("a validated baseline is chosen above");
 
-    for leaf in leaves {
-        let Some(row) = file.nodes.iter_mut().find(|node| node.id == leaf.node) else {
-            return Err(SceneError::Json(format!(
-                "node {} is not in the prefab: {PREFAB_CHANGED_ON_DISK}",
-                leaf.node
-            )));
-        };
-        if let Some(prefab) = row.prefab.as_mut() {
-            // Validate the value against the referenced prefab's resolved
-            // root, where the override will actually land.
-            let Some((inner_root_id, inner_baseline)) =
-                resolve_prefab_baseline(&check, prefab.guid, 1, "apply", &empty)
-            else {
+    if variant_document_apply {
+        let (root_id, _) = variant_root.expect("variant document detected above");
+        let row = file
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == root_id)
+            .ok_or_else(|| {
+                SceneError::Json(format!(
+                    "node {root_id} is not in the prefab: {PREFAB_CHANGED_ON_DISK}"
+                ))
+            })?;
+        let prefab = row.prefab.as_mut().ok_or_else(|| {
+            SceneError::Json(format!(
+                "node {root_id} is not a prefab instance: {PREFAB_CHANGED_ON_DISK}"
+            ))
+        })?;
+        for leaf in leaves {
+            let Some(base_node) = baseline.get(&leaf.node) else {
                 return Err(SceneError::Json(format!(
-                    "node {} references prefab {} which is not in the prefab library",
-                    leaf.node, prefab.guid
+                    "node {} is not in the prefab: {PREFAB_CHANGED_ON_DISK}",
+                    leaf.node
                 )));
             };
-            let Some(inner_root) = inner_baseline.get(&inner_root_id) else {
-                return Err(SceneError::Json(format!(
-                    "prefab {} has no root node",
-                    prefab.guid
-                )));
-            };
-            let mut scratch = inner_root.components.clone();
-            if let Err(message) = scene_runtime::apply_property_override(
-                &mut scratch,
-                &leaf.component,
-                &leaf.field,
-                &leaf.value,
-            ) {
-                return Err(SceneError::Json(format!(
-                    "node {} {}.{}: {message}",
-                    leaf.node, leaf.component, leaf.field
-                )));
-            }
-            if let Some(existing) = prefab.overrides.iter_mut().find(|item| {
-                item.node == inner_root_id
-                    && item.component == leaf.component.as_str()
-                    && item.field == leaf.field.as_str()
-            }) {
-                existing.value = leaf.value.clone();
-            } else {
-                prefab.overrides.push(PropertyOverride {
-                    node: inner_root_id,
-                    component: leaf.component.clone(),
-                    field: leaf.field.clone(),
-                    value: leaf.value.clone(),
-                    extra: Map::new(),
-                });
-            }
-        } else {
+            let mut scratch = base_node.components.clone();
             scene_runtime::apply_property_override(
-                &mut row.components,
+                &mut scratch,
                 &leaf.component,
                 &leaf.field,
                 &leaf.value,
@@ -2041,6 +2072,88 @@ pub fn apply_overrides_to_prefab(
                     leaf.node, leaf.component, leaf.field
                 ))
             })?;
+            if let Some(existing) = prefab.overrides.iter_mut().find(|item| {
+                item.node == leaf.node
+                    && item.component == leaf.component.as_str()
+                    && item.field == leaf.field.as_str()
+            }) {
+                existing.value = leaf.value.clone();
+            } else {
+                prefab.overrides.push(PropertyOverride {
+                    node: leaf.node,
+                    component: leaf.component.clone(),
+                    field: leaf.field.clone(),
+                    value: leaf.value.clone(),
+                    extra: Map::new(),
+                });
+            }
+        }
+    } else {
+        for leaf in leaves {
+            let Some(row) = file.nodes.iter_mut().find(|node| node.id == leaf.node) else {
+                return Err(SceneError::Json(format!(
+                    "node {} is not in the prefab: {PREFAB_CHANGED_ON_DISK}",
+                    leaf.node
+                )));
+            };
+            if let Some(prefab) = row.prefab.as_mut() {
+                // Validate the value against the referenced prefab's resolved
+                // root, where the override will actually land.
+                let Some((inner_root_id, inner_baseline)) =
+                    resolve_prefab_baseline(&check, prefab.guid, 1, "apply", &empty)
+                else {
+                    return Err(SceneError::Json(format!(
+                        "node {} references prefab {} which is not in the prefab library",
+                        leaf.node, prefab.guid
+                    )));
+                };
+                let Some(inner_root) = inner_baseline.get(&inner_root_id) else {
+                    return Err(SceneError::Json(format!(
+                        "prefab {} has no root node",
+                        prefab.guid
+                    )));
+                };
+                let mut scratch = inner_root.components.clone();
+                if let Err(message) = scene_runtime::apply_property_override(
+                    &mut scratch,
+                    &leaf.component,
+                    &leaf.field,
+                    &leaf.value,
+                ) {
+                    return Err(SceneError::Json(format!(
+                        "node {} {}.{}: {message}",
+                        leaf.node, leaf.component, leaf.field
+                    )));
+                }
+                if let Some(existing) = prefab.overrides.iter_mut().find(|item| {
+                    item.node == inner_root_id
+                        && item.component == leaf.component.as_str()
+                        && item.field == leaf.field.as_str()
+                }) {
+                    existing.value = leaf.value.clone();
+                } else {
+                    prefab.overrides.push(PropertyOverride {
+                        node: inner_root_id,
+                        component: leaf.component.clone(),
+                        field: leaf.field.clone(),
+                        value: leaf.value.clone(),
+                        extra: Map::new(),
+                    });
+                }
+            } else {
+                scene_runtime::apply_property_override(
+                    &mut row.components,
+                    &leaf.component,
+                    &leaf.field,
+                    &leaf.value,
+                )
+                .map_err(|message| {
+                    SceneError::Json(format!(
+                        "node {} {}.{}: {message}",
+                        leaf.node, leaf.component, leaf.field
+                    ))
+                })?;
+            }
         }
     }
     if let Err(errors) = file.validate() {
@@ -2900,6 +3013,36 @@ fn prefab_root_id(file: &SceneFile) -> Option<u32> {
         .iter()
         .find(|node| node.parent.is_none())
         .map(|node| node.id)
+}
+
+/// Whether `from` is `target` or a variant chain that reaches it: each prefab
+/// in the chain has a root row that is an instance of the next prefab. A
+/// prefab that merely nests a variant below its root is not part of the chain.
+fn prefab_variant_chain_reaches(
+    library: &PrefabLibrary,
+    from: AssetGuid,
+    target: AssetGuid,
+) -> bool {
+    let mut guid = from;
+    let mut seen = BTreeSet::new();
+    loop {
+        if guid == target {
+            return true;
+        }
+        if !seen.insert(guid) {
+            return false;
+        }
+        let Some(file) = library.get(guid) else {
+            return false;
+        };
+        let Some(root) = file.nodes.iter().find(|node| node.parent.is_none()) else {
+            return false;
+        };
+        let Some(prefab) = &root.prefab else {
+            return false;
+        };
+        guid = prefab.guid;
+    }
 }
 
 /// Resolve one prefab definition through the same single-root wrapper the
@@ -3855,7 +3998,10 @@ impl EngineWorld {
     /// live leaf differs from the old baseline, matched nodes move under their
     /// new definition's parent, added nodes are spawned under their matched
     /// parents, removed nodes are despawned, and scene-declared children of an
-    /// instance root are left untouched. A removed node with a scene-declared
+    /// instance root are left untouched. Live instances of a prefab that
+    /// references `guid` (a variant, or a variant chain) merge the same way:
+    /// leaves overriding the old base keep their live value while the rest
+    /// take the new base default. A removed node with a scene-declared
     /// descendant is kept with one English warning. When the old definition is
     /// missing and the new one exists, live instances are rebuilt from their
     /// declaring row's recorded overrides on top of the new definition. A
@@ -3881,7 +4027,9 @@ impl EngineWorld {
         let mut roots: Vec<(Entity, SceneNodeMeta)> = Vec::new();
         if let Some(query) = QueryState::<(Entity, &SceneNodeMeta)>::try_new(self.world()) {
             for (entity, meta) in query.iter_manual(self.world()) {
-                if meta.instance_of == Some(guid) {
+                if meta.instance_of.is_some_and(|instance_guid| {
+                    prefab_variant_chain_reaches(new_library, instance_guid, guid)
+                }) {
                     roots.push((entity, meta.clone()));
                 }
             }

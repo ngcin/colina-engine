@@ -32,9 +32,9 @@ use colina_engine::scene::{PrefabLibrary, PrefabStore};
 use colina_engine::transform::propagate_transforms;
 use colina_engine::{
     apply_overrides_to_prefab, engine_10k, engine_anim, ensure_prefab_entry, entity_hashes,
-    is_prefab_component_locked, is_prefab_internal, prefab_text, ApplyLeaf, AssetGuid, EditError,
-    EngineWorld, EntitySnapshot, LocalTransform, NewNode, OverlayQuad, SceneAsset, SceneNodeMeta,
-    ScriptApi, SnapshotPayload, SpriteTexture, StructureRev,
+    is_prefab_component_locked, is_prefab_internal, prefab_text, variant_prefab_text, ApplyLeaf,
+    AssetGuid, EditError, EngineWorld, EntitySnapshot, LocalTransform, NewNode, OverlayQuad,
+    SceneAsset, SceneNodeMeta, ScriptApi, SnapshotPayload, SpriteTexture, StructureRev,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -1150,6 +1150,22 @@ impl EngineHost {
             .export_subtree(self.runtime.registry(), handle)
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         prefab_text(file, parse_guid(guid)?).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Canonical single-root prefab text for a new variant of `base_guid`
+    /// (pretty JSON, trailing newline) under its own `guid`: one root node
+    /// named `name` that instances the base prefab with no overrides. Pure:
+    /// reads no world and writes no file. A bad or nil GUID, an empty name and
+    /// a file the prefab gate refuses are English error text.
+    pub fn variant_prefab_text(
+        &self,
+        base_guid: &str,
+        name: &str,
+        guid: &str,
+    ) -> Result<String, JsValue> {
+        let base = parse_guid(base_guid)?;
+        let own = parse_guid(guid)?;
+        variant_prefab_text(base, name, own).map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     /// Add one prefab entry to the authoring scene's [`PrefabStore`] without

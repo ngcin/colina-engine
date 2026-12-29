@@ -25,6 +25,8 @@ use colina_engine::{
 const PREFAB_GUID: &str = "018f0000-0000-7000-8000-0000000000aa";
 const OTHER_GUID: &str = "018f0000-0000-7000-8000-0000000000cc";
 const INNER_GUID: &str = "018f0000-0000-7000-8000-0000000000bb";
+const VARIANT_GUID: &str = "018f0000-0000-7000-8000-0000000000dd";
+const VARIANT2_GUID: &str = "018f0000-0000-7000-8000-0000000000ee";
 
 fn guid(text: &str) -> AssetGuid {
     AssetGuid::parse(text).expect("fixed guid literal parses")
@@ -254,6 +256,106 @@ fn other_prefab() -> SceneFile {
         .set_component(child, "Transform", json!({ "translation": [200.0, 0.0] }))
         .expect("other child transform");
     prefab
+}
+
+fn variant_prefab(name: &str, base: AssetGuid, overrides: Vec<PropertyOverride>) -> SceneFile {
+    let mut file = SceneFile::new(SceneKind::Prefab);
+    let root = file.add_root(name);
+    file.node_mut(root).expect("root row").prefab = Some(prefab_ref(base, overrides));
+    file
+}
+
+#[test]
+fn merge_updates_variant_instances_when_the_base_prefab_changes() {
+    let variant1 = variant_prefab(
+        "Variant",
+        guid(PREFAB_GUID),
+        vec![over(1, "Transform", "translation.x", json!(7.0))],
+    );
+    let variant2 = variant_prefab(
+        "VariantOfVariant",
+        guid(VARIANT_GUID),
+        vec![over(1, "Transform", "rotation", json!(0.75))],
+    );
+    let old_lib = library_with(&[
+        (guid(PREFAB_GUID), base_prefab(0.0, 1.0, 10.0, 1.0)),
+        (guid(VARIANT_GUID), variant1.clone()),
+        (guid(VARIANT2_GUID), variant2.clone()),
+        (guid(OTHER_GUID), other_prefab()),
+    ]);
+    let new_lib = library_with(&[
+        (guid(PREFAB_GUID), base_prefab(5.0, 2.0, 30.0, 2.0)),
+        (guid(VARIANT_GUID), variant1),
+        (guid(VARIANT2_GUID), variant2),
+        (guid(OTHER_GUID), other_prefab()),
+    ]);
+    let scene = scene_with_rows(&[
+        instance_row(
+            1,
+            0,
+            "VariantInstance",
+            guid(VARIANT_GUID),
+            Vec::new(),
+            Map::new(),
+        ),
+        instance_row(
+            2,
+            1,
+            "Variant2Instance",
+            guid(VARIANT2_GUID),
+            Vec::new(),
+            Map::new(),
+        ),
+        instance_row(3, 2, "Other", guid(OTHER_GUID), Vec::new(), Map::new()),
+    ]);
+    let mut world = spawn_scene(&scene, &old_lib);
+    let variant_root = entity_of(&world, EntityHandle::Local(1));
+    let variant_child = internal_entity(&world, variant_root, 2);
+    let variant2_root = entity_of(&world, EntityHandle::Local(2));
+    let variant2_child = internal_entity(&world, variant2_root, 2);
+    let other_root = entity_of(&world, EntityHandle::Local(3));
+    let other_child = internal_entity(&world, other_root, 2);
+    assert_eq!(local_x(&world, variant_root), 7.0);
+    assert_eq!(rotation(&world, variant2_root), 0.75);
+    let other_hashes: Vec<String> = [other_root, other_child]
+        .iter()
+        .map(|entity| {
+            hash_map(&world)
+                .get(&handle_of(world.world(), *entity).to_text())
+                .cloned()
+                .expect("other hash")
+        })
+        .collect();
+
+    let report = world.merge_prefab_instances(&registry(), guid(PREFAB_GUID), &old_lib, &new_lib);
+    assert_eq!(
+        report.instances, 2,
+        "one variant instance and one chained variant"
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    // The variant root override survives; the unoverridden base fields follow.
+    assert_eq!(local_x(&world, variant_root), 7.0);
+    assert_eq!(scale_x(&world, variant_root), 2.0);
+    assert_eq!(local_x(&world, variant_child), 30.0);
+    assert_eq!(user_number(&world, variant_root, "s", "f"), Some(2.0));
+    // A variant of the variant follows the same base change two levels down.
+    assert_eq!(local_x(&world, variant2_root), 7.0);
+    assert_eq!(rotation(&world, variant2_root), 0.75);
+    assert_eq!(scale_x(&world, variant2_root), 2.0);
+    assert_eq!(local_x(&world, variant2_child), 30.0);
+    let after: Vec<String> = [other_root, other_child]
+        .iter()
+        .map(|entity| {
+            hash_map(&world)
+                .get(&handle_of(world.world(), *entity).to_text())
+                .cloned()
+                .expect("other hash")
+        })
+        .collect();
+    assert_eq!(
+        after, other_hashes,
+        "the unrelated instance is byte-for-byte unchanged"
+    );
 }
 
 #[test]
