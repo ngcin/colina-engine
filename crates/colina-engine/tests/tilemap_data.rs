@@ -8,14 +8,18 @@ use serde_json::{json, Value};
 
 use colina_engine::assets::{TextureBinding, TextureSlots};
 use colina_engine::component::{ComponentRegistry, FieldValue};
-use colina_engine::components::{CollisionCells, CollisionLayer, TileCells, TileLayer, Tilemap};
-use colina_engine::edit::{set_collision_cells, set_layer_cells, set_tile_cells, tile_layer_info};
+use colina_engine::components::{
+    CollisionCells, CollisionLayer, TerrainCells, TerrainLayer, TileCells, TileLayer, Tilemap,
+};
+use colina_engine::edit::{
+    set_collision_cells, set_layer_cells, set_terrain_cells, set_tile_cells, tile_layer_info,
+};
 use colina_engine::pick::resolve_handle;
 use colina_engine::scene::{PrefabLibrary, SceneFile, SceneKind, SceneNode};
 use colina_engine::transform::{GlobalTransform, LocalTransform};
 use colina_engine::{
-    state_hash, AssetGuid, EngineWorld, EntityHandle, TileSetEntry, TileSetSourceEntry,
-    TileSetStore, UiViewport, WORLD_SAVE_VERSION,
+    state_hash, AssetGuid, EngineWorld, EntityHandle, TerrainEntry, TerrainTileRef, TileSetEntry,
+    TileSetSourceEntry, TileSetStore, UiViewport, WORLD_SAVE_VERSION,
 };
 
 const TILESET_GUID: &str = "0193c0de-0000-7000-8000-000000000001";
@@ -732,7 +736,7 @@ fn a_malformed_tile_layer_degrades_and_keeps_its_warning() {
 #[test]
 fn component_registration_pins_the_tilemap_descriptors() {
     let registry = ComponentRegistry::with_builtins();
-    for id in ["Tilemap", "TileLayer", "CollisionLayer"] {
+    for id in ["Tilemap", "TileLayer", "TerrainLayer", "CollisionLayer"] {
         let descriptor = registry
             .get(id)
             .unwrap_or_else(|| panic!("{id} is registered"));
@@ -747,7 +751,10 @@ fn component_registration_pins_the_tilemap_descriptors() {
         .map(|component| component["id"].as_str().expect("an id"))
         .collect();
     assert!(
-        ids.contains(&"Tilemap") && ids.contains(&"TileLayer") && ids.contains(&"CollisionLayer")
+        ids.contains(&"Tilemap")
+            && ids.contains(&"TileLayer")
+            && ids.contains(&"TerrainLayer")
+            && ids.contains(&"CollisionLayer")
     );
 }
 
@@ -1638,6 +1645,7 @@ fn grid_tileset_store() -> TileSetStore {
             columns: 4,
             rows: 4,
         }],
+        terrains: Vec::new(),
     };
     let mut entries = std::collections::BTreeMap::new();
     entries.insert(
@@ -2042,5 +2050,502 @@ fn set_layer_cells_replaces_valid_tile_and_collision_cells() {
     assert_eq!(
         world.world().get::<TileCells>(live(&world, 2)),
         Some(&TileCells(vec![1; 8]))
+    );
+}
+
+fn terrain_tileset_store(terrains: Vec<TerrainEntry>) -> TileSetStore {
+    let entry = TileSetEntry {
+        tile_size: [16, 16],
+        solid: std::collections::BTreeSet::new(),
+        sources: vec![TileSetSourceEntry {
+            texture: AssetGuid::parse("0193c0de-0000-7000-8000-0000000000a1").expect("guid"),
+            columns: 4,
+            rows: 4,
+        }],
+        terrains,
+    };
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(
+        AssetGuid::parse(TILESET_GUID).expect("fixed guid parses"),
+        std::sync::Arc::new(entry),
+    );
+    TileSetStore::new(entries)
+}
+
+fn terrain_entry(id: u16, level: u16, blocking: bool) -> TerrainEntry {
+    let mut tiles = [None; 16];
+    for (code, slot) in tiles.iter_mut().enumerate().skip(1) {
+        *slot = Some(TerrainTileRef {
+            source: 0,
+            col: (code % 4) as u8,
+            row: (code / 4) as u8,
+        });
+    }
+    TerrainEntry {
+        id,
+        name: format!("Terrain {id}"),
+        level,
+        blocking,
+        tiles,
+    }
+}
+
+fn terrain_scene(cells: &str, collision: bool) -> String {
+    scene_json(vec![
+        node(
+            10,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "Tilemap": { "width": 3, "height": 2, "tile_size": 16 },
+            }),
+        ),
+        {
+            let mut layer = node(
+                11,
+                Some(10),
+                0,
+                "Ground",
+                json!({
+                    "Transform": { "translation": [0, 0] },
+                    "TerrainLayer": { "tileset": TILESET_GUID, "collision": collision },
+                }),
+            );
+            layer["cells"] = json!(cells);
+            layer
+        },
+    ])
+}
+
+#[test]
+fn terrain_layer_parses_exports_hashes_snapshots_and_saves() {
+    let scene = terrain_scene("2x3;65535;0;1;2", true);
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let layer = live(&world, 11);
+    assert_eq!(
+        world.world().get::<TerrainCells>(layer),
+        Some(&TerrainCells(vec![3, 3, 65535, 0, 1, 2]))
+    );
+    assert_eq!(
+        world.world().get::<TerrainLayer>(layer),
+        Some(&TerrainLayer {
+            tileset: TILESET_GUID.to_owned(),
+            collision: true,
+        })
+    );
+    assert!(world.world().get::<TileLayer>(layer).is_none());
+
+    let registry = ComponentRegistry::with_builtins();
+    let (file, export_warnings) = world
+        .export_scene_file_with_warnings(&registry)
+        .expect("the scene exports");
+    assert!(export_warnings.is_empty(), "{export_warnings:?}");
+    assert_eq!(
+        file.node(11).and_then(|row| row.cells.clone()),
+        Some(json!("2x3;65535;0;1;2"))
+    );
+    assert!(file
+        .node(11)
+        .expect("layer row")
+        .components
+        .contains_key("TerrainLayer"));
+
+    let digest = state_hash(world.world()).expect("the world hashes");
+    let copy = world.snapshot_world().expect("the world snapshots");
+    assert_eq!(
+        state_hash(copy.world()).expect("the copy hashes"),
+        digest,
+        "the play snapshot carries terrain components"
+    );
+    let copied_cells = copy
+        .world()
+        .iter_entities()
+        .find(|entity| entity.contains::<TerrainCells>())
+        .and_then(|entity| entity.get::<TerrainCells>().cloned());
+    assert_eq!(copied_cells, Some(TerrainCells(vec![3, 3, 65535, 0, 1, 2])));
+
+    let body = world.save_body().expect("the world saves");
+    let restored_world =
+        EngineWorld::load_body(WORLD_SAVE_VERSION, &body).expect("the saved body restores");
+    assert_eq!(
+        state_hash(restored_world.world()).expect("the restored world hashes"),
+        digest,
+        "terrain components and raw cells survive a save round trip"
+    );
+    let restored_layer = live(&restored_world, 11);
+    assert_eq!(
+        restored_world.world().get::<TerrainCells>(restored_layer),
+        Some(&TerrainCells(vec![3, 3, 65535, 0, 1, 2]))
+    );
+
+    world
+        .world_mut()
+        .get_mut::<TerrainCells>(layer)
+        .expect("the terrain layer carries cells")
+        .0[0] = 9;
+    assert_ne!(
+        state_hash(world.world()).expect("the world hashes"),
+        digest,
+        "changing one terrain cell moves the digest"
+    );
+}
+
+#[test]
+fn a_terrain_layer_with_bad_cells_degrades_with_one_warning_and_no_collision() {
+    for scene in [
+        terrain_scene("5x1", true),
+        terrain_scene("6x70000", true),
+        terrain_scene("not rle", true),
+    ] {
+        let (mut world, warnings) = load(&scene);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("TerrainLayer") && warnings[0].contains("cells dropped"),
+            "{warnings:?}"
+        );
+        let layer = live(&world, 11);
+        assert_eq!(
+            world.world().get::<TerrainCells>(layer),
+            None,
+            "the bad cells are dropped"
+        );
+        world
+            .world_mut()
+            .insert_resource(terrain_tileset_store(vec![terrain_entry(1, 0, true)]));
+        assert!(
+            !world.blocked(live(&world, 10), 0, 0),
+            "a layer without dense cells never collides"
+        );
+    }
+
+    // A malformed TerrainLayer component itself degrades to the unbound
+    // default and still gets the map's all-empty cells.
+    let bad_component = scene_json(vec![
+        node(
+            1,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "Tilemap": { "width": 2, "height": 1, "tile_size": 16 },
+            }),
+        ),
+        node(
+            2,
+            Some(1),
+            0,
+            "Layer",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "TerrainLayer": { "tileset": "not-a-guid", "collision": true },
+            }),
+        ),
+    ]);
+    let (world, warnings) = load(&bad_component);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("TerrainLayer") && warning.contains("UUID")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        world.world().get::<TerrainLayer>(live(&world, 2)),
+        Some(&TerrainLayer::default())
+    );
+    assert_eq!(
+        world.world().get::<TerrainCells>(live(&world, 2)),
+        Some(&TerrainCells(vec![0, 0]))
+    );
+}
+
+#[test]
+fn blocked_composes_a_blocking_terrain_source() {
+    let scene = scene_json(vec![
+        node(
+            10,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "Tilemap": { "width": 4, "height": 2, "tile_size": 16 },
+            }),
+        ),
+        {
+            let mut layer = node(
+                11,
+                Some(10),
+                0,
+                "Ground",
+                json!({
+                    "Transform": { "translation": [0, 0] },
+                    "TerrainLayer": { "tileset": TILESET_GUID, "collision": true },
+                }),
+            );
+            layer["cells"] = json!("2x1;2;3;4x0");
+            layer
+        },
+        {
+            let mut off = node(
+                12,
+                Some(10),
+                1,
+                "Off",
+                json!({
+                    "Transform": { "translation": [0, 0] },
+                    "TerrainLayer": { "tileset": TILESET_GUID, "collision": false },
+                }),
+            );
+            off["cells"] = json!("8x1");
+            off
+        },
+    ]);
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let map = live(&world, 10);
+    let layer = live(&world, 11);
+    world
+        .world_mut()
+        .insert_resource(terrain_tileset_store(vec![
+            terrain_entry(1, 0, true),
+            terrain_entry(2, 1, false),
+        ]));
+    assert!(world.blocked(map, 0, 0), "the blocking terrain cell blocks");
+    assert!(world.blocked(map, 1, 0), "the blocking terrain cell blocks");
+    assert!(!world.blocked(map, 2, 0), "a non-blocking terrain does not");
+    assert!(!world.blocked(map, 3, 0), "an unknown id does not block");
+    assert!(!world.blocked(map, 0, 1), "an unset cell does not block");
+    assert!(
+        !world.blocked(map, 1, 1),
+        "a collision-off terrain layer contributes nothing"
+    );
+    assert!(world.blocked(map, 4, 0), "outside the map stays blocked");
+
+    world.world_mut().remove_resource::<TileSetStore>();
+    assert!(
+        !world.blocked(map, 0, 0),
+        "a missing tile set makes the terrain source contribute nothing"
+    );
+    world
+        .world_mut()
+        .insert_resource(terrain_tileset_store(vec![terrain_entry(1, 0, true)]));
+    world.world_mut().entity_mut(layer).remove::<TerrainCells>();
+    assert!(
+        !world.blocked(map, 0, 0),
+        "a degraded terrain layer contributes nothing"
+    );
+    let unbound = scene_json(vec![
+        node(
+            10,
+            None,
+            0,
+            "Map",
+            json!({
+                "Transform": { "translation": [0, 0] },
+                "Tilemap": { "width": 2, "height": 1, "tile_size": 16 },
+            }),
+        ),
+        {
+            let mut layer = node(
+                11,
+                Some(10),
+                0,
+                "Ground",
+                json!({
+                    "Transform": { "translation": [0, 0] },
+                    "TerrainLayer": { "tileset": NIL_GUID, "collision": true },
+                }),
+            );
+            layer["cells"] = json!("2x1");
+            layer
+        },
+    ]);
+    let (unbound, _) = load(&unbound);
+    assert!(
+        !unbound.blocked(live(&unbound, 10), 0, 0),
+        "an unbound terrain layer never blocks"
+    );
+}
+
+#[test]
+fn blocked_answers_a_collision_cell_on_an_off_tile_layer_entity() {
+    let scene = scene_json(vec![node(
+        10,
+        None,
+        0,
+        "Map",
+        json!({
+            "Transform": { "translation": [0, 0] },
+            "Tilemap": { "width": 4, "height": 2, "tile_size": 16 },
+        }),
+    )]);
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let map = live(&world, 10);
+    let mut entry = TileSetEntry::default();
+    // Tile key 1 decodes to source 0, col 0, row 0.
+    entry.solid.insert(TileSetEntry::solid_key(0, 0, 0));
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(
+        AssetGuid::parse(TILESET_GUID).expect("guid"),
+        std::sync::Arc::new(entry),
+    );
+    world
+        .world_mut()
+        .insert_resource(TileSetStore::new(entries));
+    world.world_mut().spawn((
+        ChildOf(map),
+        TileLayer {
+            tileset: TILESET_GUID.to_owned(),
+            collision: false,
+        },
+        TileCells(vec![1, 0, 0, 0, 0, 0, 0, 0]),
+        CollisionLayer,
+        CollisionCells(vec![0, 1, 0, 0, 0, 0, 0, 0]),
+    ));
+    assert!(
+        world.blocked(map, 1, 0),
+        "the CollisionLayer cell 1 blocks even though the entity also holds an off TileLayer"
+    );
+    assert!(
+        !world.blocked(map, 0, 0),
+        "the off TileLayer's solid key does not block"
+    );
+}
+
+#[test]
+fn terrain_layer_edits_accept_u16_cells_and_refuse_bad_input() {
+    let scene = terrain_scene("6x0", true);
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    world
+        .world_mut()
+        .insert_resource(terrain_tileset_store(vec![
+            terrain_entry(1, 0, true),
+            terrain_entry(300, 1, false),
+            terrain_entry(65535, 2, false),
+        ]));
+    let handle = EntityHandle::Local(11);
+    let layer = live(&world, 11);
+
+    set_layer_cells(world.world_mut(), handle, "1;300;4x65535")
+        .expect("values above 255 fit the u16 terrain plane");
+    assert_eq!(
+        world.world().get::<TerrainCells>(layer),
+        Some(&TerrainCells(vec![1, 300, 65535, 65535, 65535, 65535]))
+    );
+
+    for (rle, needle) in [
+        ("6x65536", "outside 0..=65535"),
+        ("5x1", "length 5"),
+        ("1;7;4x0", "no such terrain"),
+    ] {
+        let error = set_layer_cells(world.world_mut(), handle, rle)
+            .expect_err("the bad terrain cells must be refused");
+        assert!(
+            error.to_string().contains(needle),
+            "{needle:?} not in {error}"
+        );
+        assert_eq!(
+            world.world().get::<TerrainCells>(layer),
+            Some(&TerrainCells(vec![1, 300, 65535, 65535, 65535, 65535])),
+            "a refused write leaves the cells untouched"
+        );
+    }
+
+    let dense = vec![300u16; 6];
+    set_terrain_cells(world.world_mut(), handle, &dense).expect("dense terrain cells apply");
+    assert_eq!(
+        world.world().get::<TerrainCells>(layer),
+        Some(&TerrainCells(dense))
+    );
+    let error = set_terrain_cells(world.world_mut(), handle, &[1, 2])
+        .expect_err("a short terrain plane is refused");
+    assert!(error.to_string().contains("length 2"), "{error}");
+}
+
+#[test]
+fn terrain_layer_edits_through_the_registry_and_exports_its_cells() {
+    let scene = terrain_scene("6x1", true);
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let registry = ComponentRegistry::with_builtins();
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(11),
+            "TerrainLayer",
+            "collision",
+            FieldValue::Bool(false),
+        )
+        .expect("the terrain collision flag writes");
+    world
+        .set_field(
+            &registry,
+            EntityHandle::Local(11),
+            "TerrainLayer",
+            "tileset",
+            FieldValue::String(OTHER_TILESET_GUID.to_owned()),
+        )
+        .expect("the terrain tileset writes");
+    let file = world
+        .export_scene_file(&registry)
+        .expect("the edited world exports");
+    let layer = &file.node(11).expect("layer row").components["TerrainLayer"];
+    assert_eq!(layer["collision"], json!(false));
+    assert_eq!(layer["tileset"], json!(OTHER_TILESET_GUID));
+
+    let attached = world.world_mut().spawn_empty().id();
+    let handle = EntityHandle::Runtime(colina_engine::EntityId::from_entity(attached));
+    world
+        .add_component(&registry, handle, "TerrainLayer")
+        .expect("the terrain layer attaches");
+    assert!(world.world().get::<TerrainLayer>(attached).is_some());
+    world
+        .remove_component(&registry, handle, "TerrainLayer")
+        .expect("the terrain layer detaches");
+    assert!(world.world().get::<TerrainLayer>(attached).is_none());
+}
+
+#[test]
+fn a_world_without_a_terrain_layer_keeps_the_digest_it_had_before() {
+    let scene = tilemap_scene();
+    let (mut world, warnings) = load(&scene);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let baseline = state_hash(world.world()).expect("the world hashes");
+    assert_eq!(
+        baseline.to_hex(),
+        "3a688ecd09425cb3f2f7891853f6ce13",
+        "a world without a terrain layer hashes bit-identically to before terrain"
+    );
+
+    let layer = live(&world, 11);
+    world
+        .world_mut()
+        .entity_mut(layer)
+        .insert(TerrainLayer::default());
+    assert_ne!(
+        state_hash(world.world()).expect("the world hashes"),
+        baseline,
+        "attaching a terrain layer adds its block"
+    );
+    world
+        .world_mut()
+        .entity_mut(layer)
+        .insert(TerrainCells(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+    assert_ne!(
+        state_hash(world.world()).expect("the world hashes"),
+        baseline
+    );
+    world.world_mut().entity_mut(layer).remove::<TerrainLayer>();
+    world.world_mut().entity_mut(layer).remove::<TerrainCells>();
+    assert_eq!(
+        state_hash(world.world()).expect("the world hashes"),
+        baseline,
+        "removing the terrain blocks restores the exact digest"
     );
 }

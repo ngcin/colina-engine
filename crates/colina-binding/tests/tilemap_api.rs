@@ -369,6 +369,7 @@ fn render_tile_set_store() -> TileSetStore {
                 columns: 8,
                 rows: 4,
             }],
+            terrains: Vec::new(),
         };
         entries.insert(
             AssetGuid::parse(guid).expect("tileset guid"),

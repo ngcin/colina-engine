@@ -27,8 +27,8 @@ use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, CollisionCells, CollisionLayer, Health, Hitbox, Monster, Player,
     SpriteAnchor, SpriteColor, SwarmMember, SwarmProfile, SwarmStatus, SwarmStatusSlot, SwarmTally,
-    SwarmVariant, Team, TileCells, TileLayer, Tilemap, UserFields, UserValue, Velocity, WorldWrap,
-    MAX_TILE_KEY,
+    SwarmVariant, Team, TerrainCells, TerrainLayer, TileCells, TileLayer, Tilemap, UserFields,
+    UserValue, Velocity, WorldWrap, MAX_TILE_KEY,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::{LayerMask, VisibilityLayer, LAYER_MASK_ALL};
@@ -186,6 +186,10 @@ pub enum SaveError {
     BadTileLayer {
         row: u32,
     },
+    /// A terrain layer record is out of range or unpaired.
+    BadTerrainLayer {
+        row: u32,
+    },
     /// A row carries more user schemas than an entity may hold.
     TooManyUserSchemas {
         row: u32,
@@ -324,6 +328,10 @@ impl std::fmt::Display for SaveError {
             Self::BadTileLayer { row } => write!(
                 f,
                 "save row {row} has an invalid tilemap or layer record"
+            ),
+            Self::BadTerrainLayer { row } => write!(
+                f,
+                "save row {row} has an invalid terrain layer record"
             ),
             Self::TooManyUserSchemas { row, count, limit } => write!(
                 f,
@@ -767,6 +775,10 @@ enum SavedExtension {
     CollisionLayer,
     /// The dense collision cells of one collision layer.
     CollisionCells(SavedCollisionCells),
+    /// The terrain layer's tileset binding and collision switch.
+    TerrainLayer(SavedTerrainLayer),
+    /// The dense terrain ids of one terrain layer.
+    TerrainCells(SavedTerrainCells),
 }
 
 /// The tilemap dimensions in wire form.
@@ -832,6 +844,37 @@ struct SavedTileCells {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SavedCollisionCells {
     cells: Vec<u8>,
+}
+
+/// The terrain layer in wire form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedTerrainLayer {
+    tileset: String,
+    collision: bool,
+}
+
+impl From<TerrainLayer> for SavedTerrainLayer {
+    fn from(layer: TerrainLayer) -> Self {
+        Self {
+            tileset: layer.tileset,
+            collision: layer.collision,
+        }
+    }
+}
+
+impl From<SavedTerrainLayer> for TerrainLayer {
+    fn from(saved: SavedTerrainLayer) -> Self {
+        Self {
+            tileset: saved.tileset,
+            collision: saved.collision,
+        }
+    }
+}
+
+/// The dense terrain ids in wire form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedTerrainCells {
+    cells: Vec<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1880,104 +1923,113 @@ impl SavedEntity {
                 .collect::<Result<Vec<_>, _>>()?,
             None => Vec::new(),
         };
-        let extensions = world
-            .get::<Animator>(entity)
-            .map(|animator| {
-                SavedExtension::Animator(SavedAnimator {
-                    clip: animator.clip,
-                    speed: animator.speed,
-                    playing: animator.playing,
-                    phase: animator.phase,
+        let extensions =
+            world
+                .get::<Animator>(entity)
+                .map(|animator| {
+                    SavedExtension::Animator(SavedAnimator {
+                        clip: animator.clip,
+                        speed: animator.speed,
+                        playing: animator.playing,
+                        phase: animator.phase,
+                    })
                 })
-            })
-            .into_iter()
-            .chain(world.get::<SpriteAnchor>(entity).map(|anchor| {
-                SavedExtension::SpriteAnchor(SavedAnchor {
-                    anchor: anchor.0.to_array(),
-                })
-            }))
-            // The binding rides in its own record, and only when one is bound:
-            // a row without it is written exactly as it was before sets existed.
-            .chain(world.get::<Animator>(entity).and_then(|animator| {
-                (animator.set != AssetGuid::nil())
-                    .then_some(SavedExtension::AnimSet(SavedAnimSet { set: animator.set }))
-            }))
-            .chain(
-                world
-                    .get::<Collider>(entity)
-                    .map(|collider| SavedExtension::Collider(SavedCollider::from(*collider))),
-            )
-            .chain(
-                world
-                    .get::<UserFields>(entity)
-                    .map(|fields| SavedExtension::UserFields(SavedUserFields::from(fields))),
-            )
-            .chain(
-                world
-                    .get::<SpriteColor>(entity)
-                    .map(|color| SavedExtension::SpriteColor(SavedColor::from(*color))),
-            )
-            .chain(
-                world
-                    .get::<WorldWrap>(entity)
-                    .map(|wrap| SavedExtension::WorldWrap(SavedWrap::from(*wrap))),
-            )
-            .chain(
-                world
-                    .get::<SwarmProfile>(entity)
-                    .map(|profile| SavedExtension::SwarmProfile(SavedSwarmProfile::from(*profile))),
-            )
-            .chain(world.get::<SwarmProfile>(entity).and_then(|profile| {
-                profile
-                    .has_non_default_combat()
-                    .then(|| SavedExtension::SwarmCombat(SavedSwarmCombat::from(*profile)))
-            }))
-            .chain(
-                world
-                    .get::<SwarmMember>(entity)
-                    .map(|member| SavedExtension::SwarmMember(SavedSwarmMember::from(*member))),
-            )
-            .chain(
-                world
-                    .get::<SwarmTally>(entity)
-                    .map(|tally| SavedExtension::SwarmTally(SavedSwarmTally::from(*tally))),
-            )
-            .chain(
-                world
-                    .get::<SwarmVariant>(entity)
-                    .map(|variant| SavedExtension::SwarmVariant(SavedSwarmVariant::from(*variant))),
-            )
-            .chain(world.get::<SwarmStatus>(entity).and_then(|status| {
-                status
-                    .has_any()
-                    .then(|| SavedExtension::SwarmStatus(SavedSwarmStatus::from(*status)))
-            }))
-            .chain(
-                world
-                    .get::<Tilemap>(entity)
-                    .map(|tilemap| SavedExtension::Tilemap(SavedTilemap::from(*tilemap))),
-            )
-            .chain(
-                world
-                    .get::<TileLayer>(entity)
-                    .map(|layer| SavedExtension::TileLayer(SavedTileLayer::from(layer.clone()))),
-            )
-            .chain(world.get::<TileCells>(entity).map(|cells| {
-                SavedExtension::TileCells(SavedTileCells {
-                    cells: cells.0.clone(),
-                })
-            }))
-            .chain(
-                world
-                    .get::<CollisionLayer>(entity)
-                    .map(|_| SavedExtension::CollisionLayer),
-            )
-            .chain(world.get::<CollisionCells>(entity).map(|cells| {
-                SavedExtension::CollisionCells(SavedCollisionCells {
-                    cells: cells.0.clone(),
-                })
-            }))
-            .collect();
+                .into_iter()
+                .chain(world.get::<SpriteAnchor>(entity).map(|anchor| {
+                    SavedExtension::SpriteAnchor(SavedAnchor {
+                        anchor: anchor.0.to_array(),
+                    })
+                }))
+                // The binding rides in its own record, and only when one is bound:
+                // a row without it is written exactly as it was before sets existed.
+                .chain(world.get::<Animator>(entity).and_then(|animator| {
+                    (animator.set != AssetGuid::nil())
+                        .then_some(SavedExtension::AnimSet(SavedAnimSet { set: animator.set }))
+                }))
+                .chain(
+                    world
+                        .get::<Collider>(entity)
+                        .map(|collider| SavedExtension::Collider(SavedCollider::from(*collider))),
+                )
+                .chain(
+                    world
+                        .get::<UserFields>(entity)
+                        .map(|fields| SavedExtension::UserFields(SavedUserFields::from(fields))),
+                )
+                .chain(
+                    world
+                        .get::<SpriteColor>(entity)
+                        .map(|color| SavedExtension::SpriteColor(SavedColor::from(*color))),
+                )
+                .chain(
+                    world
+                        .get::<WorldWrap>(entity)
+                        .map(|wrap| SavedExtension::WorldWrap(SavedWrap::from(*wrap))),
+                )
+                .chain(
+                    world.get::<SwarmProfile>(entity).map(|profile| {
+                        SavedExtension::SwarmProfile(SavedSwarmProfile::from(*profile))
+                    }),
+                )
+                .chain(world.get::<SwarmProfile>(entity).and_then(|profile| {
+                    profile
+                        .has_non_default_combat()
+                        .then(|| SavedExtension::SwarmCombat(SavedSwarmCombat::from(*profile)))
+                }))
+                .chain(
+                    world
+                        .get::<SwarmMember>(entity)
+                        .map(|member| SavedExtension::SwarmMember(SavedSwarmMember::from(*member))),
+                )
+                .chain(
+                    world
+                        .get::<SwarmTally>(entity)
+                        .map(|tally| SavedExtension::SwarmTally(SavedSwarmTally::from(*tally))),
+                )
+                .chain(
+                    world.get::<SwarmVariant>(entity).map(|variant| {
+                        SavedExtension::SwarmVariant(SavedSwarmVariant::from(*variant))
+                    }),
+                )
+                .chain(world.get::<SwarmStatus>(entity).and_then(|status| {
+                    status
+                        .has_any()
+                        .then(|| SavedExtension::SwarmStatus(SavedSwarmStatus::from(*status)))
+                }))
+                .chain(
+                    world
+                        .get::<Tilemap>(entity)
+                        .map(|tilemap| SavedExtension::Tilemap(SavedTilemap::from(*tilemap))),
+                )
+                .chain(
+                    world.get::<TileLayer>(entity).map(|layer| {
+                        SavedExtension::TileLayer(SavedTileLayer::from(layer.clone()))
+                    }),
+                )
+                .chain(world.get::<TileCells>(entity).map(|cells| {
+                    SavedExtension::TileCells(SavedTileCells {
+                        cells: cells.0.clone(),
+                    })
+                }))
+                .chain(
+                    world
+                        .get::<CollisionLayer>(entity)
+                        .map(|_| SavedExtension::CollisionLayer),
+                )
+                .chain(world.get::<CollisionCells>(entity).map(|cells| {
+                    SavedExtension::CollisionCells(SavedCollisionCells {
+                        cells: cells.0.clone(),
+                    })
+                }))
+                .chain(world.get::<TerrainLayer>(entity).map(|layer| {
+                    SavedExtension::TerrainLayer(SavedTerrainLayer::from(layer.clone()))
+                }))
+                .chain(world.get::<TerrainCells>(entity).map(|cells| {
+                    SavedExtension::TerrainCells(SavedTerrainCells {
+                        cells: cells.0.clone(),
+                    })
+                }))
+                .collect();
         Ok(Self {
             parts: EntityParts::capture(world, row, row_index)?,
             extensions,
@@ -2120,6 +2172,21 @@ impl SavedEntity {
                         return Err(SaveError::BadTileLayer { row });
                     }
                 }
+                SavedExtension::TerrainLayer(saved) => {
+                    if AssetGuid::parse(&saved.tileset).is_err() {
+                        return Err(SaveError::BadTerrainLayer { row });
+                    }
+                }
+                SavedExtension::TerrainCells(saved) => {
+                    let paired = self
+                        .extensions
+                        .iter()
+                        .any(|other| matches!(other, SavedExtension::TerrainLayer(_)));
+                    let limit = (Tilemap::MAX_DIM * Tilemap::MAX_DIM) as usize;
+                    if !paired || saved.cells.len() > limit {
+                        return Err(SaveError::BadTerrainLayer { row });
+                    }
+                }
             }
             if !seen.insert(std::mem::discriminant(extension)) {
                 return Err(SaveError::DuplicateExtension { row });
@@ -2188,6 +2255,12 @@ impl SavedEntity {
                 }
                 SavedExtension::CollisionCells(saved) => {
                     entity.insert(CollisionCells(saved.cells.clone()));
+                }
+                SavedExtension::TerrainLayer(saved) => {
+                    entity.insert(TerrainLayer::from(saved.clone()));
+                }
+                SavedExtension::TerrainCells(saved) => {
+                    entity.insert(TerrainCells(saved.cells.clone()));
                 }
             }
         }
@@ -4033,6 +4106,25 @@ mod tests {
                 save.validate(),
                 Err(SaveError::BadTileLayer { row: 0 }),
                 "a damaged tile record is refused"
+            );
+        }
+        let terrain_cases: Vec<SavedEntity> = vec![
+            row_with(vec![SavedExtension::TerrainLayer(SavedTerrainLayer {
+                tileset: "not-a-guid".to_owned(),
+                collision: true,
+            })]),
+            row_with(vec![SavedExtension::TerrainCells(SavedTerrainCells {
+                cells: vec![1, 2],
+            })]),
+        ];
+        for row in terrain_cases {
+            let mut save = empty_save();
+            save.entities.push(row);
+            save.head.next_serial = 2;
+            assert_eq!(
+                save.validate(),
+                Err(SaveError::BadTerrainLayer { row: 0 }),
+                "a damaged terrain record is refused"
             );
         }
     }

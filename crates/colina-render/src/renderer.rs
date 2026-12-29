@@ -2041,6 +2041,7 @@ mod tests {
         let chunks = [
             TileChunk {
                 layer: Entity::PLACEHOLDER,
+                sublayer: 0,
                 chunk_index: 0,
                 first_quad: 0,
                 quad_count: 1,
@@ -2049,6 +2050,7 @@ mod tests {
             },
             TileChunk {
                 layer: Entity::PLACEHOLDER,
+                sublayer: 0,
                 chunk_index: 1,
                 first_quad: 1,
                 quad_count: 1,

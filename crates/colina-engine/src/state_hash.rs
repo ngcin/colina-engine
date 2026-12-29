@@ -32,7 +32,8 @@ use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, CollisionCells, CollisionLayer, Health, Hitbox, Monster, Player,
     SpriteAnchor, SpriteColor, SpriteRect, SwarmMember, SwarmProfile, SwarmStatus, SwarmTally,
-    SwarmVariant, Team, TileCells, TileLayer, Tilemap, UserFields, UserValue, Velocity, WorldWrap,
+    SwarmVariant, Team, TerrainCells, TerrainLayer, TileCells, TileLayer, Tilemap, UserFields,
+    UserValue, Velocity, WorldWrap,
 };
 use crate::identity::{AssetGuid, OrderSerial, OrderSerialAllocator};
 use crate::layers::VisibilityLayer;
@@ -238,7 +239,7 @@ struct TaggedEntry {
 /// flag can equal: a world without such a component hashes exactly as before,
 /// and a save written under the older digest still verifies. A component that
 /// joins later gets its own tag and block the same way.
-const TAGGED_BLOCKS: [TaggedEntry; 15] = [
+const TAGGED_BLOCKS: [TaggedEntry; 17] = [
     TaggedEntry {
         name: "Animator",
         type_id: TypeId::of::<Animator>(),
@@ -314,6 +315,16 @@ const TAGGED_BLOCKS: [TaggedEntry; 15] = [
         type_id: TypeId::of::<CollisionCells>(),
         hash: hash_collision_cells,
     },
+    TaggedEntry {
+        name: "TerrainLayer",
+        type_id: TypeId::of::<TerrainLayer>(),
+        hash: hash_terrain_layer,
+    },
+    TaggedEntry {
+        name: "TerrainCells",
+        type_id: TypeId::of::<TerrainCells>(),
+        hash: hash_terrain_cells,
+    },
 ];
 
 /// Opens the animator block; neither existence flag (0 or 1) can equal it.
@@ -370,6 +381,10 @@ const TILE_CELLS_TAG: u8 = 0xCC;
 const COLLISION_LAYER_TAG: u8 = 0xCD;
 /// Opens the dense collision cell block.
 const COLLISION_CELLS_TAG: u8 = 0xCE;
+/// Opens the terrain layer block (collision flag, tileset text).
+const TERRAIN_LAYER_TAG: u8 = 0xCF;
+/// Opens the dense terrain id block.
+const TERRAIN_CELLS_TAG: u8 = 0xD0;
 
 /// Opens the set binding after an animator block, for an animator that has
 /// one. Unlike the other tags it follows a block instead of the component
@@ -635,6 +650,31 @@ fn hash_collision_cells(entity: &EntityRef, hasher: &mut StateHasher) {
     hasher.write_usize(cells.0.len());
     for &cell in &cells.0 {
         hasher.write_u8(cell);
+    }
+}
+
+/// `[TERRAIN_LAYER_TAG, collision, tileset text]`: the layer's kind is the
+/// tag, its switch and bound tileset text follow. Derived display tiles are
+/// never hashed. A world without a terrain layer writes nothing.
+fn hash_terrain_layer(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(layer) = entity.get::<TerrainLayer>() else {
+        return;
+    };
+    hasher.write_u8(TERRAIN_LAYER_TAG);
+    hasher.write_bool(layer.collision);
+    hasher.write_str(&layer.tileset);
+}
+
+/// `[TERRAIN_CELLS_TAG, count, per cell: id]`: the dense terrain ids as
+/// written, zero cells included. A world without the block writes nothing.
+fn hash_terrain_cells(entity: &EntityRef, hasher: &mut StateHasher) {
+    let Some(cells) = entity.get::<TerrainCells>() else {
+        return;
+    };
+    hasher.write_u8(TERRAIN_CELLS_TAG);
+    hasher.write_usize(cells.0.len());
+    for &cell in &cells.0 {
+        hasher.write_u32(u32::from(cell));
     }
 }
 
@@ -1334,10 +1374,12 @@ mod tests {
                 "TileCells",
                 "CollisionLayer",
                 "CollisionCells",
+                "TerrainLayer",
+                "TerrainCells",
             ],
             "tagged blocks are append-only: the digest order is the table order"
         );
-        assert_eq!(TAGGED_BLOCKS.len(), 15);
+        assert_eq!(TAGGED_BLOCKS.len(), 17);
         assert_eq!(SWARM_PROFILE_TAG, 0xC4);
         assert_eq!(SWARM_MEMBER_TAG, 0xC5);
         assert_eq!(SWARM_TALLY_TAG, 0xC6);
@@ -1348,6 +1390,8 @@ mod tests {
         assert_eq!(TILE_CELLS_TAG, 0xCC);
         assert_eq!(COLLISION_LAYER_TAG, 0xCD);
         assert_eq!(COLLISION_CELLS_TAG, 0xCE);
+        assert_eq!(TERRAIN_LAYER_TAG, 0xCF);
+        assert_eq!(TERRAIN_CELLS_TAG, 0xD0);
         let tags: BTreeSet<u8> = [
             ANIM_TAG,
             COLLIDER_TAG,
@@ -1364,11 +1408,13 @@ mod tests {
             TILE_CELLS_TAG,
             COLLISION_LAYER_TAG,
             COLLISION_CELLS_TAG,
+            TERRAIN_LAYER_TAG,
+            TERRAIN_CELLS_TAG,
             SET_TAG,
         ]
         .into_iter()
         .collect();
-        assert_eq!(tags.len(), 16, "every block tag is distinct");
+        assert_eq!(tags.len(), 18, "every block tag is distinct");
         assert_eq!(SWARM_COMBAT_TAG, 0xC8);
         assert!(
             !tags.contains(&SWARM_COMBAT_TAG),

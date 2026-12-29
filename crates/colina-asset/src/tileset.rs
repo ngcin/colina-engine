@@ -3,9 +3,10 @@
 //! A tile set is external data. Parsing rejects the whole file on the first
 //! problem — over-size text, malformed JSON including a duplicate JSON key in
 //! the root or a source object, a missing or wrong root field, an unsupported
-//! version, a bad source GUID, a `solid` cell outside `0..=255`, or too many
-//! sources or solid cells — and never panics. `terrains` is kept as raw JSON
-//! values for the terrain batch.
+//! version, a bad source GUID, a `solid` cell outside `0..=255`, a malformed
+//! terrain (bad id, duplicate id / name / level, wrong tile count, tile
+//! source or grid coordinate outside its range), or too many sources, solid
+//! cells or terrains — and never panics.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +28,8 @@ pub const MAX_TILESET_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_TILESET_SOURCES: usize = 256;
 /// Solid cells one source may declare.
 pub const MAX_TILESET_SOLID: usize = 4096;
+/// Terrains one tile set may declare.
+pub const MAX_TILESET_TERRAINS: usize = 256;
 /// Largest valid solid coordinate on either axis, matching the tile key's
 /// `col` / `row` bytes.
 pub const MAX_TILESET_COORD: u16 = 255;
@@ -43,13 +46,40 @@ pub struct TileSetSource {
     pub solid: Vec<[u8; 2]>,
 }
 
+/// One atlas cell of a terrain definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRef {
+    /// Source index in the tile set's `sources` list.
+    pub source: u8,
+    /// Column inside that source's atlas grid.
+    pub col: u8,
+    /// Row inside that source's atlas grid.
+    pub row: u8,
+}
+
+/// One terrain definition of a tile set: identity, stack level, collision
+/// flag and the 16 corner-mask slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainDef {
+    /// Terrain id written into layer cells; 1 or greater, unique per file.
+    pub id: u16,
+    /// Display name; non-empty and unique per file.
+    pub name: String,
+    /// Stack level; higher draws on top, unique per file.
+    pub level: u16,
+    /// Whether a cell holding this terrain blocks movement.
+    pub blocking: bool,
+    /// One tile (or null) per corner mask `0..=15`; index 0 is never drawn.
+    pub tiles: [Option<TileRef>; 16],
+}
+
 /// One parsed `.tileset` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TileSet {
     pub kind: String,
     pub tile_size: [u32; 2],
     pub sources: Vec<TileSetSource>,
-    pub terrains: Vec<Value>,
+    pub terrains: Vec<TerrainDef>,
     pub extra: BTreeMap<String, Value>,
 }
 
@@ -67,6 +97,11 @@ pub enum TileSetError {
     /// A source entry is invalid; the message names the source index.
     Source {
         source: usize,
+        message: String,
+    },
+    /// A terrain entry is invalid; the message names the terrain index.
+    Terrain {
+        terrain: usize,
         message: String,
     },
 }
@@ -88,6 +123,7 @@ impl std::fmt::Display for TileSetError {
             ),
             Self::Field(message) => write!(f, ".tileset field is invalid: {message}"),
             Self::Source { source, message } => write!(f, "source {source}: {message}"),
+            Self::Terrain { terrain, message } => write!(f, "terrain {terrain}: {message}"),
         }
     }
 }
@@ -326,11 +362,43 @@ pub fn parse_tileset(text: &str) -> Result<TileSet, TileSetError> {
     let terrains_value = raw
         .terrains
         .ok_or_else(|| TileSetError::Field("missing required field `terrains`".to_owned()))?;
-    let Value::Array(terrains) = terrains_value else {
+    let Value::Array(raw_terrains) = terrains_value else {
         return Err(TileSetError::Field(format!(
             "`terrains` must be an array, got {terrains_value}"
         )));
     };
+    if raw_terrains.len() > MAX_TILESET_TERRAINS {
+        return Err(TileSetError::Field(format!(
+            "`terrains` must hold 0..={MAX_TILESET_TERRAINS} entries, got {}",
+            raw_terrains.len()
+        )));
+    }
+    let mut terrains = Vec::with_capacity(raw_terrains.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    let mut seen_levels = BTreeSet::new();
+    for (index, raw_terrain) in raw_terrains.iter().enumerate() {
+        let terrain = parse_terrain(index, raw_terrain, sources.len())?;
+        if !seen_ids.insert(terrain.id) {
+            return Err(TileSetError::Terrain {
+                terrain: index,
+                message: format!("duplicate terrain id {}", terrain.id),
+            });
+        }
+        if !seen_names.insert(terrain.name.clone()) {
+            return Err(TileSetError::Terrain {
+                terrain: index,
+                message: format!("duplicate terrain name {:?}", terrain.name),
+            });
+        }
+        if !seen_levels.insert(terrain.level) {
+            return Err(TileSetError::Terrain {
+                terrain: index,
+                message: format!("duplicate terrain level {}", terrain.level),
+            });
+        }
+        terrains.push(terrain);
+    }
 
     Ok(TileSet {
         kind,
@@ -338,6 +406,136 @@ pub fn parse_tileset(text: &str) -> Result<TileSet, TileSetError> {
         sources,
         terrains,
         extra: raw.extra,
+    })
+}
+
+fn parse_terrain(
+    terrain: usize,
+    value: &Value,
+    source_count: usize,
+) -> Result<TerrainDef, TileSetError> {
+    let error = |message: String| TileSetError::Terrain { terrain, message };
+    let Value::Object(map) = value else {
+        return Err(error(format!("expected an object, got {value}")));
+    };
+    for key in map.keys() {
+        if !matches!(key.as_str(), "id" | "name" | "level" | "blocking" | "tiles") {
+            return Err(error(format!(
+                "unknown key {key:?}, expected `id`, `name`, `level`, `blocking` and `tiles`"
+            )));
+        }
+    }
+    let id = map
+        .get("id")
+        .ok_or_else(|| error("missing `id`".to_owned()))?;
+    let id_number = id
+        .as_u64()
+        .ok_or_else(|| error(format!("`id` must be a non-negative integer, got {id}")))?;
+    let id = u16::try_from(id_number)
+        .ok()
+        .filter(|id| *id >= 1)
+        .ok_or_else(|| error(format!("`id` {id_number} is outside 1..={}", u16::MAX)))?;
+    let name_value = map
+        .get("name")
+        .ok_or_else(|| error("missing `name`".to_owned()))?;
+    let name = name_value
+        .as_str()
+        .ok_or_else(|| error(format!("`name` must be a string, got {name_value}")))?;
+    if name.is_empty() {
+        return Err(error("`name` must not be empty".to_owned()));
+    }
+    let name = name.to_owned();
+    let level = map
+        .get("level")
+        .ok_or_else(|| error("missing `level`".to_owned()))?;
+    let level_number = level.as_u64().ok_or_else(|| {
+        error(format!(
+            "`level` must be a non-negative integer, got {level}"
+        ))
+    })?;
+    let level = u16::try_from(level_number).map_err(|_| {
+        error(format!(
+            "`level` {level_number} is outside 0..={}",
+            u16::MAX
+        ))
+    })?;
+    let blocking = map
+        .get("blocking")
+        .ok_or_else(|| error("missing `blocking`".to_owned()))?;
+    let blocking = blocking
+        .as_bool()
+        .ok_or_else(|| error(format!("`blocking` must be a bool, got {blocking}")))?;
+    let tiles_value = map
+        .get("tiles")
+        .ok_or_else(|| error("missing `tiles`".to_owned()))?;
+    let Value::Array(items) = tiles_value else {
+        return Err(error(format!(
+            "`tiles` must be an array, got {tiles_value}"
+        )));
+    };
+    if items.len() != 16 {
+        return Err(error(format!(
+            "`tiles` must hold exactly 16 entries, got {}",
+            items.len()
+        )));
+    }
+    let mut tiles = [None; 16];
+    for (slot, item) in items.iter().enumerate() {
+        if item.is_null() {
+            continue;
+        }
+        let Value::Object(tile_map) = item else {
+            return Err(error(format!(
+                "tiles {slot} must be null or an object, got {item}"
+            )));
+        };
+        for key in tile_map.keys() {
+            if !matches!(key.as_str(), "source" | "col" | "row") {
+                return Err(error(format!(
+                    "tiles {slot}: unknown key {key:?}, expected `source`, `col` and `row`"
+                )));
+            }
+        }
+        let coordinate = |key: &str| -> Result<u64, TileSetError> {
+            let raw = tile_map
+                .get(key)
+                .ok_or_else(|| error(format!("tiles {slot} is missing `{key}`")))?;
+            raw.as_u64().ok_or_else(|| {
+                error(format!(
+                    "tiles {slot} `{key}` must be a non-negative integer, got {raw}"
+                ))
+            })
+        };
+        let source = coordinate("source")?;
+        if usize::try_from(source).map_or(true, |index| index >= source_count) {
+            return Err(error(format!(
+                "tiles {slot} `source` {source} is outside the {source_count} source(s)"
+            )));
+        }
+        let col = coordinate("col")?;
+        if col > u64::from(MAX_TILESET_COORD) {
+            return Err(error(format!(
+                "tiles {slot} `col` {col} is outside 0..={MAX_TILESET_COORD}"
+            )));
+        }
+        let row = coordinate("row")?;
+        if row > u64::from(MAX_TILESET_COORD) {
+            return Err(error(format!(
+                "tiles {slot} `row` {row} is outside 0..={MAX_TILESET_COORD}"
+            )));
+        }
+        tiles[slot] = Some(TileRef {
+            source: source as u8,
+            col: col as u8,
+            row: row as u8,
+        });
+    }
+    Ok(TerrainDef {
+        id,
+        name,
+        level,
+        blocking,
+        tiles,
     })
 }
 
@@ -615,6 +813,224 @@ mod tests {
         text = text.replace(&json!([{}]).to_string(), &format!("[{bomb}]"));
         let error = parse_tileset(&text).expect_err("a terrains bomb must be refused");
         assert!(error.to_string().contains("malformed"), "{error}");
+    }
+
+    fn terrain_json(id: u64, name: &str, level: u16) -> Value {
+        let mut tiles = vec![Value::Null];
+        for code in 1..16u8 {
+            tiles.push(json!({ "source": 0, "col": code % 4, "row": code / 4 }));
+        }
+        json!({
+            "id": id,
+            "name": name,
+            "level": level,
+            "blocking": false,
+            "tiles": tiles,
+        })
+    }
+
+    #[test]
+    fn a_typed_terrain_list_parses_and_keeps_empty_lists_as_before() {
+        let mut tileset = sample();
+        tileset["terrains"] = json!([
+            {
+                "id": 1,
+                "name": "Water",
+                "level": 0,
+                "blocking": true,
+                "tiles": [
+                    null,
+                    { "source": 0, "col": 1, "row": 0 },
+                    null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null,
+                ],
+            },
+            terrain_json(3, "Grass", 2),
+        ]);
+        let parsed = parse_tileset(&tileset.to_string()).expect("the typed terrains parse");
+        assert_eq!(parsed.terrains.len(), 2);
+        assert_eq!(parsed.terrains[0].id, 1);
+        assert_eq!(parsed.terrains[0].name, "Water");
+        assert_eq!(parsed.terrains[0].level, 0);
+        assert!(parsed.terrains[0].blocking);
+        assert_eq!(parsed.terrains[0].tiles[0], None);
+        assert_eq!(
+            parsed.terrains[0].tiles[1],
+            Some(TileRef {
+                source: 0,
+                col: 1,
+                row: 0,
+            })
+        );
+        assert_eq!(parsed.terrains[0].tiles[15], None);
+        assert_eq!(parsed.terrains[1].id, 3);
+        assert_eq!(parsed.terrains[1].name, "Grass");
+        assert_eq!(parsed.terrains[1].level, 2);
+        assert_eq!(parsed.terrains[1].tiles[15].map(|tile| tile.col), Some(3));
+    }
+
+    #[test]
+    fn the_three_terrain_fixture_parses_into_typed_terrains() {
+        const FIXTURE: &str = include_str!("../../colina-engine/tests/fixtures/terrains.tileset");
+        let parsed = parse_tileset(FIXTURE).expect("the three-terrain fixture parses");
+        assert_eq!(parsed.tile_size, [16, 16]);
+        assert_eq!(parsed.sources.len(), 1);
+        assert_eq!(parsed.terrains.len(), 3);
+        let names: Vec<(&str, u16, u16, bool)> = parsed
+            .terrains
+            .iter()
+            .map(|terrain| {
+                (
+                    terrain.name.as_str(),
+                    terrain.id,
+                    terrain.level,
+                    terrain.blocking,
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("Water", 1, 0, true),
+                ("Dirt", 2, 1, false),
+                ("Grass", 3, 2, false)
+            ]
+        );
+        assert!(parsed.terrains.iter().all(|terrain| {
+            terrain.tiles[0].is_none() && terrain.tiles[1..].iter().all(Option::is_some)
+        }));
+    }
+
+    #[test]
+    fn bad_terrain_rows_are_refused_whole() {
+        let mut cases: Vec<(String, &str)> = Vec::new();
+        let mut add = |text: String, needle: &'static str| cases.push((text, needle));
+
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0), terrain_json(1, "Dirt", 1)]);
+            }),
+            "duplicate terrain id 1",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0), terrain_json(2, "Grass", 1)]);
+            }),
+            "duplicate terrain name",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0), terrain_json(2, "Dirt", 0)]);
+            }),
+            "duplicate terrain level 0",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(0, "Grass", 0)]);
+            }),
+            "`id` 0 is outside 1..=65535",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(65_536, "Grass", 0)]);
+            }),
+            "`id` 65536 is outside 1..=65535",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "", 0)]);
+            }),
+            "`name` must not be empty",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                t["terrains"][0]["blocking"] = json!("yes");
+            }),
+            "`blocking` must be a bool",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                t["terrains"][0]["future"] = json!(1);
+            }),
+            "unknown key \"future\"",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                let tiles: Vec<Value> = (0..13).map(|_| Value::Null).collect();
+                t["terrains"][0]["tiles"] = Value::Array(tiles);
+            }),
+            "`tiles` must hold exactly 16 entries, got 13",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                let tiles: Vec<Value> = (0..17).map(|_| Value::Null).collect();
+                t["terrains"][0]["tiles"] = Value::Array(tiles);
+            }),
+            "`tiles` must hold exactly 16 entries, got 17",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                t["terrains"][0]["tiles"][1] = json!({ "source": 1, "col": 0, "row": 0 });
+            }),
+            "`source` 1 is outside the 1 source(s)",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                t["terrains"][0]["tiles"][1] = json!({ "source": 0, "col": 256, "row": 0 });
+            }),
+            "`col` 256 is outside 0..=255",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                t["terrains"][0]["tiles"][1] = json!({ "source": 0, "col": 0, "row": 256 });
+            }),
+            "`row` 256 is outside 0..=255",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                t["terrains"][0]["tiles"][1] = json!({ "source": 0, "col": 0, "row": 0, "z": 1 });
+            }),
+            "tiles 1: unknown key \"z\"",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([terrain_json(1, "Grass", 0)]);
+                t["terrains"][0]["tiles"][1] = json!("tile");
+            }),
+            "tiles 1 must be null or an object",
+        );
+        add(
+            mutated(|t| {
+                t["terrains"] = json!([42]);
+            }),
+            "terrain 0: expected an object",
+        );
+        add(
+            mutated(|t| {
+                let terrains: Vec<Value> = (0..=MAX_TILESET_TERRAINS)
+                    .map(|_| terrain_json(1, "Grass", 0))
+                    .collect();
+                t["terrains"] = Value::Array(terrains);
+            }),
+            "`terrains` must hold 0..=256 entries, got 257",
+        );
+
+        for (text, needle) in cases {
+            let error = parse_tileset(&text).expect_err("a bad terrain list must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains(needle),
+                "{needle:?} not in {message:?} (input: {text:.160})"
+            );
+        }
     }
 
     #[test]

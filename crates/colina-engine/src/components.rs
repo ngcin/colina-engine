@@ -278,6 +278,43 @@ impl Default for TileLayer {
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TileCells(pub Vec<u32>);
 
+/// One terrain layer under a Tilemap: its tileset binding and whether it takes
+/// part in collision. The dense `u16` terrain ids live in [`TerrainCells`],
+/// parsed from the node-level `cells` field. The display tiles are derived,
+/// never stored.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct TerrainLayer {
+    /// GUID text of the bound `.tileset`; the nil GUID means unbound.
+    pub tileset: String,
+    /// Whether this layer participates in aggregated collision.
+    pub collision: bool,
+}
+
+impl TerrainLayer {
+    /// The default layer an added component starts with: unbound, collision on.
+    pub fn default_value() -> Self {
+        Self {
+            tileset: AssetGuid::nil().to_string(),
+            collision: true,
+        }
+    }
+
+    /// Whether the layer names a non-nil tileset asset.
+    pub fn is_bound(&self) -> bool {
+        AssetGuid::parse(&self.tileset).is_ok_and(|guid| guid != AssetGuid::nil())
+    }
+}
+
+impl Default for TerrainLayer {
+    fn default() -> Self {
+        Self::default_value()
+    }
+}
+
+/// Dense terrain ids of one Terrain layer: `0` is an unset cell.
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerrainCells(pub Vec<u16>);
+
 /// Marker of one Collision layer; its dense `u8` cells live in
 /// [`CollisionCells`].
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -296,6 +333,11 @@ pub fn encode_tile_cells(cells: &[u32]) -> String {
 
 /// Canonical RLE text of dense collision cells, the same codec tile keys use.
 pub fn encode_collision_cells(cells: &[u8]) -> String {
+    encode_rle(cells.iter().map(|&cell| u32::from(cell)))
+}
+
+/// Canonical RLE text of dense terrain ids, the same codec tile keys use.
+pub fn encode_terrain_cells(cells: &[u16]) -> String {
     encode_rle(cells.iter().map(|&cell| u32::from(cell)))
 }
 
@@ -428,6 +470,25 @@ fn parse_collision_cells_text(text: &str, expected: usize) -> Result<Vec<u8>, St
     Ok(cells)
 }
 
+fn parse_terrain_cells_text(text: &str, expected: usize) -> Result<Vec<u16>, String> {
+    let values = parse_rle_values(text)?;
+    let cells = values
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            u16::try_from(value)
+                .map_err(|_| format!("cells cell {index} value {value} is outside 0..=65535"))
+        })
+        .collect::<Result<Vec<u16>, String>>()?;
+    if cells.len() != expected {
+        return Err(format!(
+            "cells length {} does not match the Tilemap's {expected} cells",
+            cells.len()
+        ));
+    }
+    Ok(cells)
+}
+
 /// Parse one Tile layer's node-level RLE text against the owning Tilemap's
 /// cell count.
 pub(crate) fn parse_tile_cells(text: &str, expected: usize) -> Result<Vec<u32>, String> {
@@ -440,10 +501,17 @@ pub(crate) fn parse_collision_cells(text: &str, expected: usize) -> Result<Vec<u
     parse_collision_cells_text(text, expected)
 }
 
+/// Parse one Terrain layer's node-level RLE text against the owning
+/// Tilemap's cell count; values must fit `u16`.
+pub(crate) fn parse_terrain_cells(text: &str, expected: usize) -> Result<Vec<u16>, String> {
+    parse_terrain_cells_text(text, expected)
+}
+
 /// A decoded layer cell array, one variant per layer kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DenseCells {
     Tile(Vec<u32>),
+    Terrain(Vec<u16>),
     Collision(Vec<u8>),
 }
 
@@ -452,6 +520,7 @@ impl DenseCells {
     pub(crate) fn empty(kind: LayerKind, expected: usize) -> Self {
         match kind {
             LayerKind::Tile => Self::Tile(vec![0; expected]),
+            LayerKind::Terrain => Self::Terrain(vec![0; expected]),
             LayerKind::Collision => Self::Collision(vec![0; expected]),
         }
     }
@@ -460,6 +529,7 @@ impl DenseCells {
     pub(crate) fn to_rle(&self) -> String {
         match self {
             Self::Tile(cells) => encode_tile_cells(cells),
+            Self::Terrain(cells) => encode_terrain_cells(cells),
             Self::Collision(cells) => encode_collision_cells(cells),
         }
     }
@@ -469,6 +539,7 @@ impl DenseCells {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LayerKind {
     Tile,
+    Terrain,
     Collision,
 }
 
@@ -1110,6 +1181,7 @@ mod tests {
     fn cell_rle_encodes_canonically_and_accepts_singletons_and_trailing_semicolons() {
         assert_eq!(encode_tile_cells(&[5, 5, 5, 0, 4]), "3x5;0;4");
         assert_eq!(encode_collision_cells(&[0, 0, 1, 1, 1, 0]), "2x0;3x1;0");
+        assert_eq!(encode_terrain_cells(&[0, 65535, 1, 1]), "0;65535;2x1");
         assert_eq!(encode_tile_cells(&[]), "");
 
         assert_eq!(parse_tile_cells("3x5;0;4", 5), Ok(vec![5, 5, 5, 0, 4]));
@@ -1119,6 +1191,10 @@ mod tests {
             "explicit 1x singletons and one trailing semicolon are accepted"
         );
         assert_eq!(parse_collision_cells("1x0;1;1", 3), Ok(vec![0, 1, 1]));
+        assert_eq!(
+            parse_terrain_cells("2x1;0;65535", 4),
+            Ok(vec![1, 1, 0, 65535])
+        );
         assert_eq!(
             encode_tile_cells(&parse_tile_cells("3x5;1x0;1x4;", 5).expect("valid text")),
             "3x5;0;4",
@@ -1153,6 +1229,12 @@ mod tests {
             assert!(
                 parse_collision_cells(bad, 3).is_err(),
                 "{bad:?} must be refused as collision cells"
+            );
+        }
+        for bad in ["1x65536", "3x1"] {
+            assert!(
+                parse_terrain_cells(bad, 4).is_err(),
+                "{bad:?} must be refused as terrain cells"
             );
         }
         assert!(

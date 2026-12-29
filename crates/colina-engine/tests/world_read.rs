@@ -343,6 +343,7 @@ fn component_info_json_exports_every_kind() {
             "Player",
             "SwarmProfile",
             "Team",
+            "TerrainLayer",
             "TileLayer",
             "Tilemap",
             "Velocity",

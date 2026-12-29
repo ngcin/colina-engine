@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Generate the tilemap rendering fixtures under the engine test fixtures.
 
-Writes five files beside each other: the scene `tiles.scene` with hand-written
-RLE cells, a procedural 4 x 4 tile sheet `tiles.png` with its sidecar
-`tiles.png.meta`, and the `tiles.tileset` binding that sheet with its sidecar
-`tiles.tileset.meta`. GUIDs are fixed UUID v7 strings. The PNG uses filter 0 on
-every row and an uncompressed zlib stream, so its bytes do not depend on the
-local zlib build. The scene's cells are authored as explicit row bands and
-placements and encoded to the canonical RLE form.
+Writes ten files beside each other: the tile-layer scene `tiles.scene` with
+hand-written RLE cells, a procedural 4 x 4 tile sheet `tiles.png` with its
+sidecar `tiles.png.meta` and the `tiles.tileset` binding that sheet with its
+sidecar `tiles.tileset.meta`; and the three-terrain fixture: `terrains.scene`
+with a TerrainLayer, a procedural 4 x 12 three-band sheet `terrains.png` with
+its sidecar `terrains.png.meta`, and the `terrains.tileset` declaring Water
+(level 0, blocking), Dirt (level 1) and Grass (level 2) with their 16 slots,
+with its sidecar. GUIDs are fixed UUID v7 strings. The PNGs use filter 0 on
+every row and an uncompressed zlib stream, so their bytes do not depend on the
+local zlib build. The scene cells are authored as explicit rows and encoded to
+the canonical RLE form.
 
 Run from anywhere:
 
@@ -15,7 +19,7 @@ Run from anywhere:
     python3 tools/make-tile-fixtures.py --check
 
 `--check` compares every generated file with its bytes on disk and exits 0
-only when all five match; a missing or differing file is listed on stderr and
+only when all ten match; a missing or differing file is listed on stderr and
 exits 1.
 """
 
@@ -30,6 +34,8 @@ FIXTURES = ROOT / "crates" / "colina-engine" / "tests" / "fixtures"
 
 TEXTURE_GUID = "0193c0de-0000-7000-8000-00000000a101"
 TILESET_GUID = "0193c0de-0000-7000-8000-00000000a102"
+TERRAIN_TEXTURE_GUID = "0193c0de-0000-7000-8000-00000000b101"
+TERRAIN_TILESET_GUID = "0193c0de-0000-7000-8000-00000000b102"
 
 TILE = 16
 COLUMNS = 4
@@ -214,6 +220,162 @@ def png_bytes():
     )
 
 
+
+TERRAIN_COLUMNS = 4
+TERRAIN_BANDS = 3
+TERRAIN_ROWS = 12
+TERRAIN_MAP_WIDTH = 6
+TERRAIN_MAP_HEIGHT = 4
+TERRAIN_ROWS_PATTERN = [
+    [3, 3, 3, 0, 0, 0],
+    [3, 2, 2, 2, 0, 0],
+    [3, 2, 1, 1, 1, 0],
+    [0, 2, 1, 1, 0, 0],
+]
+
+TERRAIN_DEFS = [
+    {"id": 1, "name": "Water", "level": 0, "blocking": True, "band": 0},
+    {"id": 2, "name": "Dirt", "level": 1, "blocking": False, "band": 1},
+    {"id": 3, "name": "Grass", "level": 2, "blocking": False, "band": 2},
+]
+
+TERRAIN_PALETTE = [
+    (60, 120, 220),
+    (150, 110, 70),
+    (70, 160, 80),
+]
+
+
+def terrain_rle_cells():
+    return [value for row in TERRAIN_ROWS_PATTERN for value in row]
+
+
+def terrain_tiles(band):
+    tiles = [None]
+    for code in range(1, 16):
+        tiles.append(
+            {
+                "source": 0,
+                "col": code % 4,
+                "row": band * 4 + code // 4,
+            }
+        )
+    return tiles
+
+
+def terrains_scene_text():
+    nodes = [
+        {
+            "id": 1,
+            "parent": None,
+            "order": 0,
+            "name": "Map",
+            "components": {
+                "Transform": {"translation": [0, 0]},
+                "Tilemap": {
+                    "width": TERRAIN_MAP_WIDTH,
+                    "height": TERRAIN_MAP_HEIGHT,
+                    "tile_size": TILE,
+                },
+            },
+        },
+        {
+            "id": 2,
+            "parent": 1,
+            "order": 0,
+            "name": "Ground",
+            "cells": encode_rle(terrain_rle_cells()),
+            "components": {
+                "Transform": {"translation": [0, 0]},
+                "RenderOrder": {"layer": 0, "z": 0, "y_sort": False},
+                "TerrainLayer": {
+                    "tileset": TERRAIN_TILESET_GUID,
+                    "collision": True,
+                },
+            },
+        },
+    ]
+    document = {
+        "format": "colina",
+        "version": 1,
+        "kind": "scene",
+        "next_local_id": 3,
+        "nodes": nodes,
+    }
+    return json.dumps(document, indent=2) + "\n"
+
+
+def terrains_texture_meta_text():
+    document = {
+        "format": "colina",
+        "version": 1,
+        "guid": TERRAIN_TEXTURE_GUID,
+        "kind": "texture",
+        "import": {
+            "filter": "nearest",
+            "atlas": {"columns": TERRAIN_COLUMNS, "rows": TERRAIN_ROWS},
+        },
+    }
+    return json.dumps(document, indent=2) + "\n"
+
+
+def terrains_tileset_text():
+    document = {
+        "format": "colina",
+        "version": 1,
+        "kind": "tileset",
+        "tile_size": [TILE, TILE],
+        "sources": [{"texture": TERRAIN_TEXTURE_GUID, "solid": []}],
+        "terrains": [
+            {
+                "id": defined["id"],
+                "name": defined["name"],
+                "level": defined["level"],
+                "blocking": defined["blocking"],
+                "tiles": terrain_tiles(defined["band"]),
+            }
+            for defined in TERRAIN_DEFS
+        ],
+    }
+    return json.dumps(document, indent=2) + "\n"
+
+
+def terrains_tileset_meta_text():
+    document = {
+        "format": "colina",
+        "version": 1,
+        "guid": TERRAIN_TILESET_GUID,
+        "kind": "tileset",
+    }
+    return json.dumps(document, indent=2) + "\n"
+
+
+def terrain_pixel(band, local_x, local_y):
+    base = TERRAIN_PALETTE[band]
+    shade = ((local_x * 7 + local_y * 13 + band * 17) % 24) - 12
+    if local_x < 2 or local_y < 2 or local_x >= TILE - 2 or local_y >= TILE - 2:
+        shade -= 28
+    return tuple(max(0, min(255, channel + shade)) for channel in base) + (0xFF,)
+
+
+def terrains_png_bytes():
+    width = TERRAIN_COLUMNS * TILE
+    height = TERRAIN_ROWS * TILE
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        band = y // (4 * TILE)
+        for x in range(width):
+            raw.extend(terrain_pixel(band, x % TILE, y % TILE))
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", header)
+        + png_chunk(b"IDAT", zlib.compress(bytes(raw), 0))
+        + png_chunk(b"IEND", b"")
+    )
+
+
 def generated_files():
     return {
         "tiles.scene": scene_text().encode("utf-8"),
@@ -221,6 +383,11 @@ def generated_files():
         "tiles.png.meta": texture_meta_text().encode("utf-8"),
         "tiles.tileset": tileset_text().encode("utf-8"),
         "tiles.tileset.meta": tileset_meta_text().encode("utf-8"),
+        "terrains.scene": terrains_scene_text().encode("utf-8"),
+        "terrains.png": terrains_png_bytes(),
+        "terrains.png.meta": terrains_texture_meta_text().encode("utf-8"),
+        "terrains.tileset": terrains_tileset_text().encode("utf-8"),
+        "terrains.tileset.meta": terrains_tileset_meta_text().encode("utf-8"),
     }
 
 

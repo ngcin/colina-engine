@@ -16,8 +16,9 @@ use serde_json::Map;
 use crate::assets::TextureSlots;
 use crate::component::{ComponentDescriptor, ComponentError, ComponentRegistry, FieldValue};
 use crate::components::{
-    encode_collision_cells, encode_tile_cells, parse_collision_cells, parse_tile_cells,
-    CollisionCells, CollisionLayer, TileCells, TileLayer, Tilemap, MAX_TILE_KEY,
+    encode_collision_cells, encode_terrain_cells, encode_tile_cells, parse_collision_cells,
+    parse_terrain_cells, parse_tile_cells, CollisionCells, CollisionLayer, TerrainCells,
+    TerrainLayer, TileCells, TileLayer, Tilemap, MAX_TILE_KEY,
 };
 use crate::data::TileSetStore;
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
@@ -295,6 +296,32 @@ pub fn set_tile_cells(
     Ok(())
 }
 
+/// Replace the dense cells of one terrain layer after checking the length
+/// against its nearest ancestor Tilemap.
+pub fn set_terrain_cells(
+    world: &mut World,
+    handle: EntityHandle,
+    cells: &[u16],
+) -> Result<(), EditError> {
+    let entity = resolve_handle(world, handle).ok_or(EditError::NoLiveEntity(handle))?;
+    if world.get::<TerrainLayer>(entity).is_none() {
+        return Err(EditError::ComponentAbsent("TerrainLayer".to_owned()));
+    }
+    let tilemap = nearest_tilemap_of(world, entity)
+        .ok_or_else(|| EditError::Write("terrain layer has no ancestor Tilemap".to_owned()))?;
+    let expected = tilemap.cell_count();
+    if cells.len() != expected {
+        return Err(EditError::Write(format!(
+            "terrain cells length {} does not match the Tilemap's {expected} cells",
+            cells.len()
+        )));
+    }
+    world
+        .entity_mut(entity)
+        .insert(TerrainCells(cells.to_vec()));
+    Ok(())
+}
+
 /// Replace the dense cells of one collision layer after checking the length
 /// against its nearest ancestor Tilemap.
 pub fn set_collision_cells(
@@ -321,14 +348,16 @@ pub fn set_collision_cells(
     Ok(())
 }
 
-/// One tile layer as a host reads it: the owning Tilemap handle, layer kind
-/// (`"tile"` or `"collision"`), the map's dimensions, canonical RLE cell text
-/// and the Tilemap's cell-space transform matrix.
+/// One layer as a host reads it: the owning Tilemap handle, layer kind
+/// (`"tile"`, `"terrain"` or `"collision"`), the map's dimensions, canonical
+/// RLE cell text, the display tiles currently baked for the layer and the
+/// Tilemap's cell-space transform matrix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileLayerInfo {
     /// Handle of the nearest ancestor Tilemap.
     pub map: EntityHandle,
-    /// `"tile"` for a `TileLayer`, `"collision"` for a `CollisionLayer`.
+    /// `"tile"` for a `TileLayer`, `"terrain"` for a `TerrainLayer`,
+    /// `"collision"` for a `CollisionLayer`.
     pub kind: &'static str,
     pub width: u32,
     pub height: u32,
@@ -336,6 +365,10 @@ pub struct TileLayerInfo {
     /// Canonical RLE text of the live dense cells; `None` when the engine
     /// dropped the layer's cells or their length no longer matches the map.
     pub cells: Option<String>,
+    /// Display tiles currently baked in the tile plane for this layer (tile
+    /// keys for a `TileLayer`, derived display tiles for a `TerrainLayer`,
+    /// zero for a collision layer).
+    pub derived: u32,
     /// `[x_axis.x, x_axis.y, y_axis.x, y_axis.y, tx, ty]` of the Tilemap's
     /// `GlobalTransform`; `None` when any component is non-finite or the
     /// determinant is below `1e-9` in magnitude.
@@ -347,33 +380,57 @@ pub struct TileLayerInfo {
 pub fn tile_layer_info(world: &World, handle: EntityHandle) -> Option<TileLayerInfo> {
     let entity = resolve_handle(world, handle)?;
     let is_tile = world.get::<TileLayer>(entity).is_some();
-    if !is_tile && world.get::<CollisionLayer>(entity).is_none() {
+    let is_terrain = world.get::<TerrainLayer>(entity).is_some();
+    if !is_tile && !is_terrain && world.get::<CollisionLayer>(entity).is_none() {
         return None;
     }
     let (map_entity, tilemap) = nearest_tilemap_entity(world, entity)?;
     let expected = tilemap.cell_count();
-    let cells = if is_tile {
-        world
-            .get::<TileCells>(entity)
-            .filter(|cells| cells.0.len() == expected)
-            .map(|cells| encode_tile_cells(&cells.0))
+    let (kind, cells) = if is_tile {
+        (
+            "tile",
+            world
+                .get::<TileCells>(entity)
+                .filter(|cells| cells.0.len() == expected)
+                .map(|cells| encode_tile_cells(&cells.0)),
+        )
+    } else if is_terrain {
+        (
+            "terrain",
+            world
+                .get::<TerrainCells>(entity)
+                .filter(|cells| cells.0.len() == expected)
+                .map(|cells| encode_terrain_cells(&cells.0)),
+        )
     } else {
-        world
-            .get::<CollisionCells>(entity)
-            .filter(|cells| cells.0.len() == expected)
-            .map(|cells| encode_collision_cells(&cells.0))
+        (
+            "collision",
+            world
+                .get::<CollisionCells>(entity)
+                .filter(|cells| cells.0.len() == expected)
+                .map(|cells| encode_collision_cells(&cells.0)),
+        )
     };
+    let derived = world
+        .get_resource::<crate::tile_plane::TileSoa>()
+        .map_or(0, |soa| {
+            soa.rows()
+                .iter()
+                .filter(|row| row.layer == entity)
+                .fold(0u32, |sum, row| sum.saturating_add(row.quad_count))
+        });
     let matrix = world
         .get::<GlobalTransform>(map_entity)
         .copied()
         .and_then(tilemap_matrix);
     Some(TileLayerInfo {
         map: handle_of(world, map_entity),
-        kind: if is_tile { "tile" } else { "collision" },
+        kind,
         width: tilemap.width,
         height: tilemap.height,
         tile_size: tilemap.tile_size,
         cells,
+        derived,
         matrix,
     })
 }
@@ -439,6 +496,38 @@ pub fn set_layer_cells(
             check_tile_keys(entry, textures, &cells).map_err(EditError::Write)?;
         }
         world.entity_mut(entity).insert(TileCells(cells));
+        Ok(())
+    } else if world.get::<TerrainLayer>(entity).is_some() {
+        let tilemap = nearest_tilemap_of(world, entity)
+            .ok_or_else(|| EditError::Write("terrain layer has no ancestor Tilemap".to_owned()))?;
+        let expected = tilemap.cell_count();
+        let cells = parse_terrain_cells(rle, expected).map_err(EditError::Write)?;
+        let layer = world
+            .get::<TerrainLayer>(entity)
+            .cloned()
+            .ok_or_else(|| EditError::ComponentAbsent("TerrainLayer".to_owned()))?;
+        if cells.iter().any(|&id| id != 0) {
+            let Some(entry) = world
+                .get_resource::<TileSetStore>()
+                .and_then(|store| store.lookup_text(&layer.tileset))
+            else {
+                return Err(EditError::Write(if layer.is_bound() {
+                    format!("tileset {} is not loaded", layer.tileset)
+                } else {
+                    "terrain layer has no bound tileset".to_owned()
+                }));
+            };
+            if let Some((index, &id)) = cells
+                .iter()
+                .enumerate()
+                .find(|(_, &id)| id != 0 && entry.terrain(id).is_none())
+            {
+                return Err(EditError::Write(format!(
+                    "terrain cell {index} names terrain {id}, but the tileset has no such terrain"
+                )));
+            }
+        }
+        world.entity_mut(entity).insert(TerrainCells(cells));
         Ok(())
     } else if world.get::<CollisionLayer>(entity).is_some() {
         let tilemap = nearest_tilemap_of(world, entity).ok_or_else(|| {
@@ -678,7 +767,9 @@ pub fn move_node(
     let mut layer_maps = BTreeSet::new();
     let mut orphan_layers = Vec::new();
     for entity in moved_subtree {
-        if world.get::<TileLayer>(entity).is_none() && world.get::<CollisionLayer>(entity).is_none()
+        if world.get::<TileLayer>(entity).is_none()
+            && world.get::<TerrainLayer>(entity).is_none()
+            && world.get::<CollisionLayer>(entity).is_none()
         {
             continue;
         }

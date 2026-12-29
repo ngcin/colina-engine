@@ -43,6 +43,7 @@ pub mod soa;
 pub mod state_hash;
 pub mod stats;
 pub mod swarm;
+pub mod terrain;
 pub mod text;
 pub mod tile_plane;
 pub mod transform;
@@ -73,8 +74,8 @@ pub use components::{
 };
 pub use data::{
     empty_table_digest, table_entries_digest, DataColumn, DataColumnType, DataRow, DataTable,
-    DataValue, TableStore, TileSetEntry, TileSetSourceEntry, TileSetStore, TABLE_FORMAT,
-    TABLE_VERSION,
+    DataValue, TableStore, TerrainEntry, TerrainTileRef, TileSetEntry, TileSetSourceEntry,
+    TileSetStore, TABLE_FORMAT, TABLE_VERSION,
 };
 pub use det::{
     engine_10k, engine_anim, spawn_hierarchy, Checkpoint, Hierarchy, DET_SEED,
@@ -149,6 +150,7 @@ pub use swarm::{
     SwarmTeamLive, MAX_SWARM_CIRCLES, MAX_SWARM_SPAWN, MAX_SWARM_VARIANTS, SWARM_CELL,
     SWARM_EVENT_CAPACITY,
 };
+pub use terrain::{derive_tiles, DerivedTile, TerrainIndex};
 pub use text::{TextCols, TextQuad, MAX_LABEL_TEXT_BYTES};
 pub use tile_plane::{
     TileChunk, TileCols, TileMeters, TileQuad, TileSoa, TILE_CHUNK_BUDGET, TILE_ROW_FLAG,

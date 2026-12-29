@@ -140,10 +140,11 @@ impl HandleSlots {
     }
 }
 
-/// One tile layer as JS reads it: the owning Tilemap's handle, layer kind,
-/// map dimensions, canonical RLE cells (`null` when the engine dropped them)
-/// and the Tilemap's cell-space transform matrix (`null` when non-finite or
-/// singular).
+/// One layer as JS reads it: the owning Tilemap's handle, layer kind
+/// (`"tile"`, `"terrain"` or `"collision"`), map dimensions, canonical RLE
+/// cells (`null` when the engine dropped them), the display tiles now baked
+/// for the layer and the Tilemap's cell-space transform matrix (`null` when
+/// non-finite or singular).
 #[derive(Serialize)]
 struct TileLayerPayload<'a> {
     map: HandleSlots,
@@ -152,6 +153,7 @@ struct TileLayerPayload<'a> {
     height: u32,
     tile_size: u32,
     cells: Option<&'a str>,
+    derived: u32,
     matrix: Option<[f32; 6]>,
 }
 
@@ -1230,13 +1232,15 @@ impl EngineHost {
         self.after_edit(outcome)
     }
 
-    /// Read one tile layer: `{ map, kind, width, height, tile_size, cells,
-    /// matrix }`. `map` is the owning Tilemap's two-slot handle, `kind` is
-    /// `"tile"` or `"collision"`, `cells` is the canonical RLE text (`null`
-    /// when the engine dropped the layer's cells) and `matrix` is
-    /// `[a, b, c, d, tx, ty]` of the Tilemap transform (`null` when any
-    /// component is non-finite or the determinant is below 1e-9). A non-layer
-    /// or a dead handle reads `null`. Refused while a play session runs.
+    /// Read one layer: `{ map, kind, width, height, tile_size, cells,
+    /// derived, matrix }`. `map` is the owning Tilemap's two-slot handle,
+    /// `kind` is `"tile"`, `"terrain"` or `"collision"`, `cells` is the
+    /// canonical RLE text (`null` when the engine dropped the layer's cells),
+    /// `derived` is the number of display tiles currently baked for the layer
+    /// and `matrix` is `[a, b, c, d, tx, ty]` of the Tilemap transform (`null`
+    /// when any component is non-finite or the determinant is below 1e-9). A
+    /// non-layer or a dead handle reads `null`. Refused while a play session
+    /// runs.
     pub fn tile_layer(
         &self,
         local_id: Option<u32>,
@@ -1257,6 +1261,7 @@ impl EngineHost {
             height: info.height,
             tile_size: info.tile_size,
             cells: info.cells.as_deref(),
+            derived: info.derived,
             matrix: info.matrix,
         };
         to_js(&payload).ok_or_else(|| JsValue::from_str("tile_layer: layer did not serialize"))

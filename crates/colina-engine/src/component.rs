@@ -19,15 +19,15 @@ use crate::anim::{Animator, ClipTable, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::components::{
     Collider, ColliderShape, CollisionLayer, Health, Hitbox, Monster, Player, SpriteAnchor,
-    SpriteColor, SwarmProfile, Team, TileLayer, Tilemap, Velocity, WorldWrap,
+    SpriteColor, SwarmProfile, Team, TerrainLayer, TileLayer, Tilemap, Velocity, WorldWrap,
 };
 use crate::identity::AssetGuid;
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
 use crate::ordering::RenderOrder;
 use crate::scene_runtime::{
     parse_animator, parse_collider, parse_health, parse_sprite_anchor, parse_sprite_color,
-    parse_swarm_profile, parse_team, parse_tile_layer, parse_tilemap, parse_velocity,
-    parse_world_wrap, SceneNodeMeta,
+    parse_swarm_profile, parse_team, parse_terrain_layer, parse_tile_layer, parse_tilemap,
+    parse_velocity, parse_world_wrap, SceneNodeMeta,
 };
 use crate::transform::{GlobalTransform, LocalTransform};
 
@@ -234,6 +234,7 @@ impl ComponentRegistry {
             swarm_profile_descriptor(),
             tilemap_descriptor(),
             tile_layer_descriptor(),
+            terrain_layer_descriptor(),
             collision_layer_descriptor(),
             sprite_texture_descriptor(),
             animator_descriptor(),
@@ -937,6 +938,45 @@ fn tile_layer_descriptor() -> ComponentDescriptor {
     }
 }
 
+/// Terrain layer: the bound tileset GUID text and the collision flag, the
+/// same authoring shape as `TileLayer`. The dense cell data is the node-level
+/// `cells` field and the display tiles are derived, never stored.
+fn terrain_layer_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        id: "TerrainLayer",
+        version: 1,
+        default: || {
+            serde_json::json!({
+                "tileset": "00000000-0000-0000-0000-000000000000",
+                "collision": true,
+            })
+        },
+        schema: || {
+            static FIELDS: &[FieldSchema] = &[
+                FieldSchema {
+                    name: "tileset",
+                    kind: FieldKind::String,
+                    required: true,
+                    read_only: false,
+                },
+                FieldSchema {
+                    name: "collision",
+                    kind: FieldKind::Bool,
+                    required: false,
+                    read_only: false,
+                },
+            ];
+            FIELDS
+        },
+        category: ComponentCategory::Gameplay,
+        read: read_terrain_layer,
+        write: write_terrain_layer,
+        insert: Some(insert_terrain_layer),
+        remove: Some(remove_terrain_layer),
+        migrate: None,
+    }
+}
+
 /// Collision layer marker: presence only, no authoring payload and no
 /// writable leaf. The dense cells are the node-level `cells` field.
 fn collision_layer_descriptor() -> ComponentDescriptor {
@@ -1260,6 +1300,18 @@ fn read_tilemap(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str,
 
 fn read_tile_layer(_world: &World, entity: &EntityRef) -> Option<Vec<(&'static str, FieldValue)>> {
     entity.get::<TileLayer>().map(|layer| {
+        vec![
+            ("tileset", FieldValue::String(layer.tileset.clone())),
+            ("collision", FieldValue::Bool(layer.collision)),
+        ]
+    })
+}
+
+fn read_terrain_layer(
+    _world: &World,
+    entity: &EntityRef,
+) -> Option<Vec<(&'static str, FieldValue)>> {
+    entity.get::<TerrainLayer>().map(|layer| {
         vec![
             ("tileset", FieldValue::String(layer.tileset.clone())),
             ("collision", FieldValue::Bool(layer.collision)),
@@ -1703,6 +1755,35 @@ fn write_tile_layer(
     Ok(())
 }
 
+/// `TerrainLayer`: the tileset leaf must be GUID text and the collision leaf a
+/// bool; a refused write leaves the component untouched.
+fn write_terrain_layer(
+    entity: &mut EntityWorldMut,
+    field: &str,
+    value: FieldValue,
+) -> Result<(), String> {
+    accept_writable_leaf(&terrain_layer_descriptor(), field)?;
+    let mut layer = entity
+        .get::<TerrainLayer>()
+        .cloned()
+        .ok_or_else(|| absent_component("TerrainLayer"))?;
+    match field {
+        "tileset" => {
+            let text = expect_string("TerrainLayer", field, value)?;
+            layer.tileset = AssetGuid::parse(&text)
+                .map_err(|err| format!("tileset {text:?} is not a UUID: {err}"))?
+                .to_string();
+        }
+        "collision" => layer.collision = expect_bool("TerrainLayer", field, value)?,
+        other => return Err(unknown_leaf("TerrainLayer", other)),
+    }
+    let mut stored = entity
+        .get_mut::<TerrainLayer>()
+        .ok_or_else(|| absent_component("TerrainLayer"))?;
+    *stored = layer;
+    Ok(())
+}
+
 /// `SwarmProfile`: every leaf must stay inside the profile's documented range;
 /// a refused write leaves the component untouched.
 fn write_swarm_profile(
@@ -1989,6 +2070,16 @@ fn insert_tilemap(entity: &mut EntityWorldMut) -> Result<(), String> {
 
 fn insert_tile_layer(entity: &mut EntityWorldMut) -> Result<(), String> {
     let layer = parse_tile_layer(&(tile_layer_descriptor().default)())?;
+    entity.remove::<TerrainLayer>();
+    entity.remove::<crate::components::TerrainCells>();
+    entity.insert(layer);
+    Ok(())
+}
+
+fn insert_terrain_layer(entity: &mut EntityWorldMut) -> Result<(), String> {
+    let layer = parse_terrain_layer(&(terrain_layer_descriptor().default)())?;
+    entity.remove::<TileLayer>();
+    entity.remove::<crate::components::TileCells>();
     entity.insert(layer);
     Ok(())
 }
@@ -2055,6 +2146,12 @@ fn remove_tilemap(entity: &mut EntityWorldMut) {
 fn remove_tile_layer(entity: &mut EntityWorldMut) {
     entity.remove::<TileLayer>();
     entity.remove::<crate::components::TileCells>();
+}
+
+/// Removing a terrain layer drops its dense cells with it.
+fn remove_terrain_layer(entity: &mut EntityWorldMut) {
+    entity.remove::<TerrainLayer>();
+    entity.remove::<crate::components::TerrainCells>();
 }
 
 /// Removing a collision layer drops its dense cells with it.

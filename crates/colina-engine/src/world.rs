@@ -226,7 +226,8 @@ fn nearest_tilemap_ancestor(world: &World, entity: Entity) -> Option<Entity> {
 
 /// Whether the in-range cell at `index` of the map with `expected` cells is
 /// blocked: a collision-enabled bound `TileLayer` tile solid in the world's
-/// [`TileSetStore`], or a `CollisionLayer` cell equal to 1.
+/// [`TileSetStore`], a collision-enabled bound `TerrainLayer` whose cell holds
+/// a blocking terrain of that tile set, or a `CollisionLayer` cell equal to 1.
 fn tilemap_cell_blocks(world: &World, tilemap: Entity, expected: usize, index: usize) -> bool {
     let store = world.get_resource::<TileSetStore>();
     let layer_blocks = |entity: Entity| -> bool {
@@ -234,26 +235,41 @@ fn tilemap_cell_blocks(world: &World, tilemap: Entity, expected: usize, index: u
             return false;
         }
         if let Some(layer) = world.get::<TileLayer>(entity) {
-            if !layer.collision || !layer.is_bound() {
-                return false;
+            if layer.collision && layer.is_bound() {
+                if let Some(cells) = world.get::<TileCells>(entity) {
+                    if cells.0.len() == expected {
+                        if let Some(&key) = cells.0.get(index) {
+                            if key != 0 {
+                                if let Some(entry) =
+                                    store.and_then(|store| store.lookup_text(&layer.tileset))
+                                {
+                                    if entry.is_solid(key) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let Some(cells) = world.get::<TileCells>(entity) else {
-                return false;
-            };
-            if cells.0.len() != expected {
-                return false;
-            }
-            let Some(&key) = cells.0.get(index) else {
-                return false;
-            };
-            if key == 0 {
-                return false;
-            }
-            let Some(entry) = store.and_then(|store| store.lookup_text(&layer.tileset)) else {
-                return false;
-            };
-            if entry.is_solid(key) {
-                return true;
+        }
+        if let Some(layer) = world.get::<TerrainLayer>(entity) {
+            if layer.collision && layer.is_bound() {
+                if let Some(cells) = world.get::<TerrainCells>(entity) {
+                    if cells.0.len() == expected {
+                        if let Some(&id) = cells.0.get(index) {
+                            if id != 0 {
+                                if let Some(entry) =
+                                    store.and_then(|store| store.lookup_text(&layer.tileset))
+                                {
+                                    if entry.is_terrain_blocking(id) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if world.get::<CollisionLayer>(entity).is_some() {
@@ -268,6 +284,13 @@ fn tilemap_cell_blocks(world: &World, tilemap: Entity, expected: usize, index: u
     // Hordes call this per monster per tick: visit only the layer entities
     // rather than every entity in the world.
     if let Some(query) = QueryState::<Entity, With<TileLayer>>::try_new(world) {
+        for entity in query.iter_manual(world) {
+            if layer_blocks(entity) {
+                return true;
+            }
+        }
+    }
+    if let Some(query) = QueryState::<Entity, With<TerrainLayer>>::try_new(world) {
         for entity in query.iter_manual(world) {
             if layer_blocks(entity) {
                 return true;
@@ -990,10 +1013,12 @@ impl EngineWorld {
     ///
     /// The sources present today are OR-ed: a collision-enabled `TileLayer`
     /// with a bound tile set whose tile key is solid in the world's
-    /// [`TileSetStore`], and a `CollisionLayer` cell equal to 1. A degraded
-    /// or unbound layer contributes nothing, and so does a layer whose dense
-    /// cells length differs from the map's cell count; a cell outside the map
-    /// is blocked. A non-Tilemap entity has no map and answers `false`.
+    /// [`TileSetStore`], a collision-enabled `TerrainLayer` whose cell holds a
+    /// blocking terrain of that tile set, and a `CollisionLayer` cell equal to
+    /// one. A degraded or unbound layer contributes nothing, and so does a
+    /// layer whose dense cells length differs from the map's cell count; a
+    /// cell outside the map is blocked. A non-Tilemap entity has no map and
+    /// answers `false`.
     pub fn blocked(&self, tilemap: Entity, x: i64, y: i64) -> bool {
         let world = self.world();
         let Ok(tilemap_ref) = world.get_entity(tilemap) else {

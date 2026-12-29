@@ -16,7 +16,8 @@ use colina_engine::component::{
 };
 use colina_engine::components::{
     Collider, ColliderShape, CollisionLayer, Health, Hitbox, Player, SpriteAnchor, SpriteColor,
-    SwarmProfile, Team, TileLayer, Tilemap, Velocity, WorldWrap,
+    SwarmProfile, Team, TerrainCells, TerrainLayer, TileCells, TileLayer, Tilemap, Velocity,
+    WorldWrap,
 };
 use colina_engine::layers::{VisibilityLayer, LAYER_COUNT};
 use colina_engine::ordering::RenderOrder;
@@ -289,6 +290,13 @@ fn builtin_defaults_are_stable() {
         }))
     );
     assert_eq!(
+        registry.default_value("TerrainLayer"),
+        Some(json!({
+            "tileset": "00000000-0000-0000-0000-000000000000",
+            "collision": true,
+        }))
+    );
+    assert_eq!(
         registry.default_value("Collider"),
         Some(json!({
             "shape": "box",
@@ -327,6 +335,7 @@ fn builtin_defaults_are_stable() {
         "SwarmProfile",
         "Tilemap",
         "TileLayer",
+        "TerrainLayer",
         "CollisionLayer",
         "Player",
         "Monster",
@@ -446,6 +455,7 @@ fn ordered_puts_categories_first_then_ids() {
             ("gameplay", "Player"),
             ("gameplay", "SwarmProfile"),
             ("gameplay", "Team"),
+            ("gameplay", "TerrainLayer"),
             ("gameplay", "TileLayer"),
             ("gameplay", "Tilemap"),
             ("gameplay", "Velocity"),
@@ -535,10 +545,11 @@ fn builtin_reads_match_their_field_tables() {
         SwarmProfile::default(),
         Tilemap::default(),
         TileLayer::default(),
+        TerrainLayer::default(),
         CollisionLayer,
     ));
     let descriptors = registry.ordered();
-    assert_eq!(descriptors.len(), 20, "all builtins take part");
+    assert_eq!(descriptors.len(), 21, "all builtins take part");
 
     for descriptor in descriptors {
         let (_, leaves) = [player, monster, hitbox, scene_node]
@@ -988,6 +999,16 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
                 ("collision", FieldValue::Bool(true)),
             ],
         ),
+        (
+            "TerrainLayer",
+            vec![
+                (
+                    "tileset",
+                    FieldValue::String("00000000-0000-0000-0000-000000000000".to_owned()),
+                ),
+                ("collision", FieldValue::Bool(true)),
+            ],
+        ),
         ("CollisionLayer", Vec::new()),
         ("Player", Vec::new()),
         ("Monster", Vec::new()),
@@ -1032,6 +1053,69 @@ fn attachable_builtins_insert_their_default_and_remove_cleanly() {
 }
 
 #[test]
+fn adding_a_layer_component_removes_its_sibling_and_dense_cells() {
+    let registry = ComponentRegistry::with_builtins();
+    let mut world = EngineWorld::new();
+
+    let tile_into_terrain = world.world_mut().spawn_empty().id();
+    world
+        .world_mut()
+        .entity_mut(tile_into_terrain)
+        .insert((TerrainLayer::default(), TerrainCells(vec![1, 2])));
+    {
+        let insert = registry
+            .get("TileLayer")
+            .expect("TileLayer is registered")
+            .insert
+            .expect("TileLayer is attachable");
+        let mut entity_mut = world.world_mut().entity_mut(tile_into_terrain);
+        insert(&mut entity_mut).expect("the TileLayer default inserts");
+    }
+    assert!(world.world().get::<TileLayer>(tile_into_terrain).is_some());
+    assert!(
+        world
+            .world()
+            .get::<TerrainLayer>(tile_into_terrain)
+            .is_none(),
+        "adding TileLayer removes the sibling TerrainLayer"
+    );
+    assert!(
+        world
+            .world()
+            .get::<TerrainCells>(tile_into_terrain)
+            .is_none(),
+        "the terrain cells leave with the sibling TerrainLayer"
+    );
+
+    let terrain_into_tile = world.world_mut().spawn_empty().id();
+    world
+        .world_mut()
+        .entity_mut(terrain_into_tile)
+        .insert((TileLayer::default(), TileCells(vec![1, 2])));
+    {
+        let insert = registry
+            .get("TerrainLayer")
+            .expect("TerrainLayer is registered")
+            .insert
+            .expect("TerrainLayer is attachable");
+        let mut entity_mut = world.world_mut().entity_mut(terrain_into_tile);
+        insert(&mut entity_mut).expect("the TerrainLayer default inserts");
+    }
+    assert!(world
+        .world()
+        .get::<TerrainLayer>(terrain_into_tile)
+        .is_some());
+    assert!(
+        world.world().get::<TileLayer>(terrain_into_tile).is_none(),
+        "adding TerrainLayer removes the sibling TileLayer"
+    );
+    assert!(
+        world.world().get::<TileCells>(terrain_into_tile).is_none(),
+        "the tile cells leave with the sibling TileLayer"
+    );
+}
+
+#[test]
 fn builtin_descriptors_agree_on_attachable() {
     let registry = ComponentRegistry::with_builtins();
     let expected = [
@@ -1051,6 +1135,7 @@ fn builtin_descriptors_agree_on_attachable() {
         ("SwarmProfile", true),
         ("Tilemap", true),
         ("TileLayer", true),
+        ("TerrainLayer", true),
         ("CollisionLayer", true),
         ("SpriteTexture", true),
         ("SceneNode", false),
@@ -1381,6 +1466,8 @@ fn leaf_kind_accepts_writable_leaves_and_rejects_the_rest() {
         ("Tilemap", "tile_size", FieldKind::I32),
         ("TileLayer", "tileset", FieldKind::String),
         ("TileLayer", "collision", FieldKind::Bool),
+        ("TerrainLayer", "tileset", FieldKind::String),
+        ("TerrainLayer", "collision", FieldKind::Bool),
         ("SpriteTexture", "guid", FieldKind::String),
         ("SpriteTexture", "region", FieldKind::I32),
         ("SceneNode", "name", FieldKind::String),
@@ -1463,6 +1550,7 @@ fn write_rejects_an_absent_component_without_touching_the_world() {
         ("SwarmProfile", "speed", FieldValue::F32(1.0)),
         ("Tilemap", "width", FieldValue::I32(8)),
         ("TileLayer", "collision", FieldValue::Bool(false)),
+        ("TerrainLayer", "collision", FieldValue::Bool(false)),
     ] {
         let write = registry.get(id).expect("descriptor is registered").write;
         let mut entity_mut = world.world_mut().entity_mut(entity);

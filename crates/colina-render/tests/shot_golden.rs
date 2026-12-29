@@ -764,6 +764,7 @@ fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
     let rows = [
         TileChunk {
             layer: ground_layer,
+            sublayer: 0,
             chunk_index: 0,
             first_quad: 0,
             quad_count: 1,
@@ -772,6 +773,7 @@ fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
         },
         TileChunk {
             layer: top_layer,
+            sublayer: 0,
             chunk_index: 0,
             first_quad: 1,
             quad_count: 1,
@@ -780,6 +782,7 @@ fn native_end_tiles_order_by_layer_and_cull_off_view_chunks() {
         },
         TileChunk {
             layer: ground_layer,
+            sublayer: 0,
             chunk_index: 1,
             first_quad: 2,
             quad_count: 1,
@@ -895,6 +898,7 @@ fn native_end_mirrored_tile_row_paints_the_transformed_side() {
     let layer = Entity::try_from_bits(1).expect("a layer entity");
     let rows = [TileChunk {
         layer,
+        sublayer: 0,
         chunk_index: 0,
         first_quad: 0,
         quad_count: 1,
@@ -935,6 +939,168 @@ fn native_end_mirrored_tile_row_paints_the_transformed_side() {
         close(pixel_at(&shot, 24, 32), green),
         "the mirrored right half lands on the left side: {:?}",
         pixel_at(&shot, 24, 32)
+    );
+}
+
+/// Three terrain levels derive from a procedural 3 x 1 cell map and bake onto
+/// one layer as three chunk rows ordered by level: every display cell shows
+/// its highest drawn level (grass Lv2 over dirt Lv1 over water Lv0), the
+/// display grid sits half a cell over the map origin, and a frame without the
+/// terrain plane stays clear.
+#[test]
+#[ignore = "GPU/browser capture; run through tools/shot-check.sh"]
+fn native_end_three_terrain_levels_bake_in_ascending_order() {
+    use colina_engine::terrain::derive_tiles;
+    use colina_engine::{Entity, TerrainEntry, TerrainTileRef};
+
+    let (device, queue) = native_device();
+    let target_device = device.clone();
+    let mut renderer = Renderer::new(device, queue.clone(), wgpu::TextureFormat::Rgba8Unorm)
+        .expect("create the capture renderer");
+    renderer.set_view(0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 64.0, 64.0);
+
+    let water = [60u8, 120, 220, 255];
+    let dirt = [150u8, 110, 70, 255];
+    let grass = [70u8, 160, 80, 255];
+    for (slot, color) in [(1u32, water), (2, dirt), (3, grass)] {
+        renderer
+            .upload_texture(slot, 1, 1, &color, colina_render::TextureFilter::Nearest)
+            .expect("upload the terrain colour");
+    }
+
+    let mut tiles = [None; 16];
+    for slot in tiles.iter_mut().skip(1) {
+        *slot = Some(TerrainTileRef {
+            source: 0,
+            col: 0,
+            row: 0,
+        });
+    }
+    let terrains = [
+        TerrainEntry {
+            id: 1,
+            name: "Water".to_owned(),
+            level: 0,
+            blocking: true,
+            tiles,
+        },
+        TerrainEntry {
+            id: 2,
+            name: "Dirt".to_owned(),
+            level: 1,
+            blocking: false,
+            tiles,
+        },
+        TerrainEntry {
+            id: 3,
+            name: "Grass".to_owned(),
+            level: 2,
+            blocking: false,
+            tiles,
+        },
+    ];
+    let cells = [1u16, 2, 3];
+    let derived = derive_tiles(3, 1, &cells, &terrains);
+    assert_eq!(
+        derived.len(),
+        8 + 6 + 4,
+        "water, dirt and grass display counts"
+    );
+
+    let slot_of = |terrain_id: u16| match terrain_id {
+        1 => 1u32,
+        2 => 2,
+        3 => 3,
+        other => panic!("unexpected terrain {other}"),
+    };
+    let mut rows = Vec::new();
+    let mut quads = Vec::new();
+    for level in 0..3u16 {
+        let first = quads.len() as u32;
+        for tile in derived.iter().filter(|tile| tile.level_index == level) {
+            quads.push(TileQuad {
+                x: 16.0 + (tile.vx as f32 - 0.5) * 16.0,
+                y: 16.0 + (tile.vy as f32 - 0.5) * 16.0,
+                size: 16.0,
+                texture: slot_of(tile.terrain_id),
+                uv: [0.0, 0.0, 1.0, 1.0],
+            });
+        }
+        rows.push(TileChunk {
+            layer: Entity::try_from_bits(1).expect("layer entity"),
+            sublayer: level,
+            chunk_index: 0,
+            first_quad: first,
+            quad_count: quads.len() as u32 - first,
+            linear: Mat2::IDENTITY,
+            bounds: [0.0, 0.0, 64.0, 64.0],
+        });
+    }
+    let draw_index = [TILE_ROW_FLAG, TILE_ROW_FLAG | 1, TILE_ROW_FLAG | 2];
+    let cols = TileCols {
+        rows: &rows,
+        quads: &quads,
+        draw_index: &draw_index,
+    };
+    let shot = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        empty_cols(),
+        Some(cols),
+        None,
+        None,
+        None,
+    );
+    let clear = [
+        unorm8(CLEAR_COLOR.0 as f32),
+        unorm8(CLEAR_COLOR.1 as f32),
+        unorm8(CLEAR_COLOR.2 as f32),
+        unorm8(CLEAR_COLOR.3 as f32),
+    ];
+    // Display cells (vx, vy) sit at origin + ((vx - 0.5) * 16, (vy - 0.5) * 16):
+    // vx 0..3 -> 8, 24, 40, 56; vy 0..1 -> 8, 24. Water covers every display
+    // cell; dirt covers vx 1..3; grass covers vx 2..3.
+    for (x, y, expected, what) in [
+        (8u32, 8u32, water, "water only"),
+        (24, 8, dirt, "dirt over water"),
+        (40, 8, grass, "grass over dirt"),
+        (56, 8, grass, "grass at the right edge"),
+        (8, 24, water, "water on the lower row"),
+        (24, 24, dirt, "dirt on the lower row"),
+        (40, 24, grass, "grass on the lower row"),
+        (56, 24, grass, "grass at the lower right"),
+    ] {
+        assert!(
+            close(pixel_at(&shot, x, y), expected),
+            "{what} at ({x}, {y}): got {:?}, expected {expected:?}",
+            pixel_at(&shot, x, y)
+        );
+    }
+    assert!(
+        close(pixel_at(&shot, 2, 60), clear),
+        "outside the display grid the frame stays clear: {:?}",
+        pixel_at(&shot, 2, 60)
+    );
+
+    let empty = render_test_shot(
+        &target_device,
+        &queue,
+        &mut renderer,
+        64,
+        64,
+        empty_cols(),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        close(pixel_at(&empty, 8, 8), clear),
+        "without the tile plane nothing is painted: {:?}",
+        pixel_at(&empty, 8, 8)
     );
 }
 

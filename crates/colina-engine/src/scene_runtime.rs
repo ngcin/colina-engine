@@ -23,10 +23,10 @@ use crate::anim::{Animator, MAX_ANIM_SPEED};
 use crate::assets::SpriteTexture;
 use crate::component::FieldValue;
 use crate::components::{
-    parse_collision_cells, parse_tile_cells, Collider, ColliderShape, CollisionCells,
-    CollisionLayer, DenseCells, Health, Hitbox, LayerKind, Monster, Player, SpriteAnchor,
-    SpriteColor, SwarmProfile, Team, TileCells, TileLayer, Tilemap, UserFields, Velocity,
-    WorldWrap, MAX_TILEMAP_LAYERS,
+    parse_collision_cells, parse_terrain_cells, parse_tile_cells, Collider, ColliderShape,
+    CollisionCells, CollisionLayer, DenseCells, Health, Hitbox, LayerKind, Monster, Player,
+    SpriteAnchor, SpriteColor, SwarmProfile, Team, TerrainCells, TerrainLayer, TileCells,
+    TileLayer, Tilemap, UserFields, Velocity, WorldWrap, MAX_TILEMAP_LAYERS,
 };
 use crate::identity::{AssetGuid, OrderSerialAllocator};
 use crate::layers::{VisibilityLayer, LAYER_COUNT};
@@ -163,6 +163,8 @@ pub(crate) fn spawn_resolved_scene_with_parent(
         let bundle = loaded.bundle();
         let layer_kind = if bundle.tile_layer.is_some() {
             Some(LayerKind::Tile)
+        } else if bundle.terrain_layer.is_some() {
+            Some(LayerKind::Terrain)
         } else if bundle.collision_layer {
             Some(LayerKind::Collision)
         } else {
@@ -172,6 +174,7 @@ pub(crate) fn spawn_resolved_scene_with_parent(
         if let Some(kind) = layer_kind {
             let component_id = match kind {
                 LayerKind::Tile => TILE_LAYER_ID,
+                LayerKind::Terrain => TERRAIN_LAYER_ID,
                 LayerKind::Collision => COLLISION_LAYER_ID,
             };
             let push_warning = |report: &mut SpawnedScene, message: String| {
@@ -212,6 +215,9 @@ pub(crate) fn spawn_resolved_scene_with_parent(
                                 let parsed = match kind {
                                     LayerKind::Tile => {
                                         parse_tile_cells(text, expected).map(DenseCells::Tile)
+                                    }
+                                    LayerKind::Terrain => {
+                                        parse_terrain_cells(text, expected).map(DenseCells::Terrain)
                                     }
                                     LayerKind::Collision => parse_collision_cells(text, expected)
                                         .map(DenseCells::Collision),
@@ -297,6 +303,9 @@ pub(crate) fn spawn_resolved_scene_with_parent(
         if let Some(tile_layer) = &bundle.tile_layer {
             entity.insert(tile_layer.clone());
         }
+        if let Some(terrain_layer) = &bundle.terrain_layer {
+            entity.insert(terrain_layer.clone());
+        }
         if bundle.collision_layer {
             entity.insert(CollisionLayer);
         }
@@ -304,6 +313,9 @@ pub(crate) fn spawn_resolved_scene_with_parent(
             match cells {
                 DenseCells::Tile(cells) => {
                     entity.insert(TileCells(cells));
+                }
+                DenseCells::Terrain(cells) => {
+                    entity.insert(TerrainCells(cells));
                 }
                 DenseCells::Collision(cells) => {
                     entity.insert(CollisionCells(cells));
@@ -410,7 +422,10 @@ fn count_live_layers_below(world: &World, tilemap: Entity) -> usize {
         if entity.id() == tilemap {
             continue;
         }
-        if !entity.contains::<TileLayer>() && !entity.contains::<CollisionLayer>() {
+        if !entity.contains::<TileLayer>()
+            && !entity.contains::<TerrainLayer>()
+            && !entity.contains::<CollisionLayer>()
+        {
             continue;
         }
         let mut current = world.get::<ChildOf>(entity.id()).map(ChildOf::parent);
@@ -466,6 +481,7 @@ pub(crate) fn degrade_layer_cells(
     let label = layer_node_label(world, entity);
     let mut problems = Vec::new();
     let mut drop_tile = false;
+    let mut drop_terrain = false;
     let mut drop_collision = false;
     if world.get::<TileLayer>(entity).is_some() {
         if let Some(cells) = world.get::<TileCells>(entity) {
@@ -478,6 +494,23 @@ pub(crate) fn degrade_layer_cells(
                     ),
                     None => "layer has no ancestor Tilemap".to_owned(),
                 });
+            }
+        }
+    }
+    if world.get::<TerrainLayer>(entity).is_some() {
+        if let Some(cells) = world.get::<TerrainCells>(entity) {
+            let len = cells.0.len();
+            if expected != Some(len) {
+                drop_terrain = true;
+                let problem = match expected {
+                    Some(expected) => format!(
+                        "terrain cells length {len} do not match the Tilemap's {expected} cells"
+                    ),
+                    None => "layer has no ancestor Tilemap".to_owned(),
+                };
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
             }
         }
     }
@@ -501,6 +534,11 @@ pub(crate) fn degrade_layer_cells(
     if drop_tile {
         if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
             entity_mut.remove::<TileCells>();
+        }
+    }
+    if drop_terrain {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.remove::<TerrainCells>();
         }
     }
     if drop_collision {
@@ -529,7 +567,10 @@ pub(crate) fn degrade_mismatched_layers(world: &mut World, tilemap_entity: Entit
         if id == tilemap_entity {
             continue;
         }
-        if !entity.contains::<TileLayer>() && !entity.contains::<CollisionLayer>() {
+        if !entity.contains::<TileLayer>()
+            && !entity.contains::<TerrainLayer>()
+            && !entity.contains::<CollisionLayer>()
+        {
             continue;
         }
         if nearest_tilemap_entity(world, id) == Some(tilemap_entity) {
@@ -575,6 +616,7 @@ struct NodeBundle {
     swarm_profile: Option<SwarmProfile>,
     tilemap: Option<Tilemap>,
     tile_layer: Option<TileLayer>,
+    terrain_layer: Option<TerrainLayer>,
     collision_layer: bool,
     user_fields: Option<UserFields>,
     /// Warnings produced by an accepted apply (a clamped Tilemap); drained
@@ -625,6 +667,7 @@ const WORLD_WRAP_ID: &str = "WorldWrap";
 const SWARM_PROFILE_ID: &str = "SwarmProfile";
 const TILEMAP_ID: &str = "Tilemap";
 const TILE_LAYER_ID: &str = "TileLayer";
+const TERRAIN_LAYER_ID: &str = "TerrainLayer";
 const COLLISION_LAYER_ID: &str = "CollisionLayer";
 const PLAYER_ID: &str = "Player";
 const MONSTER_ID: &str = "Monster";
@@ -740,6 +783,13 @@ static COMPONENT_SPECS: &[ComponentSpec] = &[
         apply: apply_tile_layer,
         leaves: tile_layer_leaves,
         write_leaf: write_tile_layer_leaf,
+        implicit: false,
+    },
+    ComponentSpec {
+        id: TERRAIN_LAYER_ID,
+        apply: apply_terrain_layer,
+        leaves: terrain_layer_leaves,
+        write_leaf: write_terrain_layer_leaf,
         implicit: false,
     },
     ComponentSpec {
@@ -900,12 +950,18 @@ pub(crate) fn reset_entity_to_loaded(entity_mut: &mut EntityWorldMut, loaded: &L
     } else {
         entity_mut.remove::<TileLayer>();
     }
+    if let Some(terrain_layer) = &bundle.terrain_layer {
+        entity_mut.insert(terrain_layer.clone());
+    } else {
+        entity_mut.remove::<TerrainLayer>();
+    }
     if bundle.collision_layer {
         entity_mut.insert(CollisionLayer);
     } else {
         entity_mut.remove::<CollisionLayer>();
     }
     entity_mut.remove::<TileCells>();
+    entity_mut.remove::<TerrainCells>();
     entity_mut.remove::<CollisionCells>();
     match &bundle.user_fields {
         Some(fields) if !fields.entries.is_empty() => {
@@ -1242,6 +1298,24 @@ pub(crate) fn load_node_state(components: &Map<String, Value>, node: u32) -> Loa
         states.insert(TILE_LAYER_ID, LoadedState::Degraded(Some(leaves)));
     }
 
+    // A malformed terrain layer degrades the same way.
+    if let Some(LoadedState::Degraded(_)) = states.get(TERRAIN_LAYER_ID) {
+        bundle.terrain_layer = Some(TerrainLayer::default());
+        let leaves = terrain_layer_leaves(&bundle);
+        states.insert(TERRAIN_LAYER_ID, LoadedState::Degraded(Some(leaves)));
+    }
+
+    // A node carrying both layer components stays a tile layer: the cells
+    // above parsed as tile cells and the plane recognizes a terrain layer by
+    // its dense terrain cells. Report the ignored sibling once.
+    if bundle.tile_layer.is_some() && bundle.terrain_layer.is_some() {
+        warnings.push(SceneWarning::MalformedComponent {
+            node,
+            component: TERRAIN_LAYER_ID.to_owned(),
+            message: "both TileLayer and TerrainLayer are present; the tile layer wins".to_owned(),
+        });
+    }
+
     // An animator shows its frames through a sprite texture. A node with the
     // one and not the other gets the nil binding, which an export leaves out
     // of the file exactly like an implicit component until it is edited.
@@ -1374,6 +1448,11 @@ fn apply_tilemap(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
 
 fn apply_tile_layer(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
     bundle.tile_layer = Some(parse_tile_layer(value)?);
+    Ok(())
+}
+
+fn apply_terrain_layer(value: &Value, bundle: &mut NodeBundle) -> Result<(), String> {
+    bundle.terrain_layer = Some(parse_terrain_layer(value)?);
     Ok(())
 }
 
@@ -1576,6 +1655,16 @@ fn tilemap_leaves(bundle: &NodeBundle) -> ComponentLeaves {
 
 fn tile_layer_leaves(bundle: &NodeBundle) -> ComponentLeaves {
     match &bundle.tile_layer {
+        Some(layer) => vec![
+            ("tileset", FieldValue::String(layer.tileset.clone())),
+            ("collision", FieldValue::Bool(layer.collision)),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn terrain_layer_leaves(bundle: &NodeBundle) -> ComponentLeaves {
+    match &bundle.terrain_layer {
         Some(layer) => vec![
             ("tileset", FieldValue::String(layer.tileset.clone())),
             ("collision", FieldValue::Bool(layer.collision)),
@@ -2051,6 +2140,21 @@ fn write_tile_layer_leaf(
     value: &FieldValue,
     _leaves: &LeafMap,
 ) -> bool {
+    write_layer_leaf(target, path, value)
+}
+
+fn write_terrain_layer_leaf(
+    target: &mut Value,
+    path: &str,
+    value: &FieldValue,
+    _leaves: &LeafMap,
+) -> bool {
+    write_layer_leaf(target, path, value)
+}
+
+/// One writable leaf shared by `TileLayer` and `TerrainLayer`: the bound
+/// tileset GUID text and the collision flag.
+fn write_layer_leaf(target: &mut Value, path: &str, value: &FieldValue) -> bool {
     match path {
         "tileset" => {
             let FieldValue::String(text) = value else {
@@ -2501,6 +2605,28 @@ pub(crate) fn parse_tile_layer(value: &Value) -> Result<TileLayer, String> {
             .ok_or_else(|| "TileLayer.collision must be a bool".to_owned())?,
     };
     Ok(TileLayer { tileset, collision })
+}
+
+/// `{ "tileset": "<uuid>", "collision": true }`: the terrain layer's shape is
+/// the tile layer's; the error text names `TerrainLayer`.
+pub(crate) fn parse_terrain_layer(value: &Value) -> Result<TerrainLayer, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("expected an object with tileset and collision, got {value}"))?;
+    let tileset_text = map
+        .get("tileset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "TerrainLayer.tileset must be a GUID string".to_owned())?;
+    let tileset = AssetGuid::parse(tileset_text)
+        .map_err(|err| format!("TerrainLayer.tileset {tileset_text:?} is not a UUID: {err}"))?
+        .to_string();
+    let collision = match map.get("collision") {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "TerrainLayer.collision must be a bool".to_owned())?,
+    };
+    Ok(TerrainLayer { tileset, collision })
 }
 
 /// `{ "speed": 60, "health": 10, "damage": 1, "reach": 16, "attack_ticks": 10,

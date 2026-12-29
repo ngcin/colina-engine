@@ -20,8 +20,9 @@ use serde_json::{Map, Value};
 
 use crate::component::{ComponentRegistry, FieldValue};
 use crate::components::{
-    parse_collision_cells, parse_tile_cells, CollisionCells, CollisionLayer, DenseCells, LayerKind,
-    TileCells, TileLayer, Tilemap, UserFields, UserValue,
+    parse_collision_cells, parse_terrain_cells, parse_tile_cells, CollisionCells, CollisionLayer,
+    DenseCells, LayerKind, TerrainCells, TerrainLayer, TileCells, TileLayer, Tilemap, UserFields,
+    UserValue,
 };
 use crate::edit::EditError;
 use crate::identity::{AssetGuid, EntityHandle, OrderSerial, OrderSerialAllocator};
@@ -2597,6 +2598,8 @@ fn json_values_equal(a: &Value, b: &Value) -> bool {
 fn live_layer_kind(entity: &EntityRef) -> Option<LayerKind> {
     if entity.get::<TileLayer>().is_some() {
         Some(LayerKind::Tile)
+    } else if entity.get::<TerrainLayer>().is_some() {
+        Some(LayerKind::Terrain)
     } else if entity.get::<CollisionLayer>().is_some() {
         Some(LayerKind::Collision)
     } else {
@@ -2610,6 +2613,9 @@ fn live_dense_cells(entity: &EntityRef) -> Option<(LayerKind, DenseCells)> {
         LayerKind::Tile => entity
             .get::<TileCells>()
             .map(|cells| (LayerKind::Tile, DenseCells::Tile(cells.0.clone()))),
+        LayerKind::Terrain => entity
+            .get::<TerrainCells>()
+            .map(|cells| (LayerKind::Terrain, DenseCells::Terrain(cells.0.clone()))),
         LayerKind::Collision => entity
             .get::<CollisionCells>()
             .map(|cells| (LayerKind::Collision, DenseCells::Collision(cells.0.clone()))),
@@ -2633,6 +2639,9 @@ fn source_dense_cells(
         None => Some(DenseCells::empty(kind, expected)),
         Some(Value::String(text)) => match kind {
             LayerKind::Tile => parse_tile_cells(text, expected).ok().map(DenseCells::Tile),
+            LayerKind::Terrain => parse_terrain_cells(text, expected)
+                .ok()
+                .map(DenseCells::Terrain),
             LayerKind::Collision => parse_collision_cells(text, expected)
                 .ok()
                 .map(DenseCells::Collision),
@@ -2661,6 +2670,7 @@ fn nearest_tilemap(world: &World, entity: Entity) -> Option<Tilemap> {
 fn dense_cells_len(cells: &DenseCells) -> usize {
     match cells {
         DenseCells::Tile(cells) => cells.len(),
+        DenseCells::Terrain(cells) => cells.len(),
         DenseCells::Collision(cells) => cells.len(),
     }
 }
@@ -3650,6 +3660,8 @@ fn raise_local_id_allocator(world: &mut World, next_local_id: u32) {
 fn install_root_cells(world: &mut World, entity: Entity, cells: Option<&Value>) {
     let kind = if world.get::<TileLayer>(entity).is_some() {
         Some(LayerKind::Tile)
+    } else if world.get::<TerrainLayer>(entity).is_some() {
+        Some(LayerKind::Terrain)
     } else if world.get::<CollisionLayer>(entity).is_some() {
         Some(LayerKind::Collision)
     } else {
@@ -3668,6 +3680,9 @@ fn install_root_cells(world: &mut World, entity: Entity, cells: Option<&Value>) 
         None => Some(DenseCells::empty(kind, expected)),
         Some(Value::String(text)) => match kind {
             LayerKind::Tile => parse_tile_cells(text, expected).ok().map(DenseCells::Tile),
+            LayerKind::Terrain => parse_terrain_cells(text, expected)
+                .ok()
+                .map(DenseCells::Terrain),
             LayerKind::Collision => parse_collision_cells(text, expected)
                 .ok()
                 .map(DenseCells::Collision),
@@ -3679,6 +3694,9 @@ fn install_root_cells(world: &mut World, entity: Entity, cells: Option<&Value>) 
             match dense {
                 DenseCells::Tile(values) => {
                     entity_mut.insert(TileCells(values));
+                }
+                DenseCells::Terrain(values) => {
+                    entity_mut.insert(TerrainCells(values));
                 }
                 DenseCells::Collision(values) => {
                     entity_mut.insert(CollisionCells(values));

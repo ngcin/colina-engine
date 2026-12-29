@@ -20,9 +20,10 @@ use colina_engine::{
     entity_hashes, inspect, prefab_library, AssetGuid, Camera2d, CameraTarget, EngineWorld,
     EntityHash, Fit, GpuCounts, OverlayQuad, ParticleCols, PrefabEntryStatus, PrefabLibrary,
     PrefabLibraryEntry, PrefabStore, ScaleCols, SceneFile, SceneKind, SceneStore, ScriptApi,
-    ScriptEvent, SpriteCols, SpriteFlashTable, StatsPayload, SwarmMeters, TextCols, TextureBinding,
-    TextureSlots, TileCols, TileSetEntry, TileSetSourceEntry, TileSetStore, UiCols, UiHover,
-    UiPointerKind, UiScroll, UiViewport, DEFAULT_SEED,
+    ScriptEvent, SpriteCols, SpriteFlashTable, StatsPayload, SwarmMeters, TerrainEntry,
+    TerrainTileRef, TextCols, TextureBinding, TextureSlots, TileCols, TileSetEntry,
+    TileSetSourceEntry, TileSetStore, UiCols, UiHover, UiPointerKind, UiScroll, UiViewport,
+    DEFAULT_SEED,
 };
 use colina_ui::{UiImage, UiImageRef};
 use glam::Vec2;
@@ -1022,7 +1023,8 @@ impl Runtime {
     /// The script readings follow the active context: a play session reads
     /// its live VM; the authoring view reads the last sandbox validation,
     /// because the document world runs no script. The per-frame sim meters
-    /// (script, swarm and column-store work) are zero while authoring.
+    /// (script, swarm and column-store work) are zero while authoring; the
+    /// tile chunk plane meters are read from the live world in both states.
     pub fn stats(&self, view: &dyn View) -> StatsPayload {
         let engine = self.sim.engine.borrow();
         let playing = self.parked.is_some();
@@ -1052,6 +1054,12 @@ impl Runtime {
             SwarmMeters::default()
         };
         let (particles_alive, particles_dropped) = self.fx.as_ref().map_or((0, 0), FxState::counts);
+        let (tile_chunks, tile_dirty) = if playing {
+            (metrics.tile_chunks, metrics.tile_dirty)
+        } else {
+            let meters = engine.tile_meters();
+            (meters.chunks, meters.dirty)
+        };
         let payload = StatsPayload {
             entities: engine.entity_count() as f64,
             monsters: engine.count_monsters() as f64,
@@ -1086,8 +1094,8 @@ impl Runtime {
             sprite_rows: metrics.sprite_rows as f64,
             sprite_sorts: metrics.sprite_sorts as f64,
             sprite_structural: metrics.sprite_structural as f64,
-            tile_chunks: metrics.tile_chunks as f64,
-            tile_dirty: metrics.tile_dirty as f64,
+            tile_chunks: tile_chunks as f64,
+            tile_dirty: tile_dirty as f64,
             swarm_rebuilds: metrics.swarm_rebuilds as f64,
             swarm_rows: metrics.swarm_rows as f64,
             swarm_phase_rows: metrics.swarm_phase_rows as f64,
@@ -1948,6 +1956,23 @@ impl Runtime {
                         tile_size: tileset.tile_size,
                         solid: BTreeSet::new(),
                         sources: Vec::new(),
+                        terrains: tileset
+                            .terrains
+                            .iter()
+                            .map(|terrain| TerrainEntry {
+                                id: terrain.id,
+                                name: terrain.name.clone(),
+                                level: terrain.level,
+                                blocking: terrain.blocking,
+                                tiles: terrain.tiles.map(|tile| {
+                                    tile.map(|tile| TerrainTileRef {
+                                        source: tile.source,
+                                        col: tile.col,
+                                        row: tile.row,
+                                    })
+                                }),
+                            })
+                            .collect(),
                     };
                     for (index, source) in tileset.sources.iter().enumerate() {
                         let (columns, rows) =
@@ -3359,6 +3384,62 @@ function update(dt) {}
     }
 
     #[test]
+    fn load_tilesets_maps_parsed_terrains_into_the_engine_entry() {
+        let mut tiles = vec![serde_json::Value::Null];
+        for code in 1..16 {
+            tiles.push(serde_json::json!({
+                "source": 0,
+                "col": code % 4,
+                "row": code / 4,
+            }));
+        }
+        let text = serde_json::json!({
+            "format": "colina",
+            "version": 1,
+            "kind": "tileset",
+            "tile_size": [16, 16],
+            "sources": [{
+                "texture": "0193c0de-0000-7000-8000-000000000002",
+                "solid": []
+            }],
+            "terrains": [{
+                "id": 2,
+                "name": "Water",
+                "level": 0,
+                "blocking": true,
+                "tiles": tiles
+            }]
+        })
+        .to_string();
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        let report: serde_json::Value = serde_json::from_str(&runtime.load_tilesets(
+            &tileset_payload(&[("tilesets/terrain.tileset", TILESET_GUID_TEXT, &text)]),
+        ))
+        .expect("the report is JSON");
+        assert_eq!(report["errors"], serde_json::json!([]));
+        let engine = runtime.sim().engine.borrow();
+        let entry = engine
+            .world()
+            .get_resource::<TileSetStore>()
+            .and_then(|store| store.lookup_text(TILESET_GUID_TEXT))
+            .expect("the authoring world has the loaded tile set");
+        assert_eq!(entry.terrains.len(), 1);
+        let terrain = &entry.terrains[0];
+        assert_eq!(terrain.id, 2);
+        assert_eq!(terrain.name, "Water");
+        assert_eq!(terrain.level, 0);
+        assert!(terrain.blocking);
+        assert_eq!(
+            terrain.tiles[1].map(|tile| tile.tile_key()),
+            Some(2),
+            "tile slot 1 resolves through the packed tile key"
+        );
+    }
+
+    #[test]
     fn load_tilesets_leaves_a_running_session_store_alone() {
         const OTHER_GUID: &str = "0193c0de-0000-7000-8000-000000000003";
         let mut view = runtime_test_view();
@@ -3470,6 +3551,81 @@ function update(dt) {}
             elapsed.as_secs() < 10,
             "an over-cap row is refused on the cap, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn authoring_stats_report_the_live_tile_plane_meters() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut view = RecordingView {
+            log: Rc::clone(&log),
+            draw_runs: 0,
+            render_clock: None,
+        };
+        let mut runtime = Runtime::new(
+            Box::new(RecordingServices::new(1_000.0)),
+            Box::new(SilentSink::new()),
+        );
+        runtime
+            .load_scene(&tilemap_scene_text())
+            .expect("the tilemap scene loads");
+        let texture_guid = colina_engine::AssetGuid::parse("0193c0de-0000-7000-8000-000000000002")
+            .expect("texture guid");
+        {
+            let mut engine = runtime.sim().engine.borrow_mut();
+            let world = engine.world_mut();
+            let entry = colina_engine::TileSetEntry {
+                tile_size: [16, 16],
+                solid: BTreeSet::new(),
+                sources: vec![colina_engine::TileSetSourceEntry {
+                    texture: texture_guid,
+                    columns: 5,
+                    rows: 1,
+                }],
+                terrains: Vec::new(),
+            };
+            let mut entries = BTreeMap::new();
+            entries.insert(
+                colina_engine::AssetGuid::parse(TILESET_GUID_TEXT).expect("tileset guid"),
+                Arc::new(entry),
+            );
+            world.insert_resource(TileSetStore::new(entries));
+            let mut slots = TextureSlots::new();
+            let uvs: Vec<[f32; 4]> = (0..5)
+                .map(|index| [index as f32 / 5.0, 0.0, (index + 1) as f32 / 5.0, 1.0])
+                .collect();
+            slots.set_binding(texture_guid, TextureBinding::with_regions(1, uvs));
+            world.insert_resource(slots);
+        }
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut |_, _| None,
+                },
+            )
+            .expect("the authoring frame renders");
+        let stats = runtime.stats(&view);
+        assert!(!stats.playing);
+        assert_eq!(stats.tile_chunks, 1.0, "authoring reports the baked chunks");
+        assert_eq!(
+            stats.tile_dirty, 1.0,
+            "authoring reports the chunks the refresh rebuilt"
+        );
+        runtime
+            .frame(
+                1.0 / 60.0,
+                &mut view,
+                FrameHooks {
+                    follow_script_camera: false,
+                    overlay: &mut |_, _| None,
+                },
+            )
+            .expect("the second authoring frame renders");
+        let stats = runtime.stats(&view);
+        assert_eq!(stats.tile_chunks, 1.0);
+        assert_eq!(stats.tile_dirty, 0.0, "a settled plane rebuilds nothing");
     }
 
     #[test]

@@ -204,9 +204,46 @@ pub struct TileSetSourceEntry {
     pub rows: u32,
 }
 
+/// One atlas cell of a terrain definition: the source index and the grid
+/// coordinates inside that source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerrainTileRef {
+    /// Atlas source index in the tile set's source list.
+    pub source: u8,
+    /// Column inside the source grid.
+    pub col: u8,
+    /// Row inside the source grid.
+    pub row: u8,
+}
+
+impl TerrainTileRef {
+    /// The packed tile key (`1 + (source << 16 | row << 8 | col)`) this
+    /// reference names, the same encoding `TileCells` uses.
+    pub fn tile_key(self) -> u32 {
+        1 + (u32::from(self.source) << 16 | u32::from(self.row) << 8 | u32::from(self.col))
+    }
+}
+
+/// One terrain of a loaded tile set: its identity, display stack level,
+/// collision flag and the 16 corner-mask slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainEntry {
+    /// Terrain id written into `TerrainCells`; zero is never a terrain.
+    pub id: u16,
+    /// Display name from the `.tileset` file.
+    pub name: String,
+    /// Stack level; higher draws on top of lower levels.
+    pub level: u16,
+    /// Whether a cell holding this terrain blocks movement.
+    pub blocking: bool,
+    /// Display tile per corner mask `0..=15`; `None` draws nothing. Index zero
+    /// is the empty mask and is never drawn.
+    pub tiles: [Option<TerrainTileRef>; 16],
+}
+
 /// One loaded tile set as the simulation reads it: the pixel edge of its grid,
-/// the packed solid cells of every atlas source and the source bindings the
-/// renderer resolves atlas regions through.
+/// the packed solid cells of every atlas source, the terrain definitions and
+/// the source bindings the renderer resolves atlas regions through.
 ///
 /// A tile key (`TileCells`) is `1 + (source << 16 | row << 8 | col)`; the
 /// solid set stores those packed triples directly (the tile key minus one),
@@ -219,6 +256,8 @@ pub struct TileSetEntry {
     pub solid: BTreeSet<u32>,
     /// Atlas sources in tile-key source order.
     pub sources: Vec<TileSetSourceEntry>,
+    /// Terrain definitions from the `.tileset` file, in file order.
+    pub terrains: Vec<TerrainEntry>,
 }
 
 impl TileSetEntry {
@@ -231,6 +270,20 @@ impl TileSetEntry {
     /// empty cell and never solid.
     pub fn is_solid(&self, tile_key: u32) -> bool {
         tile_key != 0 && self.solid.contains(&(tile_key - 1))
+    }
+
+    /// The terrain definition with `id`, if this tile set declares one.
+    pub fn terrain(&self, id: u16) -> Option<&TerrainEntry> {
+        if id == 0 {
+            return None;
+        }
+        self.terrains.iter().find(|terrain| terrain.id == id)
+    }
+
+    /// Whether the terrain `id` of this tile set blocks movement; an unknown
+    /// or unset id never blocks.
+    pub fn is_terrain_blocking(&self, id: u16) -> bool {
+        self.terrain(id).is_some_and(|terrain| terrain.blocking)
     }
 }
 

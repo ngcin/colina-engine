@@ -1,0 +1,51 @@
+{
+  "format": "colina",
+  "version": 1,
+  "kind": "scene",
+  "next_local_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "parent": null,
+      "order": 0,
+      "name": "Map",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            0
+          ]
+        },
+        "Tilemap": {
+          "width": 6,
+          "height": 4,
+          "tile_size": 16
+        }
+      }
+    },
+    {
+      "id": 2,
+      "parent": 1,
+      "order": 0,
+      "name": "Ground",
+      "cells": "3x3;3x0;3;3x2;2x0;3;2;3x1;2x0;2;2x1;2x0",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            0
+          ]
+        },
+        "RenderOrder": {
+          "layer": 0,
+          "z": 0,
+          "y_sort": false
+        },
+        "TerrainLayer": {
+          "tileset": "0193c0de-0000-7000-8000-00000000b102",
+          "collision": true
+        }
+      }
+    }
+  ]
+}
