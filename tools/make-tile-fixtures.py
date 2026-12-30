@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Generate the tilemap rendering fixtures under the engine test fixtures.
 
-Writes ten files beside each other: the tile-layer scene `tiles.scene` with
-hand-written RLE cells, a procedural 4 x 4 tile sheet `tiles.png` with its
-sidecar `tiles.png.meta` and the `tiles.tileset` binding that sheet with its
-sidecar `tiles.tileset.meta`; and the three-terrain fixture: `terrains.scene`
+Writes twelve files beside each other: the tile-layer scene `tiles.scene`
+with hand-written RLE cells, a procedural 4 x 4 tile sheet `tiles.png` with
+its sidecar `tiles.png.meta` and the `tiles.tileset` binding that sheet with
+its sidecar `tiles.tileset.meta`; the three-terrain fixture: `terrains.scene`
 with a TerrainLayer, a procedural 4 x 12 three-band sheet `terrains.png` with
 its sidecar `terrains.png.meta`, and the `terrains.tileset` declaring Water
 (level 0, blocking), Dirt (level 1) and Grass (level 2) with their 16 slots,
-with its sidecar. GUIDs are fixed UUID v7 strings. The PNGs use filter 0 on
-every row and an uncompressed zlib stream, so their bytes do not depend on the
-local zlib build. The scene cells are authored as explicit rows and encoded to
-the canonical RLE form.
+with its sidecar; and the 4 x 4 standard terrain-block sheet `standard.png`
+with its sidecar `standard.png.meta`. GUIDs are fixed UUID v7 strings. The
+PNGs use filter 0 on every row and an uncompressed zlib stream, so their bytes
+do not depend on the local zlib build. The scene cells are authored as explicit
+rows and encoded to the canonical RLE form.
 
 Run from anywhere:
 
@@ -19,8 +20,8 @@ Run from anywhere:
     python3 tools/make-tile-fixtures.py --check
 
 `--check` compares every generated file with its bytes on disk and exits 0
-only when all ten match; a missing or differing file is listed on stderr and
-exits 1.
+only when all twelve match; a missing or differing file is listed on stderr
+and exits 1.
 """
 
 import json
@@ -36,6 +37,7 @@ TEXTURE_GUID = "0193c0de-0000-7000-8000-00000000a101"
 TILESET_GUID = "0193c0de-0000-7000-8000-00000000a102"
 TERRAIN_TEXTURE_GUID = "0193c0de-0000-7000-8000-00000000b101"
 TERRAIN_TILESET_GUID = "0193c0de-0000-7000-8000-00000000b102"
+STANDARD_TEXTURE_GUID = "0193c0de-0000-7000-8000-00000000c101"
 
 TILE = 16
 COLUMNS = 4
@@ -376,6 +378,72 @@ def terrains_png_bytes():
     )
 
 
+# Standard 4 x 4 TileMapDual layout: corner-mask code -> [col, row].
+STANDARD_CELLS = [
+    (0, 3), (3, 3), (0, 2), (1, 2),
+    (0, 0), (3, 2), (2, 3), (3, 1),
+    (1, 3), (0, 1), (1, 0), (2, 2),
+    (3, 0), (2, 0), (1, 1), (2, 1),
+]
+
+
+def standard_pixel(code, local_x, local_y):
+    """One pixel of the standard layout sheet. Code 0 is fully transparent,
+    code 15 fully opaque; other codes keep corners whose bit is set opaque and
+    round off corners whose bit is unset with a radius TILE / 2 arc, judged by
+    the pixel center. Remaining pixels stay opaque."""
+    red, green, blue, _ = terrain_pixel(2, local_x, local_y)
+    if code == 0:
+        return (red, green, blue, 0)
+    if code == 15:
+        return (red, green, blue, 0xFF)
+    half = TILE // 2
+    if local_x < half:
+        bit = 1 if local_y < half else 4
+    else:
+        bit = 2 if local_y < half else 8
+    if not (code & bit):
+        dx = 2 * local_x + 1 - TILE
+        dy = 2 * local_y + 1 - TILE
+        if dx * dx + dy * dy > TILE * TILE:
+            return (red, green, blue, 0)
+    return (red, green, blue, 0xFF)
+
+
+def standard_texture_meta_text():
+    document = {
+        "format": "colina",
+        "version": 1,
+        "guid": STANDARD_TEXTURE_GUID,
+        "kind": "texture",
+        "import": {
+            "filter": "nearest",
+            "atlas": {"columns": COLUMNS, "rows": ROWS},
+        },
+    }
+    return json.dumps(document, indent=2) + "\n"
+
+
+def standard_png_bytes():
+    width = COLUMNS * TILE
+    height = ROWS * TILE
+    codes = {cell: code for code, cell in enumerate(STANDARD_CELLS)}
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        row = y // TILE
+        for x in range(width):
+            code = codes[(x // TILE, row)]
+            raw.extend(standard_pixel(code, x % TILE, y % TILE))
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", header)
+        + png_chunk(b"IDAT", zlib.compress(bytes(raw), 0))
+        + png_chunk(b"IEND", b"")
+    )
+
+
 def generated_files():
     return {
         "tiles.scene": scene_text().encode("utf-8"),
@@ -388,6 +456,8 @@ def generated_files():
         "terrains.png.meta": terrains_texture_meta_text().encode("utf-8"),
         "terrains.tileset": terrains_tileset_text().encode("utf-8"),
         "terrains.tileset.meta": terrains_tileset_meta_text().encode("utf-8"),
+        "standard.png": standard_png_bytes(),
+        "standard.png.meta": standard_texture_meta_text().encode("utf-8"),
     }
 
 
