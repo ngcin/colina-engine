@@ -1203,11 +1203,34 @@ impl AppSim {
         }
         self.accumulator += dt;
         while self.accumulator >= STEP {
-            self.tick(STEP);
+            self.step_fixed(STEP);
         }
         if (dt - STEP).abs() < STEP * STEP_BAND {
             self.accumulator = STEP * 0.5 + (self.accumulator - STEP * 0.5) * STEP_PULL;
         }
+    }
+
+    /// One fixed simulation step: the document world (no script context) runs
+    /// animation only, while a play session runs the full simulation and its
+    /// `update` callback. Shared by the host frame loop and the tooling
+    /// single-step entry point.
+    pub fn step_fixed(&mut self, dt: f32) {
+        if self.vm.is_none() {
+            self.advance_authoring(dt);
+        } else {
+            self.tick(dt);
+        }
+    }
+
+    /// One authoring tick: only animation advances; no script callback runs.
+    /// The fixed-step ledger (`accumulator`, `frames`, `elapsed`) moves the
+    /// same way as a play tick.
+    fn advance_authoring(&mut self, dt: f32) {
+        self.draw_current = false;
+        let outcome = self.engine.borrow_mut().tick_anim(dt);
+        self.follow_lent(outcome);
+        self.accumulator = (self.accumulator - dt).max(0.0);
+        self.frames += 1;
     }
 
     /// One deterministic engine tick + one script `update(dt)` callback.
@@ -1663,6 +1686,51 @@ mod tests {
         // A scriptless sim still steps its ECS world; only callbacks are gone.
         sim.tick(STEP);
         assert_eq!(sim.engine.borrow().elapsed(), STEP);
+    }
+
+    #[test]
+    fn a_scriptless_advance_steps_animation_without_moving_entities() {
+        use colina_engine::{
+            Animator, AssetGuid, ClipDef, LocalTransform, LoopMode, SpriteTexture,
+        };
+
+        let clip_guid = AssetGuid::from_u128(7);
+        let sheet = AssetGuid::from_u128(9);
+        let mut world = EngineWorld::new();
+        world.world_mut().resource_mut::<ClipTable>().insert(
+            clip_guid,
+            "anims/walk.clip",
+            ClipDef {
+                sheet,
+                frames: vec![0, 1, 2],
+                fps: 60,
+                r#loop: LoopMode::Loop,
+            },
+        );
+        let entity = world.spawn_monster(10.0, 20.0);
+        world
+            .world_mut()
+            .entity_mut(entity)
+            .insert((Animator::start(clip_guid), SpriteTexture::new(sheet)));
+        let before = {
+            let transform = world.world().get::<LocalTransform>(entity).unwrap();
+            (transform.translation.x, transform.translation.y)
+        };
+        let mut sim = AppSim::without_script(world);
+        sim.advance(STEP);
+        assert_eq!(sim.frames, 1, "one authoring frame lands");
+        assert_eq!(sim.elapsed(), STEP, "the animation tick advances SimTime");
+        let engine = sim.engine.borrow();
+        let transform = engine.world().get::<LocalTransform>(entity).unwrap();
+        assert_eq!(
+            (transform.translation.x, transform.translation.y),
+            before,
+            "velocity must not move the authoring entity"
+        );
+        let animator = engine.world().get::<Animator>(entity).unwrap();
+        assert_eq!(animator.phase, 100, "one tick of normal-speed animation");
+        let texture = engine.world().get::<SpriteTexture>(entity).unwrap();
+        assert_eq!(texture.region, 1, "the animation frame advanced");
     }
 
     #[test]

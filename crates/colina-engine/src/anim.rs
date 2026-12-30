@@ -405,25 +405,43 @@ pub fn animate(
     mut query: Query<(&mut Animator, Option<&mut SpriteTexture>)>,
     table: Res<ClipTable>,
 ) {
-    for (mut animator, texture) in &mut query {
-        let Some(def) = table.get(animator.clip) else {
-            continue;
-        };
-        if animator.playing && !(def.r#loop == LoopMode::Once && animator.finished(def)) {
-            let step = u64::from(animator.speed.min(MAX_ANIM_SPEED));
-            animator.phase = animator.phase.saturating_add(step);
-        }
-        let Some(mut texture) = texture else {
-            continue;
-        };
-        let target = SpriteTexture {
-            guid: def.sheet,
-            region: def.frames[animator.frame(def)],
-        };
-        if *texture != target {
-            *texture = target;
-        }
+    for (mut animator, mut texture) in &mut query {
+        step_animator(&mut animator, texture.as_deref_mut(), &table);
     }
+}
+
+/// Advance one animator by one tick against `table` and write the frame's
+/// region into `texture` when it differs. Shared by the `animate` system and
+/// the authoring world's animation-only tick, so both stay identical.
+fn step_animator(animator: &mut Animator, texture: Option<&mut SpriteTexture>, table: &ClipTable) {
+    let Some(def) = table.get(animator.clip) else {
+        return;
+    };
+    if animator.playing && !(def.r#loop == LoopMode::Once && animator.finished(def)) {
+        let step = u64::from(animator.speed.min(MAX_ANIM_SPEED));
+        animator.phase = animator.phase.saturating_add(step);
+    }
+    let Some(texture) = texture else {
+        return;
+    };
+    let target = SpriteTexture {
+        guid: def.sheet,
+        region: def.frames[animator.frame(def)],
+    };
+    if *texture != target {
+        *texture = target;
+    }
+}
+
+/// Run the animation step over `world` directly, outside the `Sim` schedule
+/// (the authoring world's animation-only tick).
+pub(crate) fn animate_world(world: &mut World) {
+    world.resource_scope(|world, table: Mut<ClipTable>| {
+        let mut query = world.query::<(&mut Animator, Option<&mut SpriteTexture>)>();
+        for (mut animator, mut texture) in query.iter_mut(world) {
+            step_animator(&mut animator, texture.as_deref_mut(), &table);
+        }
+    });
 }
 
 #[cfg(test)]

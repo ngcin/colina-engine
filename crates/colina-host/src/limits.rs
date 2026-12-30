@@ -71,7 +71,7 @@ pub(crate) fn spawn_burst(sim: &mut AppSim, n: u32) -> u32 {
 pub(crate) fn tick_n(sim: &mut AppSim, n: u32) -> u32 {
     let n = clamp_tick_n(n);
     for _ in 0..n {
-        sim.tick(STEP);
+        sim.step_fixed(STEP);
     }
     n
 }
@@ -131,5 +131,75 @@ mod tests {
         assert_eq!(sim.frames, u64::from(MAX_TICK_N_TICKS));
         assert_eq!(tick_n(&mut sim, 2), 2);
         assert_eq!(sim.frames, u64::from(MAX_TICK_N_TICKS) + 2);
+    }
+
+    #[test]
+    fn tick_n_authoring_animates_without_moving_and_boot_steps_play() {
+        use colina_engine::{
+            Animator, AssetGuid, ClipDef, ClipTable, EngineWorld, LocalTransform, LoopMode,
+            SpriteTexture,
+        };
+
+        let clip_guid = AssetGuid::from_u128(7);
+        let sheet = AssetGuid::from_u128(9);
+        let mut world = EngineWorld::new();
+        world.world_mut().resource_mut::<ClipTable>().insert(
+            clip_guid,
+            "anims/walk.clip",
+            ClipDef {
+                sheet,
+                frames: vec![0, 1, 2],
+                fps: 60,
+                r#loop: LoopMode::Loop,
+            },
+        );
+        let entity = world.spawn_monster(10.0, 20.0);
+        world
+            .world_mut()
+            .entity_mut(entity)
+            .insert((Animator::start(clip_guid), SpriteTexture::new(sheet)));
+        let before = {
+            let transform = world.world().get::<LocalTransform>(entity).unwrap();
+            (transform.translation.x, transform.translation.y)
+        };
+
+        let mut sim = AppSim::without_script(world);
+        assert_eq!(tick_n(&mut sim, 2), 2);
+        assert_eq!(sim.frames, 2, "authoring steps count frames");
+        assert_eq!(sim.elapsed(), 2.0 * STEP, "authoring steps advance SimTime");
+        {
+            let engine = sim.engine.borrow();
+            let transform = engine.world().get::<LocalTransform>(entity).unwrap();
+            assert_eq!(
+                (transform.translation.x, transform.translation.y),
+                before,
+                "velocity must not move a scriptless entity on fixed steps"
+            );
+            let animator = engine.world().get::<Animator>(entity).unwrap();
+            assert_eq!(
+                animator.phase, 200,
+                "each fixed step runs one animation tick"
+            );
+            let texture = engine.world().get::<SpriteTexture>(entity).unwrap();
+            assert_eq!(texture.region, 2, "the animation frame advanced twice");
+        }
+
+        let mut play = AppSim::boot("");
+        let play_entity = play.engine.borrow_mut().spawn_monster(10.0, 20.0);
+        let play_before = {
+            let engine = play.engine.borrow();
+            let transform = engine.world().get::<LocalTransform>(play_entity).unwrap();
+            (transform.translation.x, transform.translation.y)
+        };
+        assert_eq!(tick_n(&mut play, 1), 1);
+        let play_after = {
+            let engine = play.engine.borrow();
+            let transform = engine.world().get::<LocalTransform>(play_entity).unwrap();
+            (transform.translation.x, transform.translation.y)
+        };
+        assert_ne!(
+            play_after, play_before,
+            "a play session still steps the sim"
+        );
     }
 }

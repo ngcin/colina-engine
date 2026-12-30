@@ -1376,6 +1376,30 @@ impl EngineWorld {
         self.refresh_sprites()
     }
 
+    /// Advance only the animation clock by `dt` seconds (the authoring
+    /// world's tick): a valid `dt` moves `SimTick`/`SimTime` and steps every
+    /// [`Animator`] exactly as the `animate` system does, while movement,
+    /// wrap, swarm and despawn never run. Trackers are cleared and the sprite
+    /// columns refreshed afterwards. A non-finite or non-positive `dt` skips
+    /// the whole tick and returns a steady refresh, the same rule as
+    /// [`tick`](Self::tick).
+    pub fn tick_anim(&mut self, dt: f32) -> crate::soa::Refresh {
+        if !dt.is_finite() || dt <= 0.0 {
+            return crate::soa::Refresh::Steady(self.sprites().generation());
+        }
+        self.world_mut().resource_mut::<SimTick>().advance();
+        {
+            let mut time = self.world_mut().resource_mut::<SimTime>();
+            time.dt = dt;
+            time.elapsed += dt;
+        }
+        if self.sim_order.is_ok() {
+            crate::anim::animate_world(self.world_mut());
+        }
+        self.world_mut().clear_trackers();
+        self.refresh_sprites()
+    }
+
     /// The violation found by the schedule audit, if any (reported, never panics).
     pub fn sim_order_violation(&self) -> Option<&SimOrderViolation> {
         self.sim_order.as_ref().err()
