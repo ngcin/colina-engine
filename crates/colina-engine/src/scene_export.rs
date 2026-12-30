@@ -1584,10 +1584,18 @@ impl EngineWorld {
     /// the structural node lock applies, when the instance's source row locks
     /// the root component, when the baseline component did not load as parsed,
     /// or when a `UserFields` leaf has a dot in either segment or does not
-    /// exist in the baseline block. The same candidate and baseline helpers as
-    /// [`instance_override_leaves`] keep "writable" equal to "the diff exports
-    /// it".
-    pub fn prefab_field_locked(&self, entity: Entity, component: &str, field: &str) -> bool {
+    /// exist in the baseline block. A component the baseline does not declare
+    /// is writable when the registry knows it and the live entity carries it,
+    /// because the export lists it under `addedComponents`. The same candidate
+    /// and baseline helpers as [`instance_override_leaves`] keep "writable"
+    /// equal to "the diff exports it".
+    pub fn prefab_field_locked(
+        &self,
+        registry: &ComponentRegistry,
+        entity: Entity,
+        component: &str,
+        field: &str,
+    ) -> bool {
         let world = self.world();
         let Some(meta) = world.get::<SceneNodeMeta>(entity) else {
             return false;
@@ -1631,15 +1639,27 @@ impl EngineWorld {
                 .and_then(|fields| fields.get(leaf))
                 .is_none();
         }
-        !matches!(loaded.state(component), Some(LoadedState::Parsed(_)))
+        if let Some(state) = loaded.state(component) {
+            return !matches!(state, LoadedState::Parsed(_));
+        }
+        // A component the baseline does not declare is a structural addition:
+        // writable only when the registry knows it and the live entity still
+        // carries it, matching what `instance_structural_components` exports.
+        let Some(descriptor) = registry.get(component) else {
+            return true;
+        };
+        let Ok(entity_ref) = world.get_entity(entity) else {
+            return true;
+        };
+        (descriptor.read)(world, &entity_ref).is_none()
     }
 
     /// Whether a world-position move of `entity` would write a `Transform`
     /// translation leaf the scene export drops. The viewport drag path checks
     /// this before rewriting the transform.
-    pub fn prefab_translation_locked(&self, entity: Entity) -> bool {
-        self.prefab_field_locked(entity, "Transform", "translation.x")
-            || self.prefab_field_locked(entity, "Transform", "translation.y")
+    pub fn prefab_translation_locked(&self, registry: &ComponentRegistry, entity: Entity) -> bool {
+        self.prefab_field_locked(registry, entity, "Transform", "translation.x")
+            || self.prefab_field_locked(registry, entity, "Transform", "translation.y")
     }
 }
 

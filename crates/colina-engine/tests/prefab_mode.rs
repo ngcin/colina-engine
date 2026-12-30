@@ -592,7 +592,7 @@ fn prefab_field_locked_matches_the_diff_and_keeps_colliding_inner_nodes_locked()
     ];
     for (name, entity, component, field, expected) in cases {
         assert_eq!(
-            world.prefab_field_locked(entity, component, field),
+            world.prefab_field_locked(&registry, entity, component, field),
             expected,
             "{name}: prefab_field_locked({component}, {field})"
         );
@@ -623,9 +623,14 @@ fn prefab_field_locked_matches_the_diff_and_keeps_colliding_inner_nodes_locked()
         "the inner child collides with outer candidate id 2"
     );
     assert!(is_prefab_node_locked(collision_world.world(), inner_child));
-    assert!(collision_world.prefab_field_locked(inner_child, "Transform", "translation.x"));
-    assert!(!collision_world.prefab_field_locked(other, "Transform", "translation.x"));
-    assert!(!collision_world.prefab_field_locked(nested, "Transform", "translation.x"));
+    assert!(collision_world.prefab_field_locked(
+        &registry,
+        inner_child,
+        "Transform",
+        "translation.x"
+    ));
+    assert!(!collision_world.prefab_field_locked(&registry, other, "Transform", "translation.x"));
+    assert!(!collision_world.prefab_field_locked(&registry, nested, "Transform", "translation.x"));
 
     // The gate agrees with the export on a writable leaf.
     let clean_child_handle = handle_of(world.world(), clean_child);
@@ -650,6 +655,99 @@ fn prefab_field_locked_matches_the_diff_and_keeps_colliding_inner_nodes_locked()
         overrides,
         &vec![over(2, "Transform", "translation.x", json!(42.0))]
     );
+}
+
+#[test]
+fn added_components_are_writable_when_live_and_unknown_or_degraded_stay_locked() {
+    let registry = registry();
+    let mut degraded = SceneFile::new(SceneKind::Prefab);
+    let degraded_root = degraded.add_root("DegradedRoot");
+    degraded
+        .set_component(degraded_root, "Transform", json!("oops"))
+        .expect("degraded root transform");
+    let library = Arc::new(library_with(&[
+        (guid(PREFAB_GUID), clean_prefab()),
+        (guid(INNER_GUID), degraded),
+    ]));
+    let mut scene = SceneFile::new(SceneKind::Scene);
+    let instance = scene.add_root("Instance");
+    scene.node_mut(instance).expect("row").prefab = Some(prefab_ref(guid(PREFAB_GUID), Vec::new()));
+    let degraded_row = scene.add_root("Degraded");
+    scene.node_mut(degraded_row).expect("row").prefab =
+        Some(prefab_ref(guid(INNER_GUID), Vec::new()));
+    let mut world = spawn(&scene, &library);
+    world.world_mut().insert_resource(store_for(
+        &library,
+        &[
+            ("prefabs/clean.prefab", guid(PREFAB_GUID)),
+            ("prefabs/degraded.prefab", guid(INNER_GUID)),
+        ],
+    ));
+    let root_handle = EntityHandle::Local(instance);
+    let root = entity_of(&world, root_handle);
+    let child = child_with_meta(&world, root, guid(PREFAB_GUID), 2);
+    let child_handle = handle_of(world.world(), child);
+
+    // Before the component is added: absent from the live entity, still locked.
+    assert!(world.prefab_field_locked(&registry, root, "SpriteColor", "r"));
+    assert!(world.prefab_field_locked(&registry, child, "SpriteColor", "r"));
+    // Unknown component ids stay locked.
+    assert!(world.prefab_field_locked(&registry, root, "Nope", "x"));
+
+    world
+        .add_component(&registry, root_handle, "SpriteColor")
+        .expect("SpriteColor adds on the instance root");
+    world
+        .add_component(&registry, child_handle, "SpriteColor")
+        .expect("SpriteColor adds on the internal node");
+    assert!(!world.prefab_field_locked(&registry, root, "SpriteColor", "r"));
+    assert!(!world.prefab_field_locked(&registry, child, "SpriteColor", "r"));
+    assert!(!world.prefab_field_locked(&registry, child, "SpriteColor", "g"));
+
+    world
+        .set_field(
+            &registry,
+            root_handle,
+            "SpriteColor",
+            "r",
+            FieldValue::U8(7),
+        )
+        .expect("added root field writes");
+    world
+        .set_field(
+            &registry,
+            child_handle,
+            "SpriteColor",
+            "r",
+            FieldValue::U8(9),
+        )
+        .expect("added internal field writes");
+
+    let exported = world.export_scene_file(&registry).expect("export succeeds");
+    let prefab = exported
+        .node(1)
+        .expect("instance row")
+        .prefab
+        .as_ref()
+        .expect("prefab ref");
+    assert!(
+        prefab.added_components.iter().any(|entry| {
+            entry.node == 1 && entry.component == "SpriteColor" && entry.value["r"] == json!(7)
+        }),
+        "{:?}",
+        prefab.added_components
+    );
+    assert!(
+        prefab.added_components.iter().any(|entry| {
+            entry.node == 2 && entry.component == "SpriteColor" && entry.value["r"] == json!(9)
+        }),
+        "{:?}",
+        prefab.added_components
+    );
+
+    // A degraded baseline component stays locked on the instance root.
+    let degraded_entity = entity_of(&world, EntityHandle::Local(degraded_row));
+    assert!(world.prefab_field_locked(&registry, degraded_entity, "Transform", "translation.x"));
 }
 
 #[test]
@@ -1421,6 +1519,7 @@ fn apply_overrides_to_prefab_refuses_a_changed_disk_prefab() {
 
 #[test]
 fn prefab_translation_locked_follows_the_field_gate() {
+    let registry = registry();
     let mut degraded = SceneFile::new(SceneKind::Prefab);
     let degraded_root = degraded.add_root("DegradedRoot");
     degraded
@@ -1458,8 +1557,8 @@ fn prefab_translation_locked_follows_the_field_gate() {
     let locked_entity = entity_of(&world, EntityHandle::Local(row_locked));
     let degraded_entity = entity_of(&world, EntityHandle::Local(degraded_row));
     let plain_entity = entity_of(&world, EntityHandle::Local(plain));
-    assert!(!world.prefab_translation_locked(clean_entity));
-    assert!(world.prefab_translation_locked(locked_entity));
-    assert!(world.prefab_translation_locked(degraded_entity));
-    assert!(!world.prefab_translation_locked(plain_entity));
+    assert!(!world.prefab_translation_locked(&registry, clean_entity));
+    assert!(world.prefab_translation_locked(&registry, locked_entity));
+    assert!(world.prefab_translation_locked(&registry, degraded_entity));
+    assert!(!world.prefab_translation_locked(&registry, plain_entity));
 }

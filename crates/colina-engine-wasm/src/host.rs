@@ -728,9 +728,11 @@ impl EngineHost {
         } else {
             let locked = {
                 let engine = self.runtime.sim().engine.borrow();
+                let registry = self.runtime.registry();
                 handle_from_args(local_id, entity_id).is_some_and(|handle| {
-                    resolve_handle(engine.world(), handle)
-                        .is_some_and(|entity| engine.prefab_field_locked(entity, component, field))
+                    resolve_handle(engine.world(), handle).is_some_and(|entity| {
+                        engine.prefab_field_locked(registry, entity, component, field)
+                    })
                 })
             };
             if locked {
@@ -761,11 +763,12 @@ impl EngineHost {
         let user_leaf = format!("{schema}.{field}");
         let blocked = {
             let engine = self.runtime.sim().engine.borrow();
+            let registry = self.runtime.registry();
             let world = engine.world();
             resolve_handle(world, handle).is_some_and(|entity| {
                 (is_prefab_component_locked(world, entity)
                     && !prefab_baseline_allows_user_field(world, entity, schema, field))
-                    || engine.prefab_field_locked(entity, "UserFields", &user_leaf)
+                    || engine.prefab_field_locked(registry, entity, "UserFields", &user_leaf)
             })
         };
         if blocked {
@@ -873,9 +876,10 @@ impl EngineHost {
             .map_err(|error| JsValue::from_str(&error))?;
         let locked = {
             let engine = self.runtime.sim().engine.borrow();
+            let registry = self.runtime.registry();
             handle_from_args(local_id, entity_id).is_some_and(|handle| {
                 resolve_handle(engine.world(), handle)
-                    .is_some_and(|entity| engine.prefab_translation_locked(entity))
+                    .is_some_and(|entity| engine.prefab_translation_locked(registry, entity))
             })
         };
         if locked {
